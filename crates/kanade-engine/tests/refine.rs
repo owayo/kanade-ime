@@ -63,6 +63,25 @@ fn table(reading: &str) -> Vec<(String, Vec<&'static str>, usize)> {
             ("じょんすみすの".into(), vec!["ジョンスミスの"], 0),
             ("うた".into(), vec!["歌", "唄", "詩"], 0),
         ],
+        // A name, an honorific and a polite ending. Beside katakana, weights
+        // that learned from encyclopedic text prefer the other spellings.
+        "すみすさんです" => vec![
+            ("すみす".into(), vec!["スミス", "すみす"], 0),
+            (
+                "さんです".into(),
+                vec!["さんです", "三です", "サンです", "サンデス"],
+                0,
+            ),
+        ],
+        "あんなちゃんと" => one(
+            reading,
+            vec![
+                "杏奈ちゃんと",
+                "アンナちゃんと",
+                "アンナチャンと",
+                "安奈ちゃんと",
+            ],
+        ),
         // One word that only reads like twenty-two.
         "にじゅうに" => one(reading, vec!["二重に", "二十に"]),
         // A key event carries at most 32 bytes of text.
@@ -1973,4 +1992,36 @@ fn width_only_preview_keeps_the_models_default_and_commits_the_displayed_digits(
     f.ack(&preview);
     let confirmed = f.special(SpecialKey::Enter);
     assert_eq!(confirmed.commit.as_ref().unwrap().value, "3匹");
+}
+
+#[test]
+fn a_search_keeps_the_hiragana_of_the_words_after_a_name() {
+    let mut f = fixture(settings(true));
+    f.engine.set_preview(SEARCHED);
+    let initial = f.convert("すみすさんです");
+    f.llm.find(&[]);
+    assert_eq!(previewed(&mut f, &initial), None);
+    {
+        let script = f.llm.0.lock().unwrap();
+        // さんです follows katakana of the display. The worker is offered
+        // neither its katakana nor a kanji for it, and not the name in
+        // hiragana, so no score can choose them.
+        assert_eq!(
+            script.searches[0].segments,
+            [vec!["スミス"], vec!["さんです"]]
+        );
+    }
+    // The name itself is left to the weights, its honorific is not.
+    let mut f = fixture(settings(true));
+    f.engine.set_preview(SEARCHED);
+    let initial = f.convert("あんなちゃんと");
+    f.llm.find(&[(&[1], SHOWN + 9.0, None)]);
+    assert_eq!(
+        previewed(&mut f, &initial).as_deref(),
+        Some("アンナちゃんと")
+    );
+    assert_eq!(
+        f.llm.0.lock().unwrap().searches[0].segments,
+        [["杏奈ちゃんと", "アンナちゃんと", "安奈ちゃんと"]]
+    );
 }

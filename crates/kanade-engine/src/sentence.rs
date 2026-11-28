@@ -5,6 +5,7 @@ mod calendar;
 mod clause;
 mod cut_data;
 mod edit_data;
+mod kana;
 mod numerals;
 pub(super) mod probe;
 mod search;
@@ -715,13 +716,21 @@ fn searched(
             && !value.chars().any(char::is_control)
             && !kanade_llm::profile::TSUMUGI.prompt.reserves(value)
     };
+    // The character displayed ahead of each segment: a search keeps the
+    // hiragana that the converter attached to a katakana word.
+    let ahead = |index: usize| match index.checked_sub(1) {
+        Some(previous) => parts[previous].value.chars().last(),
+        None => item.job.context.chars().last(),
+    };
     let mut segments = Vec::with_capacity(parts.len());
-    for (part, list) in parts.iter().zip(lists) {
+    for (index, (part, list)) in parts.iter().zip(lists).enumerate() {
+        let offered =
+            |value: &str| usable(value) && kana::respellable(&[&part.value], value, ahead(index));
         let mut choices = vec![part.value.clone()];
         for candidate in list {
             if choices.len() < limits::SEARCH_CHOICES
                 && !candidate.transliteration
-                && usable(&candidate.value)
+                && offered(&candidate.value)
                 && !choices.contains(&candidate.value)
             {
                 choices.push(candidate.value.clone());
@@ -731,7 +740,7 @@ fn searched(
         // order did not is searched even where the dictionary lacks it. It
         // takes the last place of a full list.
         if let Some((spelling, _)) = search::teacher_spelling(&part.reading, &part.value)
-            && usable(&spelling)
+            && offered(&spelling)
             && !choices.contains(&spelling)
         {
             choices.truncate(limits::SEARCH_CHOICES - 1);
@@ -743,7 +752,8 @@ fn searched(
     let mut spans: Vec<Span> = Vec::new();
     let mut costs = Vec::new();
     let mut add = |first: usize, end: usize, text: &str, cost: f32, number: Option<String>| {
-        let displayed: String = parts[first..end].iter().map(|s| s.value.as_str()).collect();
+        let covered: Vec<&str> = parts[first..end].iter().map(|s| s.value.as_str()).collect();
+        let displayed = covered.concat();
         let known = |span: &Span| {
             (
                 usize::from(span.first),
@@ -755,6 +765,7 @@ fn searched(
             && first < end
             && usable(text)
             && text != displayed
+            && kana::respellable(&covered, text, ahead(first))
             && !spans.iter().any(known)
         {
             spans.push(Span {
