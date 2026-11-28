@@ -60,6 +60,16 @@ fn respelled(shown: &[char], spelling: &[char], other: fn(char) -> Option<char>)
     ))
 }
 
+// How many hiragana of `shown` the spelling writes in katakana. A spelling in
+// katakana throughout writes them all, also those between kanji that the
+// comparison from the ends does not reach: 見に行く as ミニイク.
+fn in_katakana(shown: &[char], spelling: &[char]) -> usize {
+    if spelling.iter().all(|c| katakana(*c) || *c == '・') {
+        return shown.iter().filter(|c| hiragana(**c)).count();
+    }
+    respelled(shown, spelling, as_katakana)
+}
+
 fn as_katakana(c: char) -> Option<char> {
     hiragana(c).then(|| char::from_u32(u32::from(c) + 0x60))?
 }
@@ -82,7 +92,7 @@ pub(super) fn respellable(shown: &[&str], spelling: &str, mut before: Option<cha
     // Hiragana are attached to a word of their segment or, where the segment
     // has nothing else, to the katakana ahead of it.
     let attached = before.is_some_and(katakana) || !whole.iter().copied().all(hiragana);
-    if attached && respelled(&whole, &spelling, as_katakana) >= HIRAGANA {
+    if attached && in_katakana(&whole, &spelling) >= HIRAGANA {
         return false;
     }
     // Each honorific directly after katakana is found in the spelling, in
@@ -136,6 +146,9 @@ mod tests {
             Some('の')
         ));
         assert!(!respellable(&["食べもの"], "タベモノ", None));
+        // A spelling in katakana throughout writes every hiragana of the display.
+        assert!(!respellable(&["見に行く"], "ミニイク", Some('ブ')));
+        assert!(respellable(&["見に行く"], "観に行く", Some('ブ')));
         assert!(!respellable(
             &["ジョンさん", "こんにちは"],
             "ジョンサン今日は",
