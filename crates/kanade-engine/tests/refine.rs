@@ -1702,6 +1702,29 @@ fn every_clause_is_searched_and_a_number_read_across_segments_is_a_span() {
 }
 
 #[test]
+fn a_window_at_the_beginning_of_a_field_is_searched_from_its_first_segment() {
+    let mut f = fixture(settings(true));
+    f.engine.set_preview(SEARCHED);
+    f.context.preceding_text.clear();
+    let initial = f.convert("こうえんをきく");
+    f.llm.find(&[(&[1, 0], SHOWN + 7.0, None)]);
+    assert_eq!(previewed(&mut f, &initial).as_deref(), Some("講演を聞く"));
+    let script = f.llm.0.lock().unwrap();
+    // A listed text needs a context, so its first segment was only context
+    // for the rest. The search writes both segments after the reading alone.
+    assert_eq!(script.searches.len(), 1);
+    assert_eq!(script.searches[0].context, "");
+    assert_eq!(script.searches[0].segments.len(), 2);
+    drop(script);
+    // Weights without a beam leave the first segment as it is displayed.
+    let mut f = fixture(settings(true));
+    f.context.preceding_text.clear();
+    let initial = f.convert("こうえんをきく");
+    f.llm.want(&["講演を聞く", "効く"]);
+    assert_eq!(previewed(&mut f, &initial).as_deref(), Some("公園を効く"));
+}
+
+#[test]
 fn a_window_is_listed_and_scored_where_no_search_is_served() {
     // The registered weights have a beam, but this reranker serves no search.
     let mut f = fixture(settings(true));

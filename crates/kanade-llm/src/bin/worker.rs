@@ -520,7 +520,7 @@ mod llama {
 
     /// Sequences of one context. A search holds one for every text it is
     /// still writing; they share the cells of what they have in common.
-    const SEQUENCES: u32 = 64;
+    const SEQUENCES: u32 = 128;
     /// Cells of the context: the conditioning and every token that a search
     /// decodes, even if none of them were released.
     const CELLS: u32 = 1024;

@@ -138,16 +138,29 @@ fn trie(edges: &[Edge]) -> Vec<Node> {
 }
 
 // Texts with the same characters are one text, however they were reached.
-fn arrive<D: Decoder>(decoder: &mut D, hyps: &mut Vec<Hyp>, new: Hyp) {
-    match hyps.iter_mut().find(|hyp| hyp.text == new.text) {
-        Some(old) => {
-            if new.shown {
-                old.shown = true;
-                old.steps = new.steps;
-            }
-            decoder.release(new.sequence);
+// A boundary holds the displayed text and the `keep` likeliest others: no more
+// are continued or returned, and each one held costs a sequence.
+fn arrive<D: Decoder>(decoder: &mut D, hyps: &mut Vec<Hyp>, new: Hyp, keep: usize) {
+    if let Some(old) = hyps.iter_mut().find(|hyp| hyp.text == new.text) {
+        if new.shown {
+            old.shown = true;
+            old.steps = new.steps;
         }
-        None => hyps.push(new),
+        decoder.release(new.sequence);
+        return;
+    }
+    hyps.push(new);
+    let others = hyps.iter().filter(|hyp| !hyp.shown).count();
+    let last = hyps
+        .iter()
+        .enumerate()
+        .filter(|(_, hyp)| !hyp.shown)
+        .min_by(|a, b| a.1.score.total_cmp(&b.1.score))
+        .map(|(index, _)| index);
+    if others > keep
+        && let Some(index) = last
+    {
+        decoder.release(hyps.swap_remove(index).sequence);
     }
 }
 
@@ -315,7 +328,8 @@ fn expand<D: Decoder>(
                     shown: want.shown && edge == 0,
                     last,
                 };
-                arrive(decoder, &mut arrivals[edges[edge].to], hyp);
+                let keep = bounds.beam.max(bounds.paths.saturating_sub(1));
+                arrive(decoder, &mut arrivals[edges[edge].to], hyp, keep);
             }
             if continues {
                 following.push(Item {
@@ -420,6 +434,8 @@ mod tests {
         favorites: Vec<(Vec<i32>, i32, f32)>,
         extended: usize,
         calls: usize,
+        /// The most sequences held at once.
+        peak: usize,
     }
     impl Toy {
         fn new(favorites: Vec<(Vec<i32>, i32, f32)>) -> Self {
@@ -429,6 +445,7 @@ mod tests {
                 favorites,
                 extended: 0,
                 calls: 0,
+                peak: 0,
             }
         }
         fn following(&self, text: &[i32]) -> Next {
@@ -473,6 +490,7 @@ mod tests {
                 let id = self.next;
                 self.next += 1;
                 self.texts.insert(id, text);
+                self.peak = self.peak.max(self.texts.len());
                 out.push((id, following));
             }
             Ok(out)
@@ -482,6 +500,7 @@ mod tests {
             let id = self.next;
             self.next += 1;
             self.texts.insert(id, text);
+            self.peak = self.peak.max(self.texts.len());
             Ok(id)
         }
         fn release(&mut self, sequence: i32) {
@@ -699,6 +718,41 @@ mod tests {
         // One other beginning beside the display at every character.
         assert!(decoded as usize <= 2 * 9, "{decoded}");
         assert!(toy.texts.is_empty());
+    }
+
+    #[test]
+    fn a_boundary_holds_only_the_texts_that_can_go_on() {
+        // Sixty spellings of one segment that end at six different lengths.
+        let mut edges = vec![edge(1, 0, &[30, 31])];
+        let mut step = 1;
+        for length in 0..6 {
+            for last in 0..10 {
+                let mut tokens = vec![30; length];
+                tokens.push(32 + last);
+                if tokens != [30, 31] {
+                    edges.push(edge(1, step, &tokens));
+                    step += 1;
+                }
+            }
+        }
+        let graph = vec![edges, vec![edge(2, 0, &[44]), edge(2, 1, &[45])]];
+        let mut toy = Toy::new(Vec::new());
+        let first = toy.following(&[]);
+        let mut product = bounds(2, 12);
+        product.paths = 9;
+        let (found, _) = search(&mut toy, first, None, &graph, &product).unwrap();
+        assert_eq!(found[0].steps, [0, 0]);
+        // Two texts and the displayed one go on, each with both last spellings.
+        assert!((4..=6).contains(&found.len()), "{}", found.len());
+        assert!(
+            found[1..]
+                .windows(2)
+                .all(|pair| pair[0].neural >= pair[1].neural)
+        );
+        assert!(toy.texts.is_empty());
+        // The displayed text and eight others at a boundary, the characters
+        // being decoded and those they follow: far fewer than sixty.
+        assert!(toy.peak <= 9 + 13 + 13, "{}", toy.peak);
     }
 
     #[test]

@@ -87,7 +87,7 @@ A job is queued only when all of the following hold. Otherwise nothing leaves th
 | Candidates per job | 9 |
 | Search | 8 segments of at most 64 spellings, 16 spans, 9 returned texts |
 | Prompt / continuation tokens | 192 / 112; a longer request is refused, not truncated |
-| Context size, threads | 320 tokens for one text, 4. The texts of a search share 1,024 stored tokens in at most 64 sequences |
+| Context size, threads | 320 tokens for one text, 4. The texts of a search share 1,024 stored tokens in at most 128 sequences |
 | Time budget inside the worker | 500 ms, enforced by the runtime's abort callback |
 | Hard timeout in the parent | 900 ms, then the process is killed |
 | Result lifetime | 700 ms from submission |
@@ -125,7 +125,7 @@ Weights that are registered with a beam have the inference worker search each wi
 
 A reading has no key for the dot between the parts of a transliterated name, so Mozc returns ジョンスミス for a name that is written ジョン・スミス. While the search writes katakana after katakana, it also writes a middle dot where the dot is likelier than the katakana that follows by the registered lead, and continues both texts. Dots are the only characters of a returned text that no spelling of the lattice holds.
 
-A searched text pays the registered cost for every segment it respells, and a span its own cost besides. It then needs the lead of a text or a clause over the displayed text. Dictionary order below the displayed spelling costs nothing: with these weights a cost per place chose no better on the development inputs. The window is searched once; the engine does not look at it again around an accepted spelling. A text that differs from the display only in dots is kept, and so is every other text unless the registration names an amount of katakana beside which kanji keep their spelling. The safeguards for single respellings below do not apply to a searched text: they refused more right texts than wrong ones.
+A searched text pays the registered cost for every segment it respells, and a span its own cost besides. It then needs the lead of a text or a clause over the displayed text. Dictionary order below the displayed spelling costs nothing: with these weights a cost per place chose no better on the development inputs. The window is searched once; the engine does not look at it again around an accepted spelling. Windows are taken from the left, and each follows the text as the windows before it have settled it. At the beginning of a field the first segment is searched too: a search writes after the reading alone, while a listed text needs a context, so there the first segment is only context for the rest. A text that differs from the display only in dots is kept, and so is every other text unless the registration names an amount of katakana beside which kanji keep their spelling. The safeguards for single respellings below do not apply to a searched text: they refused more right texts than wrong ones.
 
 Where no search is served, as for weights registered without a beam or a window outside the bounds of a lattice, the engine lists up to 96 full spellings of the window itself. Tsumugi retains the first nine alternatives and uses its character model to shortlist more for neural scoring. An original alternative needs a clear score lead over the displayed spelling, and an added alternative a further lead over the runner-up. A close challenger leaves the original comparison in effect. Manual choices, learned preferences and the spelling safeguards for names still take precedence.
 
