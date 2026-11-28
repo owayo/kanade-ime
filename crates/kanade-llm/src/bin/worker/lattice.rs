@@ -205,6 +205,10 @@ fn expand<D: Decoder>(
             let node = &trie[item.node];
             let value = |token: i32| item.next.get(token as usize).copied();
             for &(token, character, child) in &node.children {
+                // A dot stands between katakana: only katakana is written after one.
+                if item.dotted && !character.is_some_and(katakana) {
+                    continue;
+                }
                 let Some(value) = value(token) else {
                     return Err(Fault::Internal);
                 };
@@ -688,6 +692,30 @@ mod tests {
             assert!(!path.text.contains("・・") && !path.text.ends_with('・'));
             assert!(!path.text.contains(&format!("・{}", character(30))));
         }
+        assert!(toy.texts.is_empty());
+        // Where a katakana and a kanji spelling leave the same boundary, the dot
+        // is tried for the katakana, and no kanji follows it however likely.
+        let mixed = vec![
+            vec![edge(1, 0, &[10, 11])],
+            vec![edge(2, 0, &[30]), edge(2, 1, &[12])],
+        ];
+        let mut toy = Toy::new(vec![
+            (vec![10, 11], DOT, 9.0),
+            (vec![DOT], 30, 9.0),
+            (vec![], 10, 5.0),
+            (vec![10], 11, 5.0),
+        ]);
+        let first = toy.following(&[]);
+        let (found, _) = search(&mut toy, first, None, &mixed, &dotted).unwrap();
+        let texts: Vec<&str> = found.iter().map(|path| path.text.as_str()).collect();
+        assert!(
+            texts.contains(&text(&[10, 11, DOT, 12]).as_str()),
+            "{texts:?}"
+        );
+        assert!(
+            !texts.contains(&text(&[10, 11, DOT, 30]).as_str()),
+            "{texts:?}"
+        );
         assert!(toy.texts.is_empty());
         // Without the lead no dot is written, and without the setting none is tried.
         let mut toy = Toy::new(favorites.clone());

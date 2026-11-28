@@ -149,12 +149,32 @@ impl Lattice {
         (at == self.segments.len()).then_some(taken)
     }
     /// Whether a path is made of spellings of this lattice, with nothing
-    /// added to them but middle dots. A worker cannot have anything else
-    /// displayed.
+    /// added to them but middle dots between katakana. The katakana before a
+    /// dot at the beginning is the end of the context. A worker cannot have
+    /// anything else displayed.
     pub fn admits(&self, path: &Path) -> bool {
-        let plain = |text: &str| text.replace('・', "");
-        self.spellings(path)
-            .is_some_and(|taken| plain(&taken.concat()) == plain(&path.text))
+        let Some(taken) = self.spellings(path) else {
+            return false;
+        };
+        let katakana = |c: Option<char>| c.is_some_and(|c| matches!(c, 'ァ'..='ヺ' | 'ー'));
+        let spelled: Vec<char> = taken.concat().chars().collect();
+        let (mut at, mut dotted) = (0, false);
+        for c in path.text.chars() {
+            if spelled.get(at) == Some(&c) {
+                at += 1;
+                dotted = false;
+                continue;
+            }
+            let before = match at.checked_sub(1) {
+                Some(index) => spelled.get(index).copied(),
+                None => self.context.chars().last(),
+            };
+            if c != '・' || dotted || !katakana(before) || !katakana(spelled.get(at).copied()) {
+                return false;
+            }
+            dotted = true;
+        }
+        at == spelled.len()
     }
     /// Whether these are the paths of a search of this lattice: the displayed
     /// text first, as it is, and no text twice.
@@ -400,10 +420,19 @@ mod tests {
             path("ジョンスミスが百人出た", &[0, SPAN_STEP | 1, 0]),
             path("ジョンスミスが百人", &[0, 0, 0]),
             path("ジョンスミスが百人出た出た", &[0, 0, 0, 0, 0]),
+            // A dot beside anything but katakana, and two dots in a row.
+            path("ジョンスミス・が百人出た", &[0, 0, 0, 0]),
+            path("ジョンスミスが・百人出た", &[0, 0, 0, 0]),
+            path("・ジョンスミスが百人出た", &[0, 0, 0, 0]),
+            path("ジョン・・スミスが百人出た", &[0, 0, 0, 0]),
         ] {
             assert!(!lattice.admits(&bad), "{bad:?}");
             assert!(!lattice.answered_by(&[shown.clone(), bad]));
         }
+        // A dot at the beginning stands after katakana of the context.
+        let mut after_name = lattice.clone();
+        after_name.context = "決勝にはトム".into();
+        assert!(after_name.admits(&path("・ジョンスミスが百人出た", &[0, 0, 0, 0])));
         // The displayed text comes first and unchanged, and no text twice.
         assert!(!lattice.answered_by(&[]));
         assert!(!lattice.answered_by(&[spanned.clone(), shown.clone()]));
