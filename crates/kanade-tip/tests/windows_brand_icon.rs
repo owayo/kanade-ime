@@ -1,7 +1,7 @@
 //! The built DLL carries the brand icon at the position that registration
 //! hands to Windows. Nothing is registered: the file is only read.
 #![cfg(windows)]
-use std::{os::windows::ffi::OsStrExt, path::PathBuf};
+use std::{os::windows::ffi::OsStrExt, path::PathBuf, process::Command};
 use windows::{
     Win32::{
         Foundation::{FreeLibrary, HMODULE},
@@ -22,11 +22,31 @@ const TEMPLATE: &str = concat!(
     "/../../assets/icons/input-template.png"
 );
 
-/// Cargo builds the DLL into the directory of this test's executable.
+/// Build the DLL into a known target directory. Cargo's unit directories may
+/// separate the test executable from its library or contain older builds.
 fn dll() -> PathBuf {
-    let mut path = std::env::current_exe().unwrap();
-    path.pop();
-    path.join("kanade_tip.dll")
+    let target = env!("KANADE_TIP_TARGET");
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("brand-icon");
+    let mut build = Command::new(env!("CARGO"));
+    build
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "build",
+            "--locked",
+            "--lib",
+            "--target",
+            target,
+            "--target-dir",
+        ])
+        .arg(&dir);
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        build.arg("--release");
+        "release"
+    };
+    assert!(build.status().expect("could not run Cargo").success());
+    dir.join(target).join(profile).join("kanade_tip.dll")
 }
 
 unsafe extern "system" fn collect(_: HMODULE, _: PCWSTR, name: PCWSTR, names: isize) -> BOOL {

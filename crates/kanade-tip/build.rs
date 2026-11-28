@@ -15,6 +15,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if env::var("CARGO_CFG_TARGET_OS")? != "windows" {
         return Ok(());
     }
+    println!("cargo:rustc-env=KANADE_TIP_TARGET={}", env::var("TARGET")?);
     let template = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?)
         .join("../../assets/icons/input-template.png");
     println!("cargo:rerun-if-changed={}", template.display());

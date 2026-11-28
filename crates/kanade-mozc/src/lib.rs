@@ -345,6 +345,14 @@ pub fn default_worker() -> PathBuf {
     if let Some(path) = packaged.filter(|p| p.is_file()) {
         return path;
     }
+    // Cargo supplies the checkout root for runs and tests, including builds
+    // whose target directory is outside the checkout.
+    if let Some(root) = std::env::var_os("KANADE_WORKSPACE_ROOT") {
+        let candidate = PathBuf::from(root).join("artifacts/mozc").join(name);
+        if candidate.is_absolute() && candidate.is_file() {
+            return candidate;
+        }
+    }
     if let Ok(executable) = std::env::current_exe() {
         for parent in executable.ancestors().skip(1).take(5) {
             let candidate = parent.join("artifacts/mozc").join(name);
