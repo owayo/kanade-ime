@@ -3,8 +3,10 @@
 //! standard streams, writes no diagnostics and stores nothing.
 #[path = "worker/char_prior.rs"]
 mod char_prior;
+#[path = "worker/lattice.rs"]
+mod lattice;
 use kanade_llm::{
-    Job,
+    Job, Lattice, Path, SPAN_STEP,
     frame::{self, Fault, Loaded, Reply, Request},
     limits,
     profile::{self, Profile},
@@ -108,6 +110,23 @@ fn main() {
                             }
                             Reply::Scores { id, scores, tokens }
                         }
+                        Err(fault) => Reply::Error { id, fault },
+                    }
+                }
+            },
+            Request::Search {
+                id,
+                budget_ms,
+                lattice,
+            } => match runtime.as_mut() {
+                None => Reply::Error {
+                    id,
+                    fault: Fault::NotLoaded,
+                },
+                Some((runtime, profile)) => {
+                    let budget = Duration::from_millis(budget_ms.min(limits::BUDGET_MS) as u64);
+                    match search(runtime, profile, &lattice, budget) {
+                        Ok((paths, tokens)) => Reply::Paths { id, paths, tokens },
                         Err(fault) => Reply::Error { id, fault },
                     }
                 }
@@ -272,28 +291,9 @@ fn score(
     }
     let deadline = Instant::now() + budget;
     let unscored = || Ok((vec![None; job.candidates.len()], 0));
-    // Keep the longest trailing context the tokenizer reproduces exactly.
-    let normalized = prompt.normalize(&job.context);
-    let mut from = normalized.len();
-    for (index, c) in normalized.char_indices().rev() {
-        let mut bytes = [0; 4];
-        if runtime.tokenize(c.encode_utf8(&mut bytes))?.is_none() {
-            break;
-        }
-        from = index;
-    }
-    let context = &normalized[from..];
-    if context.is_empty() && !job.context.is_empty() {
+    let Some(mut conditioning) = conditioning(runtime, profile, &job.context, &job.reading)? else {
         return unscored();
-    }
-    // A start token only where the profile names one.
-    let mut conditioning = Vec::new();
-    conditioning.extend(profile.start.map(|start| start as i32));
-    conditioning.extend(
-        runtime
-            .tokenize(&prompt.conditioning(context, &prompt.reading(&job.reading)))?
-            .ok_or(Fault::Tokenizer)?,
-    );
+    };
     let Some(prefix) = runtime.tokenize(&prompt.normalize(&job.prefix))? else {
         return unscored();
     };
@@ -312,6 +312,170 @@ fn score(
         );
     }
     runtime.score(&conditioning, &continuations, deadline)
+}
+
+/// Tokens of the context and the reading that a spelling is written after.
+/// `None` when the tokenizer reproduces nothing of a context that was given.
+fn conditioning(
+    runtime: &llama::Runtime,
+    profile: &Profile,
+    context: &str,
+    reading: &str,
+) -> Result<Option<Vec<i32>>, Fault> {
+    let prompt = &profile.prompt;
+    // Keep the longest trailing context the tokenizer reproduces exactly.
+    let normalized = prompt.normalize(context);
+    let mut from = normalized.len();
+    for (index, c) in normalized.char_indices().rev() {
+        let mut bytes = [0; 4];
+        if runtime.tokenize(c.encode_utf8(&mut bytes))?.is_none() {
+            break;
+        }
+        from = index;
+    }
+    let kept = &normalized[from..];
+    if kept.is_empty() && !context.is_empty() {
+        return Ok(None);
+    }
+    // A start token only where the profile names one.
+    let mut tokens = Vec::new();
+    tokens.extend(profile.start.map(|start| start as i32));
+    tokens.extend(
+        runtime
+            .tokenize(&prompt.conditioning(kept, &prompt.reading(reading)))?
+            .ok_or(Fault::Tokenizer)?,
+    );
+    Ok(Some(tokens))
+}
+
+/// Characters decoded at once in a search, besides those of the displayed text.
+const SEARCH_WIDTH: usize = 12;
+/// A beginning this far below the best one cannot become one of the texts
+/// that are compared with the display.
+const SEARCH_SLACK: f64 = 12.0;
+/// Decoded tokens after which a search only completes what it has.
+const SEARCH_TOKENS: usize = 480;
+
+/// The likeliest combinations of a window's spellings, the displayed one
+/// first, scored like the candidates of a sentence.
+fn search(
+    runtime: &mut llama::Runtime,
+    profile: &Profile,
+    lattice: &Lattice,
+    budget: Duration,
+) -> Result<(Vec<Path>, u32), Fault> {
+    let prompt = &profile.prompt;
+    // Text that contains a marker of this profile is refused as a whole.
+    if !prompt.admits_lattice(lattice) {
+        return Err(Fault::Reserved);
+    }
+    let Some(beam) = runtime.beam() else {
+        return Err(Fault::Internal);
+    };
+    let deadline = Instant::now() + budget;
+    let Some(conditioning) = conditioning(runtime, profile, &lattice.context, &lattice.reading)?
+    else {
+        return Err(Fault::Tokenizer);
+    };
+    // The search writes a text one character at a time, so a spelling is
+    // usable only when its characters tokenize as the whole does.
+    // A path is reported in the characters that the engine sent.
+    let spell = |text: &str| -> Result<Option<lattice::Tokens>, Fault> {
+        let Some(whole) = runtime.tokenize(&prompt.normalize(text))? else {
+            return Ok(None);
+        };
+        let mut tokens = Vec::with_capacity(whole.len());
+        for c in text.chars() {
+            let mut bytes = [0; 4];
+            let Some(ids) = runtime.tokenize(&prompt.normalize(c.encode_utf8(&mut bytes)))? else {
+                return Ok(None);
+            };
+            // A character that the format drops would vanish from the path.
+            if ids.is_empty() {
+                return Ok(None);
+            }
+            tokens.extend(
+                ids.iter()
+                    .enumerate()
+                    .map(|(index, id)| (*id, (index == 0).then_some(c))),
+            );
+        }
+        let same = !tokens.is_empty() && tokens.iter().map(|token| token.0).eq(whole);
+        Ok(same.then_some(tokens))
+    };
+    let mut graph = Vec::with_capacity(lattice.segments.len());
+    for (index, choices) in lattice.segments.iter().enumerate() {
+        let mut edges = Vec::new();
+        for (rank, choice) in choices.iter().enumerate() {
+            match spell(choice)? {
+                Some(tokens) => edges.push(lattice::Edge {
+                    to: index + 1,
+                    step: rank as u16,
+                    tokens,
+                }),
+                // Without the displayed spelling there is nothing to compare with.
+                None if rank == 0 => return Err(Fault::Tokenizer),
+                None => {}
+            }
+        }
+        for (number, span) in lattice.spans.iter().enumerate() {
+            if usize::from(span.first) == index
+                && let Some(tokens) = spell(&span.text)?
+            {
+                edges.push(lattice::Edge {
+                    to: usize::from(span.end),
+                    step: SPAN_STEP | number as u16,
+                    tokens,
+                });
+            }
+        }
+        graph.push(edges);
+    }
+    let bounds = lattice::Bounds {
+        beam,
+        width: SEARCH_WIDTH,
+        slack: SEARCH_SLACK,
+        paths: limits::SEARCH_PATHS,
+        tokens: SEARCH_TOKENS,
+        end: runtime.end(),
+        dot: runtime.dot(),
+    };
+    let last = prompt.normalize(&lattice.context).chars().last();
+    let found = runtime
+        .open(&conditioning, deadline)
+        .and_then(|first| lattice::search(runtime, first, last, &graph, &bounds));
+    runtime.close();
+    let (found, tokens) = found.map_err(|fault| match fault {
+        Fault::Decode if Instant::now() >= deadline => Fault::Deadline,
+        other => other,
+    })?;
+    let mut scores: Vec<_> = found.iter().map(|text| Some(text.neural as f32)).collect();
+    if let Some(prior) = &runtime.prior {
+        let job = Job {
+            context: lattice.context.clone(),
+            reading: lattice.reading.clone(),
+            prefix: String::new(),
+            suffix: String::new(),
+            candidates: found.iter().map(|text| text.text.clone()).collect(),
+        };
+        if job.context.is_empty() {
+            prior.weigh(&mut scores);
+        } else {
+            prior.combine(&job, &mut scores);
+        }
+    }
+    let mut paths = Vec::with_capacity(found.len());
+    for (text, score) in found.into_iter().zip(scores) {
+        let score = score
+            .filter(|value| value.is_finite())
+            .ok_or(Fault::Internal)?;
+        paths.push(Path {
+            score,
+            text: text.text,
+            steps: text.steps,
+        });
+    }
+    Ok((paths, tokens + conditioning.len() as u32))
 }
 
 mod llama {
@@ -354,6 +518,13 @@ mod llama {
         }
     }
 
+    /// Sequences of one context. A search holds one for every text it is
+    /// still writing; they share the cells of what they have in common.
+    const SEQUENCES: u32 = 64;
+    /// Cells of the context: the conditioning and every token that a search
+    /// decodes, even if none of them were released.
+    const CELLS: u32 = 1024;
+
     pub struct Runtime {
         pub(super) prior: Option<char_prior::Prior>,
         model: *mut sys::llama_model,
@@ -363,6 +534,13 @@ mod llama {
         clock: Box<Clock>,
         vocab_size: usize,
         end: i32,
+        /// Sequences that hold nothing.
+        free: Vec<i32>,
+        /// Tokens of the conditioning of the search in progress.
+        base: usize,
+        /// The token of the middle dot and the lead that writes one.
+        dot: Option<(i32, f32)>,
+        beam: usize,
     }
     impl Drop for Runtime {
         fn drop(&mut self) {
@@ -424,10 +602,12 @@ mod llama {
                     limit: AtomicU64::new(u64::MAX),
                 });
                 let mut params = sys::llama_context_default_params();
-                params.n_ctx = limits::CONTEXT_TOKENS;
+                params.n_ctx = CELLS;
                 params.n_batch = limits::CONTEXT_TOKENS;
                 params.n_ubatch = limits::CONTEXT_TOKENS;
-                params.n_seq_max = 1;
+                params.n_seq_max = SEQUENCES;
+                // One buffer for all sequences: a copy shares the cells.
+                params.kv_unified = true;
                 params.n_threads = threads as i32;
                 params.n_threads_batch = threads as i32;
                 params.no_perf = true;
@@ -452,6 +632,10 @@ mod llama {
                     clock,
                     vocab_size: sys::llama_vocab_n_tokens(vocab).max(0) as usize,
                     end: profile.end as i32,
+                    free: Vec::new(),
+                    base: 0,
+                    dot: None,
+                    beam: usize::from(preview.beam),
                 };
                 if runtime.vocab_size == 0
                     || runtime.end as usize >= runtime.vocab_size
@@ -484,6 +668,12 @@ mod llama {
                         preview,
                     )?);
                 }
+                // A negative lead never writes a dot.
+                if preview.dot >= 0.0
+                    && let Some(&[dot]) = runtime.tokenize("・")?.as_deref()
+                {
+                    runtime.dot = Some((dot, preview.dot));
+                }
                 Ok(runtime)
             }
         }
@@ -492,6 +682,13 @@ mod llama {
         }
         pub fn end(&self) -> i32 {
             self.end
+        }
+        pub fn dot(&self) -> Option<(i32, f32)> {
+            self.dot
+        }
+        /// Texts that a search continues, where the weights are registered for one.
+        pub fn beam(&self) -> Option<usize> {
+            (self.beam > 0).then_some(self.beam)
         }
         pub fn vocab_digest(&self) -> [u8; 32] {
             let mut digest = Sha256::new();
@@ -573,9 +770,40 @@ mod llama {
                 .as_micros() as u64;
             self.clock.limit.store(limit, Ordering::Relaxed);
             let result = self.score_before_deadline(conditioning, continuations);
+            self.close();
+            match result {
+                Err(Fault::Decode) if Instant::now() >= deadline => Err(Fault::Deadline),
+                other => other,
+            }
+        }
+        /// Begins a search: decodes the conditioning into sequence zero and
+        /// returns the log-probabilities of what follows it.
+        pub fn open(
+            &mut self,
+            conditioning: &[i32],
+            deadline: Instant,
+        ) -> Result<lattice::Next, Fault> {
+            if conditioning.is_empty() || conditioning.len() > limits::PROMPT_TOKENS {
+                return Err(Fault::TooLong);
+            }
+            let limit = deadline
+                .saturating_duration_since(self.clock.base)
+                .as_micros() as u64;
+            self.clock.limit.store(limit, Ordering::Relaxed);
+            // SAFETY: the memory handle belongs to the live context.
+            unsafe { sys::llama_memory_clear(sys::llama_get_memory(self.context), true) };
+            self.free = (1..SEQUENCES as i32).rev().collect();
+            self.base = conditioning.len();
+            self.decode(conditioning, 0, false)?;
+            Ok(self.log_probabilities(-1)?.into())
+        }
+        /// Ends a request. No later request reuses this context: the KV data
+        /// and the input batch are cleared after success, refusal and aborted
+        /// decoding alike.
+        pub fn close(&mut self) {
             self.clock.limit.store(u64::MAX, Ordering::Relaxed);
-            // No later request reuses this context. Clear the KV data and
-            // input batch after success, refusal and aborted decoding alike.
+            self.free.clear();
+            self.base = 0;
             // SAFETY: the live context owns its memory and the batch was
             // allocated for CONTEXT_TOKENS entries in Runtime::load.
             unsafe {
@@ -583,10 +811,6 @@ mod llama {
                 std::slice::from_raw_parts_mut(self.batch.token, limits::CONTEXT_TOKENS as usize)
                     .fill(0);
                 self.batch.n_tokens = 0;
-            }
-            match result {
-                Err(Fault::Decode) if Instant::now() >= deadline => Err(Fault::Deadline),
-                other => other,
             }
         }
         fn score_before_deadline(
@@ -724,6 +948,75 @@ mod llama {
         fn log_probability(&mut self, index: i32, token: i32) -> Result<f32, Fault> {
             let logits = self.logits(index)?;
             Ok((logits[token as usize] as f64 - log_sum_exp(logits)) as f32)
+        }
+    }
+    impl lattice::Decoder for Runtime {
+        fn extend(&mut self, steps: &[lattice::Step]) -> Result<Vec<(i32, lattice::Next)>, Fault> {
+            if steps.len() > limits::CONTEXT_TOKENS as usize || steps.len() > self.free.len() {
+                return Err(Fault::TooLong);
+            }
+            let mut sequences = Vec::with_capacity(steps.len());
+            for (index, step) in steps.iter().enumerate() {
+                let position = self.base + step.at;
+                if position >= limits::CONTEXT_TOKENS as usize
+                    || step.at + 1 >= limits::CONTINUATION_TOKENS
+                {
+                    return Err(Fault::TooLong);
+                }
+                let sequence = self.free.pop().ok_or(Fault::TooLong)?;
+                // SAFETY: both sequences are below SEQUENCES, the batch holds
+                // CONTEXT_TOKENS entries with one sequence each, and `index`
+                // is below that as checked above.
+                unsafe {
+                    sys::llama_memory_seq_cp(
+                        sys::llama_get_memory(self.context),
+                        step.parent,
+                        sequence,
+                        -1,
+                        -1,
+                    );
+                    *self.batch.token.add(index) = step.token;
+                    *self.batch.pos.add(index) = position as i32;
+                    *self.batch.n_seq_id.add(index) = 1;
+                    *(*self.batch.seq_id.add(index)) = sequence;
+                    *self.batch.logits.add(index) = 1;
+                }
+                sequences.push(sequence);
+            }
+            // SAFETY: the batch was filled for `steps.len()` entries above.
+            unsafe {
+                self.batch.n_tokens = steps.len() as i32;
+                if sys::llama_decode(self.context, self.batch) != 0 {
+                    return Err(Fault::Decode);
+                }
+            }
+            let mut out = Vec::with_capacity(sequences.len());
+            for (index, sequence) in sequences.into_iter().enumerate() {
+                out.push((sequence, self.log_probabilities(index as i32)?.into()));
+            }
+            Ok(out)
+        }
+        fn copy(&mut self, sequence: i32) -> Result<i32, Fault> {
+            let copy = self.free.pop().ok_or(Fault::TooLong)?;
+            // SAFETY: both sequences are below SEQUENCES.
+            unsafe {
+                sys::llama_memory_seq_cp(
+                    sys::llama_get_memory(self.context),
+                    sequence,
+                    copy,
+                    -1,
+                    -1,
+                );
+            }
+            Ok(copy)
+        }
+        fn release(&mut self, sequence: i32) {
+            // SAFETY: the sequence is below SEQUENCES. Removing a whole
+            // sequence never fails.
+            unsafe {
+                sys::llama_memory_seq_rm(sys::llama_get_memory(self.context), sequence, -1, -1);
+            }
+            self.free.push(sequence);
         }
     }
     fn log_sum_exp(logits: &[f32]) -> f64 {

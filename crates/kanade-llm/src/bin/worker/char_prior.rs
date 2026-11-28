@@ -193,6 +193,20 @@ impl Prior {
             .collect()
     }
 
+    /// Puts scores of texts that follow no context on the scale of combined
+    /// scores. The character model has nothing to start from there, so only
+    /// the weight of the neural score applies.
+    pub(super) fn weigh(&self, scores: &mut [Option<f32>]) {
+        for (index, score) in scores.iter_mut().enumerate() {
+            if let Some(value) = score {
+                *value *= self.policy.neural;
+                if index == 0 {
+                    *value += self.policy.first_bias;
+                }
+            }
+        }
+    }
+
     pub(super) fn combine(&self, job: &Job, scores: &mut [Option<f32>]) {
         if job.context.is_empty()
             || !job.prefix.is_empty()

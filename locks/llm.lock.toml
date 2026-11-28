@@ -30,7 +30,7 @@ license = "LicenseRef-Kanade-Model-1.0"
 attribution = "Kanade"
 terms_sha256 = "d70678531f2e6004795287330037d83727679b87a8ab43f10381ec64af5fc203"
 # Score leads that change the displayed conversion, fitted to these weights.
-preview = "sentence=3 clause=3 runner_up=0.75 added=2 ending=1.5 rank=0.75 digits_seen=0 digits=4 shortlist=6 shortlist_cost=32 rounds=2 katakana=0"
+preview = "sentence=3 clause=3 runner_up=0.75 added=2 ending=1.5 rank=0.75 digits_seen=0 digits=4 shortlist=6 shortlist_cost=32 rounds=2 katakana=0 beam=2 change=1.5 dot=2"
 
 [profile."tsumugi-s"]
 version = 1

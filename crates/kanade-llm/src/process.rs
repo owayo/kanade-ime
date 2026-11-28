@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Parent side of the worker process: private pipes, hard deadlines and kill.
 use crate::{
-    Job,
+    Job, Lattice, Path as Found,
     frame::{self, Fault, Loaded, Reply, Request},
     limits,
     profile::{self, Model, Profile},
@@ -227,6 +227,53 @@ impl Worker {
                 scores,
                 ..
             } if answered == id && scores.len() == job.candidates.len() => Ok(scores),
+            Reply::Error {
+                id: answered,
+                fault,
+            } if answered == id => {
+                let failure = Failure::Refused(fault);
+                if failure.recoverable() {
+                    Err(failure)
+                } else {
+                    Err(self.fail(failure))
+                }
+            }
+            _ => Err(self.fail(Failure::Protocol)),
+        }
+    }
+    /// The likeliest combinations of a window's spellings, the displayed
+    /// one first. Never waits beyond `timeout`.
+    ///
+    /// A lattice with a marker or reserved character of the loaded profile
+    /// is refused here, before any of its text is written to the pipe. An
+    /// answer with anything but spellings of the lattice ends the worker.
+    pub fn search(
+        &mut self,
+        lattice: &Lattice,
+        budget_ms: u32,
+        timeout: Duration,
+    ) -> Result<Vec<Found>, Failure> {
+        if !lattice.valid() {
+            return Err(Failure::Refused(Fault::Malformed));
+        }
+        if self
+            .profile
+            .is_some_and(|profile| !profile.prompt.admits_lattice(lattice))
+        {
+            return Err(Failure::Refused(Fault::Reserved));
+        }
+        let id = self.id();
+        self.send(&Request::Search {
+            id,
+            budget_ms,
+            lattice: lattice.clone(),
+        })?;
+        match self.receive(timeout)? {
+            Reply::Paths {
+                id: answered,
+                paths,
+                ..
+            } if answered == id && lattice.answered_by(&paths) => Ok(paths),
             Reply::Error {
                 id: answered,
                 fault,

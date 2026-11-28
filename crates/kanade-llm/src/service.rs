@@ -4,7 +4,7 @@
 //! The key loop only copies a small job into a short queue and later looks a
 //! result up. Every wait, spawn, timeout and restart happens on this thread.
 use crate::{
-    Job,
+    Job, Lattice, Path as Found,
     frame::Fault,
     limits,
     process::{Failure, Worker},
@@ -25,6 +25,8 @@ pub enum Poll {
     Pending,
     /// One score per submitted candidate; `None` means "leave it where it is".
     Ready(Vec<Option<f32>>),
+    /// The texts of a search, the displayed one first.
+    Found(Vec<Found>),
     /// Dropped, cancelled, failed or expired. It will never arrive.
     Gone,
 }
@@ -36,6 +38,12 @@ pub trait Rerank: Send {
     fn submit(&self, job: Job) -> Option<u64>;
     fn submit_sentence(&self, job: Job) -> Option<u64> {
         self.submit(job)
+    }
+    /// Queues a search over the spellings of a window. `None` also when the
+    /// served weights are registered without one; the caller then lists the
+    /// texts to score itself.
+    fn submit_search(&self, _lattice: Lattice) -> Option<u64> {
+        None
     }
     fn take(&self, id: u64) -> Poll;
     /// Drops a queued job or discards the result of a running one.
@@ -51,6 +59,10 @@ pub trait Rerank: Send {
 
 pub trait Backend: Send {
     fn score(&mut self, job: &Job, sentence: bool) -> Result<Vec<Option<f32>>, Failure>;
+    /// The texts of a search, the displayed one first.
+    fn search(&mut self, _lattice: &Lattice) -> Result<Vec<Found>, Failure> {
+        Err(Failure::Refused(Fault::Decode))
+    }
 }
 pub enum StartError {
     /// The process could not be started or loaded; worth another attempt.
@@ -72,6 +84,14 @@ impl Backend for Worker {
             limits::BUDGET_MS,
             Duration::from_millis(limits::HARD_TIMEOUT_MS),
             sentence,
+        )
+    }
+    fn search(&mut self, lattice: &Lattice) -> Result<Vec<Found>, Failure> {
+        Worker::search(
+            self,
+            lattice,
+            limits::BUDGET_MS,
+            Duration::from_millis(limits::HARD_TIMEOUT_MS),
         )
     }
 }
@@ -133,10 +153,19 @@ impl Default for Tuning {
 const MAX_FAILURES: u32 = 3;
 const MAX_RESULTS: usize = 8;
 
+/// What the worker is asked for.
+enum Work {
+    Score { job: Job, sentence: bool },
+    Search(Lattice),
+}
+#[derive(Clone)]
+enum Outcome {
+    Scores(Vec<Option<f32>>),
+    Paths(Vec<Found>),
+}
 struct Queued {
-    sentence: bool,
     id: u64,
-    job: Job,
+    work: Work,
     submitted: Instant,
 }
 /// What is being served: a file and the registered model it was imported as.
@@ -151,7 +180,7 @@ struct State {
     queue: VecDeque<Queued>,
     active: Option<u64>,
     discard_active: bool,
-    results: VecDeque<(u64, Vec<Option<f32>>)>,
+    results: VecDeque<(u64, Outcome)>,
     next: u64,
     health: Health,
     spawner: Option<Box<dyn Spawner>>,
@@ -268,8 +297,12 @@ fn reset(state: &mut State) {
     state.discard_active = true;
 }
 impl Service {
-    fn enqueue(&self, job: Job, sentence: bool) -> Option<u64> {
-        if !job.valid_for(sentence) {
+    fn enqueue(&self, work: Work) -> Option<u64> {
+        let valid = match &work {
+            Work::Score { job, sentence } => job.valid_for(*sentence),
+            Work::Search(lattice) => lattice.valid(),
+        };
+        if !valid {
             return None;
         }
         // The profile check runs outside the lock; the generation tells
@@ -282,7 +315,14 @@ impl Service {
             }
         };
         // Text with a marker of the active profile is never queued or scored.
-        if !model.profile.prompt.admits(&job) {
+        let admitted = match &work {
+            Work::Score { job, .. } => model.profile.prompt.admits(job),
+            // Weights registered without a beam are not searched.
+            Work::Search(lattice) => {
+                model.preview.beam > 0 && model.profile.prompt.admits_lattice(lattice)
+            }
+        };
+        if !admitted {
             return None;
         }
         let mut state = self.0.lock();
@@ -299,9 +339,8 @@ impl Service {
             state.queue.pop_front();
         }
         state.queue.push_back(Queued {
-            sentence,
             id,
-            job,
+            work,
             submitted: Instant::now(),
         });
         drop(state);
@@ -311,18 +350,28 @@ impl Service {
 }
 impl Rerank for Service {
     fn submit(&self, job: Job) -> Option<u64> {
-        self.enqueue(job, false)
+        self.enqueue(Work::Score {
+            job,
+            sentence: false,
+        })
     }
     fn submit_sentence(&self, job: Job) -> Option<u64> {
-        self.enqueue(job, true)
+        self.enqueue(Work::Score {
+            job,
+            sentence: true,
+        })
+    }
+    fn submit_search(&self, lattice: Lattice) -> Option<u64> {
+        self.enqueue(Work::Search(lattice))
     }
     fn take(&self, id: u64) -> Poll {
         let mut state = self.0.lock();
         if let Some(index) = state.results.iter().position(|(done, _)| *done == id) {
-            return state
-                .results
-                .remove(index)
-                .map_or(Poll::Gone, |(_, scores)| Poll::Ready(scores));
+            return match state.results.remove(index) {
+                Some((_, Outcome::Scores(scores))) => Poll::Ready(scores),
+                Some((_, Outcome::Paths(paths))) => Poll::Found(paths),
+                None => Poll::Gone,
+            };
         }
         if state.queue.iter().any(|queued| queued.id == id)
             || (state.active == Some(id) && !state.discard_active)
@@ -364,7 +413,7 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
     let mut retry_at: Option<Instant> = None;
     let mut asleep = false;
     let mut last_use = Instant::now();
-    let mut cache: VecDeque<([u8; 32], Vec<Option<f32>>)> = VecDeque::new();
+    let mut cache: VecDeque<([u8; 32], Outcome)> = VecDeque::new();
     // Identity of the model and profile the running backend was started for.
     let mut identity = [0u8; 32];
     loop {
@@ -470,19 +519,30 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                 let mut outcome = None;
                 // A request older than the display deadline is not worth scoring.
                 if queued.submitted.elapsed() <= tuning.result_ttl {
-                    let key = digest(&identity, &queued.job, queued.sentence);
-                    if let Some((_, scores)) = cache.iter().find(|(cached, _)| *cached == key) {
-                        outcome = Some(scores.clone());
+                    let key = digest(&identity, &queued.work);
+                    if let Some((_, known)) = cache.iter().find(|(cached, _)| *cached == key) {
+                        outcome = Some(known.clone());
                     } else if let Some(worker) = backend.as_mut() {
                         shared.lock().scored += 1;
-                        match worker.score(&queued.job, queued.sentence) {
-                            Ok(scores) if scores.len() == queued.job.candidates.len() => {
+                        let answer = match &queued.work {
+                            Work::Score { job, sentence } => {
+                                worker.score(job, *sentence).map(|scores| {
+                                    (scores.len() == job.candidates.len())
+                                        .then_some(Outcome::Scores(scores))
+                                })
+                            }
+                            Work::Search(lattice) => worker.search(lattice).map(|paths| {
+                                lattice.answered_by(&paths).then_some(Outcome::Paths(paths))
+                            }),
+                        };
+                        match answer {
+                            Ok(Some(found)) => {
                                 failures = 0;
-                                cache.push_back((key, scores.clone()));
+                                cache.push_back((key, found.clone()));
                                 while cache.len() > limits::CACHE {
                                     cache.pop_front();
                                 }
-                                outcome = Some(scores);
+                                outcome = Some(found);
                             }
                             Err(failure) if failure.recoverable() => {}
                             _ => {
@@ -502,11 +562,11 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                 }
                 let mut state = shared.lock();
                 if state.generation == generation {
-                    if let Some(scores) = outcome
+                    if let Some(found) = outcome
                         && state.active == Some(queued.id)
                         && !state.discard_active
                     {
-                        state.results.push_back((queued.id, scores));
+                        state.results.push_back((queued.id, found));
                         while state.results.len() > MAX_RESULTS {
                             state.results.pop_front();
                         }
@@ -541,16 +601,39 @@ fn served(model: &Model) -> [u8; 32] {
 }
 /// Cache key. A digest, so the cache never holds input text. It includes the
 /// served identity: a score is never reused for another model or profile.
-fn digest(identity: &[u8; 32], job: &Job, sentence: bool) -> [u8; 32] {
+fn digest(identity: &[u8; 32], work: &Work) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(identity);
-    digest.update([u8::from(sentence)]);
-    for field in [&job.context, &job.reading, &job.prefix, &job.suffix]
-        .into_iter()
-        .chain(&job.candidates)
-    {
-        digest.update((field.len() as u32).to_le_bytes());
-        digest.update(field.as_bytes());
+    let mut field = |text: &str| {
+        digest.update((text.len() as u32).to_le_bytes());
+        digest.update(text.as_bytes());
+    };
+    match work {
+        Work::Score { job, sentence } => {
+            field(if *sentence { "sentence" } else { "segment" });
+            for text in [&job.context, &job.reading, &job.prefix, &job.suffix]
+                .into_iter()
+                .chain(&job.candidates)
+            {
+                field(text);
+            }
+        }
+        Work::Search(lattice) => {
+            field("search");
+            field(&lattice.context);
+            field(&lattice.reading);
+            for choices in &lattice.segments {
+                // The count keeps the spellings of two segments apart.
+                field(&choices.len().to_string());
+                for choice in choices {
+                    field(choice);
+                }
+            }
+            for span in &lattice.spans {
+                field(&format!("{} {}", span.first, span.end));
+                field(&span.text);
+            }
+        }
     }
     digest.finalize().into()
 }
@@ -624,6 +707,19 @@ mod tests {
         crashes: Arc<AtomicU32>,
         /// Model IDs the service asked a backend for, in order.
         models: Arc<Mutex<Vec<&'static str>>>,
+        /// A search answers with a text that the lattice does not hold.
+        foreign: bool,
+    }
+    fn lattice(tag: &str) -> Lattice {
+        Lattice {
+            context: format!("文脈{tag}"),
+            reading: "コウエンニイク".into(),
+            segments: vec![
+                vec!["公園に".into(), "講演に".into()],
+                vec!["行く".into(), "逝く".into()],
+            ],
+            spans: Vec::new(),
+        }
     }
     struct Fake(Script, &'static Model);
     impl Drop for Fake {
@@ -650,6 +746,25 @@ mod tests {
             Ok((0..job.candidates.len())
                 .map(|i| Some(-(i as f32) - base + 2.0))
                 .collect())
+        }
+        fn search(&mut self, lattice: &Lattice) -> Result<Vec<Found>, Failure> {
+            let second = if self.0.foreign {
+                "公演に行く".to_owned()
+            } else {
+                format!("{}{}", lattice.segments[0][1], lattice.segments[1][0])
+            };
+            Ok(vec![
+                Found {
+                    score: -3.0,
+                    text: lattice.shown(),
+                    steps: vec![0, 0],
+                },
+                Found {
+                    score: -1.0,
+                    text: second,
+                    steps: vec![1, 0],
+                },
+            ])
         }
     }
     impl Spawner for Script {
@@ -983,13 +1098,63 @@ mod tests {
         service.deactivate();
         assert_eq!(service.serving(), None);
         // Keys of one request differ between models and between profiles.
-        let keys = [tsumugi(), alt, fixture::other()]
-            .map(|model| digest(&served(model), &job("a"), false));
+        let work = |sentence| Work::Score {
+            job: job("a"),
+            sentence,
+        };
+        let keys =
+            [tsumugi(), alt, fixture::other()].map(|model| digest(&served(model), &work(false)));
         assert_ne!(
-            digest(&served(tsumugi()), &job("a"), false),
-            digest(&served(tsumugi()), &job("a"), true)
+            digest(&served(tsumugi()), &work(false)),
+            digest(&served(tsumugi()), &work(true))
         );
         assert!(keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2]);
+        // Moving a spelling to the next segment is another search.
+        let mut moved = lattice("a");
+        let spelling = moved.segments[0].pop().unwrap();
+        moved.segments[1].insert(0, spelling);
+        assert_ne!(
+            digest(&served(tsumugi()), &Work::Search(lattice("a"))),
+            digest(&served(tsumugi()), &Work::Search(moved))
+        );
+    }
+    #[test]
+    fn a_search_is_answered_once_and_only_with_spellings_of_its_lattice() {
+        let script = Script::default();
+        let service = Service::with(script.clone(), tuning());
+        assert_eq!(service.submit_search(lattice("a")), None);
+        service.activate("model".into(), tsumugi());
+        let first = service.submit_search(lattice("a")).unwrap();
+        let Poll::Found(paths) = wait(&service, first) else {
+            panic!("no paths");
+        };
+        assert_eq!(paths[0].text, "公園に行く");
+        assert_eq!(paths[1].text, "講演に行く");
+        assert_eq!(service.take(first), Poll::Gone);
+        // The same window again is not searched again.
+        let again = service.submit_search(lattice("a")).unwrap();
+        assert_eq!(wait(&service, again), Poll::Found(paths));
+        assert_eq!(service.scored(), 1);
+        // A malformed lattice and one with a marker are never queued.
+        let mut empty = lattice("b");
+        empty.segments[1].clear();
+        assert_eq!(service.submit_search(empty), None);
+        let mut marked = lattice("b");
+        marked.segments[1][1].push('\u{E082}');
+        assert_eq!(service.submit_search(marked), None);
+        assert_eq!(service.scored(), 1);
+        // A text that the lattice does not hold is never handed out, and the
+        // backend that returned it is replaced.
+        let script = Script {
+            foreign: true,
+            ..Default::default()
+        };
+        let service = Service::with(script.clone(), tuning());
+        service.activate("model".into(), tsumugi());
+        let id = service.submit_search(lattice("a")).unwrap();
+        assert_eq!(wait(&service, id), Poll::Gone);
+        until(&service, |h| h == Health::Running);
+        assert_eq!(script.starts.load(Ordering::SeqCst), 2);
     }
     #[test]
     fn a_reserved_marker_of_the_active_profile_is_refused_before_queueing() {

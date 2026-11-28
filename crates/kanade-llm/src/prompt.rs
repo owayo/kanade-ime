@@ -96,6 +96,17 @@ impl Prompt {
                 .any(|(first, last)| (*first..=*last).contains(&c))
         }) || self.markers().iter().any(|marker| text.contains(marker))
     }
+    /// Whether every text of a search is free of markers and reserved
+    /// characters. A search joins spellings in many ways, so a format whose
+    /// markers are longer than one character admits none.
+    pub fn admits_lattice(&self, lattice: &crate::Lattice) -> bool {
+        self.markers().iter().all(|m| m.chars().count() == 1)
+            && ![&lattice.context, &lattice.reading]
+                .into_iter()
+                .chain(lattice.segments.iter().flatten())
+                .chain(lattice.spans.iter().map(|span| &span.text))
+                .any(|text| self.reserves(text))
+    }
     /// Whether every text of the job is free of markers and reserved
     /// characters. A refused job is never scored and never altered.
     ///

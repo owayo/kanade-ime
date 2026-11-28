@@ -14,7 +14,7 @@
 //! Output is counts, digests and durations. No corpus text is printed.
 #![cfg(feature = "llama")]
 use kanade_llm::{
-    Job, Manager, Poll, Rerank,
+    Job, Lattice, Manager, Poll, Rerank, Span,
     frame::{self, Fault, Reply, Request},
     katakana, limits,
     manager::{
@@ -83,6 +83,124 @@ fn qualification_measures_the_real_runtime_and_model() {
             measurement.ranking_unscored
         ),
         (373, 85, 0)
+    );
+}
+
+/// A search decodes what its texts share once. Every text it returns must
+/// have the score that scoring the same texts whole gives them.
+#[test]
+#[ignore = "needs KANADE_LLM_MODEL and the worker built with --features llama"]
+fn a_search_scores_its_texts_like_whole_candidates() {
+    let mut worker = Worker::spawn(Path::new(WORKER)).unwrap();
+    worker
+        .load(&model_path(), model(), limits::THREADS)
+        .unwrap();
+    let choices = |values: &[&str]| values.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+    let lattices = [
+        // The display is wrong in two segments at once.
+        Lattice {
+            context: "新しい図書館は駅の".into(),
+            reading: katakana("きたぐちにいてんしてらいげつかいかんする"),
+            segments: vec![
+                choices(&["北口に", "来た口に", "北愚痴に"]),
+                choices(&["遺伝して", "移転して", "意点して", "医転して"]),
+                choices(&["来月", "雷月", "らいげつ"]),
+                choices(&["会館する", "開館する", "快感する", "開巻する"]),
+            ],
+            spans: Vec::new(),
+        },
+        // A number read across two segments, and a name without its dot.
+        Lattice {
+            context: "決勝には".into(),
+            reading: katakana("じょーじすみすとうしゅらひゃくにじゅうにんがでた"),
+            segments: vec![
+                choices(&["ジョージスミス", "ジョージ隅須"]),
+                choices(&["投手ら", "党首ら", "当主ら"]),
+                choices(&["百に", "百二", "１００に"]),
+                choices(&["住人が", "十人が", "獣人が"]),
+                choices(&["出た", "でた", "出田"]),
+            ],
+            spans: vec![Span {
+                first: 2,
+                end: 4,
+                text: "百二十人が".into(),
+            }],
+        },
+    ];
+    let timeout = Duration::from_secs(5);
+    for lattice in &lattices {
+        assert!(lattice.valid());
+        let started = Instant::now();
+        let paths = worker.search(lattice, limits::BUDGET_MS, timeout).unwrap();
+        let searched = started.elapsed();
+        assert!(paths.len() >= 2 && lattice.answered_by(&paths));
+        // Best first after the displayed text.
+        assert!(
+            paths[1..]
+                .windows(2)
+                .all(|pair| pair[0].text != pair[1].text)
+        );
+        let job = Job {
+            context: lattice.context.clone(),
+            reading: lattice.reading.clone(),
+            prefix: String::new(),
+            suffix: String::new(),
+            candidates: paths.iter().map(|path| path.text.clone()).collect(),
+        };
+        let started = Instant::now();
+        let scores = worker
+            .score_conversion(&job, limits::BUDGET_MS, timeout, true)
+            .unwrap();
+        let scored = started.elapsed();
+        let mut worst = 0.0f32;
+        for (path, score) in paths.iter().zip(&scores) {
+            worst = worst.max((path.score - score.unwrap()).abs());
+        }
+        let respelled = |index: usize| paths[index].steps.iter().filter(|s| **s != 0).count();
+        println!(
+            "search: {} paths in {} ms, whole texts in {} ms, largest difference {worst:.4}, \
+             best respells {} segments, dotted {}",
+            paths.len(),
+            searched.as_millis(),
+            scored.as_millis(),
+            respelled(1),
+            paths.iter().filter(|path| path.text.contains('・')).count(),
+        );
+        assert!(worst < 0.05, "{worst}");
+    }
+    // The first lattice needs two segments respelled at once, which one
+    // respelled segment at a time does not reach.
+    let paths = worker
+        .search(&lattices[0], limits::BUDGET_MS, timeout)
+        .unwrap();
+    let best = paths
+        .iter()
+        .max_by(|a, b| a.score.total_cmp(&b.score))
+        .unwrap();
+    assert_eq!(best.text, "北口に移転して来月開館する");
+    assert_eq!(best.steps, [0, 1, 0, 1]);
+    // The same search again gives the same answer: nothing is left of the first.
+    assert_eq!(
+        worker
+            .search(&lattices[0], limits::BUDGET_MS, timeout)
+            .unwrap(),
+        paths
+    );
+    // A search with no time decodes nothing and reports the deadline.
+    assert_eq!(
+        worker.search(&lattices[1], 0, timeout).err(),
+        Some(Failure::Refused(Fault::Deadline))
+    );
+    assert!(worker.alive());
+    // Scoring still works after searches, with the scores it had before.
+    let job = job("明日は市民ホールで有名な作家の");
+    let before = worker.score(&job, limits::BUDGET_MS, timeout).unwrap();
+    worker
+        .search(&lattices[1], limits::BUDGET_MS, timeout)
+        .unwrap();
+    assert_eq!(
+        worker.score(&job, limits::BUDGET_MS, timeout).unwrap(),
+        before
     );
 }
 
@@ -815,7 +933,8 @@ fn score(service: &kanade_llm::Service) -> Vec<Option<f32>> {
             match service.take(id) {
                 Poll::Ready(scores) => return scores,
                 Poll::Pending => std::thread::sleep(Duration::from_millis(2)),
-                Poll::Gone => break,
+                // A scoring job is never answered with the paths of a search.
+                Poll::Gone | Poll::Found(_) => break,
             }
         }
         assert!(Instant::now() < deadline, "no score arrived");

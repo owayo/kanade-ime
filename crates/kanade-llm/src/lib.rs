@@ -48,6 +48,134 @@ pub mod limits {
     pub const RESULT_TTL_MS: u64 = 700;
     pub const QUEUE: usize = 2;
     pub const CACHE: usize = 32;
+    /// Segments of one searched window.
+    pub const SEARCH_SEGMENTS: usize = 8;
+    /// Spellings of one segment that a search reads, the displayed one first.
+    pub const SEARCH_CHOICES: usize = 64;
+    /// Spellings that replace a run of segments in one search.
+    pub const SEARCH_SPANS: usize = 16;
+    /// Paths that a search returns, the displayed one first.
+    pub const SEARCH_PATHS: usize = 9;
+}
+
+/// Marks a step of a [`Path`] that took a [`Span`]; the other bits are its index.
+pub const SPAN_STEP: u16 = 0x8000;
+
+/// A spelling that replaces the segments `first..end` of a [`Lattice`], as a
+/// number read across them or another division of their reading does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub first: u8,
+    pub end: u8,
+    pub text: String,
+}
+
+/// One window of a conversion with every spelling the search may combine.
+/// The worker finds the likeliest combinations itself, sharing what they have
+/// in common, instead of scoring combinations that the engine lists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lattice {
+    /// Trailing document context. Empty where the window begins a field.
+    pub context: String,
+    /// Katakana reading of the window.
+    pub reading: String,
+    /// Spellings of each segment in dictionary order, the displayed one first.
+    pub segments: Vec<Vec<String>>,
+    pub spans: Vec<Span>,
+}
+impl Lattice {
+    /// The text that the window displays.
+    pub fn shown(&self) -> String {
+        self.segments
+            .iter()
+            .filter_map(|choices| choices.first().map(String::as_str))
+            .collect()
+    }
+    pub fn valid(&self) -> bool {
+        let chars = |s: &str| s.chars().count();
+        let clean = |s: &str| !s.chars().any(char::is_control);
+        let spelling = |s: &str| {
+            (1..=limits::CANDIDATE_CHARS).contains(&chars(s))
+                && clean(s)
+                && s.len() <= limits::TEXT_BYTES
+        };
+        chars(&self.context) <= limits::CONTEXT_CHARS
+            && clean(&self.context)
+            && self.context.len() <= limits::TEXT_BYTES
+            && (2..=limits::READING_CHARS).contains(&chars(&self.reading))
+            && self
+                .reading
+                .chars()
+                .all(|c| matches!(c, 'ァ'..='ヺ' | 'ー'))
+            && (1..=limits::SEARCH_SEGMENTS).contains(&self.segments.len())
+            && self.segments.iter().all(|choices| {
+                (1..=limits::SEARCH_CHOICES).contains(&choices.len())
+                    && choices
+                        .iter()
+                        .enumerate()
+                        .all(|(index, value)| spelling(value) && !choices[..index].contains(value))
+            })
+            && chars(&self.shown()) <= limits::CANDIDATE_CHARS
+            && self.spans.len() <= limits::SEARCH_SPANS
+            && self.spans.iter().all(|span| {
+                span.first < span.end
+                    && usize::from(span.end) <= self.segments.len()
+                    && spelling(&span.text)
+            })
+    }
+}
+
+impl Lattice {
+    /// The spellings that a path takes, in order. `None` unless its steps
+    /// lead from the first segment to the last through spellings of this
+    /// lattice.
+    pub fn spellings(&self, path: &Path) -> Option<Vec<&str>> {
+        let mut at = 0;
+        let mut taken = Vec::with_capacity(path.steps.len());
+        for step in &path.steps {
+            let index = usize::from(step & !SPAN_STEP);
+            if step & SPAN_STEP == 0 {
+                taken.push(self.segments.get(at)?.get(index)?.as_str());
+                at += 1;
+            } else {
+                let span = self.spans.get(index)?;
+                if usize::from(span.first) != at {
+                    return None;
+                }
+                taken.push(span.text.as_str());
+                at = usize::from(span.end);
+            }
+        }
+        (at == self.segments.len()).then_some(taken)
+    }
+    /// Whether a path is made of spellings of this lattice, with nothing
+    /// added to them but middle dots. A worker cannot have anything else
+    /// displayed.
+    pub fn admits(&self, path: &Path) -> bool {
+        let plain = |text: &str| text.replace('・', "");
+        self.spellings(path)
+            .is_some_and(|taken| plain(&taken.concat()) == plain(&path.text))
+    }
+    /// Whether these are the paths of a search of this lattice: the displayed
+    /// text first, as it is, and no text twice.
+    pub fn answered_by(&self, paths: &[Path]) -> bool {
+        paths.first().is_some_and(|shown| {
+            shown.text == self.shown() && shown.steps.iter().all(|step| *step == 0)
+        }) && paths.len() <= limits::SEARCH_PATHS
+            && paths.iter().enumerate().all(|(index, path)| {
+                self.admits(path) && !paths[..index].iter().any(|other| other.text == path.text)
+            })
+    }
+}
+
+/// One combination that a search found. `steps` names, for each spelling
+/// taken in order, its place among the segment's spellings, or a span with
+/// [`SPAN_STEP`]. `text` can hold middle dots that no spelling carries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Path {
+    pub score: f32,
+    pub text: String,
+    pub steps: Vec<u16>,
 }
 
 /// One reranking request. All fields are bounded and free of control
@@ -230,6 +358,59 @@ mod tests {
         // A long credential-like token is refused even when only its tail would be sent.
         let token = "a".repeat(60);
         assert_eq!(context_window(&format!("鍵 {token}")), None);
+    }
+    #[test]
+    fn a_path_is_made_of_spellings_of_its_lattice_and_dots() {
+        let lattice = Lattice {
+            context: "決勝には".into(),
+            reading: katakana("じょんすみすがひゃくにんでた"),
+            segments: vec![
+                vec!["ジョンスミスが".into(), "ジョン隅須が".into()],
+                vec!["百".into(), "１００".into()],
+                vec!["人".into(), "任".into()],
+                vec!["出た".into(), "でた".into()],
+            ],
+            spans: vec![Span {
+                first: 1,
+                end: 3,
+                text: "百人".into(),
+            }],
+        };
+        assert!(lattice.valid());
+        assert_eq!(lattice.shown(), "ジョンスミスが百人出た");
+        let path = |text: &str, steps: &[u16]| Path {
+            score: -1.0,
+            text: text.into(),
+            steps: steps.to_vec(),
+        };
+        let shown = path("ジョンスミスが百人出た", &[0, 0, 0, 0]);
+        let spanned = path("ジョン・スミスが百人でた", &[0, SPAN_STEP, 1]);
+        assert_eq!(
+            lattice.spellings(&spanned).unwrap(),
+            ["ジョンスミスが", "百人", "でた"]
+        );
+        assert!(lattice.admits(&shown) && lattice.admits(&spanned));
+        assert!(lattice.answered_by(&[shown.clone(), spanned.clone()]));
+        for bad in [
+            // Another word, a step outside the lists, a span from the wrong
+            // segment, and paths that end early or late.
+            path("ジョンスミスが百人来た", &[0, 0, 0, 0]),
+            path("ジョンスミスが百人出た", &[0, 0, 0, 2]),
+            path("ジョンスミスが百人出た", &[SPAN_STEP, 0, 0]),
+            path("ジョンスミスが百人出た", &[0, SPAN_STEP | 1, 0]),
+            path("ジョンスミスが百人", &[0, 0, 0]),
+            path("ジョンスミスが百人出た出た", &[0, 0, 0, 0, 0]),
+        ] {
+            assert!(!lattice.admits(&bad), "{bad:?}");
+            assert!(!lattice.answered_by(&[shown.clone(), bad]));
+        }
+        // The displayed text comes first and unchanged, and no text twice.
+        assert!(!lattice.answered_by(&[]));
+        assert!(!lattice.answered_by(&[spanned.clone(), shown.clone()]));
+        assert!(!lattice.answered_by(&[path("ジョン・スミスが百人出た", &[0, 0, 0, 0])]));
+        assert!(!lattice.answered_by(&[shown.clone(), spanned.clone(), spanned]));
+        let many = vec![shown; limits::SEARCH_PATHS + 1];
+        assert!(!lattice.answered_by(&many));
     }
     #[test]
     fn job_bounds() {

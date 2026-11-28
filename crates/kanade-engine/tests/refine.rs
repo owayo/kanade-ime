@@ -3,7 +3,7 @@
 //! conversion backend and a scripted reranker. No worker or model is involved.
 use kanade_engine::{Engine, config::Config, dates::Date};
 use kanade_ipc::*;
-use kanade_llm::{Job, Poll, Rerank};
+use kanade_llm::{Job, Lattice, Path, Poll, Rerank, SPAN_STEP};
 use kanade_mozc::{ConversionEngine, FocusCandidate, Result, SessionId, Snapshot};
 use std::sync::{Arc, Mutex};
 
@@ -57,6 +57,11 @@ fn table(reading: &str) -> Vec<(String, Vec<&'static str>, usize)> {
             ("はち".into(), vec!["八", "鉢"], 0),
             ("いち".into(), vec!["市", "一", "位置"], 0),
             ("せたい".into(), vec!["世帯", "世態"], 0),
+        ],
+        // A transliterated name without the dot between its parts.
+        "じょんすみすのうた" => vec![
+            ("じょんすみすの".into(), vec!["ジョンスミスの"], 0),
+            ("うた".into(), vec!["歌", "唄", "詩"], 0),
         ],
         // One word that only reads like twenty-two.
         "にじゅうに" => one(reading, vec!["二重に", "二十に"]),
@@ -261,7 +266,18 @@ struct Script {
     setup_required: bool,
     /// Jobs offered, including the refused ones.
     offered: u32,
+    /// Windows handed over for a search, when searches are served.
+    searches: Vec<Lattice>,
+    /// What a search finds besides the displayed text.
+    found: Option<Vec<FoundPath>>,
 }
+/// The steps of a scripted path, its score, and its text where that holds
+/// more than the spellings.
+type FoundPath = (Vec<u16>, f32, Option<String>);
+/// Tickets of searches; those of jobs count from one.
+const SEARCHES: u64 = 1000;
+/// The score that a scripted search gives the displayed text.
+const SHOWN: f32 = -20.0;
 #[derive(Clone, Default)]
 struct Reranker(Arc<Mutex<Script>>);
 impl Rerank for Reranker {
@@ -277,9 +293,39 @@ impl Rerank for Reranker {
         script.jobs.push(job);
         Some(script.jobs.len() as u64)
     }
+    fn submit_search(&self, lattice: Lattice) -> Option<u64> {
+        let mut script = self.0.lock().unwrap();
+        script.found.as_ref()?;
+        script.searches.push(lattice);
+        Some(SEARCHES + script.searches.len() as u64)
+    }
     fn take(&self, id: u64) -> Poll {
         let mut script = self.0.lock().unwrap();
         script.takes += 1;
+        if id > SEARCHES {
+            let lattice = &script.searches[(id - SEARCHES) as usize - 1];
+            let mut paths = vec![Path {
+                score: SHOWN,
+                text: lattice.shown(),
+                steps: vec![0; lattice.segments.len()],
+            }];
+            for (steps, score, text) in script.found.iter().flatten() {
+                let mut path = Path {
+                    score: *score,
+                    text: String::new(),
+                    steps: steps.clone(),
+                };
+                // A path of another window is not one of this lattice.
+                let Some(spellings) = lattice.spellings(&path) else {
+                    continue;
+                };
+                path.text = text.clone().unwrap_or_else(|| spellings.concat());
+                if lattice.admits(&path) && path.text != paths[0].text {
+                    paths.push(path);
+                }
+            }
+            return Poll::Found(paths);
+        }
         if !script.wanted.is_empty() {
             let candidates = &script.jobs[id as usize - 1].candidates;
             let preferred = candidates
@@ -289,6 +335,11 @@ impl Rerank for Reranker {
             let mut scores = vec![Some(-40.0); candidates.len()];
             scores[preferred] = Some(0.0);
             return Poll::Ready(scores);
+        }
+        // The job of the focused segment is of no interest to a test of searches.
+        if script.found.is_some() && script.answer.is_none() {
+            let count = script.jobs[id as usize - 1].candidates.len();
+            return Poll::Ready(vec![Some(-1.0); count]);
         }
         if let Some(preferred) = script.later
             && *script.main.get_or_insert(id) != id
@@ -321,6 +372,15 @@ impl Reranker {
     }
     fn cancelled(&self) -> Vec<u64> {
         self.0.lock().unwrap().cancelled.clone()
+    }
+    /// Serves searches, each finding these paths besides the displayed text.
+    fn find(&self, paths: &[(&[u16], f32, Option<&str>)]) {
+        self.0.lock().unwrap().found = Some(
+            paths
+                .iter()
+                .map(|(steps, score, text)| (steps.to_vec(), *score, text.map(str::to_owned)))
+                .collect(),
+        );
     }
 }
 
@@ -360,6 +420,9 @@ const POLICY: kanade_llm::profile::Preview = kanade_llm::profile::Preview {
     shortlist_cost: 32,
     rounds: 1,
     katakana: 8,
+    beam: 0,
+    change: 0.0,
+    dot: -1.0,
 };
 fn fixture(config: Config) -> Fixture {
     fixture_with_backend(config, Backend::default())
@@ -1504,6 +1567,156 @@ fn an_accepted_spelling_is_scored_again_for_a_second_change() {
     assert_eq!(second.candidates[1], "公園を聞く");
     assert_eq!(second.candidates[2], "講演を効く");
     assert_eq!(surface(reply.preedit.as_ref().unwrap()), "講演を効く");
+}
+
+/// Thresholds of weights that are registered with a search: a searched text
+/// pays 1.5 for every segment it respells and then needs the lead of 5.
+const SEARCHED: kanade_llm::profile::Preview = kanade_llm::profile::Preview {
+    beam: 4,
+    change: 1.5,
+    dot: 1.0,
+    ..POLICY
+};
+
+#[test]
+fn the_worker_searches_a_window_and_several_segments_change_at_once() {
+    let mut f = fixture(settings(true));
+    f.engine.set_preview(SEARCHED);
+    let initial = f.convert("こうえんをきく");
+    // Both segments respelled: 2 × 1.5 and the lead of 5 are exactly met.
+    f.llm
+        .find(&[(&[1, 1], SHOWN + 8.0, None), (&[2, 0], SHOWN + 6.4, None)]);
+    assert_eq!(previewed(&mut f, &initial).as_deref(), Some("講演を効く"));
+    let script = f.llm.0.lock().unwrap();
+    // The window went to the worker as it is displayed, with every spelling
+    // of its segments in dictionary order. No whole text was listed and scored.
+    assert_eq!(script.searches.len(), 1);
+    let lattice = &script.searches[0];
+    assert_eq!(lattice.context, CONTEXT);
+    assert_eq!(lattice.reading, "コウエンヲキク");
+    assert_eq!(
+        lattice.segments,
+        [["公園を", "講演を", "公演を"], ["聞く", "効く", "菊"]]
+    );
+    assert!(lattice.spans.is_empty());
+    assert!(script.jobs.iter().all(|job| job.candidates.len() <= 4));
+    assert!(
+        !script
+            .jobs
+            .iter()
+            .any(|job| job.candidates[0] == "公園を聞く")
+    );
+}
+
+#[test]
+fn a_searched_text_pays_for_every_respelled_segment_before_it_leads() {
+    for (found, shown) in [
+        // One segment: 1.5 and the lead of 5.
+        (vec![(vec![1, 0], SHOWN + 6.5)], Some("講演を聞く")),
+        (vec![(vec![1, 0], SHOWN + 6.4)], None),
+        // Two segments need more than one does.
+        (vec![(vec![1, 1], SHOWN + 7.9)], None),
+        // The text with the larger lead after its costs wins, not the larger score.
+        (
+            vec![(vec![1, 1], SHOWN + 9.0), (vec![2, 0], SHOWN + 8.0)],
+            Some("公演を聞く"),
+        ),
+        // Nothing found beside the display leaves it.
+        (vec![], None),
+    ] {
+        let mut f = fixture(settings(true));
+        f.engine.set_preview(SEARCHED);
+        let initial = f.convert("こうえんをきく");
+        let paths: Vec<(&[u16], f32, Option<&str>)> = found
+            .iter()
+            .map(|(steps, score)| (steps.as_slice(), *score, None))
+            .collect();
+        f.llm.find(&paths);
+        assert_eq!(previewed(&mut f, &initial).as_deref(), shown, "{found:?}");
+    }
+}
+
+#[test]
+fn a_dot_that_the_search_writes_into_a_name_is_displayed() {
+    for (steps, text, shown) in [
+        // Only the dot differs: no segment is respelled.
+        (vec![0, 0], "ジョン・スミスの歌", "ジョン・スミスの歌"),
+        (vec![0, 1], "ジョン・スミスの唄", "ジョン・スミスの唄"),
+    ] {
+        let mut f = fixture(settings(true));
+        f.engine.set_preview(SEARCHED);
+        let initial = f.convert("じょんすみすのうた");
+        f.llm.find(&[(&steps, SHOWN + 7.0, Some(text))]);
+        assert_eq!(previewed(&mut f, &initial).as_deref(), Some(shown));
+    }
+    // The first segment has one spelling, and still the window is searched.
+    let mut f = fixture(settings(true));
+    f.engine.set_preview(SEARCHED);
+    let initial = f.convert("じょんすみすのうた");
+    f.llm.find(&[]);
+    assert_eq!(previewed(&mut f, &initial), None);
+    assert_eq!(
+        f.llm.0.lock().unwrap().searches[0].segments[0],
+        ["ジョンスミスの"]
+    );
+}
+
+#[test]
+fn every_clause_is_searched_and_a_number_read_across_segments_is_a_span() {
+    let mut f = fixture(settings(true));
+    f.engine.set_preview(SEARCHED);
+    let initial = f.convert("かいは、あめ。");
+    // A clause needs the larger lead of 7 after the cost of its respelled segment.
+    f.llm.find(&[(&[1], SHOWN + 8.5, None)]);
+    assert_eq!(previewed(&mut f, &initial).as_deref(), Some("回は、飴。"));
+    {
+        let script = f.llm.0.lock().unwrap();
+        // One search for each clause, from the left. The later one follows
+        // the spelling that the earlier one settled, not the displayed one.
+        let contexts: Vec<_> = script.searches.iter().map(|l| l.context.clone()).collect();
+        assert_eq!(contexts, [CONTEXT.to_owned(), format!("{CONTEXT}回は、")]);
+        assert!(script.searches.iter().all(|l| l.segments.len() == 1));
+    }
+    // 八 and 市 read as one number: the kanji numerals span both segments.
+    let mut f = fixture(settings(true));
+    f.engine.set_preview(SEARCHED);
+    let initial = f.convert("はちいちせたい");
+    assert_eq!(surface(initial.preedit.as_ref().unwrap()), "八市世帯");
+    f.llm.find(&[(&[SPAN_STEP, 0], SHOWN + 8.0, None)]);
+    // The notation of the accepted number is compared next, and digits lead.
+    f.llm.want(&["81世帯"]);
+    assert_eq!(previewed(&mut f, &initial).as_deref(), Some("81世帯"));
+    let script = f.llm.0.lock().unwrap();
+    let lattice = &script.searches[0];
+    assert_eq!(lattice.spans.len(), 1);
+    assert_eq!(
+        (
+            lattice.spans[0].first,
+            lattice.spans[0].end,
+            lattice.spans[0].text.as_str()
+        ),
+        (0, 2, "八一")
+    );
+    let notation = script.jobs.last().unwrap();
+    assert_eq!(notation.candidates[..2], ["八一世帯", "81世帯"]);
+}
+
+#[test]
+fn a_window_is_listed_and_scored_where_no_search_is_served() {
+    // The registered weights have a beam, but this reranker serves no search.
+    let mut f = fixture(settings(true));
+    f.engine.set_preview(SEARCHED);
+    let initial = f.convert("こうえんをきく");
+    f.llm.want(&["講演を聞く"]);
+    assert_eq!(previewed(&mut f, &initial).as_deref(), Some("講演を聞く"));
+    let script = f.llm.0.lock().unwrap();
+    assert!(script.searches.is_empty());
+    assert!(
+        script
+            .jobs
+            .iter()
+            .any(|job| job.candidates[0] == "公園を聞く")
+    );
 }
 
 /// Polls once for the sentence preview of a conversion.
