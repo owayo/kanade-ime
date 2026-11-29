@@ -73,13 +73,23 @@ pub struct Preview {
     /// to respell its kanji, as beside a transliterated name. Zero trusts them
     /// in every window.
     pub katakana: u8,
+    /// Texts that the worker continues past each segment while it searches
+    /// the spellings of a window. Zero has the engine list whole texts
+    /// instead, one respelled segment at a time.
+    pub beam: u8,
+    /// Cost of each segment that a searched text respells.
+    pub change: f32,
+    /// Lead of a middle dot over the likeliest katakana at its place, from
+    /// which the search writes the dot. A negative lead never writes one.
+    pub dot: f32,
 }
 impl Preview {
     /// The form recorded in `locks/llm.lock.toml`.
     pub fn spec(&self) -> String {
         format!(
             "sentence={} clause={} runner_up={} added={} ending={} rank={} digits_seen={} \
-             digits={} shortlist={} shortlist_cost={} rounds={} katakana={}",
+             digits={} shortlist={} shortlist_cost={} rounds={} katakana={} beam={} \
+             change={} dot={}",
             self.sentence,
             self.clause,
             self.runner_up,
@@ -92,6 +102,9 @@ impl Preview {
             self.shortlist_cost,
             self.rounds,
             self.katakana,
+            self.beam,
+            self.change,
+            self.dot,
         )
     }
 }
@@ -300,6 +313,9 @@ pub static CATALOG: &[Model] = &[Model {
         shortlist_cost: 32,
         rounds: 2,
         katakana: 0,
+        beam: 2,
+        change: 1.5,
+        dot: 2.0,
     },
 }];
 

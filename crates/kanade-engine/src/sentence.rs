@@ -5,6 +5,7 @@ mod calendar;
 mod clause;
 mod cut_data;
 mod edit_data;
+mod kana;
 mod numerals;
 pub(super) mod probe;
 mod search;
@@ -12,7 +13,9 @@ mod spelling_data;
 mod spoken;
 
 use super::*;
-use kanade_llm::{Job, Poll, Rerank, limits, profile::Preview};
+use kanade_llm::{
+    Job, Lattice as Spellings, Path, Poll, Rerank, SPAN_STEP, Span, limits, profile::Preview,
+};
 use kanade_mozc::FocusCandidate;
 use std::time::Duration;
 
@@ -38,6 +41,9 @@ pub(crate) const TEST_POLICY: Preview = Preview {
     shortlist_cost: 32,
     rounds: 1,
     katakana: 8,
+    beam: 0,
+    change: 0.0,
+    dot: -1.0,
 };
 
 /// A segment whose displayed spelling a candidate replaces.
@@ -50,6 +56,16 @@ struct Lattice {
     lists: Vec<Vec<FocusCandidate>>,
     /// Numbers read across these segments, found in the whole clause.
     numbers: Vec<spoken::Number>,
+}
+
+/// A window as the worker searches it, and what the engine knows about
+/// its spellings beyond their order.
+#[derive(Clone)]
+struct Searched {
+    lattice: Spellings,
+    /// The cost of each span, and the kanji numerals of a number that it
+    /// reads across segments. The notation of such a number is still open.
+    spans: Vec<(f32, Option<String>)>,
 }
 
 /// A number read across segments, and the candidates that write it with
@@ -89,6 +105,9 @@ struct Proposal {
     round: u8,
     /// Thresholds of the model that scores the candidates.
     policy: Preview,
+    /// The window for the worker's search. With it, the worker combines the
+    /// spellings itself and `job` is only scored where no search is served.
+    search: Option<Searched>,
 }
 
 impl Proposal {
@@ -212,12 +231,18 @@ impl Proposal {
     // After the words are chosen, the model compares the same text with its
     // numbers in digits. Both have one reading, so only the context decides.
     fn numeral_choice(&self, winner: usize, committed: &str) -> Option<Proposal> {
+        let text = self.job.candidates.get(winner)?;
+        self.notation(text, &self.open_notation(winner), committed)
+    }
+
+    // `text` is the spelling chosen for the window, and `spoken` the kanji
+    // numerals of the numbers in it that were read across segments.
+    fn notation(&self, text: &str, spoken: &[String], committed: &str) -> Option<Proposal> {
         if self.numerals || self.job.context.is_empty() || !self.job.prefix.is_empty() {
             return None;
         }
-        let text = &self.job.candidates[winner];
-        let mut candidates = vec![text.clone()];
-        for variant in numerals::variants(text, &self.after, &self.open_notation(winner)) {
+        let mut candidates = vec![text.to_owned()];
+        for variant in numerals::variants(text, &self.after, spoken) {
             if variant.chars().count() <= limits::CANDIDATE_CHARS && !candidates.contains(&variant)
             {
                 candidates.push(variant);
@@ -243,7 +268,79 @@ impl Proposal {
             lattice: None,
             round: self.round,
             policy: self.policy,
+            search: None,
         })
+    }
+
+    // A searched window follows the text before it as it now stands: the
+    // spellings accepted for earlier windows are part of its context. `base`
+    // is the displayed text and `edits` what has been accepted in it.
+    fn follow(&mut self, committed: &str, base: &str, edits: &[(usize, usize, String)]) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        let start = self.before.len();
+        let earlier: Vec<_> = edits
+            .iter()
+            .filter(|edit| edit.1 <= start)
+            .cloned()
+            .collect();
+        let Some(displayed) = base.get(..start).filter(|_| !earlier.is_empty()) else {
+            return;
+        };
+        let before = compose(displayed, &earlier);
+        if let Some(context) = kanade_llm::context_window(&format!("{committed}{before}")) {
+            search.lattice.context.clone_from(&context);
+            self.job.context = context;
+        }
+    }
+
+    // The path of a search that replaces the display of this window, or zero
+    // for the display itself. A path pays for every segment that it respells
+    // and then has to lead the display like any other candidate. How far down
+    // the dictionary a spelling stands costs nothing: with these weights a
+    // cost per place chose no better on the development inputs.
+    fn found(&self, paths: &[Path]) -> usize {
+        let (Some(search), Some(shown)) = (&self.search, paths.first()) else {
+            return 0;
+        };
+        let policy = &self.policy;
+        let mut best: Option<(usize, f32)> = None;
+        for (index, path) in paths.iter().enumerate().skip(1) {
+            let mut value = path.score;
+            for step in &path.steps {
+                let place = usize::from(step & !SPAN_STEP);
+                if step & SPAN_STEP != 0 {
+                    let Some((cost, _)) = search.spans.get(place) else {
+                        return 0;
+                    };
+                    value -= policy.change + cost;
+                } else if place > 0 {
+                    value -= policy.change;
+                }
+            }
+            if best.is_none_or(|(_, other)| value > other)
+                && searched_spelling_is_kept(&shown.text, &path.text, policy.katakana)
+            {
+                best = Some((index, value));
+            }
+        }
+        match best {
+            Some((index, value)) if value - shown.score >= self.margin => index,
+            _ => 0,
+        }
+    }
+
+    // The comparison of notations that follows the path chosen by a search.
+    fn found_notation(&self, path: &Path, committed: &str) -> Option<Proposal> {
+        let search = self.search.as_ref()?;
+        let spoken: Vec<String> = path
+            .steps
+            .iter()
+            .filter(|step| *step & SPAN_STEP != 0)
+            .filter_map(|step| search.spans.get(usize::from(step & !SPAN_STEP))?.1.clone())
+            .collect();
+        self.notation(&path.text, &spoken, committed)
     }
 
     // Whether candidate `index` may replace the display under the safeguards
@@ -582,8 +679,144 @@ impl<'a> Ending<'a> {
             lattice: None,
             round: 1,
             policy: *policy,
+            search: None,
         })
     }
+}
+
+// What a search may change beside a name. The worker writes a middle dot
+// only where the weights expect one, so a text that differs from the display
+// in nothing but dots is kept. Otherwise only the amount of katakana beside
+// which the weights keep kanji applies: a search respells several segments
+// at once, and the other safeguards for single respellings refused more
+// right texts than wrong ones.
+fn searched_spelling_is_kept(original: &str, candidate: &str, katakana_limit: u8) -> bool {
+    let plain = |text: &str| text.replace('・', "");
+    if plain(original) == plain(candidate) {
+        return true;
+    }
+    let original: Vec<char> = original.chars().collect();
+    let candidate: Vec<char> = candidate.chars().collect();
+    let (old, _) = differing(&original, &candidate);
+    !beside_katakana(&original, old, katakana_limit)
+}
+
+// The window as the worker searches it: every spelling of every segment, the
+// numbers read across segments and the other divisions of the reading that
+// the probe found. `None` where the bounds of a search do not hold it.
+fn searched(
+    parts: &[Segment],
+    lists: &[Vec<FocusCandidate>],
+    item: &Proposal,
+    numbers: &[spoken::Number],
+    splits: &[search::Split],
+) -> Option<Searched> {
+    let usable = |value: &str| {
+        (1..=limits::CANDIDATE_CHARS).contains(&value.chars().count())
+            && !value.chars().any(char::is_control)
+            && !kanade_llm::profile::TSUMUGI.prompt.reserves(value)
+    };
+    // The character displayed ahead of each segment: a search keeps the
+    // hiragana that the converter attached to a katakana word.
+    let ahead = |index: usize| match index.checked_sub(1) {
+        Some(previous) => parts[previous].value.chars().last(),
+        None => item.job.context.chars().last(),
+    };
+    let mut segments = Vec::with_capacity(parts.len());
+    for (index, (part, list)) in parts.iter().zip(lists).enumerate() {
+        let offered =
+            |value: &str| usable(value) && kana::respellable(&[&part.value], value, ahead(index));
+        let mut choices = vec![part.value.clone()];
+        for candidate in list {
+            if choices.len() < limits::SEARCH_CHOICES
+                && !candidate.transliteration
+                && offered(&candidate.value)
+                && !choices.contains(&candidate.value)
+            {
+                choices.push(candidate.value.clone());
+            }
+        }
+        // A spelling that agreed with the source text where the dictionary
+        // order did not is searched even where the dictionary lacks it. It
+        // takes the last place of a full list.
+        if let Some((spelling, _)) = search::teacher_spelling(&part.reading, &part.value)
+            && offered(&spelling)
+            && !choices.contains(&spelling)
+        {
+            choices.truncate(limits::SEARCH_CHOICES - 1);
+            choices.push(spelling);
+        }
+        segments.push(choices);
+    }
+    let width = |segments: &[Segment]| -> usize { segments.iter().map(|s| s.value.len()).sum() };
+    let mut spans: Vec<Span> = Vec::new();
+    let mut costs = Vec::new();
+    let mut add = |first: usize, end: usize, text: &str, cost: f32, number: Option<String>| {
+        let covered: Vec<&str> = parts[first..end].iter().map(|s| s.value.as_str()).collect();
+        let displayed = covered.concat();
+        let known = |span: &Span| {
+            (
+                usize::from(span.first),
+                usize::from(span.end),
+                span.text.as_str(),
+            ) == (first, end, text)
+        };
+        if spans.len() < limits::SEARCH_SPANS
+            && first < end
+            && usable(text)
+            && text != displayed
+            && kana::respellable(&covered, text, ahead(first))
+            && !spans.iter().any(known)
+        {
+            spans.push(Span {
+                first: first as u8,
+                end: end as u8,
+                text: text.to_owned(),
+            });
+            costs.push((cost, number));
+        }
+    };
+    // A number that the converter read as separate words, in kanji numerals.
+    // Whether it is written with digits is compared once the words are chosen.
+    for number in numbers.iter().take(2) {
+        let kanji = &number.spellings()[0];
+        let range = number.range.clone();
+        add(
+            range.start,
+            range.end,
+            &number.written(kanji),
+            item.policy.rank,
+            Some(kanji.clone()),
+        );
+    }
+    for split in splits {
+        let Some(text) = item.job.candidates.get(split.index) else {
+            continue;
+        };
+        let from = width(&parts[..split.start]);
+        let Some(to) = text.len().checked_sub(width(&parts[split.end..])) else {
+            continue;
+        };
+        if let Some(inner) = text.get(from..to) {
+            add(
+                split.start,
+                split.end,
+                inner,
+                item.penalties[split.index],
+                None,
+            );
+        }
+    }
+    let lattice = Spellings {
+        context: item.job.context.clone(),
+        reading: item.job.reading.clone(),
+        segments,
+        spans,
+    };
+    lattice.valid().then_some(Searched {
+        lattice,
+        spans: costs,
+    })
 }
 
 // Mozc can offer a reading in kana for an entire name, or omit the dots in
@@ -843,6 +1076,7 @@ fn contextual_proposal(
         lattice: None,
         round: 1,
         policy: *policy,
+        search: None,
     };
     search::widen(&mut p, parts, lists);
     p
@@ -864,8 +1098,9 @@ fn scored_windows(
     // Numbers that the converter read as separate words. The whole clause is
     // read for them, and each is scored whole.
     let numbers = spoken::numbers(parts, lists);
-    // Without preceding text, the first segment has nothing to its left.
-    let first = usize::from(job.context.is_empty());
+    // Without preceding text, the first segment has nothing to its left: a
+    // listed text needs a context. A search writes it after the reading alone.
+    let first = usize::from(job.context.is_empty() && policy.beam == 0);
     let mut end = parts.len();
     while end > first && found.len() < limit {
         let mut start = end;
@@ -923,6 +1158,9 @@ fn scored_windows(
             .map_or_else(Vec::new, |probe| probe(window, &mut item));
         search::paired(&mut item, window, choices);
         search::extend_splits(&mut item, window, choices, &splits);
+        if policy.beam > 0 {
+            item.search = searched(window, choices, &item, &inside, &splits);
+        }
         item.before = before;
         item.after = after;
         item.lattice = Some(Lattice {
@@ -930,7 +1168,7 @@ fn scored_windows(
             lists: choices.to_vec(),
             numbers: inside,
         });
-        if item.job.valid_for(true) {
+        if item.search.is_some() || item.job.valid_for(true) {
             found.push(item);
         }
         end = start;
@@ -1032,7 +1270,7 @@ fn alternatives<C: ConversionEngine>(
                     if !list.iter().any(|other| other.value == c.value) {
                         list.push(c.clone());
                     }
-                    if list.len() == 32 {
+                    if list.len() == limits::SEARCH_CHOICES {
                         break;
                     }
                 }
@@ -1188,6 +1426,11 @@ impl<C: ConversionEngine> Engine<C> {
             pending.search = None;
             pending.base = proposals[0].render(0);
             proposals.reverse();
+            // Searched windows are taken from the left, so that each one
+            // follows the text as the windows before it have settled it.
+            if proposals.iter().all(|proposal| proposal.search.is_some()) {
+                proposals.sort_by_key(|proposal| std::cmp::Reverse(proposal.before.len()));
+            }
             pending.queue = Some(proposals);
         }
         loop {
@@ -1200,10 +1443,19 @@ impl<C: ConversionEngine> Engine<C> {
                     } else {
                         None
                     };
-                    let Some(proposal) = next else {
+                    let Some(mut proposal) = next else {
                         break;
                     };
-                    let ticket = if proposal.job.context.is_empty() {
+                    proposal.follow(&pending.context, &pending.base, &pending.edits);
+                    // Where the worker searches the window itself, the texts
+                    // listed in the job are not scored.
+                    let searched = proposal
+                        .search
+                        .as_ref()
+                        .and_then(|search| llm.submit_search(search.lattice.clone()));
+                    let ticket = if searched.is_some() {
+                        searched
+                    } else if proposal.job.context.is_empty() {
                         llm.submit(proposal.job.clone())
                     } else {
                         llm.submit_sentence(proposal.job.clone())
@@ -1225,6 +1477,25 @@ impl<C: ConversionEngine> Engine<C> {
                     return Scan::Waiting;
                 }
                 Poll::Gone => break,
+                Poll::Found(paths) => {
+                    let winner = proposal.found(&paths);
+                    let Some(chosen) = paths.get(winner) else {
+                        continue;
+                    };
+                    pending.evaluated = true;
+                    let start = proposal.before.len();
+                    let end = pending.base.len() - proposal.after.len();
+                    if winner != 0 {
+                        pending.edits.retain(|edit| edit.0 != start);
+                        pending.edits.push((start, end, chosen.text.clone()));
+                    }
+                    // The search settled the words of this window; its numbers follow.
+                    if let Some(next) = proposal.found_notation(chosen, &pending.context)
+                        && let Some(queue) = pending.queue.as_mut()
+                    {
+                        queue.push(next);
+                    }
+                }
                 Poll::Ready(scores) => {
                     let Some(winner) = proposal.winner(&scores, &pending.context) else {
                         continue;
@@ -1306,6 +1577,29 @@ impl<C: ConversionEngine> Engine<C> {
 #[cfg(test)]
 mod tests {
     use super::preserves_name_spelling;
+
+    #[test]
+    fn a_searched_text_may_differ_in_dots_and_heeds_the_katakana_beside_kanji() {
+        use super::searched_spelling_is_kept as kept;
+        // The single-respelling safeguards refuse both of these.
+        assert!(!preserves_name_spelling(
+            "ジョンスミスの歌",
+            "ジョン・スミスの歌",
+            0
+        ));
+        assert!(!preserves_name_spelling(
+            "一旦保管した",
+            "いったん保管した",
+            0
+        ));
+        assert!(kept("ジョンスミスの歌", "ジョン・スミスの歌", 0));
+        assert!(kept("一旦保管した", "いったん保管した", 0));
+        // Kanji beside that much katakana are kept where the weights ask for it,
+        // but a dot is still written.
+        assert!(!kept("ジョンスミスの歌", "ジョンスミスの唄", 6));
+        assert!(kept("ジョンスミスの歌", "ジョンスミスの唄", 7));
+        assert!(kept("ジョンスミスの歌", "ジョン・スミスの歌", 6));
+    }
 
     #[test]
     fn a_long_clause_is_scored_in_consecutive_windows() {
@@ -1405,6 +1699,7 @@ mod tests {
             lattice: None,
             round: 1,
             policy: super::TEST_POLICY,
+            search: None,
         };
         let winner = |scores: &[Option<f32>]| proposal.winner(scores, "委員の");
         // A lead of five over the display and 3.75 over the runner-up, after penalties.
@@ -1460,6 +1755,7 @@ mod tests {
             lattice: None,
             round: 1,
             policy,
+            search: None,
         };
         let choice = words.numeral_choice(0, "2010年には").unwrap();
         assert!(choice.numerals);
@@ -1680,6 +1976,9 @@ mod tests {
         assert_eq!(
             offered(&Preview {
                 katakana: 0,
+                beam: 0,
+                change: 0.0,
+                dot: -1.0,
                 ..*policy
             }),
             1

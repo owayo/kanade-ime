@@ -2,11 +2,11 @@
 //! Private, bounded frames between the engine-side service and the inference worker.
 //!
 //! Frames carry input text only through anonymous pipes. Nothing here is logged or stored.
-use crate::{Job, limits};
+use crate::{Job, Lattice, Path, SPAN_STEP, Span, limits};
 use std::io::{self, Read, Write};
 
-/// Version 3 admits expanded sentence pools and sparse score replies for those pools.
-pub const PROTOCOL: u32 = 3;
+/// Version 4 adds the search over the spellings of a window's segments.
+pub const PROTOCOL: u32 = 4;
 /// Largest accepted frame body. A scoring request is far smaller.
 pub const MAX_FRAME: usize = 64 * 1024;
 const MAX_PATH: usize = 4096;
@@ -78,6 +78,12 @@ pub enum Request {
         id: u64,
         texts: Vec<String>,
     },
+    /// Finds the likeliest combinations of a window's spellings.
+    Search {
+        id: u64,
+        budget_ms: u32,
+        lattice: Lattice,
+    },
     Shutdown,
 }
 
@@ -117,6 +123,12 @@ pub enum Reply {
     Tokens {
         id: u64,
         ids: Vec<Option<Vec<u32>>>,
+    },
+    /// The displayed combination first, then the others, best first.
+    Paths {
+        id: u64,
+        paths: Vec<Path>,
+        tokens: u32,
     },
     Error {
         id: u64,
@@ -249,6 +261,30 @@ impl Request {
                 }
             }
             Self::Shutdown => out.u8(4),
+            Self::Search {
+                id,
+                budget_ms,
+                lattice,
+            } => {
+                out.u8(6);
+                out.u64(*id);
+                out.u32(*budget_ms);
+                out.text(&lattice.context);
+                out.text(&lattice.reading);
+                out.u8(lattice.segments.len().min(255) as u8);
+                for choices in &lattice.segments {
+                    out.u8(choices.len().min(255) as u8);
+                    for choice in choices {
+                        out.text(choice);
+                    }
+                }
+                out.u8(lattice.spans.len().min(255) as u8);
+                for span in &lattice.spans {
+                    out.u8(span.first);
+                    out.u8(span.end);
+                    out.text(&span.text);
+                }
+            }
         }
         out.0
     }
@@ -325,6 +361,55 @@ impl Request {
                 Self::Tokenize { id, texts }
             }
             4 => Self::Shutdown,
+            6 => {
+                let id = input.u64()?;
+                let budget_ms = input.u32()?;
+                let bytes = limits::TEXT_BYTES;
+                let context = input.text(bytes)?;
+                let reading = input.text(bytes)?;
+                let count = input.u8()? as usize;
+                if count > limits::SEARCH_SEGMENTS {
+                    return None;
+                }
+                let mut segments = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let choices = input.u8()? as usize;
+                    if choices > limits::SEARCH_CHOICES {
+                        return None;
+                    }
+                    let mut values = Vec::with_capacity(choices);
+                    for _ in 0..choices {
+                        values.push(input.text(bytes)?);
+                    }
+                    segments.push(values);
+                }
+                let count = input.u8()? as usize;
+                if count > limits::SEARCH_SPANS {
+                    return None;
+                }
+                let mut spans = Vec::with_capacity(count);
+                for _ in 0..count {
+                    spans.push(Span {
+                        first: input.u8()?,
+                        end: input.u8()?,
+                        text: input.text(bytes)?,
+                    });
+                }
+                let lattice = Lattice {
+                    context,
+                    reading,
+                    segments,
+                    spans,
+                };
+                if !lattice.valid() {
+                    return None;
+                }
+                Self::Search {
+                    id,
+                    budget_ms,
+                    lattice,
+                }
+            }
             _ => return None,
         };
         input.done()?;
@@ -392,6 +477,20 @@ impl Reply {
                     out.u16(sequence.len().min(u16::MAX as usize) as u16);
                     for token in sequence {
                         out.u32(*token);
+                    }
+                }
+            }
+            Self::Paths { id, paths, tokens } => {
+                out.u8(0x85);
+                out.u64(*id);
+                out.u32(*tokens);
+                out.u8(paths.len().min(255) as u8);
+                for path in paths {
+                    out.u32(path.score.to_bits());
+                    out.text(&path.text);
+                    out.u8(path.steps.len().min(255) as u8);
+                    for step in &path.steps {
+                        out.u16(*step);
                     }
                 }
             }
@@ -477,6 +576,47 @@ impl Reply {
                 }
                 Self::Tokens { id, ids }
             }
+            0x85 => {
+                let id = input.u64()?;
+                let tokens = input.u32()?;
+                let count = input.u8()? as usize;
+                if !(1..=limits::SEARCH_PATHS).contains(&count) {
+                    return None;
+                }
+                let mut paths = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let score = f32::from_bits(input.u32()?);
+                    // A dot can follow every character of a spelling.
+                    let text = input.text(limits::TEXT_BYTES * 2)?;
+                    let steps = input.u8()? as usize;
+                    if !score.is_finite()
+                        || text.is_empty()
+                        || text.chars().any(char::is_control)
+                        || !(1..=limits::SEARCH_SEGMENTS).contains(&steps)
+                    {
+                        return None;
+                    }
+                    let mut taken = Vec::with_capacity(steps);
+                    for _ in 0..steps {
+                        let step = input.u16()?;
+                        let limit = if step & SPAN_STEP == 0 {
+                            limits::SEARCH_CHOICES
+                        } else {
+                            limits::SEARCH_SPANS
+                        };
+                        if usize::from(step & !SPAN_STEP) >= limit {
+                            return None;
+                        }
+                        taken.push(step);
+                    }
+                    paths.push(Path {
+                        score,
+                        text,
+                        steps: taken,
+                    });
+                }
+                Self::Paths { id, paths, tokens }
+            }
             0x8f => Self::Error {
                 id: input.u64()?,
                 fault: Fault::from_u8(input.u8()?)?,
@@ -499,6 +639,70 @@ mod tests {
             suffix: "に".into(),
             candidates: vec!["公園".into(), "講演".into()],
         }
+    }
+    fn lattice() -> Lattice {
+        Lattice {
+            context: "きのうは".into(),
+            reading: "コウエンニイク".into(),
+            segments: vec![
+                vec!["公園に".into(), "講演に".into()],
+                vec!["行く".into(), "逝く".into(), "いく".into()],
+            ],
+            spans: vec![Span {
+                first: 0,
+                end: 2,
+                text: "公演に行く".into(),
+            }],
+        }
+    }
+    #[test]
+    fn searches_are_bounded_like_scoring_requests() {
+        assert!(lattice().valid());
+        type Edit = fn(&mut Lattice);
+        let edits: [Edit; 10] = [
+            |l| l.context = "あ".repeat(limits::CONTEXT_CHARS + 1),
+            |l| l.reading = "こうえんにいく".into(),
+            |l| l.segments.clear(),
+            |l| l.segments[0].clear(),
+            |l| l.segments[1].push("行く".into()),
+            |l| l.segments[1].push("\u{1b}".into()),
+            |l| l.segments = vec![vec!["あ".into()]; limits::SEARCH_SEGMENTS + 1],
+            |l| l.segments[0][0] = "あ".repeat(limits::CANDIDATE_CHARS),
+            |l| l.spans[0].end = 3,
+            |l| l.spans[0].first = 2,
+        ];
+        for edit in edits {
+            let mut bad = lattice();
+            edit(&mut bad);
+            assert!(!bad.valid());
+            let request = Request::Search {
+                id: 1,
+                budget_ms: 1,
+                lattice: bad,
+            };
+            assert!(Request::decode(&request.encode()).is_none());
+        }
+        // A step names a spelling within the bounds, and a score is finite.
+        let reply = |score: f32, step: u16| Reply::Paths {
+            id: 1,
+            tokens: 1,
+            paths: vec![Path {
+                score,
+                text: "行く".into(),
+                steps: vec![step],
+            }],
+        };
+        let choices = limits::SEARCH_CHOICES as u16;
+        assert!(Reply::decode(&reply(-1.0, choices - 1).encode()).is_some());
+        assert!(Reply::decode(&reply(-1.0, choices).encode()).is_none());
+        assert!(Reply::decode(&reply(-1.0, SPAN_STEP | 16).encode()).is_none());
+        assert!(Reply::decode(&reply(f32::NAN, 0).encode()).is_none());
+        let none = Reply::Paths {
+            id: 1,
+            tokens: 1,
+            paths: Vec::new(),
+        };
+        assert!(Reply::decode(&none.encode()).is_none());
     }
     #[test]
     fn requests_and_replies_round_trip() {
@@ -523,6 +727,11 @@ mod tests {
             Request::Tokenize {
                 id: 8,
                 texts: vec!["あ".into(), String::new()],
+            },
+            Request::Search {
+                id: 12,
+                budget_ms: 400,
+                lattice: lattice(),
             },
             Request::Shutdown,
         ] {
@@ -572,6 +781,22 @@ mod tests {
             Reply::Tokens {
                 id: 8,
                 ids: vec![Some(vec![1, 2]), None, Some(vec![])],
+            },
+            Reply::Paths {
+                id: 12,
+                tokens: 40,
+                paths: vec![
+                    Path {
+                        score: -4.5,
+                        text: "公園に行く".into(),
+                        steps: vec![0, 0],
+                    },
+                    Path {
+                        score: -1.25,
+                        text: "講演に・行く".into(),
+                        steps: vec![1, SPAN_STEP],
+                    },
+                ],
             },
             Reply::Error {
                 id: 7,

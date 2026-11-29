@@ -241,7 +241,8 @@ impl<C: ConversionEngine> Engine<C> {
         } else {
             match llm.map_or(Poll::Gone, |llm| llm.take(refinement.job)) {
                 Poll::Pending => return answer(None, true, RefinementOutcome::Unspecified),
-                Poll::Gone => {
+                // A segment job is scored, never searched: paths answer nothing here.
+                Poll::Gone | Poll::Found(_) => {
                     session.refinement = None;
                     // The service may have stopped for good with this job.
                     (None, unscored(llm))
