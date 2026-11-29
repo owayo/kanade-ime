@@ -103,16 +103,10 @@ fn split(
             break;
         }
         let before = &whole[..start];
-        let preceding = format!("{}{before}", job.context);
-        let context = if preceding.is_empty() {
-            String::new()
-        } else if let Some(context) = kanade_llm::context_window(&preceding) {
-            context
-        } else {
-            continue;
-        };
+        // Empty for the first clause of a field, and where the text before
+        // the clause may not be sent.
         let local = Job {
-            context,
+            context: kanade_llm::context_window(&format!("{}{before}", job.context)),
             reading: kanade_llm::katakana(&cl.reading),
             ..job.clone()
         };

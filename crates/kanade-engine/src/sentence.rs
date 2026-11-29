@@ -289,7 +289,8 @@ impl Proposal {
             return;
         };
         let before = compose(displayed, &earlier);
-        if let Some(context) = kanade_llm::context_window(&format!("{committed}{before}")) {
+        let context = kanade_llm::context_window(&format!("{committed}{before}"));
+        if !context.is_empty() {
             search.lattice.context.clone_from(&context);
             self.job.context = context;
         }
@@ -527,11 +528,10 @@ impl Pending {
         {
             return None;
         }
-        let context = if preceding.is_empty() {
-            String::new()
-        } else {
-            kanade_llm::context_window(preceding)?
-        };
+        // Empty at the beginning of a field, and where the preceding text
+        // may not be sent, as behind an address or a path. The conversion is
+        // scored all the same, from its reading alone.
+        let context = kanade_llm::context_window(preceding);
         let is_default = !session.automatic
             && session.choices.get(session.selected_choice)?.source == CandidateSource::Mozc;
         let year = if dates && is_default && whole.contains("ねん") {
@@ -1135,12 +1135,13 @@ fn scored_windows(
             job.reading = kanade_llm::katakana(&reading);
         }
         if start > 0 {
-            let Some(context) = kanade_llm::context_window(&format!("{}{before}", job.context))
-            else {
+            job.context = kanade_llm::context_window(&format!("{}{before}", job.context));
+            // The text before the window may not be sent. A search writes the
+            // window after its reading alone; a listed text needs a context.
+            if job.context.is_empty() && policy.beam == 0 {
                 end = start;
                 continue;
-            };
-            job.context = context;
+            }
         }
         let inside: Vec<_> = numbers
             .iter()
