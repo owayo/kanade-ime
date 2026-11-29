@@ -1744,6 +1744,67 @@ fn a_window_at_the_beginning_of_a_field_is_searched_from_its_first_segment() {
 }
 
 #[test]
+fn a_conversion_behind_text_that_may_not_be_sent_is_scored_without_context() {
+    // A time, a date, a path with a comma in a file name, the value of a
+    // label, an address, a key written without spaces around it, a line
+    // indented with a tab, and a line that holds nothing but its indentation.
+    let key = format!("鍵は{}で", "k".repeat(40));
+    let cases = [
+        "明日の10:30に",
+        "2026/11/29の",
+        "C:\\資料\\見積、改訂版.xlsxを開いて、",
+        "password: hunter2 を",
+        "宛先は you@example.com で",
+        key.as_str(),
+        "\t字下げした行で",
+        "\u{3000}",
+    ];
+    for preceding in cases {
+        // The conversion is searched as at the beginning of a field. The
+        // worker gets its reading and its spellings, and nothing of the text
+        // before it.
+        let mut f = fixture(settings(true));
+        f.engine.set_preview(SEARCHED);
+        f.context.preceding_text = preceding.into();
+        let initial = f.convert("こうえんをきく");
+        assert!(page(&initial).refinement_pending, "{preceding}");
+        f.llm.find(&[(&[1, 0], SHOWN + 7.0, None)]);
+        assert_eq!(
+            previewed(&mut f, &initial).as_deref(),
+            Some("講演を聞く"),
+            "{preceding}"
+        );
+        let script = f.llm.0.lock().unwrap();
+        assert_eq!(script.searches.len(), 1, "{preceding}");
+        assert_eq!(script.searches[0].context, "", "{preceding}");
+        assert_eq!(script.searches[0].segments.len(), 2, "{preceding}");
+        // The focused segment is compared in its context only, so no job
+        // was offered for it.
+        assert_eq!(script.offered, 0, "{preceding}");
+        drop(script);
+
+        // Weights without a beam list the texts themselves. The first
+        // segment of the conversion is their context, as at the beginning
+        // of a field.
+        let mut f = fixture(settings(true));
+        f.context.preceding_text = preceding.into();
+        let initial = f.convert("こうえんをきく");
+        f.llm.want(&["講演を聞く", "効く"]);
+        assert_eq!(
+            previewed(&mut f, &initial).as_deref(),
+            Some("公園を効く"),
+            "{preceding}"
+        );
+        let script = f.llm.0.lock().unwrap();
+        assert!(!script.jobs.is_empty(), "{preceding}");
+        for job in &script.jobs {
+            assert_eq!(job.context, "公園を", "{preceding}");
+            assert_eq!(job.prefix, "", "{preceding}");
+        }
+    }
+}
+
+#[test]
 fn a_window_is_listed_and_scored_where_no_search_is_served() {
     // The registered weights have a beam, but this reranker serves no search.
     let mut f = fixture(settings(true));

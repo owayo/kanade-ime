@@ -77,10 +77,13 @@ A job is queued only when all of the following hold. Otherwise nothing leaves th
 - `llm` is enabled and a qualified model is being served.
 - The context is `NORMAL` after the engine applies learning exclusions. Password input is refused earlier; private and unknown contexts, excluded applications and a disabled learning switch all yield no job.
 - The frontend can read surrounding text. At the beginning of a field, a conversion of two to four segments can supply its own prefix.
-- The window, and the text it may have been cut from, contain no `@`, `/`, `\`, `:`, control character or long credential-like token.
 - The reading is 2–64 kana, and at least two Mozc choices of at most 32 characters are among the first nine.
 - No text of the job contains a marker or reserved character of the served model's profile.
 - The user has not picked a candidate in this conversion.
+
+Of the text before the caret, a job carries a window of the last 40 characters, without line breaks. The window is sent only when the text does not look like it holds an address, a path, a URL or a credential. The engine examines the last 80 characters, twice the window, for `@`, `/`, `\` and `:`, for a control character other than a line break, and for 32 or more ASCII characters in a row with no space between them. Such a run counts wherever it stands, also directly between kana or kanji, and whatever signs it holds. A time such as 10:30 and a date such as 2026/11/29 are refused like a path: the engine does not tell them apart.
+
+Where the text fails, no part of it is sent. Japanese is written without spaces, so the end of a path cannot be told from the words that follow it, and the value of a label stands behind the label. The conversion is then searched and scored like one at the beginning of a field: from its reading and its own spellings, with an empty context. The candidates of the focused segment are compared in their context only, so their list keeps the converter's order there.
 
 | Bound | Value |
 |---|---|

@@ -302,11 +302,7 @@ fn tsumugi_scores_match_the_training_implementation() {
     let mut exact = 0;
     for (context, reading, prefix, suffix, candidates, expected) in cases {
         let job = Job {
-            context: if context.is_empty() {
-                String::new()
-            } else {
-                kanade_llm::context_window(context).unwrap()
-            },
+            context: kanade_llm::context_window(context),
             reading: katakana(reading),
             prefix: prefix.into(),
             suffix: suffix.into(),

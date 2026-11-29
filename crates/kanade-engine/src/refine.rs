@@ -123,9 +123,12 @@ impl<C: ConversionEngine> Engine<C> {
         if !kanade_llm::eligible(privacy, &whole, session.manual) {
             return;
         }
-        let Some(context) = kanade_llm::context_window(preceding) else {
+        // The focused segment is compared in its context. Where none may be
+        // sent, as behind an address, the list keeps the converter's order.
+        let context = kanade_llm::context_window(preceding);
+        if context.is_empty() {
             return;
-        };
+        }
         let focused = session.snapshot.focused_segment;
         if focused >= preedit.segments.len() {
             return;

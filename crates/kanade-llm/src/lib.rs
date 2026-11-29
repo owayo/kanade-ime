@@ -27,6 +27,9 @@ pub use service::{Poll, Rerank, Service};
 pub mod limits {
     /// Left context sent to the worker, in characters. No profile uses more.
     pub const CONTEXT_CHARS: usize = 40;
+    /// ASCII characters in a row, with no space between them, that make a
+    /// context look like it holds a credential. No word is that long.
+    pub const UNBROKEN_ASCII: usize = 32;
     pub const READING_CHARS: usize = 64;
     pub const CANDIDATES: usize = 9;
     /// Full-sentence pool, shortlisted before neural scoring.
@@ -281,21 +284,26 @@ pub fn eligible(privacy: Privacy, reading: &str, manually_selected: bool) -> boo
 pub fn current_result(request: Revision, current: Revision, manually_selected: bool) -> bool {
     request == current && !manually_selected
 }
-/// Rejects text that looks like an address, a path, a URL or a credential.
+/// Rejects text that looks like an address, a path, a URL or a credential:
+/// text with `@`, `/`, `\` or `:`, and text with [`limits::UNBROKEN_ASCII`]
+/// ASCII characters in a row. Japanese is written without spaces, so such a
+/// run counts wherever it stands, also directly between kana or kanji.
 pub fn safe_context(text: &str) -> bool {
-    text.len() <= 2048
-        && !text.contains(['@', '/', '\\', ':'])
-        && !text.split_whitespace().any(|s| {
-            s.len() >= 32
-                && s.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'='))
-        })
+    !text.contains(['@', '/', '\\', ':'])
+        && !text
+            .split(|c: char| !c.is_ascii_graphic())
+            .any(|run| run.len() >= limits::UNBROKEN_ASCII)
 }
-/// Builds the bounded left context, or `None` when nothing may be sent.
+/// Builds the bounded left context. It is empty when nothing may be sent,
+/// and the conversion is then scored as at the beginning of a field: from
+/// its reading alone.
 ///
 /// Only the returned window leaves the engine thread, so the safety check
-/// covers that window plus the token it may have been cut from.
-pub fn context_window(preceding: &str) -> Option<String> {
+/// covers that window plus the text it may have been cut from. Where that
+/// text fails, no part of it is sent. Writing without spaces does not show
+/// where an address or a path ends, and the value of a label stands after
+/// it, so the text behind the offending part is not taken either.
+pub fn context_window(preceding: &str) -> String {
     // Line breaks never reach a job. Everything else about the text, such as
     // the treatment of spaces, is the active profile's prompt format.
     let normalized: String = preceding
@@ -303,19 +311,24 @@ pub fn context_window(preceding: &str) -> Option<String> {
         .filter(|c| !matches!(c, '\n' | '\r'))
         .collect();
     let total = normalized.chars().count();
-    // Examine a little more than is sent: a credential cut in half must not pass.
+    // Examine as much again as is sent: an unbroken run that reaches into
+    // the window from further back shows at least `CONTEXT_CHARS + 1`
+    // characters here, which is more than `UNBROKEN_ASCII`.
     let examined: String = normalized
         .chars()
         .skip(total.saturating_sub(limits::CONTEXT_CHARS * 2))
         .collect();
     if !safe_context(&examined) || examined.chars().any(char::is_control) {
-        return None;
+        return String::new();
     }
     let window: String = normalized
         .chars()
         .skip(total.saturating_sub(limits::CONTEXT_CHARS))
         .collect();
-    (!window.trim_matches([' ', '\u{3000}']).is_empty()).then_some(window)
+    if window.trim_matches([' ', '\u{3000}']).is_empty() {
+        return String::new();
+    }
+    window
 }
 pub fn katakana(reading: &str) -> String {
     reading
@@ -357,14 +370,15 @@ mod tests {
     }
     #[test]
     fn context_window_is_bounded_and_fails_closed() {
-        assert_eq!(context_window(""), None);
-        assert_eq!(context_window("  \n "), None);
-        assert_eq!(context_window("\u{3000} \r\n"), None);
-        assert_eq!(context_window("see https://example.com/ あ"), None);
-        assert_eq!(context_window("you@example.com へ"), None);
-        assert_eq!(context_window("あ\u{7}い"), None);
+        assert_eq!(context_window(""), "");
+        assert_eq!(context_window("  \n "), "");
+        assert_eq!(context_window("\u{3000} \r\n"), "");
+        assert_eq!(context_window("see https://example.com/ あ"), "");
+        assert_eq!(context_window("you@example.com へ"), "");
+        assert_eq!(context_window("あ\u{7}い"), "");
+        assert_eq!(context_window("\t字下げした行を"), "");
         let long = "あ".repeat(100) + "今日は\nいい 天気";
-        let window = context_window(&long).unwrap();
+        let window = context_window(&long);
         assert_eq!(window.chars().count(), limits::CONTEXT_CHARS);
         // Spaces are left to the profile; the model sees what it saw before.
         assert!(window.ends_with("今日はいい 天気"));
@@ -377,7 +391,143 @@ mod tests {
         );
         // A long credential-like token is refused even when only its tail would be sent.
         let token = "a".repeat(60);
-        assert_eq!(context_window(&format!("鍵 {token}")), None);
+        assert_eq!(context_window(&format!("鍵 {token}")), "");
+    }
+    #[test]
+    fn nothing_behind_an_unsafe_part_is_sent_either() {
+        // Where an address, a path or the value of a label ends cannot be
+        // told, so the text that follows is no context.
+        for preceding in [
+            "明日の10:30に駅で",
+            "2026/11/29の会議は",
+            "時速60km/hで",
+            "password: hunter2 を",
+            "password:\r\n  hunter2 を",
+            "C:\\資料\\見積、改訂版.xlsxを開いて",
+            "https://ja.example.org/wiki/東京都 を参照して、次に",
+            "// 設定を読み込んで",
+            "@yamada さん、資料を",
+        ] {
+            assert_eq!(context_window(preceding), "", "{preceding}");
+        }
+        // The part is looked for in as much text again as is sent.
+        let far = |gap: usize| format!("注:{}", "あ".repeat(gap));
+        let sent = limits::CONTEXT_CHARS;
+        for gap in [0, sent - 1, sent, sent + 1, 2 * sent - 1] {
+            assert_eq!(context_window(&far(gap)), "", "{gap}");
+        }
+        assert_eq!(context_window(&far(2 * sent)), "あ".repeat(sent));
+        // Wide forms are ordinary Japanese punctuation.
+        assert_eq!(context_window("注：これは"), "注：これは");
+    }
+    #[test]
+    fn a_long_unbroken_ascii_run_is_a_credential_wherever_it_stands() {
+        let run = |length: usize| "k".repeat(length);
+        let edge = limits::UNBROKEN_ASCII;
+        // Japanese is written without spaces around such a run.
+        let beside = |length: usize| format!("トークンは{}です", run(length));
+        assert_eq!(context_window(&beside(edge - 1)), beside(edge - 1));
+        assert_eq!(context_window(&beside(edge)), "");
+        assert_eq!(context_window(&beside(edge + 1)), "");
+        // Signs that a key or an encoded value holds do not break the run.
+        for sign in ['_', '-', '=', '+', '.', '~', '%'] {
+            let key = format!("{}{sign}{}", run(edge / 2), run(edge / 2));
+            assert_eq!(context_window(&format!("鍵は{key}です")), "", "{sign}");
+        }
+        // A space does, and so do kana.
+        let words = format!("{} {}", run(edge - 1), run(edge - 1));
+        assert_eq!(
+            context_window(&words),
+            &words[words.len() - limits::CONTEXT_CHARS..]
+        );
+        // A run that reaches into the window from further back shows more
+        // than the limit of itself, however long it is.
+        for length in [edge, 2 * limits::CONTEXT_CHARS, 300] {
+            for tail in [0, 1, limits::CONTEXT_CHARS - 1] {
+                let text = format!("{}{}", run(length), "あ".repeat(tail));
+                assert_eq!(context_window(&text), "", "{length} {tail}");
+            }
+        }
+        // Behind the window it is not sent, and nothing else is refused for it.
+        let behind = format!("{}{}", run(edge - 1), "あ".repeat(limits::CONTEXT_CHARS));
+        assert_eq!(context_window(&behind), "あ".repeat(limits::CONTEXT_CHARS));
+    }
+    #[test]
+    fn a_context_is_sent_as_before_or_not_at_all() {
+        // What the window is cut from, and the rule that this one replaced.
+        // That rule refused the whole conversion where it sent no context.
+        fn examined(preceding: &str) -> String {
+            let normalized: Vec<char> = preceding
+                .chars()
+                .filter(|c| !matches!(c, '\n' | '\r'))
+                .collect();
+            let start = normalized.len().saturating_sub(limits::CONTEXT_CHARS * 2);
+            normalized[start..].iter().collect()
+        }
+        fn former(preceding: &str) -> Option<String> {
+            let examined = examined(preceding);
+            let safe = !examined.contains(['@', '/', '\\', ':'])
+                && !examined.split_whitespace().any(|s| {
+                    s.len() >= 32
+                        && s.bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'='))
+                });
+            if !safe || examined.chars().any(char::is_control) {
+                return None;
+            }
+            let total = examined.chars().count();
+            let window: String = examined
+                .chars()
+                .skip(total.saturating_sub(limits::CONTEXT_CHARS))
+                .collect();
+            (!window.trim_matches([' ', '\u{3000}']).is_empty()).then_some(window)
+        }
+        // Every text of up to four of these pieces in a row.
+        let key = "k".repeat(limits::UNBROKEN_ASCII);
+        let dotted = format!("{}.{}", &key[..16], &key[..16]);
+        let wide = "あ".repeat(limits::CONTEXT_CHARS);
+        let pieces = [
+            "今日は",
+            "天気がいい。",
+            " ",
+            "\u{3000}",
+            "\n",
+            "\t",
+            "10:30",
+            "km/h",
+            "you@example.com",
+            "C:\\",
+            "abc",
+            &key,
+            &dotted,
+            &wide,
+        ];
+        let mut texts = vec![String::new()];
+        let mut last = texts.clone();
+        for _ in 0..4 {
+            last = last
+                .iter()
+                .flat_map(|text| pieces.iter().map(move |piece| format!("{text}{piece}")))
+                .collect();
+            texts.extend(last.iter().cloned());
+        }
+        let mut stricter = 0;
+        for text in &texts {
+            let (now, before) = (context_window(text), former(text));
+            match before {
+                // What was refused is not sent now.
+                None => assert_eq!(now, "", "{text:?}"),
+                // What was sent is sent unchanged. The one exception is a
+                // text with an unbroken run that the former rule let pass:
+                // beside kana, or with a sign in it.
+                Some(_) if now.is_empty() => {
+                    assert!(!safe_context(&examined(text)), "{text:?}");
+                    stricter += 1;
+                }
+                Some(window) => assert_eq!(now, window, "{text:?}"),
+            }
+        }
+        assert!(stricter > 0);
     }
     #[test]
     fn a_path_is_made_of_spellings_of_its_lattice_and_dots() {
