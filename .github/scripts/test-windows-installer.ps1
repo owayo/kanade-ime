@@ -261,6 +261,19 @@ try {
             Start-Sleep -Seconds 1
         }
         if (-not $ready) { throw 'The installed engine did not accept its sibling management client' }
+        $ui = Join-Path $application kanade-ui.exe
+        $model = Join-Path $application models/tsumugi.gguf
+        $terms = & $ui models bundled-terms | Out-String | ConvertFrom-Json
+        & $ui models activate $model --accept-terms ('0' * 64) 2>$null
+        if ($LASTEXITCODE -eq 0) { throw 'Mismatched terms enabled AI conversion' }
+        $state = & $ui models status | Out-String | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or $state.enabled -or $state.installed) { throw 'Unexpected consent in a fresh profile' }
+        & $ui models activate $model --accept-terms $terms.terms_sha256
+        if ($LASTEXITCODE -ne 0) { throw 'The bundled model could not be activated' }
+        $state = & $ui models status | Out-String | ConvertFrom-Json
+        if (-not ($state.ready -and $state.enabled -and $state.installed.consent_current)) {
+            throw 'Activation finished before the installed model was ready'
+        }
         Write-Output 'EXE installation and installed sibling management client passed'
     } finally {
         if ($engine -and -not $engine.HasExited) { Stop-Process -Id $engine.Id -Force }

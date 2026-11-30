@@ -10,12 +10,19 @@ version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/C
 mkdir -p "$(dirname "$output")"
 stage=$(mktemp -d "$(dirname "$output")/.kanade-pkg.XXXXXXXX")
 trap '/bin/rm -rf "$stage"' EXIT
-mkdir "$stage/scripts"
+mkdir "$stage/scripts" "$stage/activation" "$stage/resources"
+python3 .github/scripts/installer_consent.py pkg \
+  "$app/Contents/Helpers/Settings.app/Contents/MacOS/kanade-ui" "$stage"
+mv "$stage/Tsumugi.txt" "$stage/resources/"
+mv "$stage/terms.sha256" "$stage/activation/"
 install -m 755 packaging/macos/pkg/postinstall "$stage/scripts/postinstall"
+install -m 755 packaging/macos/pkg/postinstall "$stage/activation/postinstall"
 ditto -c -k --keepParent "$app" "$stage/scripts/Kanade.zip"
 pkgbuild --nopayload --identifier dev.kanade.preview --version "$version" \
   --scripts "$stage/scripts" "$stage/Kanade.pkg"
-productbuild --distribution packaging/macos/pkg/Distribution.xml \
+pkgbuild --nopayload --identifier dev.kanade.preview.tsumugi --version "$version" \
+  --scripts "$stage/activation" "$stage/Tsumugi.pkg"
+productbuild --distribution "$stage/Distribution.xml" --resources "$stage/resources" \
   --package-path "$stage" "$stage/preview.pkg"
 # Check the domains embedded by productbuild without starting an Installer session
 # on the signing machine. CI installs this exact product on a fresh Mac.

@@ -11,6 +11,7 @@ kanade-ipc.workspace = true
 serde.workspace = true
 toml.workspace = true
 kanade-engine.workspace = true
+kanade-llm = { path = "../kanade-llm" }
 kanade-mozc.workspace = true
 kanade-indexer = { path = "../kanade-indexer" }
 serde_json.workspace = true

@@ -1,6 +1,6 @@
 # Local reranking model
 
-An optional local language model reorders the Mozc candidates of the focused segment, using the text before the cursor. It is off by default. The Windows and macOS installers include the pinned Tsumugi GGUF. Accepting the license and local-processing terms in Settings starts import and qualification. The engine enables reranking after qualification succeeds, even if the window has closed. The settings window reads saved consent for the current model and terms from the engine.
+An optional local language model reorders the Mozc candidates of the focused segment, using the text before the cursor. It is off by default. The Windows and macOS installers include the pinned Tsumugi GGUF. The installers offer per-user activation with the bundled model’s license and local-processing terms. Setup checks that the engine recognizes the accepted terms digest and waits for the model to be qualified and enabled. Users can also opt in later in Settings. The engine enables reranking after qualification succeeds, even if the window has closed. The settings window reads saved consent for the current model and terms from the engine.
 
 Each importable file is registered together with a profile that fixes how it is loaded, prompted, scored and qualified. Registrations are compiled into Kanade. One model is installed at a time.
 
@@ -145,6 +145,8 @@ At the beginning of a field, the engine opens a temporary Mozc session to obtain
 ## Installing a model
 
 Import the supplied Tsumugi GGUF after reviewing the displayed model and local-processing terms. The engine qualifies the file through its CPU worker. Qualification records bind the file, vocabulary, prompt and worker digests.
+
+The installer reads `kanade-ui models bundled-terms` from its own payload when the package is built. After the user accepts those terms, setup runs `kanade-ui models activate FILE --accept-terms SHA256` in that user's session. The command checks the accepted digest against the running engine and returns success once the approved model is qualified and enabled.
 
 ```sh
 kanade-ui models import /path/to/tsumugi.gguf --accept-license --accept-local-processing

@@ -134,7 +134,7 @@ fn main() -> Result<()> {
             }
         }
         _ => bail!(
-            "usage: kanade-ui [settings|models [status|import FILE --accept-license --accept-local-processing|qualify|remove]|dictionary [list|edit|status|cancel|promote]|learning [list|delete ID|clear|clear-mozc-conversion|clear-mozc-prediction|block READING]]"
+            "usage: kanade-ui [settings|models COMMAND|dictionary [list|edit|status|cancel|promote]|learning [list|delete ID|clear|clear-mozc-conversion|clear-mozc-prediction|block READING]]"
         ),
     }
 }

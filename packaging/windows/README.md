@@ -35,6 +35,6 @@ Signed MSI generation and installer custom-action validation remain release gate
 
 The released EXE uses WiX Burn to embed the MSI. `Bundle.wxs` selects the Japanese standard bootstrapper. `package-windows.ps1` signs the MSI, detaches and signs the Burn engine, reattaches it and signs the whole EXE. CI tests the MSI rollback path, installs through the EXE, runs the installed engine with a temporary profile and uninstalls through the EXE. The bootstrapper license is included in the MSI payload.
 
-The Windows MSI includes the locked Tsumugi F16 GGUF. The packaging script accepts `-ModelPath` or `KANADE_TSUMUGI_GGUF` for a local build. It checks the staged bytes against `locks/llm.lock.toml` before creating the embedded cabinet. The settings window imports the bundled copy with the user’s consent.
+The Windows MSI includes the locked Tsumugi F16 GGUF. The packaging script accepts `-ModelPath` or `KANADE_TSUMUGI_GGUF` for a local build. It checks the staged bytes against `locks/llm.lock.toml` before creating the embedded cabinet. The Burn install page offers optional consent for this model. Its finish button starts qualification in the installing user's session and confirms activation. Users can also import the model later in Settings.
 
 Each Kanade release carries the model its installers bundle. A build without a copy finds the file among the release assets by the SHA-256 in `locks/llm.lock.toml` and keeps it in `artifacts/models/`, where later builds reuse it.

@@ -18,9 +18,10 @@ def build_fixture(path):
 using System;
 using System.IO;
 class Fixture {
-    static int Main() {
-        File.WriteAllText(Environment.GetEnvironmentVariable("LAUNCH_RECORD"),
-                          typeof(Fixture).Assembly.Location);
+    static int Main(string[] args) {
+        var record = Environment.GetEnvironmentVariable("LAUNCH_RECORD");
+        File.WriteAllText(record, typeof(Fixture).Assembly.Location);
+        File.WriteAllLines(record + ".args", args);
         return 42;
     }
 }
@@ -45,10 +46,10 @@ class Fixture {
 class HeadInstallerTest(unittest.TestCase):
     """Check how the batch file selects and builds its package."""
 
-    def install(self, work, env, expected):
+    def install(self, work, env, expected, *args):
         """Run the batch entry point and check its exit code."""
         result = subprocess.run(
-            [os.environ["COMSPEC"], "/d", "/c", "install.bat"],
+            [os.environ["COMSPEC"], "/d", "/c", "install.bat", *args],
             cwd=work,
             env=env,
             check=False,
@@ -116,7 +117,10 @@ class HeadInstallerTest(unittest.TestCase):
             self.install(work, env, 42)
             cached = work / "artifacts/windows/install-head" / first / EXE
             self.assertTrue(cached.samefile(launched.read_text(encoding="utf-8")))
-            self.install(work, env, 42)
+            arguments = Path(str(launched) + ".args")
+            self.assertNotIn("/passive", arguments.read_text().splitlines())
+            self.install(work, env, 42, "--accept-tsumugi-terms")
+            self.assertIn("/passive", arguments.read_text().splitlines())
             cached.write_bytes(b"damaged")
             self.install(work, env, 42)
             revision.write_text("second")
@@ -149,8 +153,11 @@ class HeadInstallerTest(unittest.TestCase):
             env = dict(os.environ, LAUNCH_RECORD=str(launched))
             self.install(work, env, 42)
             self.assertTrue(adjacent.samefile(launched.read_text(encoding="utf-8")))
+            arguments = Path(str(launched) + ".args")
+            self.assertNotIn("/passive", arguments.read_text().splitlines())
             adjacent.unlink()
-            self.install(work, env, 42)
+            self.install(work, env, 42, "--accept-tsumugi-terms")
+            self.assertIn("/passive", arguments.read_text().splitlines())
             self.assertTrue(release.samefile(launched.read_text(encoding="utf-8")))
 
 

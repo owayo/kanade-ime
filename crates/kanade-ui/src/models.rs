@@ -2,7 +2,10 @@
 use anyhow::{Result, bail, ensure};
 use kanade_ipc::{Manage, manage::Action};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Deserialize)]
 pub struct CatalogEntry {
@@ -237,11 +240,16 @@ pub fn qualify() -> Result<serde_json::Value> {
 pub fn remove() -> Result<serde_json::Value> {
     request(Action::LlmRemove, serde_json::json!({}))
 }
-const USAGE: &str = "usage: kanade-ui models [status|import FILE [--model ID] --accept-license --accept-local-processing|qualify|remove]";
+const USAGE: &str = "usage: kanade-ui models [status|bundled-terms|import FILE [--model ID] --accept-license --accept-local-processing|activate FILE --accept-terms SHA256|qualify|remove]";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command<'a> {
     Status,
+    BundledTerms,
+    Activate {
+        path: &'a Path,
+        terms: &'a str,
+    },
     Import {
         path: &'a Path,
         model: Option<&'a str>,
@@ -253,8 +261,22 @@ fn command(args: &[String]) -> Result<Command<'_>> {
     match args.first().map(String::as_str) {
         None => Ok(Command::Status),
         Some("status") if args.len() == 1 => Ok(Command::Status),
+        Some("bundled-terms") if args.len() == 1 => Ok(Command::BundledTerms),
         Some("qualify") if args.len() == 1 => Ok(Command::Qualify),
         Some("remove") if args.len() == 1 => Ok(Command::Remove),
+        Some("activate") => match &args[1..] {
+            [file, flag, digest]
+                if Path::new(file).is_absolute()
+                    && flag == "--accept-terms"
+                    && kanade_llm::profile::is_sha256(digest) =>
+            {
+                Ok(Command::Activate {
+                    path: Path::new(file),
+                    terms: digest,
+                })
+            }
+            _ => bail!(USAGE),
+        },
         Some("import") => {
             let mut path = None;
             let mut model = None;
@@ -314,9 +336,68 @@ fn catalog_model<'a>(catalog: &'a [CatalogEntry], id: Option<&str>) -> Result<&'
         .first()
         .ok_or_else(|| anyhow::anyhow!("no supported model"))
 }
+/// Wait for startup or an existing job before changing anything. After our request,
+/// confirm both the saved preference and qualification for the terms the installer showed.
+fn activate(path: &Path, terms: &str) -> Result<()> {
+    let start = Instant::now();
+    let mut requested = false;
+    loop {
+        let state = match status() {
+            Ok(state) => state,
+            Err(_) if !requested && start.elapsed() < Duration::from_secs(15) => {
+                std::thread::sleep(Duration::from_millis(400));
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let model = state
+            .catalog
+            .iter()
+            .find(|model| model.terms_sha256 == terms)
+            .ok_or_else(|| {
+                anyhow::anyhow!("the installed model differs from the accepted terms")
+            })?;
+        if !state.busy() {
+            if state.ready && state.has_consent(model) && state.enabled {
+                return Ok(());
+            }
+            ensure!(!requested, "{}", state.message());
+            let response = if state.ready && state.has_consent(model) {
+                set_enabled(true)?
+            } else if state.has_consent(model) && !state.needs_import() {
+                qualify_and_activate()?
+            } else {
+                import_and_activate(path, model)?
+            };
+            requested = match response["result"].as_str() {
+                Some("started") => true,
+                Some("busy") => false,
+                _ if response["saved"] == true => true,
+                _ => bail!("the engine refused model activation"),
+            };
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(180),
+            "model preparation timed out"
+        );
+        std::thread::sleep(Duration::from_millis(400));
+    }
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     let result = match command(args)? {
+        Command::BundledTerms => {
+            let [model] = kanade_llm::profile::CATALOG else {
+                bail!("expected one bundled model");
+            };
+            serde_json::json!({
+                "name": model.name, "license": model.license, "license_url": model.license_url,
+                "terms": kanade_llm::profile::terms(model),
+                "terms_sha256": kanade_llm::profile::terms_sha256(model),
+            })
+        }
         Command::Status => request(Action::LlmStatus, serde_json::Value::Null)?,
+        Command::Activate { path, terms } => return activate(path, terms),
         Command::Import { path, model } => {
             let state = status()?;
             import(path, catalog_model(&state.catalog, model)?, true, true)?
@@ -506,6 +587,28 @@ mod tests {
                 "--accept-local-processing",
             ]),
             args(&["remove", "--force"]),
+        ] {
+            assert!(command(&values).is_err());
+        }
+    }
+
+    #[test]
+    fn installer_activation_requires_the_accepted_terms_digest_and_an_absolute_file() {
+        let file = std::env::temp_dir().join("model.gguf");
+        let file = file.to_str().unwrap();
+        let digest = "1".repeat(64);
+        assert_eq!(
+            command(&args(&["activate", file, "--accept-terms", &digest])).unwrap(),
+            Command::Activate {
+                path: Path::new(file),
+                terms: &digest
+            }
+        );
+        for values in [
+            args(&["activate", file]),
+            args(&["activate", file, "--accept-terms", "yes"]),
+            args(&["activate", "relative.gguf", "--accept-terms", &digest]),
+            args(&["activate", file, "--accept-terms", &digest, "extra"]),
         ] {
             assert!(command(&values).is_err());
         }

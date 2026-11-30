@@ -2805,6 +2805,7 @@ dependencies = [
  "kanade-engine",
  "kanade-indexer",
  "kanade-ipc",
+ "kanade-llm",
  "kanade-mozc",
  "noslop",
  "objc2 0.6.5",

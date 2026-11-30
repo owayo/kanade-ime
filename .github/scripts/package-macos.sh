@@ -35,6 +35,8 @@ mkdir -p "$installer/Contents/MacOS" "$installer/Contents/Resources" "$installer
 swift build --package-path packaging/macos/installer --scratch-path artifacts/swift-installer --configuration release --product KanadeInstaller -Xswiftc -warnings-as-errors -Xswiftc -gnone -Xswiftc -file-prefix-map -Xswiftc "$HOME=/home/builder" -Xswiftc -file-prefix-map -Xswiftc "$PWD=/workspace/kanade-ime"
 cp artifacts/swift-installer/release/KanadeInstaller "$installer/Contents/MacOS/KanadeInstaller"
 cp packaging/macos/Installer.plist "$installer/Contents/Info.plist"
+python3 .github/scripts/installer_consent.py dmg \
+  "$app/Contents/Helpers/Settings.app/Contents/MacOS/kanade-ui" "$installer/Contents/Resources"
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$installer/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $version" "$installer/Contents/Info.plist"

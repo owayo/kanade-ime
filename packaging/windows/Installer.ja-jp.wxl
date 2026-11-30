@@ -35,7 +35,14 @@
   <String Id="ModifyCancelButton" Value="キャンセル(&amp;C)" />
   <String Id="SuccessHeader" Value="処理が完了しました" />
   <String Id="SuccessCacheHeader" Value="準備が完了しました" />
-  <String Id="SuccessInstallHeader" Value="インストールが完了しました。使用中のアプリを終了し、開き直してください。" />
+  <String Id="SuccessInstallHeader" Value="Kanade をインストールしました" />
+  <String Id="ModelProcessing" Value="[ModelName] を使うと、読み、変換候補、カーソル直前の最大40文字をこの端末内で処理し、文脈に合う候補を選びます。AI 処理に使う入力内容の送信・保存・ログ記録は行いません。" />
+  <String Id="ModelConsent" Value="モデルのライセンスと端末内処理に同意して AI 変換を使う" />
+  <String Id="ModelFinish" Value="「AI 変換を準備して完了」を押すと、現在のユーザー用に同梱モデルを検証します。検証が終わると AI 変換を使えます。" />
+  <String Id="ModelPrepareButton" Value="AI 変換を準備して完了(&amp;A)" />
+  <String Id="ModelLicenseLink" Value="モデルのライセンス（&lt;a href=&quot;[ModelLicenseUrl]&quot;&gt;[ModelLicense]&lt;/a&gt;）" />
+  <String Id="ModelTermsButton" Value="利用条件の全文を読む" />
+  <String Id="ModelTermsBack" Value="戻る(&amp;B)" />
   <String Id="SuccessLayoutHeader" Value="展開が完了しました" />
   <String Id="SuccessModifyHeader" Value="変更が完了しました" />
   <String Id="SuccessRepairHeader" Value="修復が完了しました" />

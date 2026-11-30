@@ -9,13 +9,9 @@ from bundled_model import INSTALLERS, WINDOWS_INSTALLER, locked_model, releases
 # candidate window then asks for the settings, and the settings say what to do.
 # The steps are right whichever version was installed.
 STEPS = (
-    "以前の版で Tsumugi を取り込んでいた場合は、更新後に Kanade の設定の"
-    "「ローカルAI」を開いてください。「モデルが変更されています」と"
-    "表示されていたら、利用条件と端末内処理に同意して"
-    "「Tsumugi を取り込む」を押します。"
-    "取り込み直すまで、候補の並べ替えは働きません。"
-    "並べ替えを有効にしていた場合は、その間、候補欄に"
-    "「AI は設定が必要」と出ます。"
+    "モデルが替わった場合は、インストーラーで新しいモデルの利用条件と端末内処理に"
+    "同意すると、検証完了後から AI 変換を使えます。後から有効にするには、"
+    "Kanade の設定の「入力・変換」→「AI変換」で「同意して使う」を選んでください。"
 )
 
 

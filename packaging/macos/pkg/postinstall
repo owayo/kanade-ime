@@ -14,6 +14,15 @@ if [ "$uid" -eq 0 ] || [ "$(stat -f %u "$home")" != "$uid" ]; then
 fi
 
 temporary=$(getconf DARWIN_USER_TEMP_DIR)
+scripts=$(dirname "$0")
+# Only the explicitly selected AI component carries the digest of the terms
+# displayed by this product. The IME component runs first.
+if [ -f "$scripts/terms.sha256" ]; then
+  settings="$home/Library/Input Methods/Kanade.app/Contents/Helpers/Settings.app/Contents"
+  exec env -i HOME="$home" PATH="$PATH" TMPDIR="$temporary" \
+    "$settings/MacOS/kanade-ui" models activate "$settings/Resources/models/tsumugi.gguf" \
+    --accept-terms "$(cat "$scripts/terms.sha256")"
+fi
 stage=$(mktemp -d "${temporary%/}/kanade-pkg.XXXXXXXX")
 trap '/bin/rm -rf "$stage"' EXIT
 trap 'exit 1' HUP INT TERM

@@ -1,4 +1,5 @@
 # Invoked by install.bat in a Git checkout. A package version can span several commits.
+param([switch]$Passive)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -76,6 +77,10 @@ try {
         Build-HeadInstaller
     }
     if ((Invoke-Git -C $root rev-parse HEAD) -ne $commit) { throw 'HEAD changed. Run install.bat again.' }
-    $process = Start-Process -FilePath $setup -ArgumentList '/install','/passive','/norestart' -PassThru -Wait
+    $arguments = @('/install', '/norestart')
+    if ($Passive) { $arguments += '/passive' }
+    $process = Start-Process -FilePath $setup -ArgumentList $arguments -PassThru
+    # The finish page can start a per-user engine that outlives setup.
+    $process.WaitForExit()
 } finally { $lock.Dispose() }
 exit $process.ExitCode

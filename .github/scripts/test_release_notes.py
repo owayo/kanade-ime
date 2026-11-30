@@ -67,7 +67,7 @@ class UpdateNoticeTests(unittest.TestCase):
             )
 
     def test_the_steps_name_the_place_the_action_and_the_effect(self):
-        for part in ("「ローカルAI」", "「Tsumugi を取り込む」", "働きません"):
+        for part in ("インストーラー", "「AI変換」", "「同意して使う」", "検証完了後"):
             self.assertIn(part, release_notes.STEPS)
 
 

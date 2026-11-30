@@ -24,13 +24,18 @@ try {
     Copy-Item "$env:WINDIR/System32/cmd.exe" artifacts/windows/kanade-installer.exe
     foreach ($name in @('manifest.json', 'project-analyzer.json')) { Set-Content "$payload/$name" '{}' }
     Run-Native { python "$source/.github/scripts/windows-payload.py" }
+    # The fixture's client is cmd.exe. Supply the same Burn variable schema as a release.
+    $variables = foreach ($id in 'ModelName', 'ModelLicense', 'ModelLicenseUrl', 'ModelTerms', 'ModelTermsDigest') {
+        "<Variable Name=""$id"" Type=""string"" Value=""fixture""/>"
+    }
+    Set-Content artifacts/windows/ModelConsent.wxi "<Include xmlns=""http://wixtoolset.org/schemas/v4/wxs"">$variables</Include>"
     & packaging/windows/build-icon.ps1 -Source "$source/assets/icons/app.png" -Destination artifacts/windows/Kanade.ico
     Run-Native { dotnet tool install wix --version 4.0.6 --tool-path artifacts/wix }
     $env:DOTNET_ROLL_FORWARD = 'Major'
     Run-Native { ./artifacts/wix/wix.exe extension add --global WixToolset.Bal.wixext/4.0.6 }
     $version = (Get-Content artifacts/windows/version.txt -Raw).Trim()
     Run-Native { ./artifacts/wix/wix.exe build packaging/windows/Package.wxs artifacts/windows/Payload.wxs -arch x64 -d "Version=$version" -o artifacts/windows/Kanade.msi }
-    Run-Native { ./artifacts/wix/wix.exe build packaging/windows/Bundle.wxs -ext WixToolset.Bal.wixext -arch x64 -d "Version=$version" -o artifacts/windows/KanadeSetup.exe }
+    Run-Native { ./artifacts/wix/wix.exe build packaging/windows/Bundle.wxs -i artifacts/windows -ext WixToolset.Bal.wixext -arch x64 -d "Version=$version" -o artifacts/windows/KanadeSetup.exe }
     foreach ($name in @('Kanade.msi', 'KanadeSetup.exe')) {
         if ((Get-Item "artifacts/windows/$name").Length -eq 0) { throw 'Empty installer fixture' }
     }

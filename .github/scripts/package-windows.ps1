@@ -42,13 +42,14 @@ foreach ($script in 'start-engine.ps1', 'setup-user.ps1', 'enable-profile.ps1', 
     Copy-Item (Join-Path packaging/windows $script) $payload
 }
 Run-Native { python .github/scripts/windows-payload.py }
+Run-Native { python .github/scripts/installer_consent.py windows (Join-Path $payload kanade-ui.exe) artifacts/windows }
 & packaging/windows/build-icon.ps1 -Source assets/icons/app.png -Destination artifacts/windows/Kanade.ico
 Run-Native { dotnet tool install wix --version 4.0.6 --tool-path artifacts/wix }
 Run-Wix { ./artifacts/wix/wix.exe extension add --global WixToolset.Bal.wixext/4.0.6 }
 $version = (Get-Content artifacts/windows/version.txt -Raw).Trim()
 Run-Wix { ./artifacts/wix/wix.exe build packaging/windows/Package.wxs artifacts/windows/Payload.wxs -arch x64 -d "Version=$version" -o artifacts/windows/Kanade.msi }
 Sign-File (Resolve-Path artifacts/windows/Kanade.msi).Path
-Run-Wix { ./artifacts/wix/wix.exe build packaging/windows/Bundle.wxs -ext WixToolset.Bal.wixext -arch x64 -d "Version=$version" -o artifacts/windows/KanadeSetup.exe }
+Run-Wix { ./artifacts/wix/wix.exe build packaging/windows/Bundle.wxs -i artifacts/windows -ext WixToolset.Bal.wixext -arch x64 -d "Version=$version" -o artifacts/windows/KanadeSetup.exe }
 New-Item -ItemType Directory -Force artifacts/release | Out-Null
 $destination = 'artifacts/release/kanade-ime-x86_64-pc-windows-msvc.exe'
 if ($Unsigned) {

@@ -1,16 +1,22 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <installer-gui-script minSpecVersion="2">
   <title>Kanade IME プレビュー</title>
-  <options customize="never" require-scripts="true" hostArchitectures="arm64"/>
+  <options customize="always" require-scripts="true" hostArchitectures="arm64"/>
+  <readme file="Tsumugi.txt" mime-type="text/plain"/>
   <domains enable_anywhere="false" enable_currentUserHome="true" enable_localSystem="false"/>
   <allowed-os-versions>
     <os-version min="14.0"/>
   </allowed-os-versions>
   <choices-outline>
     <line choice="kanade"/>
+    <line choice="tsumugi"/>
   </choices-outline>
-  <choice id="kanade" visible="false" title="Kanade">
+  <choice id="kanade" enabled="false" selected="true" title="Kanade IME" description="日本語入力に必要な本体をインストールします。">
     <pkg-ref id="dev.kanade.preview"/>
   </choice>
+  <choice id="tsumugi" start_selected="false" title="モデルのライセンスと端末内処理に同意して AI 変換を使う">
+    <pkg-ref id="dev.kanade.preview.tsumugi"/>
+  </choice>
   <pkg-ref id="dev.kanade.preview">Kanade.pkg</pkg-ref>
+  <pkg-ref id="dev.kanade.preview.tsumugi">Tsumugi.pkg</pkg-ref>
 </installer-gui-script>

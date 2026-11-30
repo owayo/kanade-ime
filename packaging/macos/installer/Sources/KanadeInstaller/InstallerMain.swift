@@ -3,13 +3,25 @@ import Foundation
 
 enum InstallerFailure: Error { case missingPayload }
 
+struct ModelConsent: Decodable, Sendable {
+  let name: String
+  let terms: String
+  let license_url: String
+  let terms_sha256: String
+}
+
 /// The payload travels inside the signed installer, including when macOS
 /// translocates a downloaded app. Never resolve an executable through PATH.
 struct InstallerPayload: Sendable {
   let application: URL
   let executable: URL
+  let consent: ModelConsent
 
   init(installer: URL) throws {
+    consent = try PropertyListDecoder().decode(
+      ModelConsent.self,
+      from: Data(contentsOf: installer.appendingPathComponent("Contents/Resources/ModelConsent.plist"))
+    )
     application = installer.appendingPathComponent("Contents/Helpers/Kanade.app")
     executable = application.appendingPathComponent("Contents/MacOS/kanade-installer")
     let data = try Data(contentsOf: application.appendingPathComponent("Contents/Info.plist"))
@@ -38,6 +50,17 @@ struct InstallerPayload: Sendable {
       ])
     guard signature == 0 else { return signature }
     return execute(executable, arguments(uninstall: uninstall, dryRun: dryRun))
+  }
+
+  func activateModel() -> Int32 {
+    let methods = ProcessInfo.processInfo.environment["KANADE_INSTALL_DIR"].map {
+      URL(fileURLWithPath: $0)
+    } ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Input Methods")
+    let settings = methods.appendingPathComponent("Kanade.app/Contents/Helpers/Settings.app/Contents")
+    return execute(settings.appendingPathComponent("MacOS/kanade-ui"), [
+      "models", "activate", settings.appendingPathComponent("Resources/models/tsumugi.gguf").path,
+      "--accept-terms", consent.terms_sha256,
+    ])
   }
 
   private func execute(_ program: URL, _ arguments: [String]) -> Int32 {
@@ -79,6 +102,7 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
       return
     }
     let uninstall = answer == .alertThirdButtonReturn
+    let enableModel = !uninstall && chooseModel()
     installing = true
     let window = NSWindow(
       contentRect: NSRect(x: 0, y: 0, width: 380, height: 110),
@@ -101,11 +125,41 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
       let status = await Task.detached(priority: .userInitiated) {
         payload.run(uninstall: uninstall, dryRun: false)
       }.value
-      finish(status: status, uninstall: uninstall)
+      var modelReady: Bool?
+      if status == 0 && enableModel {
+        window.title = "AI 変換を準備中"
+        label.stringValue = "同梱モデルを検証しています。"
+        modelReady = await Task.detached(priority: .userInitiated) {
+          payload.activateModel() == 0
+        }.value
+      }
+      finish(status: status, uninstall: uninstall, modelReady: modelReady)
     }
   }
 
-  private func finish(status: Int32, uninstall: Bool) {
+  private func chooseModel() -> Bool {
+    let alert = NSAlert()
+    alert.messageText = "\(payload.consent.name) で AI 変換を使いますか？"
+    alert.informativeText = "モデルのライセンスと端末内処理の内容を確認してください。同意すると、インストール中にモデルを検証して有効にします。"
+    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 440, height: 155))
+    scroll.hasVerticalScroller = true
+    scroll.borderType = .bezelBorder
+    let terms = NSTextView(frame: scroll.contentView.bounds)
+    terms.isEditable = false
+    terms.autoresizingMask = [.width]
+    terms.string = payload.consent.terms
+    let license = (payload.consent.terms as NSString).range(of: payload.consent.license_url)
+    if license.location != NSNotFound {
+      terms.textStorage?.addAttribute(.link, value: payload.consent.license_url, range: license)
+    }
+    scroll.documentView = terms
+    alert.accessoryView = scroll
+    alert.addButton(withTitle: "今回はスキップ")
+    alert.addButton(withTitle: "同意して AI 変換を使う")
+    return alert.runModal() == .alertSecondButtonReturn
+  }
+
+  private func finish(status: Int32, uninstall: Bool, modelReady: Bool?) {
     installing = false
     progress?.close()
     let result = NSAlert()
@@ -115,6 +169,12 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
         uninstall
         ? "個人設定と学習データは保持しました。"
         : "システム設定の「キーボード」で、入力ソースにKanadeを追加してください。表示されない場合はログインし直してください。かなキー、または入力メニューからKanadeを選べます。"
+      if let modelReady {
+        if !modelReady { result.alertStyle = .warning }
+        result.informativeText += modelReady
+          ? "\n\nAI 変換の準備ができました。"
+          : "\n\nAI 変換の準備を確認できませんでした。Kanade の設定の「入力・変換」で状態を確認してください。"
+      }
     } else {
       result.alertStyle = .warning
       result.messageText = "処理を完了できませんでした"

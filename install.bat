@@ -1,6 +1,12 @@
 @echo off
 setlocal
 set "PSModulePath=%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules;%PSModulePath%"
+set "display="
+set "headOption="
+if /i "%~1"=="--accept-tsumugi-terms" (
+    set "display=/passive"
+    set "headOption=-Passive"
+)
 if exist "%~dp0.git" goto checkout
 set "setup=%~dp0kanade-ime-x86_64-pc-windows-msvc.exe"
 if not exist "%setup%" set "setup=%~dp0artifacts\release\kanade-ime-x86_64-pc-windows-msvc.exe"
@@ -9,10 +15,10 @@ if not exist "%setup%" (
     echo or build it with .github\scripts\package-windows.ps1.
     exit /b 2
 )
-start "" /wait "%setup%" /install /passive /norestart
+start "" /wait "%setup%" /install %display% /norestart
 goto installed
 :checkout
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy RemoteSigned -File "%~dp0packaging\windows\install-head.ps1"
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy RemoteSigned -File "%~dp0packaging\windows\install-head.ps1" %headOption%
 :installed
 set "status=%errorlevel%"
 if "%status%"=="3010" echo Kanade is installed. Restart Windows to finish.
@@ -25,16 +31,11 @@ if "%status%"=="3010" exit /b 3010
 echo Kanade IME is installed. Restart apps that were open during the update.
 echo For apps in the system tray, choose Quit before reopening them.
 echo Select Kanade in the Japanese input methods.
+if /i not "%~1"=="--accept-tsumugi-terms" exit /b 0
 set "model=%ProgramW6432%\Kanade\models\tsumugi.gguf"
 if not exist "%model%" (
     echo Bundled Tsumugi model is missing. Repair the installation.
     exit /b 2
 )
-if /i "%~1"=="--accept-tsumugi-terms" goto configure
-echo Tsumugi uses LicenseRef-Kanade-Model-1.0. It processes the reading, candidates
-echo and up to 40 preceding characters on this computer.
-choice /m "Accept the model terms and local processing and enable Tsumugi"
-if not "%errorlevel%"=="1" exit /b 0
-:configure
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy RemoteSigned -File "%ProgramW6432%\Kanade\enable-tsumugi.ps1" -Model "%model%"
 exit /b %errorlevel%

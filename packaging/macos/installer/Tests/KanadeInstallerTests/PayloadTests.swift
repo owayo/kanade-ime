@@ -9,6 +9,13 @@ struct PayloadFixture {
     installer = FileManager.default.temporaryDirectory
       .appendingPathComponent("Kanade installer \(UUID().uuidString).app")
     let payload = installer.appendingPathComponent("Contents/Helpers/Kanade.app/Contents")
+    let resources = installer.appendingPathComponent("Contents/Resources")
+    try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+    try PropertyListSerialization.data(
+      fromPropertyList: ["name": "Fixture", "terms": "Fixture terms", "terms_sha256": "fixture",
+                         "license_url": "https://example.com/license"],
+      format: .xml, options: 0
+    ).write(to: resources.appendingPathComponent("ModelConsent.plist"))
     try FileManager.default.createDirectory(
       at: payload.appendingPathComponent("MacOS"), withIntermediateDirectories: true)
     try PropertyListSerialization.data(
