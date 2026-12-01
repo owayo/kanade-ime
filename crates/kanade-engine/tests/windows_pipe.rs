@@ -360,6 +360,84 @@ fn a_worker_that_stops_answering_is_replaced_and_the_engine_stays() {
     assert!(engine.running());
 }
 
+/// The worker that replaces a silent one is slow as well, as a cold process
+/// on a loaded machine is: the sync that ends its first configuration answers
+/// after 1.5 seconds. That is longer than an ordinary call may take and far
+/// shorter than a start may. The same would hold for the two workers after it.
+#[cfg(feature = "fault-injection")]
+#[test]
+#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+fn a_slow_replacement_worker_is_waited_for_and_the_reading_is_restored() {
+    use kanade_mozc::fault;
+    let faults = tempfile::tempdir().unwrap();
+    let record = faults.path().join("held");
+    let engine = Engine::start_with("slow-replacement", |command| {
+        command
+            .env(fault::SLOW_CONFIGURATION, "2-4:1500")
+            .env(fault::RECORD, &record);
+    });
+    let mut client = engine.client().unwrap();
+    let mut editor = Editor::default();
+    // かｎ: the last letter still waits for its vowel.
+    assert!(letters(&mut client, &mut editor, "kan"));
+    assert_eq!(editor.preedit, "かｎ");
+    let [worker] = children(engine.id(), WORKER)[..] else {
+        panic!("expected one worker");
+    };
+    let frozen = Frozen::suspend(&[worker]);
+    // The key that meets the silent worker is used up and inserts nothing.
+    assert!(letters(&mut client, &mut editor, "x"));
+    assert!(client.is_held());
+    assert_eq!(editor.committed, "");
+    assert_eq!(editor.preedit, "かｎ");
+    // The engine waits for the slow replacement. It neither gives up on it
+    // and starts a third worker, nor ends.
+    let replaced = wait_until(Duration::from_secs(30), || {
+        !engine.running()
+            || engine
+                .events()
+                .iter()
+                .any(|event| event.starts_with("worker-restarted"))
+    });
+    let gave_up =
+        |event: &String| event.starts_with("worker-restart-failed") || event.starts_with("fatal-");
+    let events = engine.events();
+    assert!(engine.running(), "the engine ended: {events:?}");
+    assert!(replaced && !events.iter().any(gave_up), "{events:?}");
+    drop(frozen);
+    // The same frontend opens a new connection. Its next key restores the
+    // reading first, and the waiting ｎ still combines. The key that failed is
+    // not typed again by anyone but the user.
+    assert!(client.needs_transport());
+    client.reattach(engine.pipe().unwrap()).unwrap();
+    assert!(letters(&mut client, &mut editor, "i"));
+    assert!(!client.is_held());
+    assert_eq!(editor.preedit, "かに");
+    assert_eq!(editor.committed, "");
+    assert!(press(&mut client, &mut editor, SpecialKey::Enter));
+    assert_eq!(editor.committed, "かに");
+    assert_eq!(editor.preedit, "");
+    // One engine process throughout, and one replacement of its worker.
+    assert!(engine.running());
+    let events = engine.events();
+    let count = |name: &str| {
+        events
+            .iter()
+            .filter(|event| event.split(' ').next() == Some(name))
+            .count()
+    };
+    assert_eq!(count("engine-started"), 1, "{events:?}");
+    assert_eq!(count("worker-call-timed-out"), 1, "{events:?}");
+    assert_eq!(count("worker-restarted"), 1, "{events:?}");
+    assert!(!events.iter().any(gave_up), "{events:?}");
+    assert_eq!(children(engine.id(), WORKER).len(), 1);
+    // The delay was met, once, by the second worker.
+    assert_eq!(
+        std::fs::read_to_string(&record).unwrap(),
+        "worker=2 delay_ms=1500\n"
+    );
+}
+
 #[test]
 #[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
 fn a_worker_that_ends_is_replaced_and_the_engine_stays() {

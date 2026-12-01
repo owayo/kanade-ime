@@ -485,21 +485,24 @@ struct Fixture {
 }
 impl Fixture {
     fn start() -> Self {
+        Self::start_with(|_| {})
+    }
+    /// Starts with a command changed by `prepare`.
+    fn start_with(prepare: impl FnOnce(&mut Command)) -> Self {
         let temp = tempfile::Builder::new()
             .prefix("kanade-keep-")
             .tempdir_in("/tmp")
             .unwrap();
-        let mut server = Server(
-            Command::new(env!("CARGO_BIN_EXE_kanade-engine"))
-                .env("TMPDIR", temp.path())
-                .env("KANADE_DATA_DIR", temp.path().join("data"))
-                .env("KANADE_MOZC_WORKER", kanade_mozc::default_worker())
-                .env("KANADE_ALLOW_UNSIGNED", "1")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kanade-engine"));
+        command
+            .env("TMPDIR", temp.path())
+            .env("KANADE_DATA_DIR", temp.path().join("data"))
+            .env("KANADE_MOZC_WORKER", kanade_mozc::default_worker())
+            .env("KANADE_ALLOW_UNSIGNED", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        prepare(&mut command);
+        let mut server = Server(command.spawn().unwrap());
         let socket = temp.path().join("kanade-ime/engine.sock");
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -528,24 +531,38 @@ impl Fixture {
     fn client(&self) -> Client<DeadlineStream> {
         Client::connect(self.stream().unwrap()).unwrap()
     }
+    /// The worker of live input: the child the engine started on its own
+    /// profile. A worker that explores sentences is another child of the
+    /// engine, on a temporary profile.
     fn worker(&self) -> Option<i32> {
+        let profile = self._temp.path().join("data/mozc");
         let children = Command::new("pgrep")
-            .args(["-P", &self.server.0.id().to_string()])
+            .args(["-P", &self.server.0.id().to_string(), "-f"])
+            .arg(profile)
             .output()
             .unwrap();
-        String::from_utf8(children.stdout)
-            .unwrap()
-            .lines()
-            .next()
-            .and_then(|pid| pid.parse().ok())
+        let children = String::from_utf8(children.stdout).unwrap();
+        let mut live = children.lines().filter_map(|pid| pid.parse().ok());
+        let worker = live.next();
+        assert_eq!(live.next(), None, "two workers on the live profile");
+        worker
     }
     fn engine_is_running(&mut self) -> bool {
         self.server.0.try_wait().unwrap().is_none()
     }
-    fn events(&self) -> String {
+    /// The engine's events without their timestamp and process ID: a name,
+    /// then its details.
+    fn events(&self) -> Vec<String> {
         std::fs::read_to_string(self._temp.path().join("data/logs/engine-events.log"))
             .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.splitn(3, ' ').nth(2).map(str::to_owned))
+            .collect()
     }
+}
+/// Whether a line of `Fixture::events` is the event `name`, with any details.
+fn named(event: &str, name: &str) -> bool {
+    event.split(' ').next() == Some(name)
 }
 fn typing(client: &mut Client<DeadlineStream>, editor: &mut Editor, text: &str) {
     for ch in text.chars() {
@@ -599,7 +616,11 @@ fn a_slow_worker_keeps_its_process_its_connection_and_the_composition() {
     assert!(fixture.engine_is_running());
     assert!(press(&mut client, &mut editor, SpecialKey::Enter));
     assert_eq!(editor.committed, "かな");
-    assert!(!fixture.events().contains("worker-"));
+    let events = fixture.events();
+    assert!(
+        !events.iter().any(|event| event.starts_with("worker-")),
+        "{events:?}"
+    );
 }
 
 #[test]
@@ -641,9 +662,100 @@ fn a_stuck_worker_is_bounded_and_replaced_and_the_reading_is_restored() {
     assert!(press(&mut client, &mut editor, SpecialKey::Enter));
     assert_eq!(editor.committed, "かに");
     let events = fixture.events();
-    assert!(events.contains(" worker-call-timed-out\n"));
-    assert!(events.contains(" worker-restarted\n"));
-    assert!(!events.contains("fatal-"));
+    // The record names the call that met its limit.
+    assert!(
+        events
+            .iter()
+            .any(|event| named(event, "worker-call-timed-out")
+                && event.contains(" call=send-key result=timed-out elapsed_ms=")),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(|event| named(event, "worker-restarted")),
+        "{events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| event.starts_with("fatal-")),
+        "{events:?}"
+    );
+}
+
+/// The worker that replaces a stuck one is slow as well, as a cold process on
+/// a loaded machine is: the sync that ends its first configuration answers
+/// after 1.5 seconds. That is longer than an ordinary call may take and far
+/// shorter than a start may. The same would hold for the two workers after it.
+#[cfg(feature = "fault-injection")]
+#[test]
+#[ignore = "requires the locked worker and a debug engine; mise run contract"]
+fn a_slow_replacement_worker_is_waited_for_and_the_reading_is_restored() {
+    use kanade_mozc::fault;
+    let faults = tempfile::tempdir().unwrap();
+    let record = faults.path().join("held");
+    let mut fixture = Fixture::start_with(|command| {
+        command
+            .env(fault::SLOW_CONFIGURATION, "2-4:1500")
+            .env(fault::RECORD, &record);
+    });
+    let mut client = fixture.client();
+    let mut editor = Editor::default();
+    // かｎ: the last letter still waits for its vowel.
+    typing(&mut client, &mut editor, "kan");
+    assert_eq!(editor.preedit, "かｎ");
+    let worker = fixture.worker().unwrap();
+    assert_eq!(unsafe { libc::kill(worker, libc::SIGSTOP) }, 0);
+    let started = Instant::now();
+    // The key is used up, within the frontend's limit, and inserts nothing.
+    typing(&mut client, &mut editor, "x");
+    assert!(started.elapsed() < KEY_TIMEOUT);
+    assert!(client.is_held());
+    assert!(editor.committed.is_empty());
+    assert_eq!(editor.preedit, "かｎ");
+    // The engine waits for the slow replacement. It neither gives up on it
+    // and starts a third worker, nor ends.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let replaced = |fixture: &Fixture| {
+        let events = fixture.events();
+        events.iter().any(|event| named(event, "worker-restarted"))
+    };
+    while fixture.engine_is_running() && !replaced(&fixture) {
+        assert!(Instant::now() < deadline, "{:?}", fixture.events());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let gave_up =
+        |event: &String| named(event, "worker-restart-failed") || event.starts_with("fatal-");
+    let events = fixture.events();
+    assert!(fixture.engine_is_running(), "the engine ended: {events:?}");
+    assert!(!events.iter().any(gave_up), "{events:?}");
+    // The same frontend opens a new connection. Its next key restores the
+    // reading first, and the waiting ｎ still combines. The key that failed is
+    // not typed again by anyone but the user.
+    while client.needs_transport() {
+        assert!(Instant::now() < deadline);
+        if let Ok(stream) = fixture.stream() {
+            let _ = client.reattach(stream);
+        }
+    }
+    typing(&mut client, &mut editor, "i");
+    assert!(!client.is_held());
+    assert_eq!(editor.preedit, "かに");
+    assert!(editor.committed.is_empty());
+    assert!(press(&mut client, &mut editor, SpecialKey::Enter));
+    assert_eq!(editor.committed, "かに");
+    assert!(editor.preedit.is_empty());
+    // One engine process throughout, and one replacement of its worker.
+    assert!(fixture.engine_is_running());
+    let events = fixture.events();
+    let count = |name: &str| events.iter().filter(|event| named(event, name)).count();
+    assert_eq!(count("engine-started"), 1, "{events:?}");
+    assert_eq!(count("worker-call-timed-out"), 1, "{events:?}");
+    assert_eq!(count("worker-restarted"), 1, "{events:?}");
+    assert!(!events.iter().any(gave_up), "{events:?}");
+    assert!(fixture.worker().is_some_and(|pid| pid != worker));
+    // The delay was met, once, by the second worker.
+    assert_eq!(
+        std::fs::read_to_string(&record).unwrap(),
+        "worker=2 delay_ms=1500\n"
+    );
 }
 
 #[test]
@@ -753,5 +865,9 @@ fn shortcuts_and_a_rejected_edit_elsewhere_do_not_restart_the_worker() {
     assert!(client.is_connected() && !client.is_held());
     assert_eq!(fixture.worker(), Some(worker));
     assert!(fixture.engine_is_running());
-    assert!(!fixture.events().contains("worker-"));
+    let events = fixture.events();
+    assert!(
+        !events.iter().any(|event| event.starts_with("worker-")),
+        "{events:?}"
+    );
 }

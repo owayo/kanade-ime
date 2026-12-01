@@ -47,13 +47,14 @@ impl Engine<kanade_mozc::Mozc> {
         }
         Ok(())
     }
-    pub fn recover_worker(&mut self) -> anyhow::Result<()> {
+    /// Drops every session and replaces the worker. A failure names the step
+    /// at which the new worker did not become ready.
+    pub fn recover_worker(&mut self) -> Result<(), kanade_mozc::StartError> {
         for session in self.sessions.values_mut() {
             refine::cancel(self.llm.as_deref(), session);
         }
         self.sessions.clear();
-        self.backend.restart()?;
-        Ok(())
+        self.backend.restart()
     }
 }
 struct Pending {

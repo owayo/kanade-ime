@@ -8,9 +8,10 @@ rust-version.workspace = true
 default-run = "kanade-engine"
 
 [features]
-# Lets a test make the engine fail on purpose. The tests of this package turn
-# it on through the development dependency below; no shipped build has it.
-fault-injection = []
+# Lets a test make the engine fail, or its worker answer late, on purpose. The
+# tests of this package turn it on through the development dependency below;
+# no shipped build has it.
+fault-injection = ["kanade-mozc/fault-injection"]
 
 # Stands in for a frontend in a process of its own, in the tests of this
 # package. Built only with the test feature.

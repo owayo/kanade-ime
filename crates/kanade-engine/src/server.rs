@@ -7,10 +7,10 @@ use kanade_ipc::unix::{secure_directory, verify_peer};
 use kanade_ipc::windows::Pipe as NativeStream;
 use kanade_ipc::{
     self as ipc,
-    diagnostics::{Event, Thread, record},
+    diagnostics::{Detail, Event, Thread, record, record_with},
     *,
 };
-use kanade_mozc::Mozc;
+use kanade_mozc::{Mozc, StartError};
 #[cfg(unix)]
 use std::fs;
 use std::fs::File;
@@ -71,7 +71,7 @@ enum Work {
     Projects(Arc<kanade_indexer::Catalog>, SyncSender<()>),
     Configure(config::Config, SyncSender<()>),
     WorkerRunning(SyncSender<Option<bool>>),
-    Open(Hello, SyncSender<Result<Welcome, failure::Code>>),
+    Open(Hello, Instant, SyncSender<Result<Welcome, failure::Code>>),
     Request(
         u64,
         Request,
@@ -136,25 +136,34 @@ fn open_stores(
 /// Replaces a failed worker. One failed attempt does not end the engine: a
 /// fresh process can answer its first calls slowly, and exiting leaves every
 /// frontend without conversion until the service manager starts it again.
-fn restart(mut attempt: impl FnMut() -> anyhow::Result<()>, pause: Duration) -> anyhow::Result<()> {
+/// Every attempt is reported with its number and how long it took; a failed
+/// one also with the step at which the new worker did not become ready.
+fn restart(
+    mut attempt: impl FnMut() -> Result<(), StartError>,
+    pause: Duration,
+    mut report: impl FnMut(Event, Detail),
+) -> Result<(), StartError> {
     const ATTEMPTS: u32 = 3;
     let mut round = 1;
     loop {
-        match attempt() {
+        let started = Instant::now();
+        let failure = match attempt() {
             Ok(()) => {
-                record(Event::WorkerRestarted);
+                let detail = Detail::start(None, started.elapsed(), Some(round));
+                report(Event::WorkerRestarted, detail);
                 return Ok(());
             }
-            Err(error) if round == ATTEMPTS => {
-                record(Event::FatalWorkerRestart);
-                return Err(error);
-            }
-            Err(_) => {
-                record(Event::WorkerRestartFailed);
-                std::thread::sleep(pause * round);
-                round += 1;
-            }
+            Err(failure) => failure,
+        };
+        let stopped_at = Some((failure.stage, failure.outcome));
+        let detail = Detail::start(stopped_at, started.elapsed(), Some(round));
+        if round == ATTEMPTS {
+            report(Event::FatalWorkerRestart, detail);
+            return Err(failure);
         }
+        report(Event::WorkerRestartFailed, detail);
+        std::thread::sleep(pause * round);
+        round += 1;
     }
 }
 /// History is written while input is idle. A composition on screen waits for
@@ -194,7 +203,8 @@ impl Connections {
     }
 }
 fn recover(engine: &mut Engine<Mozc>) -> anyhow::Result<()> {
-    restart(|| engine.recover_worker(), Duration::from_millis(200))
+    let pause = Duration::from_millis(200);
+    Ok(restart(|| engine.recover_worker(), pause, record_with)?)
 }
 /// One admitted connection. The slot is returned when its thread ends,
 /// however it ends: a panic there must not use up the limit for good.
@@ -359,10 +369,12 @@ pub fn serve(path: &Path, worker: &Path, data: &Path) -> anyhow::Result<()> {
     };
     let (settings, learning) = open_stores(data)?;
     let project_changes = kanade_indexer::watch::catalog_changes(&data.join("kanade/projects"));
-    let backend = fatal(
-        Event::FatalWorkerStart,
-        Mozc::start(worker, &data.join("mozc")),
-    )?;
+    let started = Instant::now();
+    let backend = Mozc::start(worker, &data.join("mozc")).inspect_err(|failure| {
+        let stopped_at = Some((failure.stage, failure.outcome));
+        let detail = Detail::start(stopped_at, started.elapsed(), None);
+        record_with(Event::FatalWorkerStart, detail);
+    })?;
     let projects =
         Arc::new(kanade_indexer::Catalog::load(&data.join("kanade/projects")).unwrap_or_default());
     let in_force = settings.clone().unwrap_or_else(config::Config::unreadable);
@@ -573,7 +585,15 @@ fn turn(
                 recover(engine)?;
             }
         }
-        Ok(Work::Open(hello, reply)) => {
+        Ok(Work::Open(hello, deadline, reply)) => {
+            if Instant::now() > deadline {
+                // The connection has given up or is about to: while a worker
+                // is replaced this thread serves nobody. A session opened now
+                // would cost worker calls and be closed again unused.
+                record(Event::RequestExpiredInQueue);
+                let _ = reply.send(Err(failure::Code::Unavailable));
+                return Ok(Flow::Continue);
+            }
             let result = engine.open(&hello);
             let failed = result == Err(failure::Code::Unavailable) && !engine.worker_healthy();
             if let Err(mpsc::SendError(Ok(welcome))) = reply.send(result) {
@@ -663,8 +683,12 @@ fn serve_connection(
     // Transfer ownership directly to the waiting connection. A buffered
     // welcome could be dropped after recv_timeout without closing its session.
     let (reply, response) = mpsc::sync_channel(0);
-    tx.try_send(Work::Open(hello, reply))
-        .map_err(|_| io::ErrorKind::WouldBlock)?;
+    tx.try_send(Work::Open(
+        hello,
+        Instant::now() + ipc::QUEUE_TIMEOUT,
+        reply,
+    ))
+    .map_err(|_| io::ErrorKind::WouldBlock)?;
     let welcome = response
         .recv_timeout(ipc::REQUEST_TIMEOUT)
         .map_err(|_| io::ErrorKind::TimedOut)?
@@ -776,20 +800,56 @@ fn serve_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kanade_ipc::diagnostics::{Outcome, Step};
     #[test]
     #[ignore = "requires the locked Mozc worker"]
     fn an_abandoned_handshake_releases_its_session() {
         let profile = tempfile::tempdir().unwrap();
         let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
         let mut engine = Engine::new(worker, None);
+        let first_epoch = engine.next_epoch;
         let hello = Hello {
             min_version: CURRENT_VERSION,
             max_version: CURRENT_VERSION,
         };
         let (tx, rx) = mpsc::sync_channel(0);
         drop(rx);
-        turn(&mut engine, Ok(Work::Open(hello, tx)), &mut Instant::now()).unwrap();
+        let admitted = Instant::now() + ipc::QUEUE_TIMEOUT;
+        let work = Work::Open(hello, admitted, tx);
+        turn(&mut engine, Ok(work), &mut Instant::now()).unwrap();
         assert!(engine.sessions.is_empty());
+        // A session was opened for it, and closed when nobody took it.
+        assert_eq!(engine.next_epoch, first_epoch + 1);
+    }
+    #[test]
+    #[ignore = "requires the locked Mozc worker"]
+    fn a_handshake_that_waited_too_long_opens_no_session() {
+        let profile = tempfile::tempdir().unwrap();
+        let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
+        let mut engine = Engine::new(worker, None);
+        let first_epoch = engine.next_epoch;
+        let hello = Hello {
+            min_version: CURRENT_VERSION,
+            max_version: CURRENT_VERSION,
+        };
+        // It reached the engine's thread only after the limit for queued
+        // work, as it does while that thread replaces a worker.
+        let (tx, rx) = mpsc::sync_channel(1);
+        let expired = Instant::now() - Duration::from_millis(1);
+        let work = Work::Open(hello, expired, tx);
+        turn(&mut engine, Ok(work), &mut Instant::now()).unwrap();
+        assert_eq!(rx.try_recv(), Ok(Err(failure::Code::Unavailable)));
+        // Nothing was opened for it: no connection number was used, so no
+        // session was created in the worker either.
+        assert!(engine.sessions.is_empty());
+        assert_eq!(engine.next_epoch, first_epoch);
+        // One that is taken up in time is opened as before.
+        let (tx, rx) = mpsc::sync_channel(1);
+        let work = Work::Open(hello, Instant::now() + ipc::QUEUE_TIMEOUT, tx);
+        turn(&mut engine, Ok(work), &mut Instant::now()).unwrap();
+        let welcome = rx.try_recv().unwrap().unwrap();
+        assert_eq!(welcome.connection, first_epoch + 1);
+        assert!(engine.sessions.contains_key(&welcome.connection));
     }
     #[test]
     #[ignore = "requires the locked Mozc worker"]
@@ -999,32 +1059,95 @@ mod tests {
         connections.admit(&server).unwrap();
         assert_eq!(connections.open.len(), Connections::LIMIT);
     }
+    /// A new worker that did not become ready, stopped at `stage`.
+    fn stopped_at(stage: Step, outcome: Outcome) -> StartError {
+        StartError {
+            stage,
+            outcome,
+            error: kanade_mozc::Error::Timeout,
+        }
+    }
     #[test]
     fn one_failed_worker_replacement_does_not_end_the_engine() {
         let mut calls = 0;
+        let mut reports = vec![];
         restart(
             || {
                 calls += 1;
-                anyhow::ensure!(calls == 3, "the fresh worker answered late");
-                Ok(())
+                match calls {
+                    1 => Err(stopped_at(Step::SyncAfterConfig, Outcome::TimedOut)),
+                    2 => Err(stopped_at(Step::Spawn, Outcome::Io)),
+                    _ => Ok(()),
+                }
             },
             Duration::ZERO,
+            |event, detail| reports.push((event, detail)),
         )
         .unwrap();
         assert_eq!(calls, 3);
+        // Each attempt is reported with its number, and a failed one with the
+        // step at which the new worker stopped.
+        let [(first, slow), (second, unstartable), (third, replaced)] = reports[..] else {
+            panic!("{reports:?}");
+        };
+        assert_eq!(
+            [first, second, third],
+            [
+                Event::WorkerRestartFailed,
+                Event::WorkerRestartFailed,
+                Event::WorkerRestarted
+            ]
+        );
+        let sync = Some((Step::SyncAfterConfig, Outcome::TimedOut));
+        assert!(matches!(slow, Detail::Start { failure, attempt: Some(1), .. } if failure == sync));
+        let spawn = Some((Step::Spawn, Outcome::Io));
+        assert!(
+            matches!(unstartable, Detail::Start { failure, attempt: Some(2), .. } if failure == spawn)
+        );
+        assert!(matches!(
+            replaced,
+            Detail::Start {
+                failure: None,
+                attempt: Some(3),
+                ..
+            }
+        ));
     }
     #[test]
     fn a_worker_that_never_returns_still_ends_the_engine() {
         let mut calls = 0;
+        let mut reports = vec![];
         let result = restart(
             || {
                 calls += 1;
-                anyhow::bail!("the worker cannot start")
+                Err(stopped_at(Step::Version, Outcome::TimedOut))
             },
             Duration::ZERO,
+            |event, detail| reports.push((event, detail)),
         );
-        assert!(result.is_err());
+        // The engine exits with the failure of the last attempt, and the
+        // record of its exit says where that attempt stopped.
+        let failure = result.unwrap_err();
+        assert_eq!(
+            (failure.stage, failure.outcome),
+            (Step::Version, Outcome::TimedOut)
+        );
         assert_eq!(calls, 3);
+        let version = Some((Step::Version, Outcome::TimedOut));
+        for (round, (event, detail)) in (1..).zip(&reports) {
+            let expected = if round == 3 {
+                Event::FatalWorkerRestart
+            } else {
+                Event::WorkerRestartFailed
+            };
+            assert_eq!(*event, expected);
+            assert!(
+                matches!(detail, Detail::Start { failure, attempt: Some(attempt), .. }
+                    if *failure == version && *attempt == round),
+                "{detail:?}"
+            );
+        }
+        assert_eq!(reports.len(), 3);
     }
     #[test]
     fn a_panic_ends_its_turn_and_the_waiting_connection_learns_at_once() {

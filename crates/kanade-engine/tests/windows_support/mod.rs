@@ -233,7 +233,8 @@ impl Engine {
         supervisor.wait_for_start(1);
         supervisor
     }
-    fn start_with(name: &str, prepare: impl FnOnce(&mut Command)) -> Self {
+    /// Starts with a command changed by `prepare`, and waits for it to serve.
+    pub fn start_with(name: &str, prepare: impl FnOnce(&mut Command)) -> Self {
         let mut engine = Self::spawn_with(&label(name), prepare);
         engine.wait_for_start(1);
         engine
