@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 use anyhow::{Context, Result, bail};
-use kanade_engine::config::Config;
+use kanade_engine::config::{Config, SettingsFields, SettingsQuery};
 use kanade_ipc::{self as ipc, manage::Action, *};
 use std::time::Duration;
 #[cfg(any(test, all(feature = "native", any(windows, target_os = "macos"))))]
@@ -24,6 +24,8 @@ pub struct Stores {
     /// application may run with another data directory. Empty otherwise.
     pub settings_file: String,
     pub learning_file: String,
+    /// Fields actually returned by the settings engine, including defaults.
+    settings_fields: Vec<String>,
 }
 impl Stores {
     pub const UNKNOWN: Self = Self {
@@ -31,17 +33,23 @@ impl Stores {
         learning: StoreState::Unspecified,
         settings_file: String::new(),
         learning_file: String::new(),
+        settings_fields: Vec::new(),
     };
+    pub fn supports_setting(&self, name: &str) -> bool {
+        self.settings_fields.iter().any(|field| field == name)
+    }
 }
 pub fn manage(request: Manage) -> Result<serde_json::Value> {
     Ok(manage_with_stores(request)?.0)
 }
 /// Like `manage`, also reporting what the engine could read.
 pub fn manage_with_stores(request: Manage) -> Result<(serde_json::Value, Stores)> {
-    let timeout = Duration::from_secs(if request.action == Action::EditProject as i32 {
-        15
-    } else {
-        5
+    let timeout = Duration::from_secs(match Action::try_from(request.action) {
+        Ok(Action::EditProject) => 15,
+        // The server waits up to five seconds after saving. Allow the file
+        // write and delivery of the answer on either side of that wait.
+        Ok(Action::SetSettings) => 10,
+        _ => 5,
     });
     #[cfg(unix)]
     let mut stream = Stream::connect(&ipc::unix::socket_path()?, timeout)?;
@@ -58,13 +66,14 @@ pub fn manage_with_stores(request: Manage) -> Result<(serde_json::Value, Stores)
             body: Some(request::Body::Hello(Hello {
                 min_version: 2,
                 max_version: 2,
+                management_only: true,
             })),
         },
     )?;
     let welcome: Response = ipc::receive(&mut stream)?;
-    if !matches!(welcome.body, Some(response::Body::Welcome(_))) {
+    let Some(response::Body::Welcome(welcome)) = welcome.body else {
         bail!("engine rejected the protocol version");
-    }
+    };
     stream.begin(timeout);
     ipc::send(
         &mut stream,
@@ -73,12 +82,15 @@ pub fn manage_with_stores(request: Manage) -> Result<(serde_json::Value, Stores)
         },
     )?;
     let response: Response = ipc::receive(&mut stream)?;
-    let _ = ipc::send(
-        &mut stream,
-        &Request {
-            body: Some(request::Body::Close(true)),
-        },
-    );
+    if welcome.connection != 0 {
+        // An older engine created a conversion session for this connection.
+        let _ = ipc::send(
+            &mut stream,
+            &Request {
+                body: Some(request::Body::Close(true)),
+            },
+        );
+    }
     let Some(response::Body::Management(result)) = response.body else {
         bail!("engine rejected the management request");
     };
@@ -88,6 +100,7 @@ pub fn manage_with_stores(request: Manage) -> Result<(serde_json::Value, Stores)
         learning: state(result.learning),
         settings_file: result.settings_file,
         learning_file: result.learning_file,
+        settings_fields: Vec::new(),
     };
     Ok((serde_json::from_str(&result.json)?, stores))
 }
@@ -97,37 +110,227 @@ pub fn settings() -> Result<Config> {
 /// The settings in force. While the settings file cannot be read, these keep
 /// every optional feature off and the engine refuses to save them.
 pub fn settings_with_stores() -> Result<(Config, Stores)> {
-    let (settings, stores) = manage_with_stores(Manage {
+    let (settings, stores) = manage_with_stores(settings_request()?)?;
+    decode_settings(settings, stores)
+}
+fn settings_request() -> Result<Manage> {
+    Ok(Manage {
         action: Action::GetSettings as i32,
+        json: serde_json::to_string(&SettingsQuery::all()?)?,
         ..Default::default()
-    })?;
+    })
+}
+fn decode_settings(settings: serde_json::Value, mut stores: Stores) -> Result<(Config, Stores)> {
+    let fields = settings.as_object().context("invalid settings response")?;
+    stores.settings_fields.extend(fields.keys().cloned());
     Ok((
         serde_json::from_value(settings).context("invalid settings response")?,
         stores,
     ))
 }
-pub fn save(settings: &Config) -> Result<()> {
+pub fn settings_document() -> Result<(SettingsFields, Stores)> {
+    let (config, stores) = settings_with_stores()?;
+    let mut fields = config.fields()?;
+    fields.retain(|key, _| stores.supports_setting(key));
+    Ok((fields, stores))
+}
+/// How far saved settings have reached the conversion worker. The settings
+/// file is saved in every case. Only the input settings (the width of an idle
+/// space, punctuation and symbols) can lag behind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// In force.
+    Applied,
+    /// A composition is displayed somewhere. The input settings follow once
+    /// it has ended.
+    Deferred,
+    /// The worker did not take the input settings. The engine replaces it,
+    /// and the replacement starts with them.
+    Failed,
+    /// The engine did not answer in time. It takes the settings up in turn.
+    Unconfirmed,
+}
+impl Reach {
+    /// Reads the engine's answer to a request that saved settings. An engine
+    /// from before the answer has no input settings to hand on.
+    fn of(reply: &serde_json::Value) -> Self {
+        match reply["input"].as_str() {
+            Some("deferred") => Self::Deferred,
+            Some("failed") => Self::Failed,
+            Some("applied") => Self::Applied,
+            None if reply.get("input").is_none() => Self::Applied,
+            _ => Self::Unconfirmed,
+        }
+    }
+}
+pub fn save(settings: &Config) -> Result<Reach> {
     settings.validate()?;
-    manage(Manage {
+    let (_, stores) = settings_with_stores()?;
+    let defaults = Config::default().fields()?;
+    let mut fields = settings.fields()?;
+    // Typed callers have no way to distinguish absent fields from defaults.
+    fields.retain(|key, value| stores.supports_setting(key) || defaults.get(key) != Some(value));
+    save_fields(fields, &stores)
+}
+/// A settings JSON file is a full replacement. Retain which fields were
+/// actually present so a legacy export cannot reset later additions.
+pub fn save_document(fields: SettingsFields) -> Result<Reach> {
+    let requested: Config = serde_json::from_value(serde_json::Value::Object(fields.clone()))?;
+    requested.validate()?;
+    let (_, stores) = settings_with_stores()?;
+    save_fields(fields, &stores)
+}
+fn replacement_request(fields: SettingsFields, stores: &Stores) -> Result<Manage> {
+    if fields.keys().any(|key| !stores.supports_setting(key)) {
+        bail!("the connected engine does not support a requested setting");
+    }
+    Ok(Manage {
         action: Action::SetSettings as i32,
-        json: serde_json::to_string(settings)?,
+        json: serde_json::to_string(&fields)?,
         ..Default::default()
-    })?;
-    Ok(())
+    })
+}
+fn save_fields(fields: SettingsFields, stores: &Stores) -> Result<Reach> {
+    let reply = manage(replacement_request(fields, stores)?)?;
+    Ok(Reach::of(&reply))
+}
+/// The settings whose value differs, by the name the engine knows them by. A
+/// value changed back to its default is among them: every setting is always
+/// written out here, although the settings file omits some defaults.
+#[cfg(any(test, all(feature = "native", any(windows, target_os = "macos"))))]
+fn changes(
+    previous: &Config,
+    settings: &Config,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let previous = previous.fields()?;
+    let mut changes = settings.fields()?;
+    changes.retain(|key, value| previous.get(key) != Some(value));
+    Ok(changes)
 }
 #[cfg(all(feature = "native", any(windows, target_os = "macos")))]
-fn save_changes(previous: &Config, settings: &Config) -> Result<()> {
+fn save_changes(previous: &Config, settings: &Config) -> Result<Reach> {
     settings.validate()?;
-    let previous = serde_json::to_value(previous)?;
-    let mut changes: serde_json::Map<String, serde_json::Value> =
-        serde_json::from_value(serde_json::to_value(settings)?)?;
-    changes.retain(|key, value| previous.get(key) != Some(value));
-    manage(Manage {
+    let changes = changes(previous, settings)?;
+    let reply = manage(Manage {
         action: Action::SetSettings as i32,
         json: serde_json::json!({"changes": changes}).to_string(),
         ..Default::default()
     })?;
-    Ok(())
+    Ok(Reach::of(&reply))
 }
 #[cfg(all(feature = "native", any(windows, target_os = "macos")))]
 pub mod native;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kanade_mozc::{PunctuationMethod, SpaceCharacterForm, SymbolMethod};
+    use serde_json::json;
+
+    #[test]
+    fn a_ui_talking_to_an_older_engine_only_offers_and_writes_its_settings() {
+        let request = settings_request().unwrap();
+        assert_eq!(request.action, Action::GetSettings as i32);
+        let query: SettingsQuery = serde_json::from_str(&request.json).unwrap();
+        for name in [
+            "space_character_form",
+            "punctuation_method",
+            "symbol_method",
+        ] {
+            assert!(query.fields.iter().any(|field| field == name));
+        }
+        // The old engine ignores GetSettings.json and returns its flat Config.
+        let old = json!({
+            "learning_excluded_apps": [], "learning": true, "live_conversion": false,
+            "llm": false, "writing_assistance": false, "project_dictionary": false,
+            "calculated_dates": true, "emoji_dictionary": true, "page_size": 9,
+            "font_size": 19.0, "punctuation_commit": true
+        });
+        let (config, stores) = decode_settings(old.clone(), Stores::UNKNOWN).unwrap();
+        assert!(stores.supports_setting("punctuation_commit"));
+        for name in [
+            "space_character_form",
+            "punctuation_method",
+            "symbol_method",
+        ] {
+            assert!(!stores.supports_setting(name));
+        }
+        let edited = Config {
+            font_size: 22.0,
+            ..config.clone()
+        };
+        assert_eq!(
+            changes(&config, &edited).unwrap(),
+            json!({"font_size":22.0}).as_object().unwrap().clone()
+        );
+        let mut replacement = old.as_object().unwrap().clone();
+        replacement.insert("font_size".into(), 22.0.into());
+        let request = replacement_request(replacement.clone(), &stores).unwrap();
+        assert_eq!(request.action, Action::SetSettings as i32);
+        assert_eq!(
+            serde_json::from_str::<SettingsFields>(&request.json).unwrap(),
+            replacement
+        );
+        replacement.insert("space_character_form".into(), "half_width".into());
+        assert!(replacement_request(replacement, &stores).is_err());
+    }
+    #[test]
+    fn a_choice_changed_back_to_its_default_is_sent_as_a_change() {
+        let defaults = Config::default();
+        let chosen = Config {
+            space_character_form: SpaceCharacterForm::FullWidth,
+            punctuation_method: PunctuationMethod::CommaPeriod,
+            symbol_method: SymbolMethod::SquareBracketSlash,
+            ..Default::default()
+        };
+        let sent = |previous: &Config, settings: &Config| {
+            serde_json::Value::Object(changes(previous, settings).unwrap())
+        };
+        // Only what changed is sent, so that a setting changed elsewhere
+        // meanwhile is not written over.
+        assert_eq!(
+            sent(&defaults, &chosen),
+            json!({
+                "space_character_form": "full_width",
+                "punctuation_method": "comma_period",
+                "symbol_method": "square_bracket_slash",
+            })
+        );
+        // Back to the defaults: each is named, with its default value.
+        assert_eq!(
+            sent(&chosen, &defaults),
+            json!({
+                "space_character_form": "half_width",
+                "punctuation_method": "touten_kuten",
+                "symbol_method": "corner_bracket_middle_dot",
+            })
+        );
+        let one = Config {
+            space_character_form: SpaceCharacterForm::HalfWidth,
+            font_size: 20.0,
+            ..chosen.clone()
+        };
+        assert_eq!(
+            sent(&chosen, &one),
+            json!({ "space_character_form": "half_width", "font_size": 20.0 })
+        );
+        assert_eq!(sent(&chosen, &chosen), json!({}));
+    }
+    #[test]
+    fn the_answer_to_a_save_names_how_far_the_input_settings_reached() {
+        for (input, reach) in [
+            ("applied", Reach::Applied),
+            ("deferred", Reach::Deferred),
+            ("failed", Reach::Failed),
+            ("unconfirmed", Reach::Unconfirmed),
+        ] {
+            assert_eq!(Reach::of(&json!({ "saved": true, "input": input })), reach);
+        }
+        // An engine from before the answer, which has no such settings.
+        assert_eq!(Reach::of(&json!({ "saved": true })), Reach::Applied);
+        assert_eq!(
+            Reach::of(&json!({ "saved": true, "input": "pending" })),
+            Reach::Unconfirmed
+        );
+    }
+}

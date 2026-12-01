@@ -58,9 +58,22 @@ fn main() -> Result<()> {
                 if bytes.len() > 65536 {
                     bail!("settings file exceeds its limit");
                 }
-                kanade_ui::save(&serde_json::from_slice(&bytes)?)?;
+                // The file is saved by now. The worker may take the input
+                // settings later than that.
+                match kanade_ui::save_document(serde_json::from_slice(&bytes)?)? {
+                    kanade_ui::Reach::Applied => {}
+                    kanade_ui::Reach::Deferred => eprintln!(
+                        "Saved. A composition is displayed, so the space, punctuation and symbol settings take effect once it has ended."
+                    ),
+                    kanade_ui::Reach::Failed => eprintln!(
+                        "Saved. The conversion worker did not take the space, punctuation and symbol settings and is being replaced; its replacement starts with them."
+                    ),
+                    kanade_ui::Reach::Unconfirmed => eprintln!(
+                        "Saved. The engine has not confirmed the space, punctuation and symbol settings yet."
+                    ),
+                }
             }
-            let (settings, stores) = kanade_ui::settings_with_stores()?;
+            let (settings, stores) = kanade_ui::settings_document()?;
             if stores.settings == StoreState::Unreadable {
                 eprintln!(
                     "The settings file {} cannot be read. The engine keeps every optional feature off and saves no settings until it can.",
