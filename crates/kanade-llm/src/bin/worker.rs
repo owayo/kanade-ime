@@ -5,6 +5,8 @@
 mod char_prior;
 #[path = "worker/lattice.rs"]
 mod lattice;
+#[path = "worker/threads.rs"]
+mod threads;
 use kanade_llm::{
     Job, Lattice, Path, SPAN_STEP,
     frame::{self, Fault, Loaded, Reply, Request},
@@ -250,7 +252,7 @@ fn load(
     if size != model.size || profile::hex(&model_sha256) != model.sha256 {
         return Err(Fault::ProfileMismatch);
     }
-    let threads = threads.clamp(1, limits::THREADS);
+    let threads = threads::for_worker(threads);
     let runtime = llama::Runtime::load(path, threads, profile, &model.preview)?;
     // The runtime reads the same path again. Refuse a file replaced meanwhile.
     let after = identity(&File::open(path).map_err(|_| Fault::ModelUnreadable)?)?;
