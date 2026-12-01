@@ -133,7 +133,7 @@ Windows のセットアップ EXE と macOS の DMG は Tsumugi を同梱して�
 
 Macのプレビュー版はPKGを開きます。警告が出た場合の許可手順と、インストール後の入力ソースの追加方法は配布ガイドにあります。[macOS プレビュー版のインストール手順](docs/distribution.md#macos-プレビュー版のpkg)
 
-Apple Silicon Macで正式版の公開前に試す場合は、手元のコード署名用証明書を使ってソースからインストールできます。[macOS の開発用インストール](docs/usage.md#macos-の開発用バンドル)
+Apple Silicon Macで正式版の公開前に試す場合は、手元のコード署名用証明書を使ってソースからインストールできます。Kanadeを選んだまま更新して、入力ソースの切り替えを確認できずに止まったときは、入力メニューでABCを選んでからやり直します。[macOS の開発用インストール](docs/usage.md#macos-の開発用バンドル)
 
 ## 使い方
 

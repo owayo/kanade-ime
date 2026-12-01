@@ -3,6 +3,32 @@ import Foundation
 
 enum InstallerFailure: Error { case missingPayload }
 
+/// What the result dialog says after the helper failed. The helper's output is
+/// discarded, so its exit status is all the launcher learns.
+struct InstallerFailureNotice: Equatable {
+  /// `kanade-installer` exits with this status when it could not confirm that
+  /// an input source other than Kanade was selected. It then left the
+  /// installed Kanade running and in place. Keep it equal to
+  /// `INPUT_SOURCE_UNCONFIRMED` in `tools/xtask/src/install/handoff.rs`.
+  static let inputSourceUnconfirmedStatus: Int32 = 75
+
+  let title: String
+  let guidance: String
+
+  init(status: Int32, uninstall: Bool) {
+    if status == Self.inputSourceUnconfirmedStatus {
+      let operation = uninstall ? "アンインストール" : "インストール"
+      let untouched = uninstall ? "停止も削除もしていません" : "停止も置き換えもしていません"
+      title = "入力ソースの切り替えを確認できませんでした"
+      guidance =
+        "Kanadeからほかの入力ソースへの切り替えを確認できなかったため、\(operation)を始めていません。インストール済みのKanadeは\(untouched)。\n\n入力中の文章を確定し、このインストーラーを開き直してください。最初の画面が出ている間に、メニューバーの入力メニューでABCなどKanade以外の入力ソースを選んでから、「\(operation)」を選びます。終了コード: \(status)"
+    } else {
+      title = "処理を完了できませんでした"
+      guidance = "アプリの署名とインストール先を確認してから、やり直してください。終了コード: \(status)"
+    }
+  }
+}
+
 struct ModelConsent: Decodable, Sendable {
   let name: String
   let terms: String
@@ -176,9 +202,10 @@ final class InstallerDelegate: NSObject, NSApplicationDelegate {
           : "\n\nAI 変換の準備を確認できませんでした。Kanade の設定の「入力・変換」で状態を確認してください。"
       }
     } else {
+      let notice = InstallerFailureNotice(status: status, uninstall: uninstall)
       result.alertStyle = .warning
-      result.messageText = "処理を完了できませんでした"
-      result.informativeText = "アプリの署名とインストール先を確認してから、やり直してください。終了コード: \(status)"
+      result.messageText = notice.title
+      result.informativeText = notice.guidance
     }
     result.addButton(withTitle: "閉じる")
     NSApp.activate(ignoringOtherApps: true)

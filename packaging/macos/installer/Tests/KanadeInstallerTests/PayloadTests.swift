@@ -48,3 +48,33 @@ struct PayloadFixture {
   defer { fixture.remove() }
   #expect(throws: InstallerFailure.self) { try InstallerPayload(installer: fixture.installer) }
 }
+
+@Test func unconfirmedInputSourceGetsItsOwnGuidance() {
+  let status = InstallerFailureNotice.inputSourceUnconfirmedStatus
+  #expect(status == 75)
+  let install = InstallerFailureNotice(status: status, uninstall: false)
+  #expect(install.title == "入力ソースの切り替えを確認できませんでした")
+  #expect(install.guidance.contains("インストールを始めていません"))
+  #expect(install.guidance.contains("停止も置き換えもしていません"))
+  #expect(install.guidance.contains("入力メニューでABC"))
+  #expect(install.guidance.contains("「インストール」を選びます"))
+  #expect(!install.guidance.contains("アンインストール"))
+  #expect(!install.guidance.contains("署名"))
+  #expect(install.guidance.hasSuffix("終了コード: 75"))
+  let uninstall = InstallerFailureNotice(status: status, uninstall: true)
+  #expect(uninstall.title == install.title)
+  #expect(uninstall.guidance.contains("アンインストールを始めていません"))
+  #expect(uninstall.guidance.contains("停止も削除もしていません"))
+  #expect(uninstall.guidance.contains("「アンインストール」を選びます"))
+}
+
+@Test func otherFailuresKeepTheGeneralGuidance() {
+  // A failed signature check, a failed helper, a helper that panicked and a
+  // helper that could not be started.
+  for status: Int32 in [1, 3, 101, 125] {
+    let notice = InstallerFailureNotice(status: status, uninstall: false)
+    #expect(notice.title == "処理を完了できませんでした")
+    #expect(notice.guidance == "アプリの署名とインストール先を確認してから、やり直してください。終了コード: \(status)")
+    #expect(notice == InstallerFailureNotice(status: status, uninstall: true))
+  }
+}
