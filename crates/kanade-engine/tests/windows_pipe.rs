@@ -90,6 +90,7 @@ fn hello() -> Vec<u8> {
             body: Some(request::Body::Hello(Hello {
                 min_version: OLDEST_VERSION,
                 max_version: CURRENT_VERSION,
+                ..Default::default()
             })),
         },
     )
@@ -239,6 +240,7 @@ fn a_frontend_that_leaves_during_a_request_frees_its_session() {
                 body: Some(request::Body::Hello(Hello {
                     min_version: OLDEST_VERSION,
                     max_version: CURRENT_VERSION,
+                    ..Default::default()
                 })),
             },
         )
@@ -467,6 +469,94 @@ fn a_worker_that_ends_is_replaced_and_the_engine_stays() {
 
 #[test]
 #[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+fn saved_input_settings_hold_from_the_first_key_and_after_the_worker_is_replaced() {
+    let settings = "space_character_form = \"full_width\"\n\
+                    punctuation_method = \"comma_period\"\n\
+                    symbol_method = \"square_bracket_slash\"\n";
+    let mut engine = Engine::start_with_files("input", &[("kanade/settings.toml", settings)]);
+    // Settings requests leave the editing session's Mozc configuration and
+    // undo state alone, even if the editor is waiting for its document.
+    let mut management = engine.pipe().unwrap();
+    send(
+        &mut management,
+        &Request {
+            body: Some(request::Body::Hello(Hello {
+                min_version: 2,
+                max_version: 2,
+                management_only: true,
+            })),
+        },
+    )
+    .unwrap();
+    let welcome: Response = receive(&mut management).unwrap();
+    assert!(matches!(welcome.body, Some(response::Body::Welcome(w)) if w.connection == 0));
+    drop(management);
+    let space = || Key {
+        special: SpecialKey::Space as i32,
+        ..Default::default()
+    };
+    // A frontend that just connected: its first key is a Space with nothing
+    // composed, then punctuation and symbols, then a reading to convert.
+    let typed_by_a_fresh_frontend = |engine: &Engine| {
+        let mut client = engine.client().ok()?;
+        let mut editor = Editor::default();
+        // The welcome says who owns the Space; the frontend asks nobody.
+        let owned = client.would_consume(&space(), Privacy::Private);
+        let taken = client.deliver(space(), context(), &mut editor);
+        let marks = letters(&mut client, &mut editor, ",.[]/").then(|| editor.preedit.clone())?;
+        (press(&mut client, &mut editor, SpecialKey::Enter)
+            && convert(&mut client, &mut editor)
+            && client.is_connected())
+        .then_some((owned, taken, marks, editor.committed))
+    };
+    let chosen = (
+        true,
+        true,
+        "，．［］／".to_owned(),
+        "\u{3000}，．［］／日本".to_owned(),
+    );
+    assert_eq!(typed_by_a_fresh_frontend(&engine), Some(chosen.clone()));
+    // The worker that replaces a lost one starts with the same settings.
+    let [worker] = children(engine.id(), WORKER)[..] else {
+        panic!("expected one worker");
+    };
+    windows_support::terminate(worker);
+    let mut typed = None;
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            typed = typed_by_a_fresh_frontend(&engine);
+            typed.is_some()
+        }),
+        "{:?}",
+        engine.events()
+    );
+    assert_eq!(typed, Some(chosen));
+    assert_ne!(children(engine.id(), WORKER), [worker]);
+    // Starting and typing wrote nothing to the file.
+    let file = engine.data().join("kanade/settings.toml");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), settings);
+    // A file without a choice, as every file from before these settings is:
+    // the Space is the application's, and the marks are the usual ones.
+    std::fs::write(&file, "font_size = 20.0\n").unwrap();
+    engine.restart();
+    let usual = (
+        false,
+        false,
+        "、。「」・".to_owned(),
+        "、。「」・日本".to_owned(),
+    );
+    assert_eq!(typed_by_a_fresh_frontend(&engine), Some(usual));
+    let events = engine.events();
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.starts_with("fatal-") || event == "settings-unreadable"),
+        "{events:?}"
+    );
+}
+
+#[test]
+#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
 fn typing_continues_after_the_engine_and_its_worker_were_frozen() {
     // A machine that sleeps stops every process and wakes with every pending
     // time limit already past. Freeze both processes for longer than any limit.
@@ -590,12 +680,19 @@ fn a_panic_while_handling_a_request_is_recorded_and_the_engine_stays() {
         assert!(panic.contains("thread=main"), "{panic}");
         assert!(panic.contains("at=kanade-engine/src/server.rs:"), "{panic}");
     }
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| event.starts_with("recovered-from-panic"))
-            .count(),
-        3
+    // A successful conversion can arrive before the diagnostics thread
+    // writes the last recovery event.
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            engine
+                .events()
+                .iter()
+                .filter(|event| event.starts_with("recovered-from-panic"))
+                .count()
+                == 3
+        }),
+        "{:?}",
+        engine.events()
     );
     assert!(!engine.log().contains(fault::PANIC_MESSAGE));
     // The composition another frontend was showing is held, not committed.

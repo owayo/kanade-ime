@@ -16,6 +16,26 @@ pub(super) struct Administration {
     project_monitor: OnceLock<io::Result<kanade_indexer::monitor::Manager>>,
     dictionary: OnceLock<io::Result<dictionary::Service>>,
     llm: kanade_llm::Manager,
+    /// How long a request waits for the engine to answer settings handed to it.
+    patience: Duration,
+}
+/// What the engine answered for settings handed to it: how far the input
+/// settings among them have reached the worker. `None` when it did not answer
+/// within the wait. The settings are queued then and take force in their turn.
+type Reach = Option<InputChange>;
+/// The name of an answer in the reply to a request that saves settings.
+fn reach_name(reach: Reach) -> &'static str {
+    match reach {
+        Some(InputChange::Applied) => "applied",
+        Some(InputChange::Deferred) => "deferred",
+        Some(InputChange::Failed) => "failed",
+        None => "unconfirmed",
+    }
+}
+/// For a request that reports no reach: an engine that has not answered
+/// leaves its outcome unknown, as it always did.
+fn confirmed(reach: Reach) -> io::Result<()> {
+    reach.map(drop).ok_or(io::ErrorKind::TimedOut.into())
 }
 /// The settings in force.
 struct Settings {
@@ -38,7 +58,7 @@ impl Settings {
 #[serde(untagged)]
 enum SettingsRequest {
     Edit(SettingsChanges),
-    Replace(config::Config),
+    Replace(config::SettingsFields),
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -94,6 +114,7 @@ impl Administration {
             project_monitor: OnceLock::new(),
             dictionary: OnceLock::new(),
             llm,
+            patience: Duration::from_secs(5),
         }
     }
     /// Answers a request, with whether the settings file and the learning
@@ -164,6 +185,11 @@ impl Administration {
                 serde_json::json!({"reloaded":true})
             }
             Action::GetSettings => {
+                let query: Option<config::SettingsQuery> = if request.json.is_empty() {
+                    None
+                } else {
+                    serde_json::from_str(&request.json).map_err(|_| io::ErrorKind::InvalidInput)?
+                };
                 let mut current = self.settings.lock().map_err(|_| io::ErrorKind::Other)?;
                 // The file may have been repaired or removed since. Reading it
                 // again writes nothing; settings that can be read take effect.
@@ -175,18 +201,17 @@ impl Administration {
                     let _ = self.adopt(&mut current, settings, tx);
                 }
                 settings_state = Some(current.state());
-                serde_json::to_value(&current.config)?
+                serde_json::Value::Object(query.unwrap_or_default().select(&current.config)?)
             }
             Action::SetSettings => {
                 let edit: SettingsRequest = serde_json::from_str(&request.json)
                     .map_err(|_| io::ErrorKind::InvalidInput)?;
                 let mut current = self.settings.lock().map_err(|_| io::ErrorKind::Other)?;
                 let settings = match edit {
-                    SettingsRequest::Replace(settings) => settings,
+                    SettingsRequest::Replace(fields) => current.config.replace(fields)
+                        .map_err(|_| io::ErrorKind::InvalidInput)?,
                     SettingsRequest::Edit(edit) => {
-                        let serde_json::Value::Object(mut merged) = serde_json::to_value(&current.config)? else {
-                            return Err(io::ErrorKind::InvalidData.into());
-                        };
+                        let mut merged = current.config.fields()?;
                         merged.extend(edit.changes);
                         serde_json::from_value(serde_json::Value::Object(merged))
                             .map_err(|_| io::ErrorKind::InvalidInput)?
@@ -198,8 +223,10 @@ impl Administration {
                 if settings.llm && !current.config.llm && !self.llm.ready() {
                     return Err(io::ErrorKind::Unsupported.into());
                 }
-                self.apply_settings(&mut current, settings, tx)?;
-                serde_json::json!({"saved":true})
+                // The file is saved from here on. Whether the worker types
+                // by it already is a separate answer, which the reply names.
+                let reach = self.apply_settings(&mut current, settings, tx)?;
+                serde_json::json!({"saved":true,"input":reach_name(reach)})
             }
             #[allow(deprecated)]
             Action::SetLearningApps => return Err(io::ErrorKind::Unsupported.into()),
@@ -208,8 +235,10 @@ impl Administration {
                     .map_err(|_| io::ErrorKind::InvalidInput)?;
                 let mut current = self.settings.lock().map_err(|_| io::ErrorKind::Other)?;
                 let settings = edit.apply(&current.config)?;
-                self.apply_settings(&mut current, settings, tx)?;
-                serde_json::to_value(&current.config)?
+                confirmed(self.apply_settings(&mut current, settings, tx)?)?;
+                // This action predates field negotiation. Clients read their
+                // full negotiated settings with GetSettings after the edit.
+                serde_json::Value::Object(config::SettingsQuery::default().select(&current.config)?)
             }
             Action::LlmStatus => serde_json::to_value(self.llm.status())?,
             Action::LlmImport => {
@@ -241,7 +270,7 @@ impl Administration {
                 if result != kanade_llm::manager::RemoveResult::Busy && current.config.llm {
                     let mut settings = current.config.clone();
                     settings.llm = false;
-                    self.apply_settings(&mut current, settings, tx)?;
+                    confirmed(self.apply_settings(&mut current, settings, tx)?)?;
                 }
                 serde_json::json!({"result": result})
             }
@@ -379,7 +408,7 @@ impl Administration {
             if !current.config.llm {
                 let mut settings = current.config.clone();
                 settings.llm = true;
-                admin.apply_settings(&mut current, settings, &tx)?;
+                confirmed(admin.apply_settings(&mut current, settings, &tx)?)?;
             }
             Ok(())
         }))))
@@ -441,18 +470,25 @@ impl Administration {
     }
     /// Saves, applies to the engine and updates the model service, in that
     /// order. A settings file that could not be read is refused rather than
-    /// written over.
+    /// written over. Once the file is saved, a missing engine response leaves
+    /// application unconfirmed, even if its queue has already closed.
     fn apply_settings(
         &self,
         current: &mut Settings,
         settings: config::Config,
         tx: &SyncSender<Work>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Reach> {
         if current.unreadable {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         settings.save(&self.settings_file())?;
-        self.adopt(current, settings, tx)
+        match self.adopt(current, settings.clone(), tx) {
+            Ok(reach) => Ok(reach),
+            Err(_) => {
+                current.config = settings;
+                Ok(None)
+            }
+        }
     }
     /// Applies settings to the engine and the model service without saving.
     /// Settings handed to the engine are the ones in force from then on: it
@@ -463,7 +499,7 @@ impl Administration {
         current: &mut Settings,
         settings: config::Config,
         tx: &SyncSender<Work>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Reach> {
         let (ack, done) = mpsc::sync_channel(1);
         tx.send(Work::Configure(settings.clone(), ack))
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
@@ -472,9 +508,14 @@ impl Administration {
             config: settings,
             unreadable: false,
         };
-        done.recv_timeout(Duration::from_secs(5))
-            .map_err(|_| io::ErrorKind::TimedOut)?;
-        Ok(())
+        Ok(done.recv_timeout(self.patience).ok())
+    }
+    /// Shortens the wait for the engine's answer, for a test of an engine
+    /// that does not give one.
+    #[cfg(test)]
+    pub(super) fn with_patience(mut self, patience: Duration) -> Self {
+        self.patience = patience;
+        self
     }
     fn learner(&self) -> io::Result<&LearningService> {
         self.learning

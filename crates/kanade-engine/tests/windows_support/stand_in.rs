@@ -9,6 +9,8 @@
 //! the expected engine relative to this program's folder. Like the text
 //! service beside the installed engine, this program names it by the native
 //! path next to its own, which needs no drive letter.
+//! `space <endpoint> <engine>` exercises successive changes to the width of
+//! an idle Space. Its test server supplies its full native executable path.
 
 /// A command line this program does not know.
 const USAGE: i32 = 64;
@@ -76,6 +78,48 @@ mod frontend {
             1
         }
     }
+
+    /// Two idle presses, using the TSF Test/Down decisions on a single connection.
+    pub fn space_changes(endpoint: &OsStr, engine: &OsStr) -> i32 {
+        let pipe = match connect(endpoint, engine) {
+            Ok(pipe) => pipe,
+            Err(code) => return code,
+        };
+        let Ok(mut client) = Client::connect(pipe) else {
+            return 3;
+        };
+        let space = Key {
+            special: SpecialKey::Space as i32,
+            ..Default::default()
+        };
+        let context = Context {
+            privacy: Privacy::Private as i32,
+            ..Default::default()
+        };
+        let mut editor = Editor(String::new());
+        for expected in [true, false] {
+            // As in OnTestKeyDown, a key that looks like the application's
+            // is observed once, since the host may never deliver Down.
+            if !client.would_consume(&space, Privacy::Private)
+                && client.key(space.clone(), context.clone(), true, &mut editor)
+            {
+                return 4;
+            }
+            let consumed = client.would_consume(&space, Privacy::Private)
+                && client.deliver(space.clone(), context.clone(), &mut editor);
+            if consumed != expected {
+                return 5;
+            }
+            if !consumed {
+                editor.0.push(' ');
+            }
+        }
+        if editor.0 == "\u{3000} " && client.is_connected() {
+            0
+        } else {
+            1
+        }
+    }
 }
 
 fn main() {
@@ -83,6 +127,8 @@ fn main() {
     let code = match arguments.as_slice() {
         #[cfg(windows)]
         [mode, endpoint, engine] if mode == "type" => frontend::type_word(endpoint, engine),
+        #[cfg(windows)]
+        [mode, endpoint, engine] if mode == "space" => frontend::space_changes(endpoint, engine),
         _ => USAGE,
     };
     std::process::exit(code);

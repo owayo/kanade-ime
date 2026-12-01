@@ -57,6 +57,12 @@ pub fn starts_composition(key: &Key) -> bool {
         && key.text.bytes().all(|c| c.is_ascii_graphic())
 }
 
+/// The Space key without any modifier. With nothing composed its owner is a
+/// setting: see `KeyPolicySummary::idle_space`.
+pub fn is_plain_space(key: &Key) -> bool {
+    key.special == SpecialKey::Space as i32 && key.modifiers == 0 && key.text.is_empty()
+}
+
 /// Matches the pinned keymap's explicit history-removal command, not text deletion.
 pub fn is_history_delete(key: &Key) -> bool {
     key.text.is_empty() && key.special == SpecialKey::Delete as i32 && key.modifiers == MOD_CONTROL
@@ -102,6 +108,11 @@ pub struct Client<T> {
     applied_seq: u64,
     last_reading: String,
     policy: KeyPolicySummary,
+    // A peer advertising an initial key policy can resolve the current
+    // idle-space setting itself when the host delivers a key in one call.
+    resolves_idle_space: bool,
+    #[cfg(windows)]
+    space_event: Option<crate::windows::SpaceReader>,
     blocked: bool,
     held: bool,
     /// The hold cannot be restored; only an explicit action ends it.
@@ -121,6 +132,7 @@ fn handshake<T: Transport>(transport: &mut T) -> io::Result<Welcome> {
         body: Some(request::Body::Hello(Hello {
             min_version: OLDEST_VERSION,
             max_version: CURRENT_VERSION,
+            ..Default::default()
         })),
     })?;
     let Some(response::Body::Welcome(welcome)) = response.body else {
@@ -132,24 +144,45 @@ fn handshake<T: Transport>(transport: &mut T) -> io::Result<Welcome> {
     Ok(welcome)
 }
 
+/// What a welcome says about a Space typed while nothing is composed. An
+/// engine from before the field says nothing, and the key then passes to the
+/// application as it always did.
+fn idle_space(welcome: &Welcome) -> bool {
+    welcome.key_policy.is_some_and(|policy| policy.idle_space)
+}
+
 impl KeyPolicySummary {
     /// Whether the current conversion state owns the translated key.
     pub fn would_consume(&self, key: &Key) -> bool {
         if !self.enabled {
             return false;
         }
+        // Command+Space and Win+Space switch input sources or open a system
+        // search. The worker cannot be told of the modifier and would take
+        // the key for a plain Space, so the chord is never the input method's.
+        if key.special == SpecialKey::Space as i32 && key.modifiers & MOD_META != 0 {
+            return false;
+        }
         if key.modifiers & (MOD_CONTROL | MOD_ALT | MOD_META) != 0 {
             return self.composing
                 && (key.special != SpecialKey::None as i32 || is_conversion_control(key));
         }
-        self.composing || starts_composition(key)
+        // With nothing composed a plain Space is the input method's only
+        // while the settings make it a fullwidth space. A halfwidth one, and
+        // every modified one, is typed by the application. This is not a key
+        // that starts a composition: while the engine is away it passes.
+        self.composing || starts_composition(key) || (self.idle_space && is_plain_space(key))
     }
 }
 
 impl<T: Transport> Client<T> {
     pub fn connect(mut transport: T) -> io::Result<Self> {
         let welcome = handshake(&mut transport)?;
+        let idle_space = idle_space(&welcome);
         Ok(Self {
+            resolves_idle_space: welcome.key_policy.is_some(),
+            #[cfg(windows)]
+            space_event: crate::windows::SpaceReader::open(welcome.space_event),
             learning_apps: welcome.learning_apps,
             learning_policy: welcome.learning_policy,
             transport: Some(transport),
@@ -164,6 +197,7 @@ impl<T: Transport> Client<T> {
             last_reading: String::new(),
             policy: KeyPolicySummary {
                 enabled: true,
+                idle_space,
                 ..Default::default()
             },
             blocked: false,
@@ -189,6 +223,14 @@ impl<T: Transport> Client<T> {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let welcome = handshake(&mut transport)?;
+        // The settings may have changed while this client was not connected.
+        // A held composition keeps the rest of its policy until it is restored.
+        self.policy.idle_space = idle_space(&welcome);
+        self.resolves_idle_space = welcome.key_policy.is_some();
+        #[cfg(windows)]
+        {
+            self.space_event = crate::windows::SpaceReader::open(welcome.space_event);
+        }
         self.learning_apps = welcome.learning_apps;
         self.learning_policy = welcome.learning_policy;
         self.transport = Some(transport);
@@ -205,13 +247,30 @@ impl<T: Transport> Client<T> {
     }
     /// TSF OnTestKeyDown must only consult this local summary.
     pub fn would_consume(&self, key: &Key, privacy: Privacy) -> bool {
-        privacy != Privacy::Password && self.key_policy().would_consume(key)
+        privacy != Privacy::Password && self.policy_for(is_plain_space(key)).would_consume(key)
     }
     /// Local ownership while a native callback has the client checked out.
     pub fn key_policy(&self) -> KeyPolicySummary {
+        self.policy_for(true)
+    }
+    fn policy_for(&self, _refresh_space: bool) -> KeyPolicySummary {
         if self.blocked || (self.transport.is_none() && !self.held) {
             KeyPolicySummary::default()
         } else {
+            #[cfg(windows)]
+            if _refresh_space
+                && !self.policy.composing
+                && self.transport.is_some()
+                && let Some(idle_space) = self
+                    .space_event
+                    .as_ref()
+                    .and_then(|event| event.fullwidth())
+            {
+                return KeyPolicySummary {
+                    idle_space,
+                    ..self.policy
+                };
+            }
             self.policy
         }
     }
@@ -239,6 +298,28 @@ impl<T: Transport> Client<T> {
     ) -> bool {
         self.key_result(key, context, passed_through, document)
             .unwrap_or(self.held || self.blocked)
+    }
+    /// Decides who owns a key and delivers it, for a frontend whose host asks
+    /// once per key whether the input method took it.
+    ///
+    /// The engine applies its current width to a plain Space in the same
+    /// exchange. Its setting can have changed since the welcome or last
+    /// reply. An older engine always observes an idle Space as passed.
+    pub fn deliver(&mut self, key: Key, context: Context, document: &mut impl Document) -> bool {
+        self.deliver_result(key, context, document)
+            .unwrap_or(self.held || self.blocked)
+    }
+    /// Preserves the missing-reply result for native hosts that manage outages.
+    pub fn deliver_result(
+        &mut self,
+        key: Key,
+        context: Context,
+        document: &mut impl Document,
+    ) -> Option<bool> {
+        let privacy = Privacy::try_from(context.privacy).unwrap_or(Privacy::Unknown);
+        let route_space = self.resolves_idle_space && self.policy.enabled && is_plain_space(&key);
+        let passed = !route_space && !self.would_consume(&key, privacy);
+        self.key_result(key, context, passed, document)
     }
     /// None when the key did not get a valid reply. An applied reply still
     /// has its own result if the subsequent acknowledgement could not be sent.

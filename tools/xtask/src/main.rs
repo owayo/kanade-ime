@@ -133,6 +133,9 @@ fn generate(root: &Path) -> Result<()> {
         .protoc_executable(compiler)
         .out_dir(target)
         .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
+        .field_attribute("kanade.Hello.management_only", "#[serde(default)]")
+        .field_attribute("kanade.Welcome.space_event", "#[serde(default)]")
+        .field_attribute("kanade.KeyPolicySummary.idle_space", "#[serde(default)]")
         .field_attribute("kanade.CandidateItem.ai_recommended", "#[serde(default)]")
         .field_attribute(
             "kanade.CandidatePage.refinement_outcome",

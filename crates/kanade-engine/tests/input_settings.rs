@@ -1,0 +1,661 @@
+// SPDX-License-Identifier: MIT
+//! When the saved input settings (the width of an idle space, punctuation and
+//! symbols) are handed to the worker, and what frontends are told of them.
+//! A scripted backend records every call; no worker is involved.
+use kanade_engine::{Engine, InputChange, config::Config};
+use kanade_ipc::*;
+use kanade_mozc::{
+    ConversionEngine, Error, FocusCandidate, InputSettings, PunctuationMethod, Result, SessionId,
+    Snapshot, SpaceCharacterForm,
+};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+const APP: &str = "com.example.Editor";
+const CANDIDATES: [&str; 3] = ["一", "二", "三"];
+
+/// Every call the engine makes, in order.
+type Calls = Arc<Mutex<Vec<String>>>;
+#[derive(Default)]
+struct Composition {
+    reading: String,
+    /// The candidate shown, once the reading was converted.
+    chosen: Option<usize>,
+}
+/// Types as its input settings say, as far as these tests look: the marks
+/// of `,` and `.`, and a Space with nothing composed.
+#[derive(Default)]
+struct Backend {
+    calls: Calls,
+    refuse_input: Arc<AtomicBool>,
+    input: InputSettings,
+    next: u64,
+    sessions: HashMap<SessionId, Composition>,
+}
+impl Backend {
+    fn log(&self, call: impl Into<String>) {
+        self.calls.lock().unwrap().push(call.into());
+    }
+    fn shown(&self, id: SessionId) -> Snapshot {
+        let composition = &self.sessions[&id];
+        let value = match composition.chosen {
+            Some(chosen) => CANDIDATES[chosen].to_owned(),
+            None => composition.reading.clone(),
+        };
+        Snapshot {
+            consumed: true,
+            converting: composition.chosen.is_some(),
+            selected: composition.chosen.unwrap_or(0),
+            candidates: if composition.chosen.is_some() {
+                CANDIDATES
+                    .iter()
+                    .map(|value| FocusCandidate {
+                        value: (*value).into(),
+                        reading: composition.reading.clone(),
+                        annotation: String::new(),
+                        transliteration: false,
+                        history_deletable: false,
+                    })
+                    .collect()
+            } else {
+                vec![]
+            },
+            preedit: Preedit {
+                cursor_utf16: utf16_len(&value),
+                segments: if value.is_empty() {
+                    vec![]
+                } else {
+                    vec![Segment {
+                        reading: composition.reading.clone(),
+                        value_utf16: utf16_len(&value),
+                        focused: composition.chosen.is_some(),
+                        value,
+                    }]
+                },
+            },
+            ..Default::default()
+        }
+    }
+    fn commit(&mut self, id: SessionId) -> Snapshot {
+        let shown = self.shown(id);
+        let composition = std::mem::take(self.sessions.get_mut(&id).unwrap());
+        let value = surface(&shown.preedit);
+        Snapshot {
+            consumed: !value.is_empty(),
+            undo_mozc_commit: !value.is_empty(),
+            commit: (!value.is_empty()).then(|| Commit {
+                reading: composition.reading,
+                value,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+}
+impl ConversionEngine for Backend {
+    fn add_history(&mut self, _: &str, _: &str) -> Result<()> {
+        Ok(())
+    }
+    fn create_session(&mut self) -> Result<SessionId> {
+        self.next += 1;
+        let id = SessionId::scripted(self.next);
+        self.sessions.insert(id, Composition::default());
+        Ok(id)
+    }
+    fn delete_session(&mut self, id: SessionId) -> Result<()> {
+        self.log("delete");
+        self.sessions.remove(&id);
+        Ok(())
+    }
+    fn set_privacy(&mut self, _: Privacy) -> Result<()> {
+        Ok(())
+    }
+    fn set_input(&mut self, input: InputSettings) -> Result<()> {
+        self.log(format!("input:{:?}/{:?}", input.space, input.punctuation));
+        if self.refuse_input.load(Ordering::Relaxed) {
+            return Err(Error::Protocol);
+        }
+        self.input = input;
+        Ok(())
+    }
+    fn input(&self) -> InputSettings {
+        self.input
+    }
+    fn key(&mut self, id: SessionId, key: &Key, _: &str) -> Result<Snapshot> {
+        self.log("key");
+        let marks = self.input.punctuation.marks();
+        let fullwidth = self.input.fullwidth_idle_space();
+        let composition = self.sessions.get_mut(&id).ok_or(Error::Protocol)?;
+        if key.special == SpecialKey::Enter as i32 {
+            return Ok(self.commit(id));
+        }
+        if key.special == SpecialKey::Space as i32 {
+            if !composition.reading.is_empty() {
+                composition.chosen = Some(0);
+                return Ok(self.shown(id));
+            }
+            // With nothing composed the worker types a fullwidth space, or
+            // leaves a halfwidth one to the application.
+            return Ok(Snapshot {
+                consumed: fullwidth,
+                commit: fullwidth.then(|| Commit {
+                    value: "\u{3000}".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+        composition.reading.push_str(&match key.text.as_str() {
+            "," => marks[0].to_string(),
+            "." => marks[1].to_string(),
+            text => text.to_owned(),
+        });
+        Ok(self.shown(id))
+    }
+    fn select(&mut self, id: SessionId, value: &str) -> Result<Snapshot> {
+        self.log("select");
+        let chosen = CANDIDATES.iter().position(|candidate| *candidate == value);
+        self.sessions.get_mut(&id).ok_or(Error::Protocol)?.chosen =
+            Some(chosen.ok_or(Error::StaleCandidate)?);
+        Ok(self.shown(id))
+    }
+    fn delete_candidate_history(&mut self, _: SessionId, _: &str) -> Result<Snapshot> {
+        Err(Error::StaleCandidate)
+    }
+    fn submit(&mut self, id: SessionId) -> Result<Snapshot> {
+        self.log("submit");
+        Ok(self.commit(id))
+    }
+    fn reset(&mut self, id: SessionId) -> Result<()> {
+        self.log("reset");
+        self.sessions.insert(id, Composition::default());
+        Ok(())
+    }
+    fn undo_learning(&mut self, _: SessionId) -> Result<()> {
+        self.log("undo");
+        Ok(())
+    }
+    fn sync(&mut self) -> Result<()> {
+        self.log("sync");
+        Ok(())
+    }
+}
+
+/// One frontend and what it last heard from the engine.
+struct Peer {
+    connection: u64,
+    revision: Revision,
+    seq: u64,
+    /// Who owns an idle Space, as the last welcome or reply said.
+    idle_space: bool,
+}
+struct Fixture {
+    engine: Engine<Backend>,
+    calls: Calls,
+    refuse_input: Arc<AtomicBool>,
+}
+fn fixture() -> Fixture {
+    let backend = Backend::default();
+    let (calls, refuse_input) = (backend.calls.clone(), backend.refuse_input.clone());
+    Fixture {
+        engine: Engine::new(backend, None),
+        calls,
+        refuse_input,
+    }
+}
+fn settings(space: SpaceCharacterForm, punctuation: PunctuationMethod) -> Config {
+    Config {
+        space_character_form: space,
+        punctuation_method: punctuation,
+        ..Default::default()
+    }
+}
+const WIDE: SpaceCharacterForm = SpaceCharacterForm::FullWidth;
+const NARROW: SpaceCharacterForm = SpaceCharacterForm::HalfWidth;
+const JAPANESE: PunctuationMethod = PunctuationMethod::ToutenKuten;
+const WESTERN: PunctuationMethod = PunctuationMethod::CommaPeriod;
+impl Fixture {
+    fn open(&mut self) -> Peer {
+        let welcome = self
+            .engine
+            .open(&Hello {
+                min_version: OLDEST_VERSION,
+                max_version: CURRENT_VERSION,
+                ..Default::default()
+            })
+            .unwrap();
+        Peer {
+            connection: welcome.connection,
+            revision: Revision {
+                connection: welcome.connection,
+                context: 1,
+                composition: 0,
+            },
+            seq: 0,
+            idle_space: welcome.key_policy.unwrap().idle_space,
+        }
+    }
+    /// Sends a key and returns its reply without acknowledging it.
+    fn send(&mut self, peer: &mut Peer, key: Key, passed_through: bool) -> KeyReply {
+        peer.seq += 1;
+        let request = Request {
+            body: Some(request::Body::Key(KeyRequest {
+                revision: Some(peer.revision),
+                event_seq: peer.seq,
+                key: Some(key),
+                context: Some(Context {
+                    privacy: Privacy::Normal as i32,
+                    app: APP.into(),
+                    ..Default::default()
+                }),
+                passed_through,
+            })),
+        };
+        let response = self.engine.handle(peer.connection, request).unwrap();
+        let Some(response::Body::Key(reply)) = response.unwrap().body else {
+            panic!("expected a key reply");
+        };
+        peer.revision = reply.revision.unwrap();
+        peer.idle_space = reply.key_policy.unwrap().idle_space;
+        reply
+    }
+    fn ack(
+        &mut self,
+        peer: &Peer,
+        reply: &KeyReply,
+        applied: bool,
+    ) -> std::result::Result<Option<Response>, failure::Code> {
+        let request = Request {
+            body: Some(request::Body::Ack(Ack {
+                revision: reply.revision,
+                event_seq: reply.event_seq,
+                applied,
+            })),
+        };
+        self.engine.handle(peer.connection, request)
+    }
+    /// A key the document accepted.
+    fn press(&mut self, peer: &mut Peer, key: Key) -> KeyReply {
+        let reply = self.send(peer, key, false);
+        assert_eq!(self.ack(peer, &reply, true), Ok(None));
+        reply
+    }
+    fn written(&self) -> Vec<String> {
+        let calls = self.calls.lock().unwrap();
+        calls
+            .iter()
+            .filter(|call| call.starts_with("input:"))
+            .cloned()
+            .collect()
+    }
+    fn count(&self, name: &str) -> usize {
+        let calls = self.calls.lock().unwrap();
+        calls.iter().filter(|call| *call == name).count()
+    }
+}
+fn typed(text: &str) -> Key {
+    Key {
+        text: text.into(),
+        ..Default::default()
+    }
+}
+fn special(key: SpecialKey) -> Key {
+    Key {
+        special: key as i32,
+        ..Default::default()
+    }
+}
+fn shown(reply: &KeyReply) -> String {
+    reply.preedit.as_ref().map(surface).unwrap_or_default()
+}
+fn committed(reply: &KeyReply) -> Option<&str> {
+    reply.commit.as_ref().map(|commit| commit.value.as_str())
+}
+
+#[test]
+fn settings_that_change_nothing_typed_send_the_worker_nothing() {
+    let mut f = fixture();
+    let mut peer = f.open();
+    // A first start hands over the settings the worker was started with.
+    assert_eq!(f.engine.configure(Config::default()), InputChange::Applied);
+    // Display settings, switches and the same settings saved again.
+    for changed in [
+        Config {
+            font_size: 24.0,
+            page_size: 5,
+            ..Default::default()
+        },
+        Config {
+            learning: false,
+            punctuation_commit: true,
+            emoji_dictionary: false,
+            learning_excluded_apps: vec![APP.into()],
+            ..Default::default()
+        },
+        Config::default(),
+        Config::default(),
+    ] {
+        assert_eq!(f.engine.configure(changed), InputChange::Applied);
+        assert_eq!(f.engine.settle_input(), InputChange::Applied);
+    }
+    // The same during a composition: there is nothing to wait for.
+    f.press(&mut peer, typed("k"));
+    let display = Config {
+        font_size: 30.0,
+        ..Default::default()
+    };
+    assert_eq!(f.engine.configure(display), InputChange::Applied);
+    assert!(f.written().is_empty());
+}
+
+#[test]
+fn a_change_with_nothing_composed_is_written_once_and_told_to_every_frontend() {
+    let mut f = fixture();
+    let mut open = f.open();
+    assert!(!open.idle_space);
+    assert_eq!(
+        f.engine.configure(settings(WIDE, WESTERN)),
+        InputChange::Applied
+    );
+    assert_eq!(f.written(), ["input:FullWidth/CommaPeriod"]);
+    // Saved again, and settled again: the worker already types that way.
+    assert_eq!(
+        f.engine.configure(settings(WIDE, WESTERN)),
+        InputChange::Applied
+    );
+    assert_eq!(f.engine.settle_input(), InputChange::Applied);
+    assert_eq!(f.written().len(), 1);
+    // A new connection hears of it before its first key.
+    let mut fresh = f.open();
+    assert!(fresh.idle_space);
+    let space = f.press(&mut fresh, special(SpecialKey::Space));
+    assert!(space.consumed);
+    assert_eq!(committed(&space), Some("\u{3000}"));
+    // A frontend that was open all along has not heard yet. It leaves its
+    // Space to the application, and the reply tells it for the next one.
+    let passed = f.send(&mut open, special(SpecialKey::Space), true);
+    assert!(!passed.consumed && passed.commit.is_none());
+    assert!(open.idle_space);
+    assert_eq!(f.ack(&open, &passed, true), Ok(None));
+    // The key left to the application was not shown to the worker.
+    assert_eq!(f.count("key"), 1);
+    let comma = f.press(&mut open, typed(","));
+    assert_eq!(shown(&comma), "，");
+    // Back to halfwidth: one more write, and frontends hear of that too.
+    f.press(&mut open, special(SpecialKey::Enter));
+    assert_eq!(
+        f.engine.configure(settings(NARROW, WESTERN)),
+        InputChange::Applied
+    );
+    assert_eq!(
+        f.written(),
+        ["input:FullWidth/CommaPeriod", "input:HalfWidth/CommaPeriod"]
+    );
+    assert!(!f.open().idle_space);
+    // The frontend that still believes the key is its own sends it. The
+    // worker declines it, so the application types the space, once.
+    assert!(fresh.idle_space);
+    let declined = f.send(&mut fresh, special(SpecialKey::Space), false);
+    assert!(!declined.consumed && declined.commit.is_none());
+    assert!(shown(&declined).is_empty());
+    assert!(!fresh.idle_space);
+}
+
+#[test]
+fn a_change_waits_for_the_composition_and_the_acknowledgement_then_is_written_once() {
+    let mut f = fixture();
+    let mut composing = f.open();
+    let mut idle = f.open();
+    // The edit of this key is not acknowledged yet.
+    let first = f.send(&mut composing, typed("k"), false);
+    assert_eq!(
+        f.engine.configure(settings(WIDE, WESTERN)),
+        InputChange::Deferred
+    );
+    assert_eq!(f.engine.settle_input(), InputChange::Deferred);
+    assert_eq!(f.ack(&composing, &first, true), Ok(None));
+    // Acknowledged, and the composition is still displayed.
+    assert_eq!(f.engine.settle_input(), InputChange::Deferred);
+    assert!(f.written().is_empty());
+    // Input goes on as before the change, for every frontend.
+    let comma = f.press(&mut composing, typed(","));
+    assert_eq!(shown(&comma), "k、");
+    assert!(!composing.idle_space && !f.open().idle_space);
+    let passed = f.send(&mut idle, special(SpecialKey::Space), true);
+    assert!(!idle.idle_space);
+    assert_eq!(f.ack(&idle, &passed, true), Ok(None));
+    assert_eq!(f.engine.settle_input(), InputChange::Deferred);
+    // The commit is in the reply; the document has not confirmed it.
+    let enter = f.send(&mut composing, special(SpecialKey::Enter), false);
+    assert_eq!(committed(&enter), Some("k、"));
+    assert_eq!(f.engine.settle_input(), InputChange::Deferred);
+    assert!(f.written().is_empty());
+    let before = f.calls.lock().unwrap().len();
+    assert_eq!(f.ack(&composing, &enter, true), Ok(None));
+    // Nothing is left to wait for. One write, after everything else.
+    assert_eq!(f.engine.settle_input(), InputChange::Applied);
+    assert_eq!(
+        f.calls.lock().unwrap()[before..],
+        ["input:FullWidth/CommaPeriod"]
+    );
+    assert_eq!(f.engine.settle_input(), InputChange::Applied);
+    assert_eq!(f.written().len(), 1);
+    // Both frontends hear of it with their next reply.
+    let comma = f.press(&mut composing, typed(","));
+    assert_eq!(shown(&comma), "，");
+    assert!(composing.idle_space);
+    let passed = f.send(&mut idle, special(SpecialKey::Space), true);
+    assert!(idle.idle_space && !passed.consumed);
+}
+
+#[test]
+fn a_rejected_or_abandoned_edit_is_undone_before_the_change_is_written() {
+    for abandoned in [false, true] {
+        let mut f = fixture();
+        let mut peer = f.open();
+        f.press(&mut peer, typed("k"));
+        let enter = f.send(&mut peer, special(SpecialKey::Enter), false);
+        assert_eq!(committed(&enter), Some("k"));
+        f.calls.lock().unwrap().clear();
+        // Saved while the document has not confirmed the commit. The worker
+        // is told nothing: the write would end what its session can undo.
+        assert_eq!(
+            f.engine.configure(settings(NARROW, WESTERN)),
+            InputChange::Deferred
+        );
+        assert!(f.calls.lock().unwrap().is_empty());
+        if abandoned {
+            // The frontend went away without acknowledging.
+            f.engine.close(peer.connection);
+        } else {
+            assert_eq!(f.ack(&peer, &enter, false), Err(failure::Code::Unavailable));
+        }
+        assert_eq!(f.engine.settle_input(), InputChange::Applied);
+        let calls = f.calls.lock().unwrap().clone();
+        let undone = calls.iter().position(|call| call == "undo").unwrap();
+        let written = calls
+            .iter()
+            .position(|call| call.starts_with("input:"))
+            .unwrap();
+        assert!(undone < written, "{calls:?}");
+        assert_eq!(calls.last().unwrap(), "input:HalfWidth/CommaPeriod");
+    }
+}
+
+#[test]
+fn changes_saved_while_waiting_are_written_once_as_the_last_one() {
+    let mut f = fixture();
+    let mut peer = f.open();
+    f.press(&mut peer, typed("k"));
+    for (space, punctuation) in [(WIDE, JAPANESE), (WIDE, WESTERN), (NARROW, WESTERN)] {
+        assert_eq!(
+            f.engine.configure(settings(space, punctuation)),
+            InputChange::Deferred
+        );
+    }
+    assert!(f.written().is_empty());
+    f.press(&mut peer, special(SpecialKey::Enter));
+    assert_eq!(f.engine.settle_input(), InputChange::Applied);
+    assert_eq!(f.written(), ["input:HalfWidth/CommaPeriod"]);
+    // A change taken back before it could be written is never written.
+    f.press(&mut peer, typed("k"));
+    assert_eq!(
+        f.engine.configure(settings(WIDE, JAPANESE)),
+        InputChange::Deferred
+    );
+    assert_eq!(
+        f.engine.configure(settings(NARROW, WESTERN)),
+        InputChange::Applied
+    );
+    f.press(&mut peer, special(SpecialKey::Enter));
+    assert_eq!(f.engine.settle_input(), InputChange::Applied);
+    assert_eq!(f.written().len(), 1);
+    // Ending the composition by a reset of its context counts as well.
+    f.press(&mut peer, typed("k"));
+    assert_eq!(
+        f.engine.configure(settings(WIDE, WESTERN)),
+        InputChange::Deferred
+    );
+    let reset = Request {
+        body: Some(request::Body::Reset(Reset { context: 2 })),
+    };
+    f.engine.handle(peer.connection, reset).unwrap();
+    assert_eq!(f.engine.settle_input(), InputChange::Applied);
+    assert_eq!(f.written().len(), 2);
+}
+
+#[test]
+fn a_write_the_worker_did_not_take_is_reported_and_frontends_are_not_told_of_it() {
+    let mut f = fixture();
+    f.refuse_input.store(true, Ordering::Relaxed);
+    assert_eq!(
+        f.engine.configure(settings(WIDE, WESTERN)),
+        InputChange::Failed
+    );
+    // What the worker types is not known; nobody is told of the new
+    // settings. The engine process replaces the worker before more input.
+    assert!(!f.open().idle_space);
+    assert_eq!(f.engine.settle_input(), InputChange::Failed);
+    assert_eq!(f.written().len(), 2);
+    // Once a write succeeds, as the first configuration of a replacement
+    // does, they are in force.
+    f.refuse_input.store(false, Ordering::Relaxed);
+    assert_eq!(f.engine.settle_input(), InputChange::Applied);
+    assert!(f.open().idle_space);
+    assert_eq!(f.written().len(), 3);
+}
+
+#[test]
+fn punctuation_commit_follows_the_marks_the_worker_types() {
+    for punctuation in PunctuationMethod::ALL {
+        let mut f = fixture();
+        let chosen = Config {
+            punctuation_commit: true,
+            punctuation_method: punctuation,
+            ..Default::default()
+        };
+        assert_eq!(f.engine.configure(chosen), InputChange::Applied);
+        let mut peer = f.open();
+        let [comma, period] = punctuation.marks();
+        for (key, mark) in [(",", comma), (".", period)] {
+            assert_eq!(shown(&f.press(&mut peer, typed("k"))), "k");
+            let reply = f.press(&mut peer, typed(key));
+            assert_eq!(
+                committed(&reply),
+                Some(format!("k{mark}").as_str()),
+                "{punctuation:?}"
+            );
+            assert!(shown(&reply).is_empty());
+            // After a digit the mark belongs to a number and stays composed.
+            f.press(&mut peer, typed("1"));
+            let number = f.press(&mut peer, typed(key));
+            assert!(number.commit.is_none(), "{punctuation:?}");
+            assert_eq!(shown(&number), format!("1{mark}"));
+            f.press(&mut peer, special(SpecialKey::Enter));
+        }
+        // The question and exclamation marks commit under every choice.
+        for mark in ["？", "！", "?", "!"] {
+            f.press(&mut peer, typed("k"));
+            let reply = f.press(&mut peer, typed(mark));
+            assert_eq!(committed(&reply), Some(format!("k{mark}").as_str()));
+        }
+        // A mark of another choice is an ordinary character here. It can
+        // still arrive, by a conversion to fullwidth alphanumerics for one.
+        for other in ['、', '。', '，', '．'] {
+            if [comma, period].contains(&other) {
+                continue;
+            }
+            f.press(&mut peer, typed("k"));
+            let reply = f.press(&mut peer, typed(&other.to_string()));
+            assert!(reply.commit.is_none(), "{punctuation:?} {other}");
+            assert_eq!(shown(&reply), format!("k{other}"));
+            f.press(&mut peer, special(SpecialKey::Enter));
+        }
+    }
+}
+
+#[test]
+fn punctuation_commit_keeps_the_old_marks_until_the_change_is_written() {
+    let mut f = fixture();
+    let japanese = Config {
+        punctuation_commit: true,
+        ..Default::default()
+    };
+    f.engine.configure(japanese.clone());
+    let mut peer = f.open();
+    f.press(&mut peer, typed("k"));
+    let western = Config {
+        punctuation_method: WESTERN,
+        ..japanese
+    };
+    assert_eq!(f.engine.configure(western), InputChange::Deferred);
+    // The worker still types the old mark, and it still commits.
+    let reply = f.press(&mut peer, typed(","));
+    assert_eq!(committed(&reply), Some("k、"));
+    assert_eq!(f.engine.settle_input(), InputChange::Applied);
+    f.press(&mut peer, typed("k"));
+    let reply = f.press(&mut peer, typed(","));
+    assert_eq!(committed(&reply), Some("k，"));
+}
+
+#[test]
+fn space_converts_a_reading_and_moves_through_candidates_under_every_setting() {
+    for form in SpaceCharacterForm::ALL {
+        let mut f = fixture();
+        // Only the worker's own candidates, so that their number is known.
+        let chosen = Config {
+            space_character_form: form,
+            emoji_dictionary: false,
+            calculated_dates: false,
+            ..Default::default()
+        };
+        assert_eq!(f.engine.configure(chosen), InputChange::Applied);
+        let mut peer = f.open();
+        assert_eq!(peer.idle_space, form != NARROW);
+        f.press(&mut peer, typed("ぬ"));
+        let converted = f.press(&mut peer, special(SpecialKey::Space));
+        assert!(converted.consumed && converted.commit.is_none());
+        assert_eq!(shown(&converted), "一");
+        let page = converted.candidates.unwrap();
+        assert_eq!((page.selected, page.total), (0, 3));
+        // With the candidates displayed the key moves to the next one. It
+        // neither types a space nor reaches the application.
+        for expected in ["二", "三", "一"] {
+            let next = f.press(&mut peer, special(SpecialKey::Space));
+            assert!(next.consumed && next.commit.is_none(), "{form:?}");
+            assert_eq!(shown(&next), expected);
+        }
+        assert_eq!(f.count("select"), 3);
+        let enter = f.press(&mut peer, special(SpecialKey::Enter));
+        assert_eq!(committed(&enter), Some("一"));
+        // With nothing composed again, the setting decides.
+        let idle = f.press(&mut peer, special(SpecialKey::Space));
+        assert_eq!(idle.consumed, form != NARROW);
+        assert_eq!(committed(&idle), (form != NARROW).then_some("\u{3000}"));
+    }
+}

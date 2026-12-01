@@ -712,6 +712,28 @@ impl Shared {
     fn outage_scope(&self) -> bool {
         self.field.get() != FieldScope::Bypass && !self.secure.get()
     }
+    /// Whether the connected engine owns the translated key, by the policy
+    /// this thread last heard. Asks nobody.
+    fn engine_owns(&self, key: &Key) -> bool {
+        self.client.try_borrow().is_ok_and(|client| {
+            client
+                .as_ref()
+                .is_some_and(|client| client.would_consume(key, Privacy::Unknown))
+        })
+    }
+    /// Whether a Space typed while nothing is composed is the input method's,
+    /// as far as this thread has heard: from the reply being applied, or else
+    /// from the connection. For a key that arrives while the client is in use.
+    fn owns_idle_space(&self) -> bool {
+        let policy = self
+            .active_edit()
+            .map(|edit| edit.policy.get())
+            .or_else(|| {
+                let client = self.client.try_borrow().ok()?;
+                client.as_ref().map(Client::key_policy)
+            });
+        policy.is_some_and(|policy| policy.enabled && policy.idle_space)
+    }
     /// Only an idle, disconnected session can drop a starter.
     fn can_start_offline(&self) -> bool {
         self.editing.borrow().is_none()
@@ -1303,10 +1325,7 @@ impl Tip_Impl {
             (starter_virtual_key(w.0 as u32)
                 || k.special != SpecialKey::None as i32
                 || ipc::frontend::is_conversion_control(k))
-                && self.shared.client.try_borrow().is_ok_and(|c| {
-                    c.as_ref()
-                        .is_some_and(|c| c.would_consume(k, Privacy::Unknown))
-                })
+                && self.shared.engine_owns(k)
         });
         let outage_starter =
             self.shared.outage_scope() && key.as_ref().is_some_and(|k| is_starter(w, k));
@@ -1323,16 +1342,31 @@ impl Tip_Impl {
         } else {
             // An unconsumed key may never reach Down. Observe it once using
             // the connection and learning policy already checked here.
+            let mut claimed = false;
             if let Some(key) = key
                 && !self.shared.can_start_offline()
             {
                 if refresh_scope(&self.shared, context, field, true) == FieldScope::Bypass {
                     self.shared.suspend_secure();
                 } else {
+                    let space = ipc::frontend::is_plain_space(&key).then(|| key.clone());
                     self.shared.send_key(context, key, Delivery::Passed);
+                    // The reply carries the policy now in force. The setting
+                    // can have become fullwidth since this connection last
+                    // heard of it, and the Space is then the input method's
+                    // after all. Nothing was edited for the observation, so
+                    // Down types the fullwidth space, once, and the user has
+                    // it from the first key after the change. The opposite
+                    // change needs nothing here: the engine declines the key
+                    // at Down and the application types it.
+                    claimed = space.is_some_and(|key| self.shared.engine_owns(&key));
                 }
             }
-            KeyTest::Passed
+            if claimed {
+                KeyTest::Engine
+            } else {
+                KeyTest::Passed
+            }
         };
         self.shared.tested.set(Some(TestedKey {
             message,
@@ -1421,7 +1455,13 @@ impl Tip_Impl {
                             .map(|client| client.would_consume(key, Privacy::Unknown))
                     })
                     .unwrap_or_else(|| is_starter(w, key)),
-                _ => is_starter(w, key),
+                // A key for a session that does not exist yet finds nothing
+                // composed there. A starter is claimed for it, and so is a
+                // Space while the setting makes that a fullwidth space.
+                _ => {
+                    is_starter(w, key)
+                        || (ipc::frontend::is_plain_space(key) && self.shared.owns_idle_space())
+                }
             }
         };
         (owns, field)
@@ -1530,7 +1570,13 @@ impl Shared {
                     && client.would_consume(&key, Privacy::Unknown));
             doc.accept_displayed = matches!(delivery, Delivery::Queued) && is_enter(&key);
             let result =
-                client.key_result(key, observed, matches!(delivery, Delivery::Passed), doc);
+                if matches!(delivery, Delivery::Down) && key.special == SpecialKey::Space as i32 {
+                    // A host can deliver Down without Test. Preserve the same
+                    // pass-through rule for modifiers and older engines.
+                    client.deliver_result(key, observed, doc)
+                } else {
+                    client.key_result(key, observed, matches!(delivery, Delivery::Passed), doc)
+                };
             // Candidates of a lost session cannot be chosen any more.
             let held = client.is_held();
             if held {

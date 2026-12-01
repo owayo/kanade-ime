@@ -12,6 +12,110 @@ mod windows_support;
 use std::{ffi::OsStr, time::Duration};
 use windows_support::{Engine, sandbox, stand_in_binary};
 
+#[test]
+#[ignore = "requires the locked Mozc worker and the sandbox frontend"]
+fn a_connected_app_container_uses_each_new_width_on_its_first_space() {
+    use kanade_engine::{InputChange, config::Config};
+    use kanade_ipc::{self as ipc, windows};
+    use kanade_mozc::{Mozc, SpaceCharacterForm};
+
+    let endpoint = windows::instance_endpoint(&windows_support::label("space")).unwrap();
+    let mut listener = windows::Listener::bind_to(&endpoint).unwrap();
+    // The frontend verifies this test server just as it verifies the engine.
+    windows::identify_to_packages().unwrap();
+    let expected = windows::native_executable().unwrap();
+    let published = windows::SpacePublisher::create(false).unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
+    let mut engine = kanade_engine::Engine::new(worker, None);
+    let server = std::thread::spawn(move || {
+        let mut pipe = listener.accept().unwrap();
+        pipe.begin(ipc::FRAME_TIMEOUT);
+        let Some(ipc::request::Body::Hello(hello)) =
+            ipc::receive::<ipc::Request, _>(&mut pipe).unwrap().body
+        else {
+            panic!("expected input handshake");
+        };
+        let mut welcome = engine.open(&hello).unwrap();
+        let connection = welcome.connection;
+        welcome.space_event = published.id;
+        ipc::send(
+            &mut pipe,
+            &ipc::Response {
+                body: Some(ipc::response::Body::Welcome(welcome)),
+            },
+        )
+        .unwrap();
+
+        for (width, fullwidth) in [
+            (SpaceCharacterForm::FullWidth, true),
+            (SpaceCharacterForm::HalfWidth, false),
+        ] {
+            assert_eq!(
+                engine.configure(Config {
+                    space_character_form: width,
+                    ..Config::default()
+                }),
+                InputChange::Applied
+            );
+            published.publish(fullwidth);
+            // A Test that passes its observation can be followed by one Down.
+            // Each press has at most one claimed edit and its own applied ACK.
+            for attempt in 0..2 {
+                pipe.begin(ipc::FRAME_TIMEOUT);
+                let key = ipc::receive::<ipc::Request, _>(&mut pipe).unwrap();
+                let Some(ipc::request::Body::Key(request)) = &key.body else {
+                    panic!("expected Space");
+                };
+                assert!(
+                    request
+                        .key
+                        .as_ref()
+                        .is_some_and(ipc::frontend::is_plain_space)
+                );
+                let passed = request.passed_through;
+                let reply = engine.handle(connection, key).unwrap().unwrap();
+                let Some(ipc::response::Body::Key(edit)) = &reply.body else {
+                    panic!("expected key reply");
+                };
+                assert_eq!(
+                    edit.commit.as_ref().map(|value| value.value.as_str()),
+                    (fullwidth && !passed).then_some("\u{3000}")
+                );
+                ipc::send(&mut pipe, &reply).unwrap();
+                let ack = ipc::receive::<ipc::Request, _>(&mut pipe).unwrap();
+                assert!(
+                    matches!(&ack.body, Some(ipc::request::Body::Ack(ack)) if ack.applied && ack.event_seq == edit.event_seq)
+                );
+                assert!(engine.handle(connection, ack).unwrap().is_none());
+                if !fullwidth || !passed {
+                    break;
+                }
+                assert_eq!(attempt, 0);
+            }
+        }
+    });
+    let observed = sandbox::run(
+        &stand_in_binary(),
+        &[
+            OsStr::new("space"),
+            OsStr::new(&endpoint),
+            expected.as_os_str(),
+        ],
+        Duration::from_secs(20),
+    );
+    if !matches!(observed, Ok(Some(0))) {
+        // Release accept even if a failing child never reached the listener.
+        drop(windows::Pipe::connect_to(
+            &endpoint,
+            &windows::Program::Native(expected),
+        ));
+    }
+    let served = server.join();
+    assert_eq!(observed.unwrap(), Some(0));
+    served.unwrap();
+}
+
 /// Runs the stand-in frontend in an AppContainer against `engine`, which
 /// names the expected engine relative to the folder of both programs. The
 /// frontend exits with 0 when its word was committed, and with 1000 plus the

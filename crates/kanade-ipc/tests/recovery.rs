@@ -18,6 +18,8 @@ impl Transport for Script {
                     connection: 1,
                     learning_apps: vec![],
                     learning_policy: None,
+                    key_policy: None,
+                    space_event: 0,
                 })),
             });
         }
@@ -350,6 +352,8 @@ impl Transport for Wire {
                     connection: self.connection,
                     learning_apps: vec![],
                     learning_policy: None,
+                    key_policy: None,
+                    space_event: 0,
                 })),
             });
         }

@@ -153,6 +153,7 @@ fn one_key_uses_one_preference_snapshot_for_selection_and_order() {
         .open(&Hello {
             min_version: 2,
             max_version: 2,
+            ..Default::default()
         })
         .unwrap();
     let mut revision = Revision {
