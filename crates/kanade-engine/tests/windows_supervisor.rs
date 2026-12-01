@@ -70,18 +70,36 @@ fn an_engine_that_cannot_start_is_tried_again_and_each_exit_is_recorded() {
     let events = supervisor.events();
     // The engine says why it could not start; the supervisor says how it
     // ended and that it started it again. Nothing else is written.
+    assert!(events.len() >= 7, "{events:?}");
+    let (names, details): (Vec<_>, Vec<_>) = events[..7]
+        .iter()
+        .map(|event| event.split_once(' ').unwrap_or((event, "")))
+        .unzip();
     assert_eq!(
-        events[..7],
+        names,
         [
             "watch-started",
             "fatal-worker-start",
-            "engine-exited code=1",
-            "engine-restarted count=1",
+            "engine-exited",
+            "engine-restarted",
             "fatal-worker-start",
-            "engine-exited code=1",
-            "engine-restarted count=2",
+            "engine-exited",
+            "engine-restarted",
         ]
     );
+    assert_eq!(
+        [details[0], details[2], details[3], details[5], details[6]],
+        ["", "code=1", "count=1", "code=1", "count=2"]
+    );
+    // There is no worker and no manifest, so the start stopped before any
+    // process existed. The record says so in predefined words and a duration.
+    for failed in [details[1], details[4]] {
+        let elapsed = failed.strip_prefix("stage=verify-artifact result=io elapsed_ms=");
+        assert!(
+            elapsed.is_some_and(|elapsed| elapsed.parse::<u32>().is_ok()),
+            "{failed}"
+        );
+    }
     // A second supervisor for the same endpoint leaves the first in charge.
     let mut second = Engine::spawn_with(&label, missing_worker);
     assert_eq!(second.exit_code(Duration::from_secs(10)), Some(0));

@@ -1,11 +1,12 @@
 //! Bounded transport, recovery and process-exit diagnostics.
 //!
 //! A record is a timestamp, a process ID, a predefined event name, a repeat
-//! count and, for a few events, a number or a source position. No API here
-//! accepts text, so input, keys, application or document identifiers, paths
-//! and error messages cannot reach the file. A panic is recorded by the
-//! position the compiler assigned to it; its message is never read, because a
-//! message can quote the text that was being processed.
+//! count and, for some events, numbers, predefined names or a source
+//! position. No API here accepts text, so input, keys, application or
+//! document identifiers, paths and error messages cannot reach the file. A
+//! panic is recorded by the position the compiler assigned to it; its message
+//! is never read, because a message can quote the text that was being
+//! processed.
 //!
 //! `record` only queues: the calling thread performs no file I/O, and a full
 //! queue drops the event. A background thread writes, and collapses a run of
@@ -53,12 +54,22 @@ pub enum Event {
     // Engine process.
     EngineStarted,
     EngineStopped,
+    /// A request was handed over and no reply arrived in the time allowed.
+    /// Whether the worker received it is not known. The worker is stopped.
     WorkerCallTimedOut,
+    /// The time allowed was used up before a request could be handed over.
+    /// The worker is untouched.
     WorkerRequestExpired,
+    /// The pipe to the worker failed while a request was written or its
+    /// reply read.
     WorkerCallFailed,
+    /// The thread or the queue that carries requests to the worker is gone,
+    /// or holds a request nobody waits for. The worker is stopped.
+    WorkerTransportLost,
     ProbeCallTimedOut,
     ProbeRequestExpired,
     ProbeCallFailed,
+    ProbeTransportLost,
     WorkerRestarted,
     WorkerRestartFailed,
     RequestExpiredInQueue,
@@ -133,9 +144,11 @@ impl Event {
             Self::WorkerCallTimedOut => "worker-call-timed-out",
             Self::WorkerRequestExpired => "worker-request-expired-before-send",
             Self::WorkerCallFailed => "worker-call-failed",
+            Self::WorkerTransportLost => "worker-transport-lost",
             Self::ProbeCallTimedOut => "probe-call-timed-out",
             Self::ProbeRequestExpired => "probe-request-expired-before-send",
             Self::ProbeCallFailed => "probe-call-failed",
+            Self::ProbeTransportLost => "probe-transport-lost",
             Self::WorkerRestarted => "worker-restarted",
             Self::WorkerRestartFailed => "worker-restart-failed",
             Self::RequestExpiredInQueue => "request-expired-in-queue",
@@ -291,7 +304,118 @@ fn source_name(path: &str) -> ([u8; SITE_BYTES], u8) {
     (name, length as u8)
 }
 
-/// The one value an event may carry besides its name.
+/// A call to the conversion worker, or a step of starting it. Each has a
+/// predefined name; nothing of what was asked or answered is kept.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Step {
+    // Starting a worker. The four configuration calls are also made when a
+    // running worker changes between learning and not learning.
+    VerifyArtifact,
+    Spawn,
+    Version,
+    GetConfig,
+    SyncBeforeConfig,
+    SetConfig,
+    SyncAfterConfig,
+    // Calls to a running worker.
+    CreateSession,
+    DeleteSession,
+    SendKey,
+    /// Every key sent to rebuild a held reading.
+    Restore,
+    SelectCandidate,
+    Submit,
+    DeleteCandidateFromHistory,
+    ResetContext,
+    Revert,
+    AddHistory,
+    Sync,
+    Reload,
+    ClearHistory,
+    ClearPrediction,
+    DictionaryControl,
+    Shutdown,
+}
+impl Step {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::VerifyArtifact => "verify-artifact",
+            Self::Spawn => "spawn",
+            Self::Version => "version",
+            Self::GetConfig => "get-config",
+            Self::SyncBeforeConfig => "sync-before-config",
+            Self::SetConfig => "set-config",
+            Self::SyncAfterConfig => "sync-after-config",
+            Self::CreateSession => "create-session",
+            Self::DeleteSession => "delete-session",
+            Self::SendKey => "send-key",
+            Self::Restore => "restore",
+            Self::SelectCandidate => "select-candidate",
+            Self::Submit => "submit",
+            Self::DeleteCandidateFromHistory => "delete-candidate-from-history",
+            Self::ResetContext => "reset-context",
+            Self::Revert => "revert",
+            Self::AddHistory => "add-history",
+            Self::Sync => "sync",
+            Self::Reload => "reload",
+            Self::ClearHistory => "clear-history",
+            Self::ClearPrediction => "clear-prediction",
+            Self::DictionaryControl => "dictionary-control",
+            Self::Shutdown => "shutdown",
+        }
+    }
+}
+
+/// How a step with the worker ended when it did not succeed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Outcome {
+    /// The time allowed was used up before the request could be handed over.
+    Expired,
+    /// The time allowed ended with the step unfinished. For a call, the
+    /// request had been handed over and no reply arrived.
+    TimedOut,
+    /// Writing the request to the worker's pipe failed.
+    WriteIo,
+    /// Reading the reply from the worker's pipe failed.
+    ReadIo,
+    /// The worker closed its pipe instead of replying: it has ended.
+    ReadEof,
+    /// The thread that carries requests ended without a result for this one.
+    ReplyDisconnected,
+    /// That thread was gone before the request could be handed over.
+    SubmitDisconnected,
+    /// An earlier request was still waiting to be taken. Calls are made one
+    /// at a time, so this is a defect and not a load condition.
+    SubmitFull,
+    /// The reply could not be read as one, or reported a failure.
+    InvalidReply,
+    /// The artifact, or the version the worker reported, is not the locked one.
+    Mismatch,
+    /// A file or a process could not be read, created or started.
+    Io,
+    /// Another process holds the lock of the worker's profile.
+    ProfileLocked,
+}
+impl Outcome {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Expired => "expired",
+            Self::TimedOut => "timed-out",
+            Self::WriteIo => "write-io",
+            Self::ReadIo => "read-io",
+            Self::ReadEof => "read-eof",
+            Self::ReplyDisconnected => "reply-disconnected",
+            Self::SubmitDisconnected => "submit-disconnected",
+            Self::SubmitFull => "submit-full",
+            Self::InvalidReply => "invalid-reply",
+            Self::Mismatch => "mismatch",
+            Self::Io => "io",
+            Self::ProfileLocked => "profile-locked",
+        }
+    }
+}
+
+/// What an event may carry besides its name: numbers and predefined names.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Detail {
     None,
@@ -299,6 +423,73 @@ pub enum Detail {
     ExitCode(u32),
     Count(u32),
     Site(Site),
+    /// A call to the worker that returned no reply: which call, how it
+    /// ended, how long the caller waited and how long it was allowed to wait.
+    Call {
+        step: Step,
+        outcome: Outcome,
+        elapsed_ms: u32,
+        budget_ms: u32,
+    },
+    /// One attempt to make a worker ready, and how long all of it took.
+    /// `failure` is the step it stopped at and why. `attempt` counts the
+    /// replacements tried for one failed worker; the engine's first worker
+    /// has none.
+    Start {
+        failure: Option<(Step, Outcome)>,
+        elapsed_ms: u32,
+        attempt: Option<u32>,
+    },
+}
+impl Detail {
+    pub fn call(step: Step, outcome: Outcome, elapsed: Duration, budget: Duration) -> Self {
+        Self::Call {
+            step,
+            outcome,
+            elapsed_ms: milliseconds(elapsed),
+            budget_ms: milliseconds(budget),
+        }
+    }
+    pub fn start(
+        failure: Option<(Step, Outcome)>,
+        elapsed: Duration,
+        attempt: Option<u32>,
+    ) -> Self {
+        Self::Start {
+            failure,
+            elapsed_ms: milliseconds(elapsed),
+            attempt,
+        }
+    }
+    /// What two occurrences must share to be one run. A duration differs on
+    /// every occurrence; compared, it would defeat the collapsing.
+    fn run_key(self) -> Self {
+        match self {
+            Self::Call { step, outcome, .. } => Self::Call {
+                step,
+                outcome,
+                elapsed_ms: 0,
+                budget_ms: 0,
+            },
+            Self::Start {
+                failure, attempt, ..
+            } => Self::Start {
+                failure,
+                elapsed_ms: 0,
+                attempt,
+            },
+            other => other,
+        }
+    }
+    fn elapsed_ms(self) -> u32 {
+        match self {
+            Self::Call { elapsed_ms, .. } | Self::Start { elapsed_ms, .. } => elapsed_ms,
+            _ => 0,
+        }
+    }
+}
+fn milliseconds(duration: Duration) -> u32 {
+    u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)
 }
 
 enum Message {
@@ -434,6 +625,28 @@ impl Line {
                 site.file(),
                 site.line
             ),
+            Detail::Call {
+                step,
+                outcome,
+                elapsed_ms,
+                budget_ms,
+            } => write!(
+                line,
+                " call={} result={} elapsed_ms={elapsed_ms} budget_ms={budget_ms}",
+                step.code(),
+                outcome.code()
+            ),
+            Detail::Start {
+                failure,
+                elapsed_ms,
+                attempt,
+            } => {
+                if let Some((step, outcome)) = failure {
+                    let _ = write!(line, " stage={} result={}", step.code(), outcome.code());
+                }
+                let _ = write!(line, " elapsed_ms={elapsed_ms}");
+                attempt.map_or(Ok(()), |attempt| write!(line, " attempt={attempt}"))
+            }
         };
         if self.repeated != 0 {
             let _ = write!(line, " repeated={}", self.repeated);
@@ -442,22 +655,32 @@ impl Line {
         line
     }
 }
-/// Collapses consecutive occurrences of one event with one detail.
+/// Collapses consecutive occurrences of one event with one detail. Durations
+/// are not compared. The line that stands for the collapsed occurrences
+/// carries the longest of theirs.
 #[derive(Default)]
 struct Run {
     last: Option<(Event, Detail, u64)>,
     suppressed: u32,
     latest: u64,
+    /// The suppressed occurrence that took longest.
+    longest: Option<Detail>,
 }
 impl Run {
     fn accept(&mut self, event: Event, detail: Detail, at: u64) -> Vec<Line> {
         if let Some((last, last_detail, written)) = self.last
             && last == event
-            && last_detail == detail
+            && last_detail.run_key() == detail.run_key()
             && at.saturating_sub(written) < REPEAT_SECONDS
         {
             self.suppressed = self.suppressed.saturating_add(1);
             self.latest = at;
+            if self
+                .longest
+                .is_none_or(|longest| longest.elapsed_ms() < detail.elapsed_ms())
+            {
+                self.longest = Some(detail);
+            }
             return vec![];
         }
         let mut lines = self.finish();
@@ -472,8 +695,8 @@ impl Run {
     }
     fn finish(&mut self) -> Vec<Line> {
         let repeated = std::mem::take(&mut self.suppressed);
-        match self.last {
-            Some((event, detail, _)) if repeated > 0 => vec![Line {
+        match (self.last, self.longest.take()) {
+            (Some((event, _, _)), Some(detail)) if repeated > 0 => vec![Line {
                 at: self.latest,
                 event,
                 detail,
@@ -636,6 +859,282 @@ mod tests {
                 "7 pid=42 panicked thread=connection at=kanade-ipc/src/diagnostics.rs:{}\n",
                 here.line()
             )
+        );
+    }
+    #[test]
+    fn a_worker_call_and_a_start_are_written_as_names_and_milliseconds() {
+        let format = |event, detail, repeated| {
+            Line {
+                at: 7,
+                event,
+                detail,
+                repeated,
+            }
+            .format(42)
+        };
+        let millis = Duration::from_millis;
+        assert_eq!(
+            format(
+                Event::WorkerCallTimedOut,
+                Detail::call(
+                    Step::SyncAfterConfig,
+                    Outcome::TimedOut,
+                    millis(1000),
+                    millis(1000)
+                ),
+                0
+            ),
+            "7 pid=42 worker-call-timed-out call=sync-after-config result=timed-out elapsed_ms=1000 budget_ms=1000\n"
+        );
+        assert_eq!(
+            format(
+                Event::WorkerTransportLost,
+                Detail::call(
+                    Step::SendKey,
+                    Outcome::SubmitDisconnected,
+                    Duration::ZERO,
+                    millis(400)
+                ),
+                3
+            ),
+            "7 pid=42 worker-transport-lost call=send-key result=submit-disconnected elapsed_ms=0 budget_ms=400 repeated=3\n"
+        );
+        // A failed attempt names the step it stopped at; a replacement also
+        // says which attempt it was.
+        assert_eq!(
+            format(
+                Event::WorkerRestartFailed,
+                Detail::start(
+                    Some((Step::SetConfig, Outcome::ReadEof)),
+                    millis(30_012),
+                    Some(2)
+                ),
+                0
+            ),
+            "7 pid=42 worker-restart-failed stage=set-config result=read-eof elapsed_ms=30012 attempt=2\n"
+        );
+        assert_eq!(
+            format(
+                Event::FatalWorkerStart,
+                Detail::start(
+                    Some((Step::VerifyArtifact, Outcome::Mismatch)),
+                    millis(3),
+                    None
+                ),
+                0
+            ),
+            "7 pid=42 fatal-worker-start stage=verify-artifact result=mismatch elapsed_ms=3\n"
+        );
+        assert_eq!(
+            format(
+                Event::WorkerRestarted,
+                Detail::start(None, millis(1820), Some(1)),
+                0
+            ),
+            "7 pid=42 worker-restarted elapsed_ms=1820 attempt=1\n"
+        );
+        // A duration too long for the field is written as its largest value.
+        assert_eq!(
+            Detail::start(None, Duration::from_secs(u64::MAX), None),
+            Detail::Start {
+                failure: None,
+                elapsed_ms: u32::MAX,
+                attempt: None
+            }
+        );
+    }
+    #[test]
+    fn every_step_and_outcome_has_its_own_name_of_plain_letters() {
+        let steps = [
+            Step::VerifyArtifact,
+            Step::Spawn,
+            Step::Version,
+            Step::GetConfig,
+            Step::SyncBeforeConfig,
+            Step::SetConfig,
+            Step::SyncAfterConfig,
+            Step::CreateSession,
+            Step::DeleteSession,
+            Step::SendKey,
+            Step::Restore,
+            Step::SelectCandidate,
+            Step::Submit,
+            Step::DeleteCandidateFromHistory,
+            Step::ResetContext,
+            Step::Revert,
+            Step::AddHistory,
+            Step::Sync,
+            Step::Reload,
+            Step::ClearHistory,
+            Step::ClearPrediction,
+            Step::DictionaryControl,
+            Step::Shutdown,
+        ]
+        .map(Step::code);
+        let outcomes = [
+            Outcome::Expired,
+            Outcome::TimedOut,
+            Outcome::WriteIo,
+            Outcome::ReadIo,
+            Outcome::ReadEof,
+            Outcome::ReplyDisconnected,
+            Outcome::SubmitDisconnected,
+            Outcome::SubmitFull,
+            Outcome::InvalidReply,
+            Outcome::Mismatch,
+            Outcome::Io,
+            Outcome::ProfileLocked,
+        ]
+        .map(Outcome::code);
+        for names in [&steps[..], &outcomes[..]] {
+            for (index, name) in names.iter().enumerate() {
+                assert!(!names[..index].contains(name), "{name}");
+                // A name is one word of a line whose fields a space separates.
+                assert!(
+                    name.bytes()
+                        .all(|byte| byte.is_ascii_lowercase() || byte == b'-'),
+                    "{name}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn occurrences_that_differ_only_in_their_durations_are_one_run() {
+        let timed_out = |elapsed, budget| {
+            Detail::call(
+                Step::SendKey,
+                Outcome::TimedOut,
+                Duration::from_millis(elapsed),
+                Duration::from_millis(budget),
+            )
+        };
+        let mut run = Run::default();
+        // The first occurrence is written with what it measured.
+        assert_eq!(
+            run.accept(Event::WorkerCallTimedOut, timed_out(400, 400), 10),
+            [Line {
+                at: 10,
+                event: Event::WorkerCallTimedOut,
+                detail: timed_out(400, 400),
+                repeated: 0
+            }]
+        );
+        for (at, elapsed, budget) in [(11, 371, 370), (12, 399, 398), (13, 12, 11)] {
+            let lines = run.accept(Event::WorkerCallTimedOut, timed_out(elapsed, budget), at);
+            assert!(lines.is_empty());
+        }
+        // The line for the rest counts them and carries the longest wait
+        // among them, with the limit that wait had.
+        assert_eq!(
+            run.accept(Event::WorkerRestarted, Detail::None, 14),
+            [
+                Line {
+                    at: 13,
+                    event: Event::WorkerCallTimedOut,
+                    detail: timed_out(399, 398),
+                    repeated: 3
+                },
+                line(14, Event::WorkerRestarted, 0)
+            ]
+        );
+        // The same holds for attempts to start a worker.
+        let failed = |elapsed| {
+            Detail::start(
+                Some((Step::Version, Outcome::TimedOut)),
+                Duration::from_millis(elapsed),
+                Some(1),
+            )
+        };
+        let mut run = Run::default();
+        assert_eq!(
+            run.accept(Event::WorkerRestartFailed, failed(30_001), 0)
+                .len(),
+            1
+        );
+        assert!(
+            run.accept(Event::WorkerRestartFailed, failed(30_090), 31)
+                .is_empty()
+        );
+        assert!(
+            run.accept(Event::WorkerRestartFailed, failed(30_002), 59)
+                .is_empty()
+        );
+        assert_eq!(
+            run.finish(),
+            [Line {
+                at: 59,
+                event: Event::WorkerRestartFailed,
+                detail: failed(30_090),
+                repeated: 2
+            }]
+        );
+        // Written once, the count starts again.
+        assert!(run.finish().is_empty());
+    }
+    #[test]
+    fn a_different_step_outcome_or_attempt_is_not_the_same_run() {
+        let call = |step, outcome| Detail::call(step, outcome, Duration::ZERO, Duration::ZERO);
+        let start = |failure, attempt| Detail::start(failure, Duration::ZERO, attempt);
+        let version = Some((Step::Version, Outcome::TimedOut));
+        for (event, details) in [
+            (
+                Event::WorkerCallFailed,
+                [
+                    call(Step::SendKey, Outcome::ReadIo),
+                    call(Step::SendKey, Outcome::ReadEof),
+                    call(Step::Submit, Outcome::ReadEof),
+                ],
+            ),
+            (
+                Event::WorkerRestartFailed,
+                [
+                    start(version, Some(1)),
+                    start(version, Some(2)),
+                    start(Some((Step::Version, Outcome::Mismatch)), Some(2)),
+                ],
+            ),
+            (
+                Event::FatalWorkerStart,
+                [
+                    start(version, None),
+                    start(Some((Step::Spawn, Outcome::TimedOut)), None),
+                    start(None, None),
+                ],
+            ),
+        ] {
+            let mut run = Run::default();
+            for detail in details {
+                assert_eq!(run.accept(event, detail, 5).len(), 1, "{detail:?}");
+            }
+            assert!(run.finish().is_empty());
+        }
+    }
+    #[test]
+    fn panics_are_one_run_only_from_the_same_thread_and_position() {
+        let here = std::panic::Location::caller();
+        let site = |thread| Detail::Site(Site::new(thread, here));
+        let mut run = Run::default();
+        assert_eq!(run.accept(Event::Panicked, site(Thread::Main), 1).len(), 1);
+        assert!(
+            run.accept(Event::Panicked, site(Thread::Main), 2)
+                .is_empty()
+        );
+        assert_eq!(
+            run.accept(Event::Panicked, site(Thread::Connection), 3),
+            [
+                Line {
+                    at: 2,
+                    event: Event::Panicked,
+                    detail: site(Thread::Main),
+                    repeated: 1
+                },
+                Line {
+                    at: 3,
+                    event: Event::Panicked,
+                    detail: site(Thread::Connection),
+                    repeated: 0
+                }
+            ]
         );
     }
     #[test]

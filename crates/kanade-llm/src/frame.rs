@@ -16,7 +16,8 @@ const MAX_TOKENIZE_CHARS: usize = 128;
 const MAX_TOKEN_IDS: usize = 512;
 
 /// Fixed failure reasons. They never include input-dependent text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 #[repr(u8)]
 pub enum Fault {
     Malformed = 1,

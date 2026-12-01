@@ -90,7 +90,7 @@ Where the text fails, no part of it is sent. Japanese is written without spaces,
 | Candidates per job | 9 |
 | Search | 8 segments of at most 64 spellings, 16 spans, 9 returned texts |
 | Prompt / continuation tokens | 192 / 112; a longer request is refused, not truncated |
-| Context size, threads | 320 tokens for one text, 4. The texts of a search share 1,024 stored tokens in at most 128 sequences |
+| Context size, threads | 320 tokens for one text. Qualification and live inference use half the logical CPUs available to the worker, rounded down, with a minimum of one thread and a maximum of four. The texts of a search share 1,024 stored tokens in at most 128 sequences |
 | Time budget inside the worker | 500 ms, enforced by the runtime's abort callback |
 | Hard timeout in the parent | 900 ms, then the process is killed |
 | Result lifetime | 700 ms from submission |

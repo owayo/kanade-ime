@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# Lets a test make the worker's replies arrive late on purpose. The engine's
+# own test feature turns it on; no shipped build has it.
+fault-injection = []
+
 [dependencies]
 prost.workspace = true
 thiserror.workspace = true

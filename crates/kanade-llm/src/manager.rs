@@ -74,6 +74,15 @@ pub struct JobStatus {
     /// Percent of the model copied; 100 once copying is over.
     pub copied: u8,
     pub error: JobError,
+    /// Fixed stage and refusal of the last qualification. No request data is retained.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qualification_failure: Option<QualificationFailure>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct QualificationFailure {
+    /// None when the corpus failed validation before the worker started.
+    pub stage: Option<Phase>,
+    pub refusal: Refusal,
 }
 impl JobStatus {
     fn finished(&self) -> bool {
@@ -220,6 +229,7 @@ impl State {
             phase: JobPhase::Queued,
             copied: 0,
             error: JobError::None,
+            qualification_failure: None,
         });
         Some(self.next_job)
     }
@@ -730,8 +740,10 @@ impl Manager {
         self.0.store.clear_qualification();
         let worker_sha256 =
             store::sha256_file(&self.0.worker).map_err(|_| JobError::WorkerMissing)?;
+        let mut stage = None;
         let measurement =
             qualify::run(&self.0.worker, &self.0.store.model_path(), model, |phase| {
+                stage = Some(phase);
                 self.phase(
                     id,
                     match phase {
@@ -743,9 +755,14 @@ impl Manager {
                     None,
                 )
             })
-            .map_err(|refusal| match refusal {
-                Refusal::Identity => JobError::IdentityMismatch,
-                Refusal::Worker(_) | Refusal::Corpus => JobError::WorkerFailed,
+            .map_err(|refusal| {
+                if let Some(job) = self.lock().job.as_mut().filter(|job| job.id == id) {
+                    job.qualification_failure = Some(QualificationFailure { stage, refusal });
+                }
+                match refusal {
+                    Refusal::Identity => JobError::IdentityMismatch,
+                    Refusal::Worker(_) | Refusal::Corpus => JobError::WorkerFailed,
+                }
             })?;
         let profile = model.profile;
         // The record is kept even when a gate fails, so the status can show
@@ -987,6 +1004,13 @@ mod tests {
         assert_eq!(started.result, StartResult::Started);
         let status = finished(&manager);
         assert_eq!(status.job.unwrap().error, JobError::WorkerFailed);
+        assert_eq!(
+            status.job.unwrap().qualification_failure,
+            Some(QualificationFailure {
+                stage: Some(Phase::StartingRuntime),
+                refusal: Refusal::Worker(Failure::Spawn),
+            })
+        );
         assert_eq!(
             (status.state, status.reason, status.ready),
             (Lifecycle::Installed, Reason::ReportMissing, false)
