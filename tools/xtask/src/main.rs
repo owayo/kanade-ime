@@ -465,7 +465,10 @@ fn lock(root: &Path) -> Result<()> {
     )?;
     Ok(())
 }
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    install::exit(task())
+}
+fn task() -> Result<()> {
     let root = root()?;
     match std::env::args().nth(1).as_deref() {
         Some("version") => {

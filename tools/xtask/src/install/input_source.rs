@@ -1,56 +1,33 @@
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::{ffi::c_void, process::Command, ptr};
+//! The macOS side of the input-source handoff: the Text Input Sources calls,
+//! the short-lived helper processes that make them, and the backend that
+//! starts those helpers. `handoff` decides what their answers mean.
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-struct Source {
-    id: String,
-    bundle: Option<String>,
-    mode: Option<String>,
-    selectable: bool,
-    enabled: bool,
-    ascii: bool,
-}
-impl Source {
-    fn kanade(&self) -> bool {
-        self.bundle.as_deref().is_some_and(|id| {
-            matches!(
-                id,
-                "dev.kanade.inputmethod" | "dev.kanade.inputmethod.Kanade"
-            )
-        })
-    }
-    fn same_selection(&self, other: &Self) -> bool {
-        self.id == other.id && self.mode == other.mode
-    }
-}
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct Lease {
-    original: Source,
-    temporary: Source,
-}
-#[derive(Deserialize, Serialize)]
-enum Request {
-    Prepare,
-    SelectTemporary(Lease),
-    Current,
-    Restore(Lease),
-}
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
-enum Restoration {
-    Restored(Source),
-    UserChanged,
-}
+use super::{
+    handoff::{self, Backend, Lease, Operation, Request, Restoration, Selection, Skip, Source},
+    subprocess::Running,
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    ffi::c_void,
+    process::{Command, Output},
+    ptr,
+    time::{Duration, Instant},
+};
+
+/// Includes the two seconds that selection and restoration spend settling.
+const HELPER_LIMIT: Duration = Duration::from_secs(10);
 
 // Short-lived helpers avoid TIS's process-local source-list cache across registration.
-fn invoke<T: serde::de::DeserializeOwned>(request: Request) -> Result<T> {
-    let result = Command::new(std::env::current_exe()?)
-        .args([
-            "install-macos",
-            "--input-source-helper",
-            &serde_json::to_string(&request)?,
-        ])
-        .output()?;
+fn command(request: &Request) -> Result<Command> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command.args([
+        "install-macos",
+        "--input-source-helper",
+        &serde_json::to_string(request)?,
+    ]);
+    Ok(command)
+}
+fn response<T: serde::de::DeserializeOwned>(result: Output) -> Result<T> {
     ensure!(
         result.status.success(),
         "input-source operation failed: {}",
@@ -58,115 +35,58 @@ fn invoke<T: serde::de::DeserializeOwned>(request: Request) -> Result<T> {
     );
     serde_json::from_slice(&result.stdout).context("invalid input-source helper response")
 }
-trait Backend {
-    fn prepare(&mut self) -> Result<Option<Lease>>;
-    fn select_temporary(&mut self, lease: &Lease) -> Result<()>;
-    fn current(&mut self) -> Result<Source>;
-    fn confirm(&mut self, lease: &Lease) -> Result<Source> {
-        let selected = self.current()?;
-        ensure!(
-            selected.same_selection(&lease.temporary),
-            "ASCII input was not confirmed; update was not started"
-        );
-        Ok(selected)
-    }
-    fn restore(&mut self, lease: &Lease) -> Result<Restoration>;
+fn invoke<T: serde::de::DeserializeOwned>(request: Request) -> Result<T> {
+    response(Running::start(&mut command(&request)?)?.wait(HELPER_LIMIT)?)
 }
-struct Native;
+struct Native {
+    began: Instant,
+    /// The running helper that selects the temporary layout.
+    selecting: Option<Running>,
+}
 impl Backend for Native {
     fn prepare(&mut self) -> Result<Option<Lease>> {
         invoke(Request::Prepare)
     }
-    fn select_temporary(&mut self, lease: &Lease) -> Result<()> {
-        let _: bool = invoke(Request::SelectTemporary(lease.clone()))?;
-        Ok(())
-    }
     fn current(&mut self) -> Result<Source> {
         invoke(Request::Current)
     }
-    fn confirm(&mut self, lease: &Lease) -> Result<Source> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let selected = self.current()?;
-            if selected.same_selection(&lease.temporary) {
-                return Ok(selected);
-            }
-            if !selected.same_selection(&lease.original) || std::time::Instant::now() >= deadline {
-                bail_confirmation(&lease.temporary, &selected)?;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    }
-    fn restore(&mut self, lease: &Lease) -> Result<Restoration> {
-        let result = invoke(Request::Restore(lease.clone()))?;
-        if let Restoration::Restored(expected) = &result {
-            let current = self.current()?;
-            ensure!(
-                current.same_selection(expected)
-                    || (current.kanade()
-                        && current.bundle == expected.bundle
-                        && current.id == expected.bundle.as_deref().unwrap_or("")
-                        && current.mode.is_none()),
-                "Kanade was installed but its input source could not be restored"
-            );
-        }
-        Ok(result)
-    }
-}
-struct Guard<'a, B: Backend> {
-    backend: &'a mut B,
-    lease: Option<Lease>,
-}
-impl<B: Backend> Guard<'_, B> {
-    fn restore(&mut self) -> Result<()> {
-        if let Some(lease) = self.lease.take() {
-            match self.backend.restore(&lease)? {
-                Restoration::Restored(_) => println!("restored the Kanade input source"),
-                Restoration::UserChanged => {
-                    println!("kept the input source selected during installation")
-                }
-            }
-        }
+    fn begin_selection(&mut self, lease: &Lease) -> Result<()> {
+        let mut command = command(&Request::SelectTemporary(lease.clone()))?;
+        self.selecting = Some(Running::start(&mut command)?);
         Ok(())
     }
-}
-impl<B: Backend> Drop for Guard<'_, B> {
-    fn drop(&mut self) {
-        if self.restore().is_err() {
-            eprintln!("input source could not be restored; select Kanade from the input menu");
-        }
+    fn selection(&mut self) -> Option<Result<Selection>> {
+        let Some(helper) = &mut self.selecting else {
+            return Some(Err(anyhow::anyhow!("the selecting helper was not started")));
+        };
+        // A helper that is ended for outrunning its limit gives no report,
+        // so nobody knows whether it selected the layout.
+        let output = helper.finished(HELPER_LIMIT)?;
+        self.selecting = None;
+        Some(output.and_then(response))
+    }
+    fn restore(&mut self, lease: &Lease) -> Result<Restoration> {
+        invoke(Request::Restore(lease.clone()))
+    }
+    fn elapsed(&mut self) -> Duration {
+        self.began.elapsed()
+    }
+    fn pause(&mut self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+    fn notify(&mut self, line: &str) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout().lock(), "{line}");
     }
 }
-fn transaction<B: Backend, T>(backend: &mut B, update: impl FnOnce() -> Result<T>) -> Result<T> {
-    let lease = backend.prepare()?;
-    let mut guard = Guard { backend, lease };
-    let result = (|| {
-        if let Some(lease) = &guard.lease {
-            guard.backend.select_temporary(lease)?;
-            guard.backend.confirm(lease)?;
-            println!("selected an ASCII keyboard layout for installation");
-        }
-        update()
-    })();
-    match result {
-        Ok(value) => {
-            if let Some(lease) = guard.lease.take() {
-                if guard.backend.current().is_ok_and(|current| current.same_selection(&lease.temporary)) {
-                    println!("ASCII input remains selected; press Kana or select Kanade from the input menu to resume");
-                } else {
-                    println!("kept the input source selected during installation");
-                }
-            }
-            Ok(value)
-        }
-        Err(error) => match guard.restore() {
-            Ok(()) => Err(error),
-            Err(restore) => Err(error.context(format!("input-source restoration also failed: {restore:#}; select Kanade from the input menu"))),
-        },
-    }
-}
-pub(super) fn during_update<T>(update: impl FnOnce() -> Result<T>) -> Result<T> {
-    transaction(&mut Native, update)
+/// Runs `update`, which begins by stopping the previous input method, once
+/// an input source other than Kanade is confirmed to be selected.
+pub(super) fn during<T>(operation: Operation, update: impl FnOnce() -> Result<T>) -> Result<T> {
+    let mut backend = Native {
+        began: Instant::now(),
+        selecting: None,
+    };
+    handoff::transaction(&mut backend, operation, update)
 }
 
 #[link(name = "Carbon", kind = "framework")]
@@ -252,15 +172,6 @@ fn current() -> Result<Source> {
     drop(initial);
     describe(Owned::new(unsafe { TISCopyCurrentKeyboardInputSource() })?.0)
 }
-fn bail_confirmation(expected: &Source, observed: &Source) -> Result<()> {
-    anyhow::bail!(
-        "ASCII input was not confirmed; update was not started (expected source {} mode {:?}, observed source {} mode {:?})",
-        expected.id,
-        expected.mode,
-        observed.id,
-        observed.mode
-    )
-}
 struct Sources {
     _array: Owned,
     pointers: Vec<*const c_void>,
@@ -295,33 +206,6 @@ fn sources(bundle: &str) -> Result<Sources> {
         metadata,
     })
 }
-fn restore_index(sources: &[Source], original: &Source) -> Result<usize> {
-    let candidates: Vec<_> = sources
-        .iter()
-        .enumerate()
-        .filter(|(_, source)| {
-            source.kanade()
-                && source.bundle == original.bundle
-                && source.enabled
-                && source.selectable
-        })
-        .collect();
-    if let Some((index, _)) = candidates
-        .iter()
-        .find(|(_, source)| source.same_selection(original))
-    {
-        return Ok(*index);
-    }
-    let modes: Vec<_> = candidates
-        .iter()
-        .filter(|(_, source)| original.mode.is_none() || source.mode == original.mode)
-        .collect();
-    ensure!(
-        modes.len() == 1,
-        "the original Kanade input mode cannot be uniquely restored"
-    );
-    Ok(modes[0].0)
-}
 fn select(source: *const c_void) -> Result<()> {
     let metadata = describe(source)?;
     ensure!(
@@ -342,6 +226,30 @@ fn settle() {
             .runUntilDate(&objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(0.1));
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+}
+/// Selects the temporary layout unless the selection or the offered layout
+/// changed since the lease was prepared. Everything before the call is
+/// reported as skipped, so the installer knows that it selected nothing.
+fn select_temporary(lease: &Lease) -> Selection {
+    let read = || -> Result<(Source, Owned, Source)> {
+        let selected = current()?;
+        let layout = Owned::new(unsafe { TISCopyCurrentASCIICapableKeyboardLayoutInputSource() })?;
+        let offered = describe(layout.0)?;
+        Ok((selected, layout, offered))
+    };
+    let (selected, layout, offered) = match read() {
+        Ok(readings) => readings,
+        Err(error) => return Selection::Skipped(Skip::Unreadable(format!("{error:#}"))),
+    };
+    if let Err(skip) = lease.permits_selection(&selected, &offered) {
+        return Selection::Skipped(skip);
+    }
+    let status = unsafe { TISSelectInputSource(layout.0) };
+    if status != 0 {
+        return Selection::Refused(status);
+    }
+    settle();
+    Selection::Accepted
 }
 pub(super) fn helper() -> Result<bool> {
     let args: Vec<_> = std::env::args().collect();
@@ -375,31 +283,15 @@ pub(super) fn helper() -> Result<bool> {
             serde_json::to_value(lease)?
         }
         Request::SelectTemporary(lease) => {
-            ensure!(
-                lease.original.kanade() && !lease.temporary.kanade() && lease.temporary.ascii,
-                "invalid temporary input-source request"
-            );
-            ensure!(
-                current()?.same_selection(&lease.original),
-                "input source changed before selection"
-            );
-            let layout =
-                Owned::new(unsafe { TISCopyCurrentASCIICapableKeyboardLayoutInputSource() })?;
-            ensure!(
-                describe(layout.0)?.same_selection(&lease.temporary),
-                "ASCII keyboard layout changed before selection"
-            );
-            select(layout.0)
-                .context("could not select the ASCII keyboard layout; update was not started")?;
-            serde_json::Value::Bool(true)
+            ensure!(lease.valid(), "invalid temporary input-source request");
+            serde_json::to_value(select_temporary(&lease))?
         }
         Request::Restore(lease) => {
-            ensure!(
-                lease.original.kanade() && !lease.temporary.kanade() && lease.temporary.ascii,
-                "invalid input-source restoration request"
-            );
-            let result = if !current()?.same_selection(&lease.temporary) {
-                Restoration::UserChanged
+            ensure!(lease.valid(), "invalid input-source restoration request");
+            // The last reading before the call: another selection is kept.
+            let selected = current()?;
+            let result = if !selected.same_selection(&lease.temporary) {
+                Restoration::Kept(selected)
             } else {
                 let sources = sources(
                     lease
@@ -408,7 +300,7 @@ pub(super) fn helper() -> Result<bool> {
                         .as_deref()
                         .context("input-source bundle missing")?,
                 )?;
-                let index = restore_index(&sources.metadata, &lease.original)?;
+                let index = handoff::restore_index(&sources.metadata, &lease.original)?;
                 if let Some(parent) = sources.metadata.iter().position(|source| {
                     source.id == lease.original.id && source.enabled && !source.selectable
                 }) {
@@ -417,135 +309,20 @@ pub(super) fn helper() -> Result<bool> {
                         "enabled Kanade input method could not be refreshed"
                     );
                 }
-                select(sources.pointers[index])
-                    .context("could not restore the Kanade input mode")?;
-                Restoration::Restored(sources.metadata[index].clone())
+                // Enumerating modes and refreshing the parent may take time.
+                // Honor a change since the helper's first reading as well.
+                let selected = current()?;
+                if selected.same_selection(&lease.temporary) {
+                    select(sources.pointers[index])
+                        .context("could not restore the Kanade input mode")?;
+                    Restoration::Restored(sources.metadata[index].clone())
+                } else {
+                    Restoration::Kept(selected)
+                }
             };
             serde_json::to_value(result)?
         }
     };
     println!("{}", serde_json::to_string(&value)?);
     Ok(true)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use anyhow::bail;
-    fn source(id: &str, kanade: bool) -> Source {
-        Source {
-            id: id.into(),
-            bundle: kanade.then(|| "dev.kanade.inputmethod.Kanade".into()),
-            mode: None,
-            selectable: true,
-            enabled: true,
-            ascii: !kanade,
-        }
-    }
-    struct Fake {
-        lease: Option<Lease>,
-        current: Source,
-        restored: bool,
-        fail_prepare: bool,
-        fail_select: bool,
-        fail_restore: bool,
-    }
-    impl Backend for Fake {
-        fn prepare(&mut self) -> Result<Option<Lease>> {
-            ensure!(!self.fail_prepare, "switch failed");
-            Ok(self.lease.clone())
-        }
-        fn current(&mut self) -> Result<Source> {
-            Ok(self.current.clone())
-        }
-        fn select_temporary(&mut self, _: &Lease) -> Result<()> {
-            ensure!(!self.fail_select, "selection result uncertain");
-            Ok(())
-        }
-        fn restore(&mut self, lease: &Lease) -> Result<Restoration> {
-            self.restored = true;
-            ensure!(!self.fail_restore, "restore failed");
-            Ok(if self.current.same_selection(&lease.temporary) {
-                Restoration::Restored(lease.original.clone())
-            } else {
-                Restoration::UserChanged
-            })
-        }
-    }
-    fn fake() -> Fake {
-        let temporary = source("ascii", false);
-        Fake {
-            lease: Some(Lease {
-                original: source("kanade", true),
-                temporary: temporary.clone(),
-            }),
-            current: temporary,
-            restored: false,
-            fail_prepare: false,
-            fail_select: false,
-            fail_restore: false,
-        }
-    }
-    #[test]
-    fn keeps_ascii_after_success_and_attempts_restoration_after_failure() {
-        let mut backend = fake();
-        assert_eq!(transaction(&mut backend, || Ok(42)).unwrap(), 42);
-        assert!(!backend.restored);
-        backend.restored = false;
-        assert!(transaction::<_, ()>(&mut backend, || bail!("update failed")).is_err());
-        assert!(backend.restored);
-    }
-    #[test]
-    fn failed_or_changed_selection_prevents_update() {
-        let mut backend = fake();
-        backend.fail_prepare = true;
-        assert!(transaction(&mut backend, || -> Result<()> { panic!("must not update") }).is_err());
-        assert!(!backend.restored);
-        backend.fail_prepare = false;
-        backend.current = source("different", false);
-        assert!(transaction(&mut backend, || -> Result<()> { panic!("must not update") }).is_err());
-        assert!(backend.restored);
-        assert_eq!(backend.current.id, "different");
-    }
-    #[test]
-    fn uncertain_selection_and_unwinding_attempt_restoration() {
-        let mut backend = fake();
-        backend.fail_select = true;
-        assert!(transaction(&mut backend, || -> Result<()> { panic!("must not update") }).is_err());
-        assert!(backend.restored);
-        backend.fail_select = false;
-        backend.restored = false;
-        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _: Result<()> = transaction(&mut backend, || panic!("interrupted update"));
-        }));
-        assert!(panic.is_err());
-        assert!(backend.restored);
-    }
-    #[test]
-    fn other_source_is_untouched_and_restore_failure_is_reported() {
-        let mut backend = fake();
-        backend.lease = None;
-        transaction(&mut backend, || Ok(())).unwrap();
-        assert!(!backend.restored);
-        let mut backend = fake();
-        backend.fail_restore = true;
-        assert!(transaction::<_, ()>(&mut backend, || bail!("update failed")).is_err());
-    }
-    #[test]
-    fn parent_resolves_only_to_an_enabled_selectable_child() {
-        let mut parent = source("parent", true);
-        parent.selectable = false;
-        let mut child = source("child", true);
-        child.mode = Some("com.apple.inputmethod.Japanese".into());
-        assert_eq!(
-            restore_index(&[parent.clone(), child.clone()], &parent).unwrap(),
-            1
-        );
-        let mut disabled = child.clone();
-        disabled.enabled = false;
-        assert!(restore_index(&[parent.clone(), disabled], &parent).is_err());
-        let mut another = child.clone();
-        another.id = "another".into();
-        assert!(restore_index(&[child, another], &parent).is_err());
-    }
 }

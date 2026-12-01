@@ -1,7 +1,51 @@
 use super::*;
+// The handoff policy calls no system API, and the bundle layout and the
+// helper-process plumbing only the standard library, so every host compiles
+// and tests them. Only the macOS installer runs them.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[path = "install/bundles.rs"]
+mod bundles;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[path = "install/handoff.rs"]
+mod handoff;
 #[cfg(target_os = "macos")]
 #[path = "install/input_source.rs"]
 mod input_source;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[path = "install/subprocess.rs"]
+mod subprocess;
+
+fn kanade_bundle_id(id: &str) -> bool {
+    matches!(
+        id,
+        "dev.kanade.inputmethod" | "dev.kanade.inputmethod.Kanade"
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn bundle_identifier(bundle: &Path) -> Result<String> {
+    output(
+        Command::new("/usr/libexec/PlistBuddy")
+            .args(["-c", "Print :CFBundleIdentifier"])
+            .arg(bundle.join("Contents/Info.plist")),
+    )
+}
+
+/// Ends the process as returning `result` from `main` would. An installation
+/// that the input-source handoff ended before the installed Kanade was
+/// stopped gets a status of its own, which the DMG launcher explains.
+pub fn exit(result: Result<()>) -> std::process::ExitCode {
+    use std::io::Write as _;
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            // Like the standard library, do not let a closed standard error
+            // turn the status into that of a panic.
+            let _ = writeln!(std::io::stderr(), "Error: {error:?}");
+            std::process::ExitCode::from(handoff::exit_code(&error))
+        }
+    }
+}
 #[cfg(target_os = "macos")]
 pub(super) fn unregister_build_copy(path: &Path) -> Result<()> {
     if !path.is_dir() {
@@ -309,22 +353,16 @@ pub fn macos(root: &Path) -> Result<()> {
         install_lock
             .try_lock()
             .context("another Kanade installer is running")?;
+        let layout = bundles::Layout::new(&methods, bundle_identifier);
+        let target = &layout.target;
         if std::env::args().any(|arg| arg == "--uninstall") {
-            let target = methods.join("Kanade.app");
             if !target.exists() {
                 println!("Kanade is not installed in this directory");
                 return Ok(());
             }
-            let bundle_id = output(
-                Command::new("/usr/libexec/PlistBuddy")
-                    .args(["-c", "Print :CFBundleIdentifier"])
-                    .arg(target.join("Contents/Info.plist")),
-            )?;
+            let bundle_id = bundle_identifier(target)?;
             ensure!(
-                matches!(
-                    bundle_id.as_str(),
-                    "dev.kanade.inputmethod" | "dev.kanade.inputmethod.Kanade"
-                ),
+                kanade_bundle_id(&bundle_id),
                 "the bundle belongs to a different application"
             );
             let agent = home.join("Library/LaunchAgents/dev.kanade.engine.plist");
@@ -348,8 +386,11 @@ pub fn macos(root: &Path) -> Result<()> {
             let uid = output(Command::new("id").arg("-u"))?;
             let domain = format!("gui/{uid}");
             let service = format!("{domain}/dev.kanade.engine");
-            let result = input_source::during_update(|| {
-                stop_previous_frontends(&target, &target, &methods.join(".Kanade.previous"))?;
+            let mut agent_stopped = false;
+            let result = input_source::during(handoff::Operation::Removal, || {
+                // First, so that the handoff's last reading immediately
+                // precedes the request to quit.
+                stop_previous_frontends(target, target, &layout.previous)?;
                 if Command::new("launchctl")
                     .args(["print", &service])
                     .output()?
@@ -357,16 +398,18 @@ pub fn macos(root: &Path) -> Result<()> {
                     .success()
                 {
                     run(Command::new("launchctl").args(["bootout", &service]))?;
+                    agent_stopped = true;
                 }
-                unregister_build_copy(&target)?;
-                fs::remove_dir_all(&target)?;
+                unregister_build_copy(target)?;
+                fs::remove_dir_all(target)?;
                 if agent.exists() {
                     fs::remove_file(&agent)?;
                 }
                 println!("removed Kanade; personal data was retained");
                 Ok(())
             });
-            if result.is_err() && target.is_dir() && agent.is_file() {
+            // Restore only an agent this attempt actually unloaded.
+            if result.is_err() && agent_stopped && target.is_dir() && agent.is_file() {
                 restart_agent(&domain, &service, &agent)
                     .context("failed to restore the engine after uninstall failure")?;
             }
@@ -384,16 +427,9 @@ pub fn macos(root: &Path) -> Result<()> {
         } else {
             root.join("artifacts/macos.noindex/Kanade.app")
         };
-        let bundle_id = output(
-            Command::new("/usr/libexec/PlistBuddy")
-                .args(["-c", "Print :CFBundleIdentifier"])
-                .arg(source.join("Contents/Info.plist")),
-        )?;
+        let bundle_id = bundle_identifier(&source)?;
         ensure!(
-            matches!(
-                bundle_id.as_str(),
-                "dev.kanade.inputmethod" | "dev.kanade.inputmethod.Kanade"
-            ),
+            kanade_bundle_id(&bundle_id),
             "the source bundle belongs to a different application"
         );
         run(Command::new("codesign")
@@ -411,51 +447,28 @@ pub fn macos(root: &Path) -> Result<()> {
             "installation requires a certificate-signed bundle"
         );
         if std::env::args().any(|arg| arg == "--dry-run") {
+            layout.check_target_and_backup()?;
             println!("install preflight passed; no application or input-source state was changed");
             return Ok(());
         }
-        unregister_build_copy(&source)?;
-        let staging = methods.join("Kanade.next.app");
-        if staging.exists() {
-            fs::remove_dir_all(&staging)?;
-        }
-        run(Command::new("ditto").arg(&source).arg(&staging))?;
-        let target = methods.join("Kanade.app");
-        let previous = methods.join(".Kanade.previous");
-        // A backup ending in .app would be discovered as a duplicate input method.
-        let legacy = methods.join("Kanade.previous.app");
-        if legacy.exists() {
-            let id = output(
-                Command::new("/usr/libexec/PlistBuddy")
-                    .args(["-c", "Print :CFBundleIdentifier"])
-                    .arg(legacy.join("Contents/Info.plist")),
-            )?;
-            ensure!(
-                id.starts_with("dev.kanade.inputmethod"),
-                "the legacy backup belongs to a different application"
-            );
-            fs::remove_dir_all(&legacy)?;
-        }
-        if previous.exists() {
-            fs::remove_dir_all(&previous)?;
-        }
-        input_source::during_update(|| {
-            stop_previous_frontends(&source, &target, &previous)?;
-            if target.exists() {
-                fs::rename(&target, &previous)?;
-            }
-            if let Err(error) = fs::rename(&staging, &target) {
-                if previous.exists() {
-                    fs::rename(&previous, &target)
-                        .context("could not restore the previous bundle")?;
-                }
-                return Err(error.into());
-            }
-            if let Err(error) = inspect_input_source(&target, false, false) {
-                if previous.exists() {
-                    fs::remove_dir_all(&target)?;
-                    fs::rename(&previous, &target)?;
-                }
+        // A copy ending in .app would be discovered as a duplicate input
+        // method. The staged copy has a hidden name, and one that an earlier
+        // installer left under a discovered name goes before this copy is
+        // made: nothing under such a name appears or disappears close to the
+        // input-source handoff.
+        layout.stage(|staging| {
+            unregister_build_copy(&source)?;
+            run(Command::new("ditto").arg(&source).arg(staging))
+        })?;
+        input_source::during(handoff::Operation::Update, || {
+            // First, so that the handoff's last reading immediately precedes
+            // the request to quit.
+            stop_previous_frontends(&source, target, &layout.previous)?;
+            // Only now does the backup of the earlier version go: an attempt
+            // that ended before this point has kept it.
+            layout.swap()?;
+            if let Err(error) = inspect_input_source(target, false, false) {
+                layout.roll_back()?;
                 return Err(error);
             }
             let agents = home.join("Library/LaunchAgents");
@@ -488,8 +501,8 @@ pub fn macos(root: &Path) -> Result<()> {
             let domain = format!("gui/{uid}");
             let service = format!("{domain}/dev.kanade.engine");
             restart_agent(&domain, &service, &path)?;
-            verify_engine(&target)?;
-            if let Err(error) = inspect_input_source(&target, true, enable) {
+            verify_engine(target)?;
+            if let Err(error) = inspect_input_source(target, true, enable) {
                 if preview_package {
                     println!(
                         "Kanade was installed; log in again and add Kanade in System Settings"

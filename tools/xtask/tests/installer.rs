@@ -116,6 +116,29 @@ fn archive_install_refuses_a_different_application_before_replacement() {
 }
 
 #[test]
+fn input_source_helper_refuses_a_lease_that_does_not_leave_kanade() {
+    // Refused before any Text Input Sources call, so nothing is read or
+    // selected on the machine that runs this test.
+    let layout = r#"{"id":"com.apple.keylayout.ABC","bundle":null,"mode":null,"selectable":true,"enabled":true,"ascii":true}"#;
+    for (request, refusal) in [
+        ("SelectTemporary", "invalid temporary input-source request"),
+        ("Restore", "invalid input-source restoration request"),
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_kanade-installer"))
+            .args(["install-macos", "--input-source-helper"])
+            .arg(format!(
+                r#"{{"{request}":{{"original":{layout},"temporary":{layout}}}}}"#
+            ))
+            .output()
+            .unwrap();
+        // An ordinary failure, not the status of an unconfirmed input source.
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains(refusal));
+    }
+}
+
+#[test]
 fn uninstall_refuses_an_agent_bound_to_another_installation() {
     let fixture = Fixture::new();
     let bundle = fixture.bundle("dev.kanade.inputmethod.Kanade");

@@ -44,7 +44,12 @@ fn main() -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    install::exit(install_macos())
+}
+
+#[cfg(not(windows))]
+fn install_macos() -> Result<()> {
     let arguments: Vec<_> = std::env::args().collect();
     ensure!(
         arguments.get(1).is_some_and(|a| a == "install-macos"),
