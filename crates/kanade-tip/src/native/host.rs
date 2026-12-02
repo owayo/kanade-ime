@@ -1339,6 +1339,7 @@ fn key_routing_down_passes_a_field_protected_during_reconnection() -> Result<()>
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Reply {
     Candidates,
+    Suggestion,
     Select,
     Poll,
     Compose,
@@ -1616,6 +1617,7 @@ fn reply_to_policy(
                 | Reply::UnackedCompose
                 | Reply::ConvertedWithoutAck
                 | Reply::Candidates
+                | Reply::Suggestion
         );
         let (reading, surface, width) =
             if matches!(step, Reply::Converted | Reply::ConvertedWithoutAck) {
@@ -1660,16 +1662,20 @@ fn reply_to_policy(
                         .into(),
                         ..Default::default()
                     }),
-                    candidates: (step == Reply::Candidates).then(|| ipc::CandidatePage {
-                        items: vec![ipc::CandidateItem {
-                            handle: Some(test_candidate()),
-                            number: 1,
+                    candidates: matches!(step, Reply::Candidates | Reply::Suggestion).then(|| {
+                        ipc::CandidatePage {
+                            items: vec![ipc::CandidateItem {
+                                handle: Some(test_candidate()),
+                                value: "字".into(),
+                                number: u32::from(step == Reply::Candidates),
+                                ..Default::default()
+                            }],
+                            candidate_revision: 1,
+                            total: 1,
+                            refinement_pending: step == Reply::Candidates,
+                            suggestion: step == Reply::Suggestion,
                             ..Default::default()
-                        }],
-                        candidate_revision: 1,
-                        total: 1,
-                        refinement_pending: true,
-                        ..Default::default()
+                        }
                     }),
                     key_policy: Some(ipc::KeyPolicySummary {
                         enabled: true,
@@ -2909,6 +2915,62 @@ fn reentry_departing_candidate_click_precedes_enter() -> Result<()> {
         );
         assert_eq!(HINTS.get(), 1); // Enter was declined after the click committed.
         assert_eq!(HELLOS.get(), 1);
+        finish(server)
+    })
+}
+
+#[test]
+fn suggestion_uiless_requires_an_explicit_selection() -> Result<()> {
+    with_host(|host| unsafe {
+        let server = serve(&[Reply::Suggestion, Reply::Select])?;
+        press(&host.tip, &host.context, starter()?)?;
+        let behavior: ITfCandidateListUIElementBehavior =
+            uiless::Element::new(&host.tip.shared).into();
+        assert_eq!(behavior.GetCount()?, 1);
+        assert_eq!(behavior.GetString(0)?.to_string(), "字");
+        assert!(behavior.GetSelection().is_err());
+        assert!(behavior.Finalize().is_err());
+        behavior.SetSelection(0)?;
+        assert_eq!(behavior.GetSelection()?, 0);
+        behavior.Finalize()?;
+        assert_eq!(String::from_utf16_lossy(&host.store.text.borrow()), "AB字");
+        host.tip.shared.client.borrow_mut().take();
+        finish(server)
+    })
+}
+
+#[test]
+fn suggestion_uiless_abort_keeps_the_reading() -> Result<()> {
+    with_host(|host| unsafe {
+        let server = serve_keys(
+            &[Reply::Suggestion, Reply::Compose],
+            None,
+            &[SpecialKey::None, SpecialKey::Escape],
+        )?;
+        press(&host.tip, &host.context, starter()?)?;
+        let behavior: ITfCandidateListUIElementBehavior =
+            uiless::Element::new(&host.tip.shared).into();
+        behavior.Abort()?;
+        assert_eq!(String::from_utf16_lossy(&host.store.text.borrow()), "ABじ");
+        assert_eq!(behavior.GetCount()?, 0);
+        assert!(host.tip.shared.composition.borrow().is_some());
+        host.tip.shared.client.borrow_mut().take();
+        finish(server)
+    })
+}
+
+#[test]
+fn suggestion_click_rechecks_privacy_without_reading_text() -> Result<()> {
+    with_host(|host| {
+        let server = serve(&[Reply::Suggestion])?;
+        press(&host.tip, &host.context, starter()?)?;
+        host.store.set_scope(IS_PRIVATE);
+        let reads = host.store.preceding_reads.get();
+        assert!(!host.tip.shared.choose_now(test_candidate()));
+        assert!(host.tip.shared.page.borrow().items.is_empty());
+        assert_eq!(String::from_utf16_lossy(&host.store.text.borrow()), "ABじ");
+        assert_eq!(host.store.preceding_reads.get(), reads);
+        host.tip.shared.client.borrow_mut().take();
         finish(server)
     })
 }

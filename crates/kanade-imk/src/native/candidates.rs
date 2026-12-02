@@ -44,7 +44,7 @@ pub(super) fn content(
     let mut width = 200.0_f64.max(footer.fittingSize().width + 24.0);
     let mut buttons = Vec::new();
     for (row, item) in page.items.iter().enumerate() {
-        let selected = page.start + row as u32 == page.selected;
+        let selected = page.highlighted_row() == Some(row as u32);
         let color = if selected {
             NSColor::whiteColor()
         } else {
@@ -55,10 +55,10 @@ pub(super) fn content(
         } else {
             NSColor::secondaryLabelColor()
         };
-        let title = NSMutableAttributedString::initWithAttributedString(
-            NSMutableAttributedString::alloc(),
-            &text(&format!("{}   ", item.number), &small, &secondary),
-        );
+        let title = NSMutableAttributedString::new();
+        if !page.suggestion {
+            title.appendAttributedString(&text(&format!("{}   ", item.number), &small, &secondary));
+        }
         if item.ai_recommended {
             let badge = text(" AI ", &small, &NSColor::textBackgroundColor());
             let range = NSRange::new(title.length(), badge.length());

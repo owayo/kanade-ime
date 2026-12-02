@@ -21,6 +21,7 @@ pub struct CandidateWindow {
 struct Paint {
     _guard: ModuleGuard,
     page: RefCell<ipc::CandidatePage>,
+    pressed: Cell<Option<ipc::CandidateHandle>>,
     factory: ID2D1Factory,
     text: RefCell<IDWriteTextFormat>,
     footer: IDWriteTextFormat,
@@ -88,6 +89,7 @@ impl CandidateWindow {
         let state = Rc::new(Paint {
             _guard: ModuleGuard::new(),
             page: RefCell::new(ipc::CandidatePage::default()),
+            pressed: Cell::new(None),
             factory,
             text: RefCell::new(text),
             footer,
@@ -170,6 +172,7 @@ impl CandidateWindow {
         Ok(())
     }
     pub fn hide(&self) {
+        self.state.pressed.set(None);
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -259,8 +262,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 target.take();
             }
         }
-        WM_LBUTTONUP => {
-            if let Some(state) = unsafe { state.as_ref() } {
+        WM_LBUTTONDOWN | WM_LBUTTONUP => {
+            if !state.is_null() {
+                // A click can synchronously replace the window and its paint state.
+                unsafe { Rc::increment_strong_count(state) };
+                let state = unsafe { Rc::from_raw(state) };
                 let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f64 / 96.0;
                 let row_height = state
                     .page
@@ -273,8 +279,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     .try_borrow()
                     .ok()
                     .and_then(|p| p.items.get(row).and_then(|c| c.handle));
-                if let Some(handle) = handle {
-                    (state.select)(handle);
+                if msg == WM_LBUTTONDOWN {
+                    state.pressed.set(handle);
+                } else if let Some(clicked) = state.pressed.take()
+                    && Some(clicked) == handle
+                {
+                    (state.select)(clicked);
                 }
             }
             return LRESULT(0);
@@ -353,7 +363,7 @@ impl Paint {
                 right: 512.0,
                 bottom: top + row_height - 1.0,
             };
-            if page.start + row as u32 == page.selected {
+            if page.highlighted_row() == Some(row as u32) {
                 unsafe {
                     rt.FillRectangle(&rect, &accent);
                 }
@@ -387,9 +397,12 @@ impl Paint {
                 "ひらがな" | "カタカナ" | "アルファベット" => "",
                 other => other,
             };
-            let text: Vec<u16> = format!("{}  {}   {}", item.number, item.value, annotation)
-                .encode_utf16()
-                .collect();
+            let label = if page.suggestion {
+                format!("{}   {}", item.value, annotation)
+            } else {
+                format!("{}  {}   {}", item.number, item.value, annotation)
+            };
+            let text: Vec<u16> = label.encode_utf16().collect();
             unsafe {
                 rt.DrawText(
                     &text,
@@ -423,4 +436,37 @@ impl Paint {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_mouse_click_uses_the_handle_from_the_pressed_page() -> Result<()> {
+    let clicked = Rc::new(Cell::new(None));
+    let capture = clicked.clone();
+    let window = CandidateWindow::new(HWND::default(), move |h| capture.set(Some(h)), |_| {})?;
+    let mut handle = ipc::CandidateHandle {
+        session_epoch: 1,
+        candidate_revision: 1,
+        slot: 0,
+    };
+    let current = |handle| ipc::CandidatePage {
+        suggestion: true,
+        items: vec![ipc::CandidateItem {
+            handle: Some(handle),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    window.state.page.replace(current(handle));
+    unsafe { SendMessageW(window.hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), None) };
+    handle.candidate_revision += 1;
+    window.state.page.replace(current(handle));
+    unsafe { SendMessageW(window.hwnd, WM_LBUTTONUP, None, None) };
+    assert_eq!(clicked.get(), None);
+    unsafe {
+        SendMessageW(window.hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), None);
+        SendMessageW(window.hwnd, WM_LBUTTONUP, None, None);
+    }
+    assert_eq!(clicked.get(), Some(handle));
+    Ok(())
 }
