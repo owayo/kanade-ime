@@ -64,12 +64,12 @@ fn retained_settings_menu(
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
                 &NSString::from_str("Kanade の設定…"),
-                Some(sel!(kanadeOpenSettings:)),
+                Some(sel!(showPreferences:)),
                 &NSString::from_str(""),
             )
         };
-        // IMK routes custom actions through the document controller. Keep
-        // its menu/item identity stable while the system tracks that menu.
+        // Use InputMethodKit's preferences action. The active controller
+        // receives it directly or through its command callback.
         unsafe {
             item.setTarget(Some(target));
         }
@@ -140,6 +140,7 @@ define_class!(
         }
         #[unsafe(method(kanadeOpenSettings:))]
         fn open_settings(&self, _sender: Option<&AnyObject>) {
+            // A menu cached before an update may still carry the old action.
             self.launch_settings();
         }
         #[unsafe(method(showPreferences:))]
@@ -827,7 +828,8 @@ pub fn run() -> Result<()> {
                 }
             }
             assert_eq!(item.tag(), 1001);
-            assert_eq!(item.action(), Some(sel!(kanadeOpenSettings:)));
+            assert_eq!(item.action(), Some(sel!(showPreferences:)));
+            assert!(item.isEnabled());
             println!(
                 "KanadeInputController commands, retained menu and bundle connection verified"
             );
