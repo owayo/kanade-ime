@@ -390,6 +390,8 @@ pub struct CandidateItem {
     #[serde(default)]
     pub ai_recommended: bool,
 }
+/// Version 4 peers can display suggestions during composition. Until the user navigates,
+/// suggestion_selected is false and selected does not identify a highlighted item.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CandidatePage {
@@ -412,6 +414,12 @@ pub struct CandidatePage {
     #[prost(enumeration = "RefinementOutcome", tag = "9")]
     #[serde(default)]
     pub refinement_outcome: i32,
+    #[prost(bool, tag = "10")]
+    #[serde(default)]
+    pub suggestion: bool,
+    #[prost(bool, tag = "11")]
+    #[serde(default)]
+    pub suggestion_selected: bool,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]

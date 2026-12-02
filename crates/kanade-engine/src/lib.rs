@@ -14,6 +14,7 @@ mod refine;
 mod sentence;
 #[cfg(any(unix, windows))]
 pub mod server;
+mod suggestions;
 #[cfg(windows)]
 pub mod supervisor;
 
@@ -114,6 +115,8 @@ struct Session {
     choices: Vec<candidates::Choice>,
     app: String,
     selected_choice: usize,
+    /// The composing user explicitly highlighted a suggestion with a key or click.
+    suggestion_selected: bool,
     preceding: String,
     automatic: bool,
     /// The user picked a candidate in this conversion; its order is final.
@@ -180,6 +183,18 @@ impl<C: ConversionEngine> Engine<C> {
     /// settings holds from the next key on; see `settle_input` for those.
     pub fn configure(&mut self, settings: config::Config) -> InputChange {
         for session in self.sessions.values_mut() {
+            if session.snapshot.suggesting
+                && (settings.input().suggestions != self.input.suggestions
+                    || !settings.learning_allowed(&session.app))
+            {
+                session.choices.clear();
+                session.suggestion_selected = false;
+            }
+            if !settings.use_history_suggest
+                && let Some(visible) = &mut session.visible
+            {
+                visible.history_reading = None;
+            }
             if !settings.learning_allowed(&session.app) {
                 session.selection_intents.clear();
                 session.frozen = None;
@@ -317,6 +332,7 @@ impl<C: ConversionEngine> Engine<C> {
                 choices: vec![],
                 app: String::new(),
                 selected_choice: 0,
+                suggestion_selected: false,
                 preceding: String::new(),
                 automatic: false,
                 manual: false,
@@ -420,6 +436,8 @@ impl<C: ConversionEngine> Engine<C> {
                     privacy = Privacy::Unknown;
                 }
                 if privacy == Privacy::Password {
+                    session.choices.clear();
+                    session.suggestion_selected = false;
                     session.literal_spelling = None;
                     session.detector.cancel();
                     session.visible = None;
@@ -440,6 +458,10 @@ impl<C: ConversionEngine> Engine<C> {
                 }
                 if session.privacy != privacy || session.app != context.app {
                     session.literal_spelling = None;
+                    if session.snapshot.suggesting {
+                        session.choices.clear();
+                        session.suggestion_selected = false;
+                    }
                 }
                 session.privacy = privacy;
                 session.app.clone_from(&context.app);
@@ -451,6 +473,8 @@ impl<C: ConversionEngine> Engine<C> {
                 session.preceding = preceding.to_owned();
                 let input = key.key.as_ref().ok_or(Code::Invalid)?;
                 if privacy == Privacy::Normal
+                    && self.input.suggestions.history
+                    && self.settings.use_history_suggest
                     && context.surrounding_available
                     && !input.text.is_empty()
                     && session.snapshot.preedit.segments.is_empty()
@@ -474,21 +498,32 @@ impl<C: ConversionEngine> Engine<C> {
                 // composition. Preserve the displayed selection and leave the
                 // one physical keystroke to the application. Resolve stale
                 // frontend ownership from the worker's applied settings.
-                if frontend::is_keypad(input)
+                let handled = if frontend::is_keypad(input)
                     && (key.passed_through
                         || !self.key_policy(was_composing, false).would_consume(input))
                 {
-                    let snapshot = Snapshot {
-                        consumed: false,
-                        ..session.snapshot.clone()
-                    };
+                    Some((
+                        Snapshot {
+                            consumed: false,
+                            ..session.snapshot.clone()
+                        },
+                        session.automatic,
+                    ))
+                } else if !key.passed_through
+                    && let Some(action) = suggestions::action(session, input)
+                {
+                    Some((self.apply_suggestion(session, action)?, false))
+                } else {
+                    None
+                };
+                if let Some((snapshot, automatic)) = handled {
                     let reply = self.reply(
                         session,
                         key.event_seq,
                         snapshot,
                         preceding.to_owned(),
                         privacy,
-                        session.automatic,
+                        automatic,
                     )?;
                     session.last_request = Some(request.clone());
                     session.last_reply = Some(reply.clone());
@@ -588,7 +623,7 @@ impl<C: ConversionEngine> Engine<C> {
                     input,
                 );
                 if !snapshot.synthetic_preview {
-                    let preferred = self.refresh_choices(session, &snapshot, &context.app);
+                    let preferred = self.refresh_choices(session, &snapshot);
                     if prefer_initial
                         && let Some(value) = preferred
                         && snapshot
@@ -605,7 +640,7 @@ impl<C: ConversionEngine> Engine<C> {
                             .map_err(|_| Code::Unavailable)?;
                         automatic = true;
                         session.automatic = true;
-                        let _ = self.refresh_choices(session, &snapshot, &context.app);
+                        let _ = self.refresh_choices(session, &snapshot);
                     }
                 }
                 if !snapshot.converting {
@@ -614,6 +649,7 @@ impl<C: ConversionEngine> Engine<C> {
                 automatic |= session.automatic;
                 let refinable = context.surrounding_available
                     && !key.passed_through
+                    && snapshot.converting
                     && !snapshot.synthetic_preview
                     && snapshot.commit.is_none();
                 let mut reply = self.reply(
@@ -674,11 +710,10 @@ impl<C: ConversionEngine> Engine<C> {
                 {
                     return Err(Code::Stale);
                 }
-                let choice = session
-                    .choices
-                    .get(handle.slot as usize)
-                    .ok_or(Code::Stale)?
-                    .clone();
+                let slot = handle.slot as usize;
+                if slot >= session.choices.len() {
+                    return Err(Code::Stale);
+                }
                 self.last_activity = Instant::now();
                 if session.privacy == Privacy::Normal
                     && !self.settings.learning_allowed(&session.app)
@@ -690,11 +725,22 @@ impl<C: ConversionEngine> Engine<C> {
                 self.backend
                     .set_privacy(session.privacy)
                     .map_err(|_| Code::Unavailable)?;
-                let snapshot = self.choose(session, &choice, select.submit)?;
-                candidates::remember_selection(session, &choice);
+                let snapshot = if session.snapshot.suggesting {
+                    let action = if select.submit {
+                        suggestions::Action::Submit(slot)
+                    } else {
+                        suggestions::Action::Highlight(slot)
+                    };
+                    self.apply_suggestion(session, action)?
+                } else {
+                    let choice = session.choices[slot].clone();
+                    let snapshot = self.choose(session, &choice, select.submit)?;
+                    candidates::remember_selection(session, &choice);
+                    session.selected_choice = slot;
+                    snapshot
+                };
                 session.automatic = false;
                 session.manual = snapshot.converting;
-                session.selected_choice = handle.slot as usize;
                 let reply = self.reply(
                     session,
                     select.event_seq,
@@ -768,7 +814,10 @@ impl<C: ConversionEngine> Engine<C> {
                             anchor: pending.preceding,
                             remaining: utf16_len(&commit.value),
                             deleting: false,
-                            history_reading: commit.synthetic.then_some(commit.reading.clone()),
+                            history_reading: (commit.synthetic
+                                && self.input.suggestions.history
+                                && self.settings.use_history_suggest)
+                                .then_some(commit.reading.clone()),
                         })
                     } else {
                         None
@@ -799,6 +848,7 @@ impl<C: ConversionEngine> Engine<C> {
                 session.preview_base = None;
                 session.preceding.clear();
                 session.choices.clear();
+                session.suggestion_selected = false;
                 session.date_candidates = None;
                 session.literal_spelling = None;
                 session.automatic = false;
@@ -868,7 +918,7 @@ impl<C: ConversionEngine> Engine<C> {
                         .map_err(|_| Code::Unavailable)?;
                     return Err(Code::Invalid);
                 }
-                let _ = self.refresh_choices(session, &snapshot, &context.app);
+                let _ = self.refresh_choices(session, &snapshot);
                 let reply = self.reply(
                     session,
                     restore.event_seq,
@@ -1091,10 +1141,15 @@ impl<C: ConversionEngine> Engine<C> {
 impl<C> Engine<C> {
     /// The displayed page for the session's current choices and selection.
     fn page(&self, session: &Session, snapshot: &Snapshot) -> Option<CandidatePage> {
-        if !snapshot.converting || session.choices.is_empty() {
+        let suggestion = snapshot.suggesting && !snapshot.converting;
+        if (!snapshot.converting && !suggestion) || session.choices.is_empty() {
             return None;
         }
-        let page_size = self.settings.page_size.clamp(1, 9) as usize;
+        let page_size = if suggestion {
+            session.choices.len()
+        } else {
+            self.settings.page_size.clamp(1, 9) as usize
+        };
         let start = (session.selected_choice / page_size) * page_size;
         Some(CandidatePage {
             candidate_revision: session.candidate_revision,
@@ -1121,11 +1176,17 @@ impl<C> Engine<C> {
                         || (c.source == CandidateSource::Mozc
                             && session.frozen.as_ref().and_then(|f| f.hint.as_ref())
                                 == Some(&c.value)),
-                    number: (slot - start + 1) as u32,
+                    number: if suggestion {
+                        0
+                    } else {
+                        (slot - start + 1) as u32
+                    },
                 })
                 .collect(),
             footer: reading(&snapshot.preedit),
             font_size: self.settings.font_size,
+            suggestion,
+            suggestion_selected: suggestion && session.suggestion_selected,
             refinement_pending: false,
             refinement_outcome: if self.settings.llm
                 && session.privacy == Privacy::Normal

@@ -256,6 +256,10 @@ enum Action {
         context: ITfContext,
         handle: ipc::CandidateHandle,
     },
+    DismissSuggestion {
+        context: ITfContext,
+        revision: u64,
+    },
     Poll {
         context: ITfContext,
         revision: u64,
@@ -268,6 +272,7 @@ impl Action {
         match self {
             Self::Key { context, .. }
             | Self::Choose { context, .. }
+            | Self::DismissSuggestion { context, .. }
             | Self::Poll { context, .. } => Some(context),
             Self::Mode { context, .. } => context.as_ref(),
         }
@@ -282,7 +287,7 @@ struct Shared {
     ui_element: RefCell<Option<(u32, ITfUIElement)>>,
     page: RefCell<ipc::CandidatePage>,
     ui_native: Cell<bool>,
-    ui_selection: Cell<u32>,
+    ui_selection: Cell<Option<u32>>,
     tested: Cell<Option<TestedKey>>,
     client: RefCell<Option<Client<SessionPipe>>>,
     editing: RefCell<Option<Rc<Editing>>>,
@@ -320,7 +325,7 @@ impl Shared {
             ui_element: RefCell::new(None),
             page: RefCell::new(ipc::CandidatePage::default()),
             ui_native: Cell::new(true),
-            ui_selection: Cell::new(0),
+            ui_selection: Cell::new(None),
             tested: Cell::new(None),
             client: RefCell::new(None),
             editing: RefCell::new(None),
@@ -606,6 +611,23 @@ impl Shared {
                             .any(|c| c.handle == Some(handle))
                         && self.choose_now(handle)
                 }
+                Action::DismissSuggestion { context, revision } => {
+                    let current = self.page.borrow();
+                    let matches = current.suggestion && current.candidate_revision == revision;
+                    drop(current);
+                    // An earlier response may already have replaced or hidden this page.
+                    !matches
+                        || self.queued_key(
+                            &context,
+                            pending.focus_epoch,
+                            Key {
+                                special: SpecialKey::Escape as i32,
+                                ..Default::default()
+                            },
+                            false,
+                            self.field.get(),
+                        )
+                }
                 Action::Poll {
                     context,
                     revision,
@@ -741,6 +763,7 @@ impl Shared {
     }
     fn hide(&self) {
         *self.page.borrow_mut() = ipc::CandidatePage::default();
+        self.ui_selection.set(None);
         self.stop_refinement();
         let element = self
             .ui_element
@@ -836,8 +859,7 @@ impl Shared {
         if let Ok(mut current) = self.page.try_borrow_mut() {
             *current = page.clone();
         }
-        self.ui_selection
-            .set(page.selected.saturating_sub(page.start));
+        self.ui_selection.set(page.highlighted_row());
         if let Ok(manager) = self.ui_manager.try_borrow()
             && let Some(manager) = manager.as_ref()
         {
@@ -1022,6 +1044,17 @@ impl Shared {
         }
         if field == FieldScope::Bypass {
             self.suspend_secure();
+            return false;
+        }
+        let allowed = self.page.try_borrow().is_ok_and(|page| {
+            !page.suggestion
+                || self
+                    .observed
+                    .try_borrow()
+                    .is_ok_and(|c| c.privacy == Privacy::Normal as i32)
+        });
+        if !allowed {
+            self.hide();
             return false;
         }
         self.with_client(&context, |client, doc| {

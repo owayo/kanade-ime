@@ -135,8 +135,8 @@ pub fn settings_document() -> Result<(SettingsFields, Stores)> {
     Ok((fields, stores))
 }
 /// How far saved settings have reached the conversion worker. The settings
-/// file is saved in every case. Only the character input settings can lag
-/// behind it.
+/// file is saved in every case. The worker's input and suggestion settings
+/// can lag behind it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
     /// In force.
@@ -337,5 +337,70 @@ mod tests {
             Reach::of(&json!({ "saved": true, "input": "pending" })),
             Reach::Unconfirmed
         );
+    }
+    #[test]
+    fn editing_a_suggestion_setting_sends_only_that_setting_including_its_default() {
+        let defaults = Config::default();
+        for (chosen, away, back) in [
+            (
+                Config {
+                    use_history_suggest: false,
+                    ..defaults.clone()
+                },
+                json!({"use_history_suggest": false}),
+                json!({"use_history_suggest": true}),
+            ),
+            (
+                Config {
+                    use_dictionary_suggest: false,
+                    ..defaults.clone()
+                },
+                json!({"use_dictionary_suggest": false}),
+                json!({"use_dictionary_suggest": true}),
+            ),
+            (
+                Config {
+                    suggestions_size: 9,
+                    ..defaults.clone()
+                },
+                json!({"suggestions_size": 9}),
+                json!({"suggestions_size": 3}),
+            ),
+        ] {
+            let sent = |before, after| serde_json::Value::Object(changes(before, after).unwrap());
+            assert_eq!(sent(&defaults, &chosen), away);
+            assert_eq!(sent(&chosen, &defaults), back);
+        }
+    }
+    #[test]
+    fn only_suggestion_controls_returned_by_the_settings_engine_are_available() {
+        let names = [
+            "use_history_suggest",
+            "use_dictionary_suggest",
+            "suggestions_size",
+        ];
+        let request = settings_request().unwrap();
+        let query: SettingsQuery = serde_json::from_str(&request.json).unwrap();
+        assert!(
+            names
+                .iter()
+                .all(|name| query.fields.iter().any(|field| field == name))
+        );
+        for returned in [None, Some(names[0]), Some(names[1]), Some(names[2])] {
+            let fields = returned.into_iter().map(str::to_owned).collect();
+            let reply = SettingsQuery { fields }.select(&Config::default()).unwrap();
+            let (_, stores) =
+                decode_settings(serde_json::Value::Object(reply), Stores::UNKNOWN).unwrap();
+            for name in names {
+                assert_eq!(stores.supports_setting(name), Some(name) == returned);
+                let mut edit = SettingsFields::new();
+                let value = Config::default().fields().unwrap()[name].clone();
+                edit.insert(name.into(), value);
+                assert_eq!(
+                    replacement_request(edit, &stores).is_ok(),
+                    Some(name) == returned
+                );
+            }
+        }
     }
 }

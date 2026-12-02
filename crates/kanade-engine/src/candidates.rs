@@ -51,6 +51,24 @@ impl Choice {
         }
     }
 }
+fn mozc_choices(snapshot: &Snapshot, limit: usize) -> Vec<Choice> {
+    let mut surfaces = std::collections::BTreeSet::new();
+    snapshot
+        .candidates
+        .iter()
+        .filter(|c| surfaces.insert(c.value.as_str()))
+        .take(limit)
+        .map(|c| Choice {
+            value: c.value.clone(),
+            reading: c.reading.clone(),
+            annotation: c.annotation.clone(),
+            source: CandidateSource::Mozc,
+            history_deletable: c.history_deletable,
+            whole_reading: false,
+            transliteration: c.transliteration,
+        })
+        .collect()
+}
 pub(super) fn remember_selection(session: &mut Session, choice: &Choice) {
     if session.privacy != Privacy::Normal
         || choice.source != CandidateSource::Mozc
@@ -73,10 +91,18 @@ impl<C: ConversionEngine> Engine<C> {
         &self,
         session: &mut Session,
         snapshot: &Snapshot,
-        app: &str,
     ) -> Option<String> {
+        session.suggestion_selected = false;
         if !snapshot.converting {
-            session.choices.clear();
+            session.choices = if snapshot.suggesting
+                && snapshot.consumed
+                && !snapshot.preedit.segments.is_empty()
+                && self.suggestions_enabled(session)
+            {
+                mozc_choices(snapshot, self.input.suggestions.size.clamp(1, 9) as usize)
+            } else {
+                Vec::new()
+            };
             session.date_candidates = None;
             session.selected_choice = 0;
             session.frozen = None;
@@ -85,21 +111,7 @@ impl<C: ConversionEngine> Engine<C> {
         let mut preferred = None;
         let focused = snapshot.preedit.segments.get(snapshot.focused_segment);
         let selected = focused.map(|s| s.value.as_str()).unwrap_or("");
-        let mut surfaces = std::collections::BTreeSet::new();
-        let mut choices: Vec<_> = snapshot
-            .candidates
-            .iter()
-            .filter(|c| surfaces.insert(c.value.as_str()))
-            .map(|c| Choice {
-                value: c.value.clone(),
-                reading: c.reading.clone(),
-                annotation: c.annotation.clone(),
-                source: CandidateSource::Mozc,
-                history_deletable: c.history_deletable,
-                whole_reading: false,
-                transliteration: c.transliteration,
-            })
-            .collect();
+        let mut choices = mozc_choices(snapshot, usize::MAX);
         if let Some(segment) = focused {
             let whole = reading(&snapshot.preedit);
             let multi = snapshot.preedit.segments.len() > 1;
@@ -146,12 +158,12 @@ impl<C: ConversionEngine> Engine<C> {
             && let Some(segment) = focused
         {
             let whole = reading(&snapshot.preedit);
-            let mut values = self.projects.lookup(app, &whole);
+            let mut values = self.projects.lookup(&session.app, &whole);
             let whole_reading = !values.is_empty();
             let choice_reading = if whole_reading {
                 whole
             } else {
-                values = self.projects.lookup(app, &segment.reading);
+                values = self.projects.lookup(&session.app, &segment.reading);
                 segment.reading.clone()
             };
             for value in values.into_iter().rev() {

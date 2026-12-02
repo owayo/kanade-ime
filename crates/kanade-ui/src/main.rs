@@ -63,13 +63,13 @@ fn main() -> Result<()> {
                 match kanade_ui::save_document(serde_json::from_slice(&bytes)?)? {
                     kanade_ui::Reach::Applied => {}
                     kanade_ui::Reach::Deferred => eprintln!(
-                        "Saved. The character input settings take effect after the current composition ends."
+                        "Saved. Input and suggestion settings take effect when the current composition ends."
                     ),
                     kanade_ui::Reach::Failed => eprintln!(
-                        "Saved. The conversion worker is being replaced. Its replacement starts with the saved character input settings."
+                        "Saved. The replacement conversion worker will start with the saved input and suggestion settings."
                     ),
                     kanade_ui::Reach::Unconfirmed => eprintln!(
-                        "Saved. The engine has not confirmed the character input settings yet."
+                        "Saved. The engine has not confirmed the input and suggestion settings yet."
                     ),
                 }
             }

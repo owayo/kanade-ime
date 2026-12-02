@@ -5,7 +5,8 @@ pub mod dictionary;
 pub mod fault;
 mod input;
 pub use input::{
-    InputSettings, NumpadCharacterForm, PunctuationMethod, SpaceCharacterForm, SymbolMethod,
+    InputSettings, NumpadCharacterForm, PunctuationMethod, SpaceCharacterForm, SuggestionSettings,
+    SymbolMethod,
 };
 use kanade_ipc::{
     self as ipc, Commit, Key, Preedit, Privacy, Segment, SpecialKey, Word,
@@ -146,6 +147,8 @@ pub struct Snapshot {
     pub selected: usize,
     pub focused_segment: usize,
     pub converting: bool,
+    /// The current worker reply offers candidates for an unconverted composition.
+    pub suggesting: bool,
 }
 pub trait ConversionEngine {
     /// Process-backed engines expose their verified executable so optional searches
@@ -176,6 +179,10 @@ pub trait ConversionEngine {
     }
     fn key(&mut self, session: SessionId, key: &Key, preceding: &str) -> Result<Snapshot>;
     fn select(&mut self, session: SessionId, value: &str) -> Result<Snapshot>;
+    /// Commit the displayed suggestion using its ID from this composition.
+    fn submit_suggestion(&mut self, _session: SessionId, _value: &str) -> Result<Snapshot> {
+        Err(Error::StaleCandidate)
+    }
     /// Explicitly erase only a currently displayed candidate at upstream index zero.
     /// The returned snapshot reports Mozc's result; consumption is not proof of erasure.
     fn delete_candidate_history(&mut self, session: SessionId, value: &str) -> Result<Snapshot>;
@@ -569,6 +576,7 @@ pub fn default_worker() -> PathBuf {
 struct Session {
     last: Snapshot,
     candidates: Vec<pb::CandidateWord>,
+    suggestion_sources: Option<SuggestionSettings>,
 }
 /// What a live worker holds: how it types and whether it learns. One
 /// configuration writes both, so both are known or neither is.
@@ -796,6 +804,11 @@ impl Mozc {
     pub fn set_suggestions(&mut self, enabled: bool) {
         self.suggestions = enabled;
     }
+    fn suggestion_sources(&self) -> Option<SuggestionSettings> {
+        let mut sources = self.input.suggestions;
+        sources.history &= self.held.learning();
+        (self.suggestions && (sources.history || sources.dictionary)).then_some(sources)
+    }
     /// Replaces the worker by a new one on the same profile. The previous
     /// process is stopped and reaped first, because a profile admits one
     /// worker. The new one takes its place only once it is ready, as after
@@ -889,6 +902,7 @@ impl Mozc {
         config.history_learning_level = Some(if learning { 0 } else { 1 });
         config.incognito_mode = Some(!learning);
         input.write(&mut config);
+        input.suggestions.write(&mut config, learning);
         // Mozc reads its learning from disk again whenever the configuration
         // changes, but keeps the prediction history in memory until a sync
         // writes it. Without this sync the reload discards everything learned
@@ -950,7 +964,14 @@ impl Mozc {
         if left_to_the_system(key) || pass_keypad {
             // System chords and keypad events owned by the application
             // cannot edit or disturb the worker's current composition.
-            let session = self.sessions.get(&id).ok_or(Error::Protocol)?;
+            let sources = self.suggestion_sources();
+            let session = self.sessions.get_mut(&id).ok_or(Error::Protocol)?;
+            if session.last.suggesting && session.suggestion_sources != sources {
+                session.last.suggesting = false;
+                session.last.candidates.clear();
+                session.candidates.clear();
+                session.suggestion_sources = None;
+            }
             return Ok(Snapshot {
                 consumed: false,
                 commit: None,
@@ -1039,9 +1060,7 @@ impl Mozc {
                     preceding_text: Some(preceding.to_owned()),
                     ..Default::default()
                 }),
-                // Left unset unless suggestions were turned off, so interactive
-                // requests are sent exactly as before.
-                request_suggestion: (!self.suggestions).then_some(false),
+                request_suggestion: self.suggestion_sources().is_none().then_some(false),
                 ..Default::default()
             },
         )?;
@@ -1060,13 +1079,32 @@ impl Mozc {
         Ok(snapshot)
     }
     fn snapshot(&mut self, id: SessionId, output: pb::Output) -> Result<Snapshot> {
+        let sources = self.suggestion_sources();
         let session = self.sessions.get_mut(&id).ok_or(Error::Protocol)?;
-        if let Some(ref candidates) = output.all_candidate_words {
-            session.candidates = candidates.candidates.clone();
+        let words = output.all_candidate_words.unwrap_or_default();
+        let selected = output
+            .candidate_window
+            .as_ref()
+            .and_then(|window| window.focused_index)
+            .or(words.focused_index)
+            .unwrap_or(0) as usize;
+        let suggestion_list = words.category() == pb::Category::Suggestion;
+        // The worker emits all_candidate_words for every active conversion or
+        // suggestion. IDs from an older reply cannot identify a current row.
+        session.candidates = words.candidates;
+        session.suggestion_sources =
+            sources.filter(|_| suggestion_list && output.preedit.is_some());
+        if suggestion_list {
+            if let Some(settings) = session.suggestion_sources {
+                session
+                    .candidates
+                    .retain(|c| c.id.is_some() && !c.value().is_empty());
+                session.candidates.truncate(settings.size() as usize);
+            } else {
+                session.candidates.clear();
+            }
         }
-        if output.preedit.is_none() && output.candidate_window.is_none() {
-            session.candidates.clear();
-        }
+        let suggesting = suggestion_list && !session.candidates.is_empty();
         let preedit = output
             .preedit
             .as_ref()
@@ -1108,6 +1146,9 @@ impl Mozc {
             .map(|c| FocusCandidate {
                 value: c.value.clone().unwrap_or_default(),
                 reading: c.key.clone().unwrap_or_else(|| {
+                    if suggesting {
+                        return ipc::reading(&preedit);
+                    }
                     preedit
                         .segments
                         .iter()
@@ -1121,26 +1162,16 @@ impl Mozc {
                     .and_then(|a| a.description.clone())
                     .unwrap_or_default(),
                 transliteration: c.id.is_some_and(|id| id < 0),
-                history_deletable: c.id == Some(0),
+                history_deletable: !suggesting && c.id == Some(0),
             })
             .collect();
-        let selected = output
-            .candidate_window
-            .as_ref()
-            .and_then(|w| w.focused_index)
-            .or_else(|| {
-                output
-                    .all_candidate_words
-                    .as_ref()
-                    .and_then(|w| w.focused_index)
-            })
-            .unwrap_or(0) as usize;
         let snapshot = Snapshot {
             synthetic_preview: false,
             undo_mozc_commit,
             consumed: output.consumed.unwrap_or(false),
             focused_segment: preedit.segments.iter().position(|s| s.focused).unwrap_or(0),
             converting: preedit.segments.iter().any(|s| s.focused),
+            suggesting,
             preedit,
             commit,
             candidates,
@@ -1162,6 +1193,11 @@ impl Mozc {
         Ok(())
     }
     pub fn add_history(&mut self, reading: &str, value: &str) -> Result<()> {
+        // Unlike a normal commit, ADD_USER_HISTORY bypasses Mozc's predictor
+        // configuration. Apply the same privacy and registration settings here.
+        if !self.held.learning() || !self.input.suggestions.history {
+            return Ok(());
+        }
         self.call(
             Step::AddHistory,
             pb::Input {
@@ -1246,6 +1282,7 @@ impl ConversionEngine for Mozc {
         let candidate = self
             .sessions
             .get(&id)
+            .filter(|s| s.last.converting)
             .and_then(|s| {
                 s.candidates
                     .iter()
@@ -1257,6 +1294,26 @@ impl ConversionEngine for Mozc {
             Step::SelectCandidate,
             id,
             SessionOp::SelectCandidate,
+            Some(candidate),
+        )
+    }
+    fn submit_suggestion(&mut self, id: SessionId, value: &str) -> Result<Snapshot> {
+        let sources = self.suggestion_sources();
+        let candidate = self
+            .sessions
+            .get(&id)
+            .filter(|s| s.last.suggesting && s.suggestion_sources == sources)
+            .and_then(|s| {
+                s.candidates
+                    .iter()
+                    .find(|c| c.value.as_deref() == Some(value))
+            })
+            .and_then(|c| c.id)
+            .ok_or(Error::StaleCandidate)?;
+        self.command(
+            Step::Submit,
+            id,
+            SessionOp::SubmitCandidate,
             Some(candidate),
         )
     }
@@ -1350,6 +1407,7 @@ impl ConversionEngine for Mozc {
                     pb::Input {
                         r#type: Op::SendKey as i32,
                         id: Some(id.0),
+                        request_suggestion: self.suggestion_sources().is_none().then_some(false),
                         key: Some(pb::KeyEvent {
                             key_string: Some(kana.to_owned()),
                             activated: Some(true),
@@ -1542,6 +1600,11 @@ mod held_tests {
         numpad: NumpadCharacterForm::PlatformDefault,
         punctuation: PunctuationMethod::CommaPeriod,
         symbols: SymbolMethod::CornerBracketMiddleDot,
+        suggestions: SuggestionSettings {
+            history: true,
+            dictionary: true,
+            size: 3,
+        },
     };
     #[test]
     fn a_configuration_is_written_only_when_the_worker_does_not_hold_it() {
@@ -2254,6 +2317,64 @@ mod deadline_tests {
 #[cfg(test)]
 mod evaluation_settings_tests {
     use super::*;
+    #[test]
+    #[ignore = "requires the locked worker; make contract"]
+    fn partial_suggestion_returns_its_commit_and_remaining_composition_together() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut mozc = Mozc::start(&default_worker(), profile.path()).unwrap();
+        mozc.set_privacy(Privacy::Normal).unwrap();
+        // Desktop defaults request whole-reading suggestions. Ask the same
+        // worker for a suggestion up to the cursor to exercise a partial reply.
+        mozc.call(
+            Step::SetConfig,
+            pb::Input {
+                r#type: Op::SetRequest as i32,
+                request: Some(pb::Request {
+                    mixed_conversion: Some(true),
+                    zero_query_suggestion: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let id = mozc.create_session().unwrap();
+        for ch in "nihongo".chars() {
+            mozc.key(
+                id,
+                &Key {
+                    text: ch.into(),
+                    ..Default::default()
+                },
+                "",
+            )
+            .unwrap();
+        }
+        let prefix = mozc
+            .key(
+                id,
+                &Key {
+                    special: SpecialKey::Left as i32,
+                    ..Default::default()
+                },
+                "",
+            )
+            .unwrap();
+        assert_eq!(ipc::reading(&prefix.preedit), "にほんご");
+        assert_eq!(prefix.preedit.cursor_utf16, 3);
+        assert!(prefix.suggesting && !prefix.converting);
+        let value = &prefix.candidates[0].value;
+        let partial = mozc.submit_suggestion(id, value).unwrap();
+        assert!(partial.consumed && partial.undo_mozc_commit);
+        assert_eq!(&partial.commit.unwrap().value, value);
+        assert_eq!(ipc::reading(&partial.preedit), "ご");
+        assert!(matches!(
+            mozc.submit_suggestion(id, value),
+            Err(Error::StaleCandidate)
+        ));
+        assert_eq!(mozc.submit(id).unwrap().commit.unwrap().value, "ご");
+    }
+
     #[test]
     #[ignore = "requires the locked worker; make contract"]
     fn an_expired_request_keeps_another_session_composing() {

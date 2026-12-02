@@ -1180,6 +1180,71 @@ mod tests {
         }
     }
     #[test]
+    fn mixed_settings_clients_round_trip_only_the_input_fields_they_know() {
+        use manage::Action::{GetSettings, SetSettings};
+        use serde_json::{Value, json};
+
+        let managed = Managed::new(&[InputChange::Applied; 5]);
+        let characters = [
+            "space_character_form",
+            "punctuation_method",
+            "symbol_method",
+        ];
+        let keypad = "numpad_character_form";
+        let suggestions = [
+            "use_history_suggest",
+            "use_dictionary_suggest",
+            "suggestions_size",
+        ];
+        managed
+            .change(json!({
+                "space_character_form": "full_width", "punctuation_method": "comma_period",
+                "symbol_method": "square_bracket_slash", "numpad_character_form": "direct_input",
+                "use_history_suggest": false, "use_dictionary_suggest": true, "suggestions_size": 7
+            }))
+            .unwrap();
+        // A legacy, a character-settings and a keypad-only client each save
+        // their complete document. None may reset unseen suggestion settings.
+        let mut legacy = managed.ask(GetSettings, Value::Null).unwrap();
+        assert_eq!(legacy.as_object().unwrap().len(), 11);
+        legacy["font_size"] = 20.0.into();
+        managed.ask(SetSettings, legacy).unwrap();
+        let mut character_only = managed
+            .ask(GetSettings, json!({"fields": characters}))
+            .unwrap();
+        assert!(character_only.get(keypad).is_none());
+        assert!(character_only.get(suggestions[0]).is_none());
+        character_only["space_character_form"] = "half_width".into();
+        managed.ask(SetSettings, character_only).unwrap();
+        let mut keypad_client = managed
+            .ask(GetSettings, json!({"fields": [keypad]}))
+            .unwrap();
+        assert_eq!(keypad_client[keypad], "direct_input");
+        assert!(keypad_client.get(suggestions[2]).is_none());
+        keypad_client[keypad] = "full_width".into();
+        managed.ask(SetSettings, keypad_client).unwrap();
+        let mut suggestion_client = managed
+            .ask(GetSettings, json!({"fields": suggestions}))
+            .unwrap();
+        assert!(suggestion_client.get(keypad).is_none());
+        assert_eq!(suggestion_client[suggestions[2]], 7);
+        suggestion_client[suggestions[2]] = 3.into();
+        managed.ask(SetSettings, suggestion_client).unwrap();
+        let shown = managed.shown();
+        assert_eq!(shown[keypad], "full_width");
+        assert_eq!(shown["space_character_form"], "half_width");
+        assert_eq!(shown["punctuation_method"], "comma_period");
+        assert_eq!(shown["symbol_method"], "square_bracket_slash");
+        assert_eq!(shown[suggestions[0]], false);
+        assert_eq!(shown[suggestions[1]], true);
+        assert_eq!(shown[suggestions[2]], 3);
+        assert_eq!(shown["font_size"], 20.0);
+        let disk = config::Config::load(&managed.file()).unwrap();
+        assert_eq!(serde_json::to_value(disk).unwrap(), shown);
+        assert_eq!(managed.configured().len(), 5);
+    }
+
+    #[test]
     fn old_and_new_settings_clients_share_a_file_without_losing_unrecognized_fields() {
         use manage::Action::{GetSettings, SetLearningExclusions, SetSettings};
         use serde_json::{Value, json};

@@ -19,10 +19,57 @@ use windows_support::{Engine, Frozen, children, wait_until};
 
 const WORKER: &str = "kanade-mozc-worker.exe";
 
+#[test]
+#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+fn management_handshake_never_accepts_a_key_or_returns_suggestions() {
+    let engine = Engine::start("management-only");
+    let mut management = engine.pipe().unwrap();
+    send(
+        &mut management,
+        &Request {
+            body: Some(request::Body::Hello(Hello {
+                min_version: SUGGESTION_VERSION,
+                max_version: CURRENT_VERSION,
+                management_only: true,
+            })),
+        },
+    )
+    .unwrap();
+    let welcome: Response = receive(&mut management).unwrap();
+    assert!(matches!(welcome.body, Some(response::Body::Welcome(w))
+        if w.version >= SUGGESTION_VERSION && w.connection == 0 && w.key_policy.is_none()));
+    send(
+        &mut management,
+        &Request {
+            body: Some(request::Body::Key(KeyRequest {
+                revision: Some(Revision {
+                    connection: 0,
+                    context: 1,
+                    composition: 0,
+                }),
+                event_seq: 1,
+                key: Some(Key {
+                    text: "a".into(),
+                    ..Default::default()
+                }),
+                context: Some(Context {
+                    privacy: Privacy::Normal as i32,
+                    app: "com.example.Editor".into(),
+                    ..Default::default()
+                }),
+                passed_through: false,
+            })),
+        },
+    )
+    .unwrap();
+    assert!(receive::<Response, _>(&mut management).is_err());
+}
+
 #[derive(Default)]
 struct Editor {
     committed: String,
     preedit: String,
+    page: Option<CandidatePage>,
 }
 impl Document for Editor {
     fn apply(&mut self, reply: &KeyReply) -> bool {
@@ -30,6 +77,7 @@ impl Document for Editor {
             self.committed.push_str(&commit.value);
         }
         self.preedit = reply.preedit.as_ref().map(surface).unwrap_or_default();
+        self.page.clone_from(&reply.candidates);
         true
     }
     fn finish_reading(&mut self, reading: &str) -> bool {
@@ -37,6 +85,44 @@ impl Document for Editor {
         self.preedit.clear();
         true
     }
+}
+
+#[test]
+#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+fn composing_suggestions_reach_a_windows_client_and_its_document() {
+    let engine = Engine::start("suggestions");
+    let mut client = engine.client().unwrap();
+    let mut editor = Editor::default();
+    let context = Context {
+        privacy: Privacy::Normal as i32,
+        app: "com.example.Editor".into(),
+        ..Default::default()
+    };
+    for ch in "nihongo".chars() {
+        let key = Key {
+            text: ch.into(),
+            ..Default::default()
+        };
+        assert!(client.would_consume(&key, Privacy::Normal));
+        assert!(client.key(key, context.clone(), false, &mut editor));
+    }
+    let page = editor.page.as_ref().unwrap();
+    assert!(page.suggestion);
+    assert_eq!(page.highlighted_row(), None);
+    let choice = page.items[0].value.clone();
+    assert_eq!(editor.preedit, "にほんご");
+    let tab = Key {
+        special: SpecialKey::Tab as i32,
+        ..Default::default()
+    };
+    assert!(client.would_consume(&tab, Privacy::Normal));
+    assert!(client.key(tab, context, false, &mut editor));
+    let page = editor.page.as_ref().unwrap();
+    assert_eq!(page.highlighted_row(), Some(0));
+    assert_eq!(editor.preedit, "にほんご");
+    assert!(client.select(page.items[0].handle.unwrap(), &mut editor));
+    assert_eq!(editor.committed, choice);
+    assert!(editor.preedit.is_empty() && editor.page.is_none());
 }
 fn context() -> Context {
     Context {

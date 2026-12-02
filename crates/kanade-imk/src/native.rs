@@ -233,13 +233,22 @@ define_class!(
             guarded(|| {
                 self.stop_refinement();
                 if unsafe { IsSecureEventInputEnabled() } { self.clear_context(); return; }
-                let handle = self.ivars().page.try_borrow().ok()
-                    .and_then(|p| p.as_ref().and_then(|p| p.items.get(button.tag() as usize)).and_then(|c| c.handle));
+                // A replaced page may still have an action queued for one of its buttons.
+                if button.window().is_none() { return; }
+                let choice = self.ivars().page.try_borrow().ok()
+                    .and_then(|p| {
+                        let page = p.as_ref()?;
+                        Some((page.items.get(button.tag() as usize)?.handle?, page.suggestion))
+                    });
                 let sender = self.ivars().sender.try_borrow().ok().and_then(|s| s.clone());
-                let (Some(handle), Some(sender)) = (handle, sender) else { return; };
+                let (Some((handle, suggestion)), Some(sender)) = (choice, sender) else { return; };
                 let client = self.ivars().engine.try_borrow_mut().ok().and_then(|mut c| c.take());
                 if let Some(mut client) = client {
-                    client.select(handle, &mut NativeDocument { controller:self, sender:&sender });
+                    if suggestion && client.privacy_for_app(&Self::app_id(&sender)) != Privacy::Normal {
+                        self.hide();
+                    } else {
+                        client.select(handle, &mut NativeDocument { controller:self, sender:&sender });
+                    }
                     if let Ok(mut stored) = self.ivars().engine.try_borrow_mut() { *stored = Some(client); }
                 }
             });
@@ -372,6 +381,12 @@ impl Controller {
             sender.take();
         }
     }
+    fn app_id(sender: &AnyObject) -> String {
+        guarded(|| unsafe {
+            let id: Option<Retained<NSString>> = msg_send![sender, bundleIdentifier];
+            id.map(|s| s.to_string()).unwrap_or_default()
+        })
+    }
     fn context(&self, sender: &AnyObject, client: &EngineClient) -> ipc::Context {
         if unsafe { IsSecureEventInputEnabled() } {
             return ipc::Context {
@@ -379,10 +394,7 @@ impl Controller {
                 ..Default::default()
             };
         }
-        let app = guarded(|| unsafe {
-            let id: Option<Retained<NSString>> = msg_send![sender, bundleIdentifier];
-            id.map(|s| s.to_string()).unwrap_or_default()
-        });
+        let app = Self::app_id(sender);
         let privacy = client.privacy_for_app(&app);
         let mut context = ipc::Context {
             privacy: privacy as i32,
@@ -718,17 +730,73 @@ fn input_method_connection() -> Result<(Retained<NSString>, Retained<NSString>)>
     Ok((id, name))
 }
 
+// Exercised by the packaged input method's --check on macOS.
+fn check_suggestion_rows(mtm: MainThreadMarker) {
+    let mut page = CandidatePage {
+        items: vec![kanade_ipc::CandidateItem {
+            value: "候補".into(),
+            number: 1,
+            ..Default::default()
+        }],
+        suggestion: true,
+        ..Default::default()
+    };
+    for selected in [false, true] {
+        page.suggestion_selected = selected;
+        let (view, _) = candidates::content(&page, None, mtm);
+        let rows = view.subviews();
+        let button_index = usize::from(selected);
+        assert_eq!(rows.len(), button_index + 2);
+        if selected {
+            assert!(
+                rows.objectAtIndex(0)
+                    .downcast::<objc2_app_kit::NSBox>()
+                    .is_ok()
+            );
+        }
+        let button = rows
+            .objectAtIndex(button_index)
+            .downcast::<NSButton>()
+            .unwrap();
+        assert_eq!(button.attributedTitle().string().to_string(), "候補");
+        assert_eq!(button.tag(), 0);
+    }
+}
+
 pub fn run() -> Result<()> {
     autoreleasepool(|_| {
         let mtm = MainThreadMarker::new().context("input method requires the main thread")?;
         let (id, name) = input_method_connection()?;
         let _ = Controller::class();
         if std::env::args().any(|s| s == "--check") {
+            let empty = NSString::new();
+            for (code, modifiers, special) in [
+                (48, 0, SpecialKey::Tab),
+                (48, MOD_SHIFT, SpecialKey::Tab),
+                (125, 0, SpecialKey::Down),
+                (126, 0, SpecialKey::Up),
+                (36, 0, SpecialKey::Enter),
+                (53, 0, SpecialKey::Escape),
+                (49, 0, SpecialKey::Space),
+            ] {
+                let flags = if modifiers == MOD_SHIFT {
+                    NSEventModifierFlags::Shift
+                } else {
+                    NSEventModifierFlags::empty()
+                };
+                let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                    NSEventType::KeyDown, NSPoint::ZERO, flags, 0.0, 0, None, &empty, &empty, false, code,
+                ).context("could not create candidate keyboard event")?;
+                let key = translate(&event).context("candidate key was not translated")?;
+                assert_eq!((key.special(), key.modifiers), (special, modifiers));
+            }
+            check_suggestion_rows(mtm);
             for selector in [
                 sel!(menu),
                 sel!(showPreferences:),
                 sel!(kanadeOpenSettings:),
                 sel!(doCommandBySelector:commandDictionary:),
+                sel!(chooseCandidate:),
             ] {
                 let responds: bool =
                     unsafe { msg_send![Controller::class(), instancesRespondToSelector:selector] };

@@ -15,12 +15,15 @@ struct Editor {
 }
 impl Editor {
     fn new(profile: &std::path::Path, learning: LearningService) -> Self {
+        Self::with_version(profile, learning, 2)
+    }
+    fn with_version(profile: &std::path::Path, learning: LearningService, version: u32) -> Self {
         let backend = Mozc::start(&kanade_mozc::default_worker(), profile).unwrap();
         let mut engine = Engine::new(backend, Some(learning));
         let welcome = engine
             .open(&Hello {
-                min_version: 2,
-                max_version: 2,
+                min_version: OLDEST_VERSION,
+                max_version: version,
                 ..Default::default()
             })
             .unwrap();
@@ -62,16 +65,19 @@ impl Editor {
             .unwrap();
     }
     fn key(&mut self, text: &str, special: SpecialKey) {
+        self.key_event(Key {
+            text: text.into(),
+            special: special as i32,
+            ..Default::default()
+        });
+    }
+    fn key_event(&mut self, key: Key) {
         self.seq += 1;
         self.response(Request {
             body: Some(request::Body::Key(KeyRequest {
                 revision: Some(self.revision),
                 event_seq: self.seq,
-                key: Some(Key {
-                    text: text.into(),
-                    special: special as i32,
-                    ..Default::default()
-                }),
+                key: Some(key),
                 context: Some(Context {
                     privacy: self.privacy as i32,
                     app: self.app.clone(),
@@ -87,6 +93,34 @@ impl Editor {
             self.key(&ch.to_string(), SpecialKey::None);
         }
         self.key("", SpecialKey::Space);
+    }
+    fn type_reading(&mut self) {
+        for ch in "nihongo".chars() {
+            self.key(&ch.to_string(), SpecialKey::None);
+        }
+    }
+    fn suggestion(&self) -> &CandidatePage {
+        let page = self
+            .last
+            .candidates
+            .as_ref()
+            .expect("composing suggestions");
+        assert!(page.suggestion);
+        assert!(!page.refinement_pending);
+        assert!(page.items.iter().all(|item| item.number == 0
+            && item.source() == CandidateSource::Mozc
+            && !item.ai_recommended));
+        page
+    }
+    fn selection_request(&self, handle: CandidateHandle, submit: bool) -> Request {
+        Request {
+            body: Some(request::Body::Select(SelectRequest {
+                revision: Some(self.revision),
+                event_seq: self.seq + 1,
+                handle: Some(handle),
+                submit,
+            })),
+        }
     }
     fn choose_third(&mut self) -> String {
         let item = self.last.candidates.as_ref().unwrap().items[2].clone();
@@ -429,5 +463,350 @@ fn a_multisegment_commit_records_only_the_explicitly_selected_term() {
     assert_eq!(
         learning.read(|s| s.records().next().unwrap().correction.accepted.clone()),
         Some(term.value)
+    );
+}
+
+fn suggestions_editor(dir: &std::path::Path, version: u32) -> (Editor, LearningService) {
+    let learning =
+        LearningService::start(dir.join("learning.json"), dir.join("absent.hsd")).unwrap();
+    (
+        Editor::with_version(&dir.join("mozc"), learning.clone(), version),
+        learning,
+    )
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn composing_suggestions_navigate_without_replacing_the_reading_or_stealing_conversion() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut editor, learning) = suggestions_editor(dir.path(), SUGGESTION_VERSION);
+    editor.type_reading();
+    let shown = editor.last.preedit.clone();
+    let page = editor.suggestion().clone();
+    assert!(!page.suggestion_selected);
+    assert_eq!(page.items.len(), 3);
+    editor.key_event(Key {
+        special: SpecialKey::Tab as i32,
+        modifiers: MOD_SHIFT,
+        ..Default::default()
+    });
+    assert_eq!(editor.suggestion().selected as usize, page.items.len() - 1);
+    editor.key("", SpecialKey::Down);
+    assert!(editor.suggestion().suggestion_selected);
+    assert_eq!(editor.suggestion().selected, 0);
+    editor.key("", SpecialKey::Tab);
+    assert_eq!(editor.suggestion().selected, 1);
+    editor.key("", SpecialKey::Up);
+    assert_eq!(editor.suggestion().selected, 0);
+    assert_eq!(editor.last.preedit, shown);
+    editor.key("", SpecialKey::Escape);
+    assert!(editor.last.candidates.is_none());
+    assert_eq!(editor.last.preedit, shown);
+    editor.key("", SpecialKey::Enter);
+    assert_eq!(editor.last.commit.as_ref().unwrap().value, "にほんご");
+    editor.type_reading();
+    assert!(!editor.suggestion().suggestion_selected);
+    editor.key_event(Key {
+        text: "q".into(),
+        modifiers: MOD_META,
+        ..Default::default()
+    });
+    assert!(!editor.last.consumed);
+    assert!(editor.last.candidates.is_none());
+    assert_eq!(editor.last.preedit, shown);
+    editor.key("", SpecialKey::Enter);
+    editor.type_reading();
+    assert!(!editor.suggestion().suggestion_selected);
+    editor.key("", SpecialKey::Enter);
+    assert_eq!(editor.last.commit.as_ref().unwrap().value, "にほんご");
+    editor.type_reading();
+    editor.key("", SpecialKey::Tab);
+    editor.key("2", SpecialKey::None);
+    assert!(editor.last.commit.is_none());
+    assert!(surface(editor.last.preedit.as_ref().unwrap()).ends_with(['2', '２']));
+    editor.key("", SpecialKey::Space);
+    let converted = editor
+        .last
+        .candidates
+        .as_ref()
+        .expect("ordinary conversion");
+    assert!(!converted.suggestion);
+    assert_eq!(converted.items[0].number, 1);
+    learning.flush().unwrap();
+    assert_eq!(learning.read(|s| s.records().count()), Some(0));
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn composing_suggestions_commit_by_keyboard_or_click_and_learn_only_after_ack() {
+    for (click, applied) in [(false, true), (true, true), (true, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut editor, learning) = suggestions_editor(dir.path(), SUGGESTION_VERSION);
+        editor.type_reading();
+        let stale = editor.suggestion().items[0].handle.unwrap();
+        let choice = editor.suggestion().items[0].clone();
+        if click {
+            let select = editor.selection_request(stale, false);
+            editor.seq += 1;
+            editor.response(select);
+            assert!(editor.suggestion().suggestion_selected);
+            editor.acknowledge(true);
+        } else {
+            editor.key("", SpecialKey::Tab);
+        }
+        let stale = editor.selection_request(stale, true);
+        assert_eq!(
+            editor.engine.handle(editor.id, stale),
+            Err(failure::Code::Stale)
+        );
+        let submit = if click {
+            editor.selection_request(editor.suggestion().items[0].handle.unwrap(), true)
+        } else {
+            Request {
+                body: Some(request::Body::Key(KeyRequest {
+                    revision: Some(editor.revision),
+                    event_seq: editor.seq + 1,
+                    key: Some(Key {
+                        special: SpecialKey::Enter as i32,
+                        ..Default::default()
+                    }),
+                    context: Some(Context {
+                        privacy: Privacy::Normal as i32,
+                        app: editor.app.clone(),
+                        ..Default::default()
+                    }),
+                    passed_through: false,
+                })),
+            }
+        };
+        editor.seq += 1;
+        let reply = editor.response(submit.clone());
+        assert_eq!(reply.commit.as_ref().unwrap().value, choice.value);
+        assert_eq!(editor.response(submit), reply);
+        learning.flush().unwrap();
+        assert_eq!(learning.read(|s| s.records().count()), Some(0));
+        let ack = Request {
+            body: Some(request::Body::Ack(Ack {
+                revision: Some(editor.revision),
+                event_seq: editor.seq,
+                applied,
+            })),
+        };
+        if applied {
+            assert_eq!(editor.engine.handle(editor.id, ack.clone()), Ok(None));
+            assert_eq!(editor.engine.handle(editor.id, ack), Ok(None));
+        } else {
+            assert_eq!(
+                editor.engine.handle(editor.id, ack),
+                Err(failure::Code::Unavailable)
+            );
+        }
+        learning.flush().unwrap();
+        assert_eq!(
+            learning.read(|s| s.records().map(|r| r.selection_count).sum::<u32>()),
+            Some(u32::from(applied))
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn composing_suggestions_respect_versions_privacy_source_changes_and_separate_size() {
+    for (version, privacy) in [
+        (1, Privacy::Normal),
+        (2, Privacy::Normal),
+        (3, Privacy::Normal),
+        (SUGGESTION_VERSION, Privacy::Private),
+        (SUGGESTION_VERSION, Privacy::Unknown),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut editor, _) = suggestions_editor(dir.path(), version);
+        editor.privacy = privacy;
+        editor.type_reading();
+        assert!(editor.last.candidates.is_none());
+        editor.key("", SpecialKey::Space);
+        assert!(!editor.last.candidates.as_ref().unwrap().suggestion);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (mut editor, _) = suggestions_editor(dir.path(), SUGGESTION_VERSION);
+    let config = kanade_engine::config::Config {
+        suggestions_size: 1,
+        page_size: 9,
+        ..Default::default()
+    };
+    editor.engine.configure(config.clone());
+    editor.type_reading();
+    assert_eq!(editor.suggestion().items.len(), 1);
+    let handle = editor.suggestion().items[0].handle.unwrap();
+    assert_eq!(
+        editor.engine.configure(kanade_engine::config::Config {
+            use_history_suggest: false,
+            use_dictionary_suggest: false,
+            ..config
+        }),
+        kanade_engine::InputChange::Deferred
+    );
+    let stale = editor.selection_request(handle, true);
+    assert_eq!(
+        editor.engine.handle(editor.id, stale),
+        Err(failure::Code::Stale)
+    );
+    editor.key("", SpecialKey::Enter);
+    assert_eq!(
+        editor.engine.settle_input(),
+        kanade_engine::InputChange::Applied
+    );
+    editor.type_reading();
+    assert!(editor.last.candidates.is_none());
+    editor.key("", SpecialKey::Space);
+    assert!(editor.last.candidates.as_ref().unwrap().items.len() > 1);
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn password_and_excluded_contexts_invalidate_a_visible_suggestion_handle() {
+    for password in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut editor, learning) = suggestions_editor(dir.path(), SUGGESTION_VERSION);
+        editor.type_reading();
+        let handle = editor.suggestion().items[0].handle.unwrap();
+        if password {
+            let request = Request {
+                body: Some(request::Body::Key(KeyRequest {
+                    revision: Some(editor.revision),
+                    event_seq: editor.seq + 1,
+                    key: Some(Key {
+                        text: "a".into(),
+                        ..Default::default()
+                    }),
+                    context: Some(Context {
+                        privacy: Privacy::Password as i32,
+                        app: editor.app.clone(),
+                        ..Default::default()
+                    }),
+                    passed_through: false,
+                })),
+            };
+            assert_eq!(
+                editor.engine.handle(editor.id, request),
+                Err(failure::Code::Privacy)
+            );
+        } else {
+            editor.engine.configure(kanade_engine::config::Config {
+                learning_excluded_apps: vec![editor.app.clone()],
+                ..Default::default()
+            });
+        }
+        let stale = editor.selection_request(handle, true);
+        assert_eq!(
+            editor.engine.handle(editor.id, stale),
+            Err(failure::Code::Stale)
+        );
+        learning.flush().unwrap();
+        assert_eq!(learning.read(|s| s.records().count()), Some(0));
+    }
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn keypad_digits_during_suggestions_and_conversion_keep_their_physical_meaning() {
+    use kanade_engine::{InputChange, config::Config};
+    use kanade_mozc::{NumpadCharacterForm as Numpad, SpaceCharacterForm};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut editor, learning) = suggestions_editor(dir.path(), SUGGESTION_VERSION);
+    // The default Windows keypad belongs to the host. Observing it must keep
+    // the displayed reading and its highlighted suggestion intact.
+    editor.type_reading();
+    editor.key("", SpecialKey::Tab);
+    let before = editor.last.preedit.clone();
+    let highlighted = editor.suggestion().items[0].value.clone();
+    editor.key_event(Key {
+        text: "2".into(),
+        keypad: KeypadFallback::ToApplication as i32,
+        ..Default::default()
+    });
+    assert!(!editor.last.consumed && editor.last.commit.is_none());
+    assert_eq!(editor.last.preedit, before);
+    assert!(editor.suggestion().suggestion_selected);
+    assert_eq!(editor.suggestion().items[0].value, highlighted);
+    editor.key("", SpecialKey::Escape);
+    editor.key("", SpecialKey::Enter);
+    for (form, digit) in [
+        (Numpad::HalfWidth, "2"),
+        (Numpad::FullWidth, "２"),
+        (Numpad::InputMode, "２"),
+        (Numpad::DirectInput, "2"),
+    ] {
+        let configured = editor.engine.configure(Config {
+            numpad_character_form: form,
+            space_character_form: SpaceCharacterForm::FullWidth,
+            suggestions_size: 2,
+            ..Config::default()
+        });
+        assert_eq!(configured, InputChange::Applied);
+        editor.key("", SpecialKey::Space);
+        assert_eq!(editor.last.commit.as_ref().unwrap().value, "\u{3000}");
+        for physical in [false, true] {
+            editor.type_reading();
+            assert_eq!(editor.suggestion().items.len(), 2);
+            editor.key("", SpecialKey::Tab);
+            assert!(editor.suggestion().suggestion_selected);
+            let reading = surface(editor.last.preedit.as_ref().unwrap());
+            let mut key = Key {
+                text: "2".into(),
+                ..Default::default()
+            };
+            if physical {
+                key.keypad = KeypadFallback::ToApplication as i32;
+            }
+            editor.key_event(key);
+            if physical && form == Numpad::DirectInput {
+                assert_eq!(
+                    editor.last.commit.as_ref().unwrap().value,
+                    format!("{reading}2")
+                );
+                assert!(
+                    editor
+                        .last
+                        .preedit
+                        .as_ref()
+                        .is_none_or(|p| p.segments.is_empty())
+                );
+            } else {
+                assert!(editor.last.commit.is_none());
+                let text = surface(editor.last.preedit.as_ref().unwrap());
+                if physical {
+                    assert_eq!(text, format!("{reading}{digit}"));
+                } else {
+                    assert!(text == format!("{reading}２") || text == format!("{reading}2"));
+                }
+                editor.key("", SpecialKey::Enter);
+                assert_eq!(editor.last.commit.as_ref().unwrap().value, text);
+            }
+        }
+    }
+    learning.flush().unwrap();
+    assert_eq!(learning.read(|s| s.records().count()), Some(0));
+
+    // The same two physical keys take different paths on a numbered conversion page.
+    editor.type_reading();
+    editor.key("", SpecialKey::Space);
+    let page = editor.last.candidates.as_ref().unwrap();
+    assert!(!page.suggestion);
+    let second = page.items[1].value.clone();
+    editor.key("2", SpecialKey::None);
+    assert_eq!(editor.last.commit.as_ref().unwrap().value, second);
+    editor.type_reading();
+    editor.key("", SpecialKey::Space);
+    let displayed = surface(editor.last.preedit.as_ref().unwrap());
+    editor.key_event(Key {
+        text: "2".into(),
+        keypad: KeypadFallback::ToApplication as i32,
+        ..Default::default()
+    });
+    assert_eq!(
+        editor.last.commit.as_ref().unwrap().value,
+        format!("{displayed}2")
     );
 }

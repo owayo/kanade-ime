@@ -14,8 +14,9 @@ pub mod unix;
 #[cfg(windows)]
 pub mod windows;
 
-/// Version 3 adds `RestoreRequest`.
-pub const CURRENT_VERSION: u32 = 3;
+/// The newest version supported by this peer.
+pub const CURRENT_VERSION: u32 = SUGGESTION_VERSION;
+pub const SUGGESTION_VERSION: u32 = 4;
 pub const RESTORE_VERSION: u32 = 3;
 pub const OLDEST_VERSION: u32 = 1;
 pub const MAX_FRAME: usize = 1 << 20;
@@ -100,8 +101,25 @@ impl RuntimeStatus {
 }
 
 impl CandidatePage {
+    /// A suggestion is initially only displayed. Enter still commits the typed reading.
+    pub fn highlighted_row(&self) -> Option<u32> {
+        if self.suggestion && !self.suggestion_selected {
+            return None;
+        }
+        self.selected
+            .checked_sub(self.start)
+            .filter(|&row| (row as usize) < self.items.len())
+    }
+
     /// Visible feedback for this list. The footer field on the wire holds the reading.
     pub fn status_line(&self) -> String {
+        if self.suggestion {
+            return if self.suggestion_selected {
+                "サジェスト　Enter で確定".into()
+            } else {
+                "サジェスト　Tab・↓で選択".into()
+            };
+        }
         let status = if self.refinement_pending {
             "AI 評価中…"
         } else {
@@ -278,9 +296,35 @@ mod tests {
         // A peer from before `RestoreRequest` keeps its own version.
         assert_eq!(offer(1, 2), Some(2));
         assert_eq!(offer(1, 3), Some(RESTORE_VERSION));
+        assert_eq!(offer(1, 4), Some(SUGGESTION_VERSION));
         assert_eq!(offer(2, 9), Some(CURRENT_VERSION));
         assert_eq!(offer(CURRENT_VERSION + 1, CURRENT_VERSION + 2), None);
         assert_eq!(offer(2, 1), None);
+    }
+    #[test]
+    fn suggestions_distinguish_an_unselected_list_from_the_first_highlight() {
+        let mut page = CandidatePage {
+            items: vec![CandidateItem::default(); 2],
+            total: 2,
+            ..Default::default()
+        };
+        let old_page = page.encode_to_vec();
+        assert_eq!(
+            CandidatePage::decode(old_page.as_slice())
+                .unwrap()
+                .highlighted_row(),
+            Some(0)
+        );
+        assert!(page.status_line().contains("通常候補"));
+        page.suggestion = true;
+        assert_eq!(page.highlighted_row(), None);
+        assert!(page.status_line().contains("Tab"));
+        page.suggestion_selected = true;
+        assert_eq!(page.highlighted_row(), Some(0));
+        assert!(page.status_line().contains("Enter"));
+        let bytes = page.encode_to_vec();
+        assert!(bytes.ends_with(&[0x50, 1, 0x58, 1]));
+        assert_eq!(CandidatePage::decode(bytes.as_slice()).unwrap(), page);
     }
     #[test]
     fn restore_request_has_a_stable_wire_form() {

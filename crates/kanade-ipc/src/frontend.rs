@@ -440,6 +440,7 @@ impl<T: Transport> Client<T> {
     ) -> io::Result<Option<CandidatePage>> {
         if self.blocked
             || !self.policy.composing
+            || current.suggestion
             || !current.refinement_pending
             || self.transport.is_none()
         {
@@ -470,7 +471,9 @@ impl<T: Transport> Client<T> {
                     Some(r.composition) == self.revision.composition.checked_add(1)
                 })
                 && reply.candidates.as_ref().is_some_and(|p| {
-                    !p.refinement_pending && p.candidate_revision > current.candidate_revision
+                    !p.suggestion
+                        && !p.refinement_pending
+                        && p.candidate_revision > current.candidate_revision
                 }) =>
             {
                 self.event_seq = reply.event_seq;
@@ -852,7 +855,8 @@ fn bounded_reply(reply: &KeyReply) -> bool {
 }
 
 fn valid_refinement(page: &CandidatePage, current: &CandidatePage, connection: u64) -> bool {
-    if page.refinement_pending
+    if page.suggestion
+        || page.refinement_pending
         || page.candidate_revision <= current.candidate_revision
         || page.total != current.total
         || page.start != current.start

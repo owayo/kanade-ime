@@ -163,7 +163,7 @@ impl Settings {
                 // reach the conversion worker later than that.
                 self.status = match reach {
                     crate::Reach::Deferred => {
-                        "保存しました。入力文字の設定は、入力中の文字を確定した後に反映します。"
+                        "保存しました。変換エンジンの設定は、未確定の入力が終わると反映されます。"
                     }
                     crate::Reach::Failed => {
                         "保存しました。変換エンジンに反映できなかったため、変換の準備をやり直しています。"
@@ -655,6 +655,7 @@ impl Settings {
         let page = page.child(self.default_input_section(cx));
         page.child(self.model_section(cx))
             .child(self.characters_section(cx))
+            .children(self.suggestions_section(cx))
             .child(
                 section("追加候補").child(
                     card()
@@ -773,6 +774,48 @@ impl Settings {
                     cx,
                 )),
         )
+    }
+
+    fn suggestions_section(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let history = self.stores.supports_setting("use_history_suggest");
+        let dictionary = self.stores.supports_setting("use_dictionary_suggest");
+        let size = self.stores.supports_setting("suggestions_size");
+        if !(history || dictionary || size) {
+            return None;
+        }
+        Some(section("入力中のサジェスト").child(
+            card()
+                .when(history, |card| card.child(self.toggle(
+                    "history-suggest",
+                    "入力履歴から候補を表示",
+                    "オフにすると、Mozc は予測履歴の登録と候補への表示を止めます。オンに戻すと、以前の履歴も候補に使います。",
+                    self.config.use_history_suggest,
+                    |c| c.use_history_suggest = !c.use_history_suggest,
+                    cx,
+                )))
+                .when(history && dictionary, |card| card.child(separator()))
+                .when(dictionary, |card| card.child(self.toggle(
+                    "dictionary-suggest",
+                    "システム辞書から候補を表示",
+                    "読みを入力している間、Mozc の辞書から候補を表示します。",
+                    self.config.use_dictionary_suggest,
+                    |c| c.use_dictionary_suggest = !c.use_dictionary_suggest,
+                    cx,
+                )))
+                .when(size && (history || dictionary), |card| card.child(separator()))
+                .when(size, |card| card.child(self.stepper(
+                    "サジェストの候補数",
+                    "変換前に表示する候補の上限を 1〜9 件から選べます。",
+                    self.config.suggestions_size.to_string(),
+                    ("fewer-suggestions", "サジェストの候補数を減らす", |c| {
+                        c.suggestions_size = c.suggestions_size.saturating_sub(1).max(1)
+                    }),
+                    ("more-suggestions", "サジェストの候補数を増やす", |c| {
+                        c.suggestions_size = (c.suggestions_size + 1).min(9)
+                    }),
+                    cx,
+                ))),
+        ))
     }
 
     fn appearance_page(&self, cx: &mut Context<Self>) -> gpui::Div {

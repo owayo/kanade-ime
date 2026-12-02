@@ -1,19 +1,23 @@
 use kanade_mozc::{
-    InputSettings, NumpadCharacterForm, PunctuationMethod, SpaceCharacterForm, SymbolMethod,
+    InputSettings, NumpadCharacterForm, PunctuationMethod, SpaceCharacterForm, SuggestionSettings,
+    SymbolMethod,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     io,
     path::{Path, PathBuf},
 };
-/// Older versions reject unrecognized settings. Leave each new input setting
-/// out of the file until the user chooses a non-default value. Management
-/// patches still send explicit changes back to the default.
-const OMITTED_AT_DEFAULT: [&str; 4] = [
+/// Earlier versions reject unknown keys. Keep default-valued input settings
+/// out of the file so it stays readable until a new setting is changed.
+/// Management sends defaults too, so a setting can be changed back.
+const OMITTED_AT_DEFAULT: &[&str] = &[
     "space_character_form",
     "numpad_character_form",
     "punctuation_method",
     "symbol_method",
+    "use_history_suggest",
+    "use_dictionary_suggest",
+    "suggestions_size",
 ];
 /// The complete flat JSON shape accepted by the settings UI before it could
 /// name the fields it understands. New settings are negotiated individually.
@@ -77,6 +81,12 @@ pub struct Config {
     pub punctuation_method: PunctuationMethod,
     /// What `[`, `]` and `/` type.
     pub symbol_method: SymbolMethod,
+    /// Use and update Mozc's prediction history for suggestions.
+    pub use_history_suggest: bool,
+    /// Offer suggestions from Mozc's system dictionary while composing.
+    pub use_dictionary_suggest: bool,
+    /// Maximum number of suggestions displayed before conversion.
+    pub suggestions_size: u32,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -113,6 +123,7 @@ impl LearningExclusionsEdit {
 
 impl Default for Config {
     fn default() -> Self {
+        let suggestions = SuggestionSettings::default();
         Self {
             learning_excluded_apps: vec![],
             learning: true,
@@ -131,6 +142,9 @@ impl Default for Config {
             numpad_character_form: NumpadCharacterForm::PlatformDefault,
             punctuation_method: PunctuationMethod::ToutenKuten,
             symbol_method: SymbolMethod::CornerBracketMiddleDot,
+            use_history_suggest: suggestions.history,
+            use_dictionary_suggest: suggestions.dictionary,
+            suggestions_size: suggestions.size,
         }
     }
 }
@@ -152,8 +166,8 @@ impl Config {
     /// The file may say that a feature is off, so every feature a user
     /// switches stays off rather than taking its default. Learning off also
     /// keeps Mozc from learning. The candidate count and the text size, which
-    /// switch nothing on, keep their defaults, and so do the input settings:
-    /// with them an idle Space stays the application's.
+    /// switch nothing on, keep their defaults. The space, punctuation and
+    /// symbol settings also keep their defaults.
     pub fn unreadable() -> Self {
         Self {
             learning: false,
@@ -162,19 +176,26 @@ impl Config {
             calculated_dates: false,
             emoji_dictionary: false,
             punctuation_commit: false,
+            use_history_suggest: false,
+            use_dictionary_suggest: false,
             ..Self::default()
         }
     }
     pub fn learning_allowed(&self, app: &str) -> bool {
         self.learning && kanade_ipc::learning_app_allowed(app, &self.learning_excluded_apps)
     }
-    /// The user's character input settings.
+    /// Input and suggestion settings that the conversion worker must apply.
     pub fn input(&self) -> InputSettings {
         InputSettings {
             space: self.space_character_form,
             numpad: self.numpad_character_form,
             punctuation: self.punctuation_method,
             symbols: self.symbol_method,
+            suggestions: SuggestionSettings {
+                history: self.use_history_suggest,
+                dictionary: self.use_dictionary_suggest,
+                size: self.suggestions_size,
+            },
         }
     }
     pub fn validate(&self) -> io::Result<()> {
@@ -185,6 +206,7 @@ impl Config {
         }
         if !(12.0..=40.0).contains(&self.font_size)
             || !(1..=9).contains(&self.page_size)
+            || !(1..=9).contains(&self.suggestions_size)
             || self.learning_excluded_apps.len() > 64
             || self
                 .learning_excluded_apps
@@ -208,7 +230,7 @@ impl Config {
         let invalid = |_| io::Error::from(io::ErrorKind::InvalidInput);
         let mut stored = toml::Table::try_from(self).map_err(invalid)?;
         let defaults = toml::Table::try_from(Self::default()).map_err(invalid)?;
-        for key in OMITTED_AT_DEFAULT {
+        for &key in OMITTED_AT_DEFAULT {
             if stored.get(key) == defaults.get(key) {
                 stored.remove(key);
             }
@@ -338,9 +360,17 @@ mod tests {
         assert!(!config.learning_allowed("com.example.Editor"));
         assert_eq!(config.page_size, Config::default().page_size);
         assert_eq!(config.font_size, Config::default().font_size);
-        // An idle Space stays the application's, and nothing else is typed
-        // differently from a first start.
-        assert_eq!(config.input(), InputSettings::default());
+        assert_eq!(
+            config.input(),
+            InputSettings {
+                suggestions: SuggestionSettings {
+                    history: false,
+                    dictionary: false,
+                    size: Config::default().suggestions_size,
+                },
+                ..InputSettings::default()
+            }
+        );
         config.validate().unwrap();
     }
     /// The keys of a saved settings file.
@@ -378,7 +408,7 @@ mod tests {
         config.save(&path).unwrap();
         let keys = saved_keys(&path);
         assert_eq!(keys.len(), 11, "{keys:?}");
-        for key in OMITTED_AT_DEFAULT {
+        for &key in OMITTED_AT_DEFAULT {
             assert!(!keys.iter().any(|saved| saved == key), "{key}");
         }
         let again = Config::load(&path).unwrap();
@@ -509,6 +539,98 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<Config>(json).is_err(), "{json}");
         }
+    }
+    #[test]
+    fn suggestion_sources_and_limit_round_trip_independently() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.toml");
+        let defaults = Config::load(&path).unwrap();
+        assert!(defaults.use_history_suggest && defaults.use_dictionary_suggest);
+        assert_eq!(defaults.suggestions_size, 3);
+        for history in [true, false] {
+            for dictionary in [true, false] {
+                for size in 1..=9 {
+                    let config = Config {
+                        use_history_suggest: history,
+                        use_dictionary_suggest: dictionary,
+                        suggestions_size: size,
+                        page_size: 7,
+                        ..Default::default()
+                    };
+                    config.save(&path).unwrap();
+                    let loaded = Config::load(&path).unwrap();
+                    assert_eq!(
+                        loaded.input().suggestions,
+                        SuggestionSettings {
+                            history,
+                            dictionary,
+                            size
+                        }
+                    );
+                    assert_eq!(loaded.page_size, 7);
+                    let keys = saved_keys(&path);
+                    for (key, changed) in [
+                        ("use_history_suggest", !history),
+                        ("use_dictionary_suggest", !dictionary),
+                        ("suggestions_size", size != 3),
+                    ] {
+                        assert_eq!(keys.iter().any(|saved| saved == key), changed, "{key}");
+                    }
+                }
+            }
+        }
+        for text in [
+            "suggestions_size = 0",
+            "suggestions_size = 10",
+            "suggestions_size = -1",
+            "use_history_suggest = 1",
+            "use_dictionary_suggest = 'false'",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert!(Config::load(&path).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+    #[test]
+    fn older_settings_clients_preserve_suggestions_when_replacing_their_settings() {
+        let current = Config {
+            use_history_suggest: false,
+            use_dictionary_suggest: false,
+            suggestions_size: 8,
+            ..Default::default()
+        };
+        let names = [
+            "use_history_suggest",
+            "use_dictionary_suggest",
+            "suggestions_size",
+        ];
+        for fields in [
+            vec![],
+            vec![
+                "space_character_form".into(),
+                "numpad_character_form".into(),
+            ],
+        ] {
+            let mut old = SettingsQuery { fields }.select(&current).unwrap();
+            assert!(names.iter().all(|name| !old.contains_key(*name)));
+            old.insert("page_size".into(), 5.into());
+            let saved = current.replace(old).unwrap();
+            assert_eq!(saved.page_size, 5);
+            assert_eq!(saved.input().suggestions, current.input().suggestions);
+        }
+        let mut partial = SettingsQuery {
+            fields: vec!["use_history_suggest".into()],
+        }
+        .select(&current)
+        .unwrap();
+        assert_eq!(partial.get("use_history_suggest"), Some(&false.into()));
+        assert!(!partial.contains_key("use_dictionary_suggest"));
+        assert!(!partial.contains_key("suggestions_size"));
+        partial.insert("use_history_suggest".into(), true.into());
+        let saved = current.replace(partial).unwrap();
+        assert!(saved.use_history_suggest);
+        assert!(!saved.use_dictionary_suggest);
+        assert_eq!(saved.suggestions_size, 8);
     }
     #[test]
     fn app_scope_is_bound_to_its_snapshot_and_preserves_other_settings() {

@@ -64,12 +64,12 @@ impl ITfCandidateListUIElement_Impl for Element_Impl {
         Ok(page.items.len() as u32)
     }
     fn GetSelection(&self) -> Result<u32> {
-        Ok(self
-            .shared
+        self.shared
             .upgrade()
             .ok_or_else(failure)?
             .ui_selection
-            .get())
+            .get()
+            .ok_or_else(failure)
     }
     fn GetString(&self, index: u32) -> Result<BSTR> {
         let shared = self.shared.upgrade().ok_or_else(failure)?;
@@ -121,7 +121,7 @@ impl ITfCandidateListUIElementBehavior_Impl for Element_Impl {
         {
             return Err(E_INVALIDARG.into());
         }
-        shared.ui_selection.set(index);
+        shared.ui_selection.set(Some(index));
         Ok(())
     }
     fn Finalize(&self) -> Result<()> {
@@ -132,7 +132,7 @@ impl ITfCandidateListUIElementBehavior_Impl for Element_Impl {
             .ok()
             .and_then(|p| {
                 p.items
-                    .get(shared.ui_selection.get() as usize)
+                    .get(shared.ui_selection.get()? as usize)
                     .and_then(|c| c.handle)
             })
             .ok_or_else(failure)?;
@@ -140,8 +140,28 @@ impl ITfCandidateListUIElementBehavior_Impl for Element_Impl {
         Ok(())
     }
     fn Abort(&self) -> Result<()> {
-        if let Some(s) = self.shared.upgrade() {
-            s.reset();
+        let Some(shared) = self.shared.upgrade() else {
+            return Ok(());
+        };
+        let page = shared.page.try_borrow().map_err(|_| failure())?;
+        if page.items.is_empty() {
+            return Ok(());
+        }
+        let suggestion_revision = page.suggestion.then_some(page.candidate_revision);
+        drop(page);
+        if let Some(revision) = suggestion_revision {
+            let context = shared
+                .context
+                .try_borrow()
+                .map_err(|_| failure())?
+                .clone()
+                .ok_or_else(failure)?;
+            shared.enqueue(Action::DismissSuggestion { context, revision });
+            if !shared.busy() {
+                shared.drain();
+            }
+        } else {
+            shared.reset();
         }
         Ok(())
     }
