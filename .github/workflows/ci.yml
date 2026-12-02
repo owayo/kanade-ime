@@ -169,6 +169,11 @@ jobs:
       - name: Test the Windows engine process with the pinned worker
         if: runner.os == 'Windows'
         run: cargo test --locked -p kanade-engine --test windows_pipe --test windows_supervisor --test windows_sandbox -- --ignored --test-threads 1
+      - name: Test physical keypad input through TSF and the pinned worker
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --locked -p kanade-engine
+          cargo test --locked -p kanade-tip --lib keypad_forms_reach_the_tsf_document_through_the_real_engine -- --ignored --test-threads 1
       - name: Test Windows installation and rollback
         if: runner.os == 'Windows'
         shell: pwsh
