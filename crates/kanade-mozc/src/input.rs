@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! How the worker types a space, punctuation and symbols. The names are the
+//! How the worker types spaces, punctuation, symbols and keypad characters. The names are the
 //! ones a settings file and the management interface carry, so they stay as
 //! they are. Their upstream numbers are known to this crate only.
 use crate::mozc::config::{Config, config};
@@ -18,6 +18,19 @@ pub enum SpaceCharacterForm {
 }
 impl SpaceCharacterForm {
     pub const ALL: [Self; 3] = [Self::InputMode, Self::FullWidth, Self::HalfWidth];
+}
+
+/// How a physical numeric keypad types digits and operators.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NumpadCharacterForm {
+    /// Keep the native frontend's behavior from before the keypad was distinguished.
+    #[default]
+    PlatformDefault,
+    InputMode,
+    FullWidth,
+    HalfWidth,
+    DirectInput,
 }
 
 /// What `,` and `.` type.
@@ -81,6 +94,7 @@ impl SymbolMethod {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct InputSettings {
     pub space: SpaceCharacterForm,
+    pub numpad: NumpadCharacterForm,
     pub punctuation: PunctuationMethod,
     pub symbols: SymbolMethod,
 }
@@ -101,6 +115,14 @@ impl InputSettings {
             SpaceCharacterForm::FullWidth => Width::FundamentalFullWidth,
             SpaceCharacterForm::HalfWidth => Width::FundamentalHalfWidth,
         } as i32);
+        use config::NumpadCharacterForm as Pad;
+        upstream.numpad_character_form = match self.numpad {
+            NumpadCharacterForm::PlatformDefault => None,
+            NumpadCharacterForm::InputMode => Some(Pad::NumpadInputMode as i32),
+            NumpadCharacterForm::FullWidth => Some(Pad::NumpadFullWidth as i32),
+            NumpadCharacterForm::HalfWidth => Some(Pad::NumpadHalfWidth as i32),
+            NumpadCharacterForm::DirectInput => Some(Pad::NumpadDirectInput as i32),
+        };
         upstream.punctuation_method = Some(match self.punctuation {
             PunctuationMethod::ToutenKuten => Marks::ToutenKuten,
             PunctuationMethod::CommaPeriod => Marks::CommaPeriod,
@@ -165,6 +187,25 @@ mod tests {
                 name(symbols).to_uppercase()
             );
         }
+    }
+    #[test]
+    fn keypad_choices_use_the_corresponding_upstream_values_and_can_be_reset() {
+        let mut upstream = Config::default();
+        for (form, expected) in [
+            (NumpadCharacterForm::InputMode, "NUMPAD_INPUT_MODE"),
+            (NumpadCharacterForm::FullWidth, "NUMPAD_FULL_WIDTH"),
+            (NumpadCharacterForm::HalfWidth, "NUMPAD_HALF_WIDTH"),
+            (NumpadCharacterForm::DirectInput, "NUMPAD_DIRECT_INPUT"),
+        ] {
+            InputSettings {
+                numpad: form,
+                ..Default::default()
+            }
+            .write(&mut upstream);
+            assert_eq!(upstream.numpad_character_form().as_str_name(), expected);
+        }
+        InputSettings::default().write(&mut upstream);
+        assert_eq!(upstream.numpad_character_form, None);
     }
     #[test]
     fn names_in_settings_files_do_not_change() {
@@ -235,10 +276,12 @@ mod tests {
             space: SpaceCharacterForm::FullWidth,
             punctuation: PunctuationMethod::CommaPeriod,
             symbols: SymbolMethod::SquareBracketSlash,
+            numpad: NumpadCharacterForm::DirectInput,
         }
         .write(&mut upstream);
         let cleared = Config {
             space_character_form: None,
+            numpad_character_form: None,
             punctuation_method: None,
             symbol_method: None,
             ..upstream

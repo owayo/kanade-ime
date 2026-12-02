@@ -11,7 +11,10 @@ message Welcome { uint32 version = 1; uint64 connection = 2; repeated string lea
 message LearningPolicy { bool enabled = 1; repeated string excluded_apps = 2; }
 enum Privacy { UNKNOWN = 0; NORMAL = 1; PRIVATE = 2; PASSWORD = 3; }
 enum SpecialKey { NONE = 0; SPACE = 1; ENTER = 2; BACKSPACE = 3; ESCAPE = 4; LEFT = 5; RIGHT = 6; UP = 7; DOWN = 8; TAB = 9; DELETE = 10; HOME = 11; END = 12; }
-message Key { string text = 1; SpecialKey special = 2; uint32 modifiers = 3; }
+// A physical numeric keypad digit or operator carries its text as well, so
+// peers without keypad settings keep their native handling.
+enum KeypadFallback { KEYPAD_FALLBACK_STANDARD = 0; KEYPAD_FALLBACK_AS_TEXT = 1; KEYPAD_FALLBACK_TO_APPLICATION = 2; }
+message Key { string text = 1; SpecialKey special = 2; uint32 modifiers = 3; KeypadFallback keypad = 4; }
 message Context { Privacy privacy = 1; string preceding_text = 2; string app = 3; bool surrounding_available = 4; }
 message KeyRequest { Revision revision = 1; uint64 event_seq = 2; Key key = 3; Context context = 4; bool passed_through = 5; }
 message CandidateHandle { uint64 session_epoch = 1; uint64 candidate_revision = 2; uint32 slot = 3; }
@@ -40,7 +43,8 @@ message CandidateItem { CandidateHandle handle = 1; string value = 2; string rea
 enum RefinementOutcome { REFINEMENT_OUTCOME_UNSPECIFIED = 0; REFINEMENT_OUTCOME_EVALUATED = 1; REFINEMENT_OUTCOME_UNAVAILABLE = 2; REFINEMENT_OUTCOME_TIMED_OUT = 3; REFINEMENT_OUTCOME_SETUP_REQUIRED = 4; }
 message CandidatePage { uint64 candidate_revision = 1; uint32 total = 2; uint32 start = 3; uint32 selected = 4; repeated CandidateItem items = 5; string footer = 6; float font_size = 7; bool refinement_pending = 8; RefinementOutcome refinement_outcome = 9; }
 // `idle_space`: with nothing composed, an unmodified Space belongs to the input method, which types a fullwidth space for it. It describes the settings the worker holds. Unset, the application receives the key.
-message KeyPolicySummary { bool composing = 1; bool enabled = 2; bool can_undo_learning = 3; bool idle_space = 4; }
+enum KeypadPolicy { KEYPAD_POLICY_UNSUPPORTED = 0; KEYPAD_POLICY_PLATFORM_DEFAULT = 1; KEYPAD_POLICY_COMPOSE = 2; KEYPAD_POLICY_DIRECT = 3; }
+message KeyPolicySummary { bool composing = 1; bool enabled = 2; bool can_undo_learning = 3; bool idle_space = 4; KeypadPolicy keypad_policy = 5; }
 message KeyReply { Revision revision = 1; uint64 event_seq = 2; uint64 state_revision = 3; bool consumed = 4; Preedit preedit = 5; Commit commit = 6; CandidatePage candidates = 7; KeyPolicySummary key_policy = 8; }
 message Failure { enum Code { INVALID = 0; STALE = 1; SEQUENCE = 2; UNAVAILABLE = 3; PRIVACY = 4; } Code code = 1; }
 // Whether the engine could read a file of its data directory when it started. A missing file reads as its defaults.

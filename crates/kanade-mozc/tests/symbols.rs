@@ -37,6 +37,142 @@ fn marks(mozc: &mut Mozc, id: SessionId) -> (String, String) {
 fn label<const N: usize>(marks: [char; N]) -> String {
     marks.iter().collect()
 }
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn physical_keypad_width_operators_and_candidate_digits() {
+    use kanade_ipc::KeypadFallback;
+    use kanade_mozc::NumpadCharacterForm::*;
+    let profile = tempfile::tempdir().unwrap();
+    let mut mozc = Mozc::start(&default_worker(), profile.path()).unwrap();
+    let id = mozc.create_session().unwrap();
+    let keypad = |ch: char| Key {
+        text: ch.into(),
+        keypad: KeypadFallback::ToApplication as i32,
+        ..Default::default()
+    };
+    // Every symbol is a single physical key, including the separate decimal
+    // and comma keys. Ordinary punctuation uses its own settings.
+    // Mozc widens ASCII '-' to U+2212. Its Windows output normalizer
+    // converts U+2212 to U+FF0D when committing the composition.
+    let fullwidth = if cfg!(windows) {
+        "０１２３４５６７８９＊＋\u{ff0d}．／＝，"
+    } else {
+        "０１２３４５６７８９＊＋\u{2212}．／＝，"
+    };
+    for (form, expected) in [
+        (FullWidth, fullwidth),
+        (HalfWidth, "0123456789*+-./=,"),
+        (InputMode, fullwidth),
+    ] {
+        mozc.set_input(InputSettings {
+            numpad: form,
+            ..Default::default()
+        })
+        .unwrap();
+        mozc.set_privacy(Privacy::Private).unwrap();
+        for ch in "0123456789*+-./=,".chars() {
+            let out = mozc.key(id, &keypad(ch), "").unwrap();
+            assert!(out.consumed && out.commit.is_none(), "{form:?} {ch}");
+        }
+        assert_eq!(
+            mozc.submit(id).unwrap().commit.unwrap().value,
+            expected,
+            "{form:?}"
+        );
+    }
+    for (form, digit) in [
+        (InputMode, "２"),
+        (FullWidth, "２"),
+        (HalfWidth, "2"),
+        (DirectInput, "2"),
+    ] {
+        mozc.set_input(InputSettings {
+            numpad: form,
+            ..Default::default()
+        })
+        .unwrap();
+        typed(&mut mozc, id, "nihongo");
+        let converted = mozc.key(id, &space(0), "").unwrap();
+        assert!(converted.converting);
+        let displayed = surface(&converted.preedit);
+        let out = mozc.key(id, &keypad('2'), "").unwrap();
+        assert!(out.consumed && !out.converting, "{form:?}");
+        let applied = out.commit.as_ref().map(|c| c.value.as_str()).unwrap_or("");
+        assert_eq!(
+            format!("{applied}{}", surface(&out.preedit)),
+            format!("{displayed}{digit}"),
+            "{form:?}"
+        );
+        if form == DirectInput {
+            assert!(out.preedit.segments.is_empty());
+        }
+        mozc.reset(id).unwrap();
+    }
+    for ch in "0123456789*+-./=,".chars() {
+        let idle = mozc.key(id, &keypad(ch), "").unwrap();
+        assert!(!idle.consumed && idle.commit.is_none() && idle.preedit.segments.is_empty());
+    }
+    typed(&mut mozc, id, "a");
+    let composed = mozc.key(id, &keypad('8'), "").unwrap();
+    assert_eq!(composed.commit.unwrap().value, "あ8");
+    assert!(composed.consumed && composed.preedit.segments.is_empty());
+    mozc.set_input(InputSettings::default()).unwrap();
+    let passed = mozc.key(id, &keypad('2'), "").unwrap();
+    assert!(!passed.consumed && passed.preedit.segments.is_empty());
+    let old_mac = Key {
+        keypad: KeypadFallback::AsText as i32,
+        ..keypad('2')
+    };
+    assert_eq!(surface(&mozc.key(id, &old_mac, "").unwrap().preedit), "２");
+    mozc.shutdown().unwrap();
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn ordinary_digit_is_unchanged_when_keypad_settings_change() {
+    use kanade_mozc::NumpadCharacterForm::*;
+    let profile = tempfile::tempdir().unwrap();
+    let mut mozc = Mozc::start(&default_worker(), profile.path()).unwrap();
+    mozc.set_privacy(Privacy::Private).unwrap();
+    let id = mozc.create_session().unwrap();
+    let mut baseline = None;
+    for form in [
+        PlatformDefault,
+        FullWidth,
+        HalfWidth,
+        DirectInput,
+        InputMode,
+        PlatformDefault,
+    ] {
+        mozc.set_input(InputSettings {
+            numpad: form,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut results = Vec::new();
+        // Idle, composing (which can suggest), and the visible candidate list.
+        for (prefix, convert) in [("", false), ("nihongo", false), ("nihongo", true)] {
+            mozc.reset(id).unwrap();
+            typed(&mut mozc, id, prefix);
+            if convert {
+                mozc.key(id, &space(0), "").unwrap();
+            }
+            let out = typed(&mut mozc, id, "2");
+            results.push((
+                out.converting,
+                surface(&out.preedit),
+                out.commit.map(|c| c.value),
+            ));
+        }
+        assert_eq!(
+            results,
+            *baseline.get_or_insert_with(|| results.clone()),
+            "{form:?}"
+        );
+    }
+    mozc.shutdown().unwrap();
+}
 /// A Space with nothing composed, then a reading and a Space.
 fn check_space(mozc: &mut Mozc, id: SessionId, fullwidth: bool, when: &str) {
     let idle = mozc.key(id, &space(0), "").unwrap();

@@ -721,18 +721,15 @@ impl Shared {
                 .is_some_and(|client| client.would_consume(key, Privacy::Unknown))
         })
     }
-    /// Whether a Space typed while nothing is composed is the input method's,
-    /// as far as this thread has heard: from the reply being applied, or else
-    /// from the connection. For a key that arrives while the client is in use.
-    fn owns_idle_space(&self) -> bool {
-        let policy = self
-            .active_edit()
+    /// A key received during a document callback must use the policy of the
+    /// reply being applied, even when the connection is borrowed.
+    fn routing_policy(&self) -> Option<ipc::KeyPolicySummary> {
+        self.active_edit()
             .map(|edit| edit.policy.get())
             .or_else(|| {
                 let client = self.client.try_borrow().ok()?;
                 client.as_ref().map(Client::key_policy)
-            });
-        policy.is_some_and(|policy| policy.enabled && policy.idle_space)
+            })
     }
     /// Only an idle, disconnected session can drop a starter.
     fn can_start_offline(&self) -> bool {
@@ -1321,9 +1318,9 @@ impl Tip_Impl {
         let connection = self.shared.connect(false);
         let key = translate(w, l);
         let engine_owns = key.as_ref().is_some_and(|k| {
-            // Keep keypad text and other host keys outside the TIP's keymap.
             (starter_virtual_key(w.0 as u32)
                 || k.special != SpecialKey::None as i32
+                || ipc::frontend::is_keypad(k)
                 || ipc::frontend::is_conversion_control(k))
                 && self.shared.engine_owns(k)
         });
@@ -1349,17 +1346,13 @@ impl Tip_Impl {
                 if refresh_scope(&self.shared, context, field, true) == FieldScope::Bypass {
                     self.shared.suspend_secure();
                 } else {
-                    let space = ipc::frontend::is_plain_space(&key).then(|| key.clone());
+                    let configurable = (ipc::frontend::is_plain_space(&key)
+                        || ipc::frontend::is_keypad(&key))
+                    .then(|| key.clone());
                     self.shared.send_key(context, key, Delivery::Passed);
-                    // The reply carries the policy now in force. The setting
-                    // can have become fullwidth since this connection last
-                    // heard of it, and the Space is then the input method's
-                    // after all. Nothing was edited for the observation, so
-                    // Down types the fullwidth space, once, and the user has
-                    // it from the first key after the change. The opposite
-                    // change needs nothing here: the engine declines the key
-                    // at Down and the application types it.
-                    claimed = space.is_some_and(|key| self.shared.engine_owns(&key));
+                    // The observation edited nothing. If the setting changed,
+                    // Down can deliver this same press once under the new policy.
+                    claimed = configurable.is_some_and(|key| self.shared.engine_owns(&key));
                 }
             }
             if claimed {
@@ -1439,7 +1432,7 @@ impl Tip_Impl {
             ipc::KeyPolicySummary {
                 enabled: true,
                 composing: true,
-                ..Default::default()
+                ..self.shared.routing_policy().unwrap_or_default()
             }
             .would_consume(key)
         } else {
@@ -1455,12 +1448,18 @@ impl Tip_Impl {
                             .map(|client| client.would_consume(key, Privacy::Unknown))
                     })
                     .unwrap_or_else(|| is_starter(w, key)),
-                // A key for a session that does not exist yet finds nothing
-                // composed there. A starter is claimed for it, and so is a
-                // Space while the setting makes that a fullwidth space.
+                // A different document starts idle. Use the known settings
+                // but never inherit another document's composition.
                 _ => {
                     is_starter(w, key)
-                        || (ipc::frontend::is_plain_space(key) && self.shared.owns_idle_space())
+                        || ((ipc::frontend::is_plain_space(key) || ipc::frontend::is_keypad(key))
+                            && self.shared.routing_policy().is_some_and(|policy| {
+                                ipc::KeyPolicySummary {
+                                    composing: false,
+                                    ..policy
+                                }
+                                .would_consume(key)
+                            }))
                 }
             }
         };
@@ -1569,14 +1568,15 @@ impl Shared {
                 || (matches!(delivery, Delivery::Starter)
                     && client.would_consume(&key, Privacy::Unknown));
             doc.accept_displayed = matches!(delivery, Delivery::Queued) && is_enter(&key);
-            let result =
-                if matches!(delivery, Delivery::Down) && key.special == SpecialKey::Space as i32 {
-                    // A host can deliver Down without Test. Preserve the same
-                    // pass-through rule for modifiers and older engines.
-                    client.deliver_result(key, observed, doc)
-                } else {
-                    client.key_result(key, observed, matches!(delivery, Delivery::Passed), doc)
-                };
+            let result = if matches!(delivery, Delivery::Down)
+                && (key.special == SpecialKey::Space as i32 || ipc::frontend::is_keypad(&key))
+            {
+                // A host can deliver Down without Test. Preserve the same
+                // pass-through rule for modifiers and older engines.
+                client.deliver_result(key, observed, doc)
+            } else {
+                client.key_result(key, observed, matches!(delivery, Delivery::Passed), doc)
+            };
             // Candidates of a lost session cannot be chosen any more.
             let held = client.is_held();
             if held {
@@ -2375,8 +2375,21 @@ fn translate(w: WPARAM, l: LPARAM) -> Option<Key> {
     if (0x75..=0x79).contains(&vk) {
         return ipc::frontend::function_key(vk - 0x6f, modifiers);
     }
+    // Windows supplies navigation VKs when Num Lock is off. Only these
+    // printable VKs are keypad input, including in hosts that omit scan codes.
+    // Ask the layout for the decimal/separator character below.
+    let keypad_text = match vk {
+        0x60..=0x69 => char::from_digit(vk - 0x60, 10),
+        0x6a => Some('*'),
+        0x6b => Some('+'),
+        0x6d => Some('-'),
+        0x6f => Some('/'),
+        _ => None,
+    };
     let text = if special != SpecialKey::None {
         String::new()
+    } else if let Some(c) = keypad_text {
+        c.to_string()
     } else if modifiers == ipc::MOD_CONTROL && matches!(vk, 0x55 | 0x49 | 0x4f | 0x50 | 0x54) {
         char::from_u32(vk)?.to_ascii_lowercase().to_string()
     } else {
@@ -2397,7 +2410,13 @@ fn translate(w: WPARAM, l: LPARAM) -> Option<Key> {
         }
         String::from_utf16(chars.get(..len as usize)?).ok()?
     };
+    let keypad = match vk {
+        0x6c | 0x6e if !matches!(text.as_str(), "." | ",") => return None,
+        0x60..=0x6f => ipc::KeypadFallback::ToApplication,
+        _ => ipc::KeypadFallback::Standard,
+    };
     Some(Key {
+        keypad: keypad as i32,
         text,
         special: special as i32,
         modifiers,

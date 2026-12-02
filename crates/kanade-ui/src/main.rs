@@ -63,13 +63,13 @@ fn main() -> Result<()> {
                 match kanade_ui::save_document(serde_json::from_slice(&bytes)?)? {
                     kanade_ui::Reach::Applied => {}
                     kanade_ui::Reach::Deferred => eprintln!(
-                        "Saved. A composition is displayed, so the space, punctuation and symbol settings take effect once it has ended."
+                        "Saved. The character input settings take effect after the current composition ends."
                     ),
                     kanade_ui::Reach::Failed => eprintln!(
-                        "Saved. The conversion worker did not take the space, punctuation and symbol settings and is being replaced; its replacement starts with them."
+                        "Saved. The conversion worker is being replaced. Its replacement starts with the saved character input settings."
                     ),
                     kanade_ui::Reach::Unconfirmed => eprintln!(
-                        "Saved. The engine has not confirmed the space, punctuation and symbol settings yet."
+                        "Saved. The engine has not confirmed the character input settings yet."
                     ),
                 }
             }

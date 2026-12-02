@@ -221,9 +221,6 @@ define_class!(
                 let Some(mut client) = client else { return false; };
                 let context = self.context(sender, &client);
                 self.stop_refinement();
-                // The engine's policy decides who owns the key. A Space typed while
-                // nothing is composed is this input method's only while the settings
-                // make it a fullwidth space; otherwise the application types it.
                 let consumed = client.deliver(key, context, &mut NativeDocument { controller:self, sender });
                 // Candidates of a lost session cannot be chosen any more.
                 if client.is_held() { self.hide(); }
@@ -685,12 +682,24 @@ fn translate(event: &NSEvent) -> Option<Key> {
     {
         return None;
     }
-    Some(Key {
+    // NumericPad is also set on navigation keys. Identify only the Carbon
+    // keypad digit, decimal, JIS comma and arithmetic key codes, retaining
+    // the layout's decimal character. Keypad Enter remains an ordinary Enter.
+    let keypad = match event.keyCode() {
+        0x41 | 0x43 | 0x45 | 0x4b | 0x4e | 0x51..=0x59 | 0x5b | 0x5c | 0x5f => {
+            KeypadFallback::AsText
+        }
+        _ => KeypadFallback::Standard,
+    };
+    let key = Key {
         text,
         special: special as i32,
         modifiers,
-    })
+        keypad: keypad as i32,
+    };
+    (keypad == KeypadFallback::Standard || ipc::frontend::is_keypad_character(&key)).then_some(key)
 }
+
 fn input_method_connection() -> Result<(Retained<NSString>, Retained<NSString>)> {
     let bundle = NSBundle::mainBundle();
     let id = bundle
@@ -767,4 +776,62 @@ pub fn run() -> Result<()> {
         drop(server);
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod keypad_tests {
+    use super::*;
+
+    fn event_key(code: u16, text: &str, flags: NSEventModifierFlags) -> Option<Key> {
+        let chars = NSString::from_str(text);
+        let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown, NSPoint::default(), flags, 0.0, 0, None, &chars, &chars, false, code,
+        )?;
+        translate(&event)
+    }
+
+    #[test]
+    fn physical_keypad_codes_distinguish_identical_characters_and_navigation() {
+        let pad = NSEventModifierFlags::NumericPad;
+        for (code, text) in [
+            (0x52, "0"),
+            (0x53, "1"),
+            (0x54, "2"),
+            (0x55, "3"),
+            (0x56, "4"),
+            (0x57, "5"),
+            (0x58, "6"),
+            (0x59, "7"),
+            (0x5b, "8"),
+            (0x5c, "9"),
+            (0x41, "."),
+            (0x41, ","),
+            (0x43, "*"),
+            (0x45, "+"),
+            (0x4b, "/"),
+            (0x4e, "-"),
+            (0x51, "="),
+            (0x5f, ","),
+        ] {
+            let key = event_key(code, text, pad).unwrap();
+            assert_eq!(key.keypad(), KeypadFallback::AsText);
+            assert_eq!(key.text, text);
+        }
+        assert_eq!(
+            event_key(0x12, "1", pad).unwrap().keypad(),
+            KeypadFallback::Standard
+        );
+        assert_eq!(
+            event_key(0x4c, "\r", pad).unwrap().special(),
+            SpecialKey::Enter
+        );
+        assert_eq!(
+            event_key(0x7b, "\u{f702}", pad).unwrap().special(),
+            SpecialKey::Left
+        );
+        assert!(event_key(0x53, "\u{f702}", pad).is_none());
+        let modified = event_key(0x53, "1", pad | NSEventModifierFlags::Command).unwrap();
+        assert_eq!(modified.modifiers, MOD_META);
+        assert_eq!(modified.keypad(), KeypadFallback::AsText);
+    }
 }

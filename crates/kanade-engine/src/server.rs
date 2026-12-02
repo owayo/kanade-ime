@@ -1193,7 +1193,10 @@ mod tests {
         // The legacy GET has an empty JSON field. Its strict decoder knows
         // exactly these eleven names, even after the newer settings change.
         assert_eq!(managed.ask(GetSettings, Value::Null).unwrap(), old);
-        let chosen = json!({"space_character_form":"full_width","punctuation_method":"comma_period","symbol_method":"square_bracket_slash"});
+        let chosen = json!({
+            "space_character_form":"full_width", "punctuation_method":"comma_period",
+            "symbol_method":"square_bracket_slash", "numpad_character_form":"direct_input"
+        });
         managed.change(chosen.clone()).unwrap();
         assert_eq!(managed.ask(GetSettings, Value::Null).unwrap(), old);
         // A client can understand any subset, including fields a later engine
@@ -1228,6 +1231,7 @@ mod tests {
         // its default. A partial edit can explicitly reset a second field.
         let mut replacement = old.clone();
         replacement["symbol_method"] = "corner_bracket_middle_dot".into();
+        replacement["numpad_character_form"] = "platform_default".into();
         managed.ask(SetSettings, replacement).unwrap();
         managed
             .change(json!({"space_character_form":"half_width"}))
@@ -1239,6 +1243,7 @@ mod tests {
         assert_eq!(saved["space_character_form"], "half_width");
         assert_eq!(saved["punctuation_method"], "comma_period");
         assert_eq!(saved["symbol_method"], "corner_bracket_middle_dot");
+        assert_eq!(saved["numpad_character_form"], "platform_default");
         assert_eq!(
             saved["learning_excluded_apps"],
             old["learning_excluded_apps"]
@@ -1305,7 +1310,7 @@ mod tests {
             serde_json::json!({ "punctuation_method": "ideographic" }),
             serde_json::json!({ "space_character_form": 2 }),
             serde_json::json!({ "symbol_method": null }),
-            serde_json::json!({ "numpad_character_form": "half_width" }),
+            serde_json::json!({ "numpad_character_form": "quarter_width" }),
             // One good value does not carry a bad one through.
             serde_json::json!({ "font_size": 20.0, "symbol_method": "SQUARE_BRACKET_SLASH" }),
         ] {

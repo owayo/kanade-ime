@@ -2790,6 +2790,7 @@ version = "26.11.120"
 dependencies = [
  "kanade-ipc",
  "kanade-winres",
+ "tempfile",
  "windows 0.62.2",
  "windows-core 0.62.2",
 ]

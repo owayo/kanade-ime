@@ -233,12 +233,22 @@ impl<C: ConversionEngine> Engine<C> {
     }
     /// What a frontend may decide without asking, for a session in this state.
     fn key_policy(&self, composing: bool, can_undo_learning: bool) -> KeyPolicySummary {
+        use kanade_mozc::NumpadCharacterForm as Form;
         KeyPolicySummary {
             composing,
             enabled: true,
             can_undo_learning,
             idle_space: self.input.fullwidth_idle_space(),
+            keypad_policy: match self.input.numpad {
+                Form::PlatformDefault => KeypadPolicy::PlatformDefault,
+                Form::DirectInput => KeypadPolicy::Direct,
+                Form::InputMode | Form::FullWidth | Form::HalfWidth => KeypadPolicy::Compose,
+            } as i32,
         }
+    }
+    fn configured_keypad(&self, input: &Key) -> bool {
+        self.input.numpad != kanade_mozc::NumpadCharacterForm::PlatformDefault
+            && frontend::is_keypad_character(input)
     }
     pub fn new(backend: C, learning: Option<LearningService>) -> Self {
         let epoch = SystemTime::now()
@@ -460,6 +470,30 @@ impl<C: ConversionEngine> Engine<C> {
                 }
                 let was_converting = session.snapshot.converting;
                 let was_composing = !session.snapshot.preedit.segments.is_empty();
+                // A passed keypad event is only an observation, even during a
+                // composition. Preserve the displayed selection and leave the
+                // one physical keystroke to the application. Resolve stale
+                // frontend ownership from the worker's applied settings.
+                if frontend::is_keypad(input)
+                    && (key.passed_through
+                        || !self.key_policy(was_composing, false).would_consume(input))
+                {
+                    let snapshot = Snapshot {
+                        consumed: false,
+                        ..session.snapshot.clone()
+                    };
+                    let reply = self.reply(
+                        session,
+                        key.event_seq,
+                        snapshot,
+                        preceding.to_owned(),
+                        privacy,
+                        session.automatic,
+                    )?;
+                    session.last_request = Some(request.clone());
+                    session.last_reply = Some(reply.clone());
+                    return Ok(Some(key_response(reply)));
+                }
                 let history_delete = kanade_ipc::frontend::is_history_delete(input);
                 let overlay = if history_delete {
                     Some(self.delete_selected_history(session, privacy, key.passed_through)?)
@@ -498,6 +532,7 @@ impl<C: ConversionEngine> Engine<C> {
                 }
                 if self.settings.punctuation_commit
                     && !history_delete
+                    && !self.configured_keypad(input)
                     && (snapshot.commit.is_none()
                         || snapshot.commit.as_ref().is_some_and(|c| c.synthetic))
                     && !snapshot.converting

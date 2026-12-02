@@ -1366,6 +1366,11 @@ enum Reply {
     /// A key the engine declines. The reply says that an idle Space is the
     /// application's from now on.
     DeclineNarrowed,
+    /// The setting changed since Welcome, before Test observed a keypad key.
+    PassPadEnabled,
+    PadCommit,
+    /// The setting changed to direct input between Test and Down.
+    PadDeclineDirect,
 }
 
 /// A single connection. Each step expects one physical key, including the
@@ -1478,6 +1483,7 @@ fn reply_to_policy(
         },
     )?;
     let mut seq = 0;
+    let mut keypad_policy = ipc::KeypadPolicy::Unsupported;
     for (i, step) in steps.into_iter().enumerate() {
         pipe.begin(ipc::KEY_TIMEOUT);
         let request: ipc::Request = ipc::receive(&mut pipe)?;
@@ -1535,16 +1541,28 @@ fn reply_to_policy(
             key.passed_through,
             matches!(
                 step,
-                Reply::Pass | Reply::PassBackspace | Reply::PassWidened
+                Reply::Pass | Reply::PassBackspace | Reply::PassWidened | Reply::PassPadEnabled
             )
         );
         if matches!(step, Reply::Wide) {
             // The physical key without a modifier, sent as the input method's.
             assert!(key.key.as_ref().is_some_and(ipc::frontend::is_plain_space));
         }
+        if matches!(
+            step,
+            Reply::PassPadEnabled | Reply::PadCommit | Reply::PadDeclineDirect
+        ) {
+            assert!(key.key.as_ref().is_some_and(|key| {
+                key.keypad() == ipc::KeypadFallback::ToApplication
+                    && key.text == "1"
+                    && key.modifiers == 0
+            }));
+        }
         match step {
             Reply::PassWidened => wide = true,
             Reply::DeclineNarrowed => wide = false,
+            Reply::PassPadEnabled => keypad_policy = ipc::KeypadPolicy::Compose,
+            Reply::PadDeclineDirect => keypad_policy = ipc::KeypadPolicy::Direct,
             _ => {}
         }
         if matches!(
@@ -1614,6 +1632,7 @@ fn reply_to_policy(
                 | Reply::NormalCommit
                 | Reply::CommitAndCompose
                 | Reply::Wide
+                | Reply::PadCommit
         );
         ipc::send(
             &mut pipe,
@@ -1635,6 +1654,7 @@ fn reply_to_policy(
                         value: match step {
                             Reply::CommitConverted => "漢字",
                             Reply::Wide => "\u{3000}",
+                            Reply::PadCommit => "１",
                             _ => "字",
                         }
                         .into(),
@@ -1655,6 +1675,7 @@ fn reply_to_policy(
                         enabled: true,
                         composing,
                         idle_space: wide,
+                        keypad_policy: keypad_policy as i32,
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -4595,6 +4616,200 @@ fn stages(host: &Host, key: HostKey) -> Result<[bool; 3]> {
 fn typed_after_the_letters(host: &Host) -> String {
     let text = host.store.text.borrow();
     String::from_utf16_lossy(text.get(2..).unwrap_or_default())
+}
+
+#[test]
+fn keypad_settings_apply_on_the_first_press_and_survive_repeated_test_down() -> Result<()> {
+    for source in [KeySource::Wpf, KeySource::Hook] {
+        with_host(|host| {
+            let server = serve(&[
+                Reply::PassPadEnabled,
+                Reply::PadCommit,
+                Reply::PadDeclineDirect,
+                Reply::Pass,
+            ])?;
+            let key = source.key(usize::from(VK_NUMPAD1.0), false);
+            assert_eq!(stages(host, key)?, [true; 3]);
+            key.check_up(host, true)?;
+            assert_eq!(typed_after_the_letters(host), "１");
+            assert_eq!(host.store.ends.get(), 1);
+            assert_eq!(stages(host, key)?, [true, true, false]);
+            key.check_up(host, false)?;
+            assert_eq!(stages(host, key)?, [false; 3]);
+            key.check_up(host, false)?;
+            assert_eq!(typed_after_the_letters(host), "１");
+            assert_eq!(host.store.ends.get(), 1);
+            host.tip.shared.client.borrow_mut().take();
+            finish(server)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn keypad_without_a_setting_or_in_a_password_field_passes_to_the_application() -> Result<()> {
+    with_host(|host| {
+        let key = KeySource::Wpf.key(usize::from(VK_NUMPAD1.0), false);
+        let server = serve(&[Reply::Pass, Reply::Pass])?;
+        assert_eq!(stages(host, key)?, [false; 3]);
+        key.check_up(host, false)?;
+        // A host can omit Test. An older engine still receives only the
+        // pass-through observation; it cannot accidentally compose a digit.
+        assert!(!host.down(key.vk)?);
+        host.check_up(key.vk, false)?;
+        host.store.set_scope(IS_PASSWORD);
+        assert_eq!(stages(host, key)?, [false; 3]);
+        key.check_up(host, false)?;
+        assert_eq!(typed_after_the_letters(host), "");
+        finish(server)
+    })
+}
+
+#[test]
+fn keypad_translation_tags_printable_virtual_keys_only() -> Result<()> {
+    with_host(|_| {
+        for (vk, character) in
+            (0x60..=0x69)
+                .zip('0'..='9')
+                .chain([(0x6a, '*'), (0x6b, '+'), (0x6d, '-'), (0x6f, '/')])
+        {
+            let key = translate(WPARAM(vk), LPARAM(1)).ok_or_else(failure)?;
+            assert_eq!(key.keypad(), ipc::KeypadFallback::ToApplication);
+            assert_eq!(key.text, character.to_string());
+        }
+        let decimal =
+            translate(WPARAM(usize::from(VK_DECIMAL.0)), LPARAM(1)).ok_or_else(failure)?;
+        assert_eq!(decimal.keypad(), ipc::KeypadFallback::ToApplication);
+        assert!(matches!(decimal.text.as_str(), "." | ","));
+        // A keypad with Num Lock off supplies navigation VKs with the same
+        // scan codes. The number row and keypad Enter also keep their roles.
+        for vk in [0x31, 0x0d, 0x24, 0x25, 0x2e] {
+            let key = translate(WPARAM(vk), LPARAM(0x004f0001)).ok_or_else(failure)?;
+            assert_eq!(key.keypad(), ipc::KeypadFallback::Standard);
+        }
+        for (modifier, mask) in [
+            (VK_SHIFT, ipc::MOD_SHIFT),
+            (VK_MENU, ipc::MOD_ALT),
+            (VK_CONTROL, ipc::MOD_CONTROL),
+            (VK_LWIN, ipc::MOD_META),
+        ] {
+            set_held(usize::from(modifier.0), true)?;
+            let key = translate(WPARAM(0x61), LPARAM(1)).ok_or_else(failure)?;
+            assert_eq!(key.modifiers, mask);
+            assert_eq!(key.keypad(), ipc::KeypadFallback::ToApplication);
+            set_held(usize::from(modifier.0), false)?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires cargo build -p kanade-engine and the pinned Mozc worker"]
+fn keypad_forms_reach_the_tsf_document_through_the_real_engine() -> Result<()> {
+    use std::process::{Child, Command};
+    use std::time::Instant;
+
+    struct Engine(Child);
+    impl Drop for Engine {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let test = std::env::current_exe().map_err(|_| failure())?;
+    let engine = test
+        .ancestors()
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|name| name == "debug" || name == "release")
+        })
+        .ok_or_else(failure)?
+        .join("kanade-engine.exe");
+    let worker = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../artifacts/mozc/kanade-mozc-worker.exe")
+        .canonicalize()
+        .map_err(|_| failure())?;
+    for (form, composed, expected) in [
+        ("platform_default", false, "1+2"),
+        ("input_mode", true, "１＋２"),
+        ("full_width", true, "１＋２"),
+        ("half_width", true, "1+2"),
+        ("direct_input", false, "1+2"),
+    ] {
+        let data = tempfile::tempdir().map_err(|_| failure())?;
+        let settings = data.path().join("kanade");
+        std::fs::create_dir(&settings).map_err(|_| failure())?;
+        let value = if form == "platform_default" {
+            String::new()
+        } else {
+            format!("numpad_character_form = \"{form}\"\n")
+        };
+        std::fs::write(settings.join("settings.toml"), value).map_err(|_| failure())?;
+        let label = format!("test-keypad-{}-{form}", std::process::id());
+        let endpoint = instance_endpoint(&label).map_err(|_| failure())?;
+        let mut child = Engine(
+            Command::new(&engine)
+                .env("KANADE_INSTANCE", &label)
+                .env("KANADE_DATA_DIR", data.path())
+                .env("KANADE_MOZC_WORKER", &worker)
+                .spawn()
+                .map_err(|_| failure())?,
+        );
+        with_host(|host| {
+            // The server binds its pipe before the worker is ready to handle
+            // Hello. Wait for startup exactly as the process tests do.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let log = data.path().join("logs/engine-events.log");
+            let program = Program::Win32(engine.clone());
+            let pipe = loop {
+                if std::fs::read_to_string(&log).is_ok_and(|events| {
+                    events.lines().any(|line| line.ends_with(" engine-started"))
+                }) && let Ok(pipe) = Pipe::connect_to(&endpoint, &program)
+                {
+                    break pipe;
+                }
+                assert!(
+                    child.0.try_wait().map_err(|_| failure())?.is_none(),
+                    "engine exited during {form} startup"
+                );
+                assert!(Instant::now() < deadline, "engine did not start for {form}");
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            host.tip.shared.client.replace(Some(
+                Client::connect(TestPipe::new(pipe)).map_err(|_| failure())?,
+            ));
+            host.store.set_scope(IS_PRIVATE);
+            for (vk, c) in [(VK_NUMPAD1, '1'), (VK_ADD, '+'), (VK_NUMPAD2, '2')] {
+                let key = KeySource::Wpf.key(usize::from(vk.0), false);
+                assert_eq!(stages(host, key)?, [composed; 3], "{form}");
+                key.check_up(host, composed)?;
+                if !composed {
+                    // The application types a press that TSF passed to it.
+                    host.store.text.borrow_mut().push(c as u16);
+                    host.store
+                        .selection
+                        .set((host.store.end(), host.store.end()));
+                }
+            }
+            assert_eq!(typed_after_the_letters(host), expected, "{form}");
+            if composed {
+                press(&host.tip, &host.context, usize::from(VK_RETURN.0))?;
+            }
+            let pad = KeySource::Wpf.key(usize::from(VK_NUMPAD1.0), false);
+            host.tip.shared.japanese.set(false);
+            assert_eq!(stages(host, pad)?, [false; 3], "{form}");
+            pad.check_up(host, false)?;
+            host.tip.shared.japanese.set(true);
+            host.store.set_scope(IS_PASSWORD);
+            assert_eq!(stages(host, pad)?, [false; 3], "{form}");
+            pad.check_up(host, false)?;
+            assert_eq!(typed_after_the_letters(host), expected, "{form}");
+            assert_eq!(host.store.compositions.get(), 0);
+            assert_eq!(host.store.preceding_reads.get(), 0);
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 #[test]

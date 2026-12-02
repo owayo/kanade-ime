@@ -388,6 +388,7 @@ impl Editor {
                             text: text.into(),
                             special: special as i32,
                             modifiers,
+                            ..Default::default()
                         }),
                         context: Some(Context {
                             privacy: Privacy::Normal as i32,
@@ -451,6 +452,62 @@ impl Editor {
         self.engine.handle(self.id, ack(&response, true)).unwrap();
         self.last = response;
     }
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn keypad_direct_input_commits_once_with_a_reading_or_a_synthetic_preview() {
+    use kanade_mozc::NumpadCharacterForm;
+    let (_temp, engine, id, revision) = engine();
+    let mut editor = Editor {
+        engine,
+        id,
+        revision,
+        seq: 0,
+        document: String::new(),
+        last: Default::default(),
+    };
+    let result = editor.engine.configure(kanade_engine::config::Config {
+        numpad_character_form: NumpadCharacterForm::DirectInput,
+        ..Default::default()
+    });
+    assert_eq!(result, kanade_engine::InputChange::Applied);
+    editor
+        .engine
+        .set_date(kanade_engine::dates::Date::new(2024, 1, 31));
+    for (keys, selected, expected) in [("a", false, "あ2"), ("raigetsumatsu", true, "2024-02-292")]
+    {
+        for ch in keys.chars() {
+            editor.key(&ch.to_string(), SpecialKey::None);
+        }
+        if selected {
+            editor.key("", SpecialKey::Space);
+            editor.key("", SpecialKey::Down);
+            assert_eq!(surface(editor.last.preedit.as_ref().unwrap()), "2024-02-29");
+        }
+        editor.seq += 1;
+        let mut request = input(editor.revision, editor.seq, "2");
+        if let Some(request::Body::Key(k)) = request.body.as_mut() {
+            k.key.as_mut().unwrap().keypad = KeypadFallback::ToApplication as i32;
+            k.context = Some(Context {
+                privacy: Privacy::Normal as i32,
+                app: "com.apple.TextEdit".into(),
+                preceding_text: editor.document.clone(),
+                surrounding_available: true,
+            });
+        }
+        let first = reply(editor.engine.handle(id, request.clone()).unwrap());
+        assert_eq!(reply(editor.engine.handle(id, request).unwrap()), first);
+        assert!(first.consumed && first.preedit.as_ref().unwrap().segments.is_empty());
+        assert_eq!(first.commit.as_ref().unwrap().value, expected);
+        assert_eq!(first.commit.as_ref().unwrap().synthetic, selected);
+        assert_eq!(
+            first.key_policy.unwrap().keypad_policy(),
+            KeypadPolicy::Direct
+        );
+        editor.confirm(first);
+    }
+    assert_eq!(editor.document, "あ22024-02-292");
 }
 
 #[test]
