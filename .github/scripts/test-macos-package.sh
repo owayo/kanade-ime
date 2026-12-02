@@ -1,12 +1,16 @@
 #!/bin/bash
-# Build both formats on a disposable Mac. Only stable uses Developer ID.
+# Build with a temporary identity on a disposable Mac.
 set -euo pipefail
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+case "${1:-}" in
+  ""|--pkg-only) ;;
+  *) echo "Usage: $0 [--pkg-only]" >&2; exit 2 ;;
+esac
 folder=$(mktemp -d "${RUNNER_TEMP:?}/kanade-signing.XXXXXX")
 keychain="$folder/ci.keychain-db"
 password=$(openssl rand -hex 24)
 identity='Kanade installer CI'
-# The signing key lives only on this runner. Preview downloads can outlive it.
+# Downloads can outlive the runner and its signing key.
 openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=$identity" \
   -addext 'keyUsage=critical,digitalSignature' -addext 'extendedKeyUsage=critical,codeSigning' \
   -keyout "$folder/key.pem" -out "$folder/cert.pem"
@@ -20,5 +24,8 @@ security import "$folder/ci.p12" -k "$keychain" -P "$password" -T /usr/bin/codes
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
 security list-keychains -d user -s "$keychain" login.keychain-db
 sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$folder/cert.pem"
+if [ "${1:-}" = --pkg-only ]; then
+  CODESIGN_IDENTITY="$identity" KANADE_NOTARIZE=0 exec bash .github/scripts/package-macos.sh --preview-pkg
+fi
 CODESIGN_IDENTITY="$identity" KANADE_NOTARIZE=0 bash .github/scripts/package-macos.sh
 bash .github/scripts/package-macos-preview.sh artifacts/macos.noindex/Kanade.app

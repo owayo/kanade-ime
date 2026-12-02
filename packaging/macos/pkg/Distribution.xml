@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <installer-gui-script minSpecVersion="2">
-  <title>Kanade IME プレビュー</title>
+  <title>Kanade IME</title>
   <options customize="always" require-scripts="true" hostArchitectures="arm64"/>
   <readme file="Tsumugi.txt" mime-type="text/plain"/>
   <domains enable_anywhere="false" enable_currentUserHome="true" enable_localSystem="false"/>

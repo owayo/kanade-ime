@@ -4,7 +4,7 @@ import urllib.error
 from unittest.mock import patch
 
 import release_notes
-from bundled_model import INSTALLERS, WINDOWS_INSTALLER
+from bundled_model import INSTALLERS, PREVIEW_INSTALLERS, WINDOWS_INSTALLER
 
 WEIGHTS = b"test model"
 OTHER = b"model of an earlier lock"
@@ -30,6 +30,16 @@ def release(tag, published, files, prerelease=True):
 
 
 class ComparedReleaseTests(unittest.TestCase):
+    def test_a_stable_pkg_is_a_previous_stable_release(self):
+        earlier = release(
+            "v1",
+            "2026-11-01T00:00:00Z",
+            dict.fromkeys(PREVIEW_INSTALLERS, b"installer"),
+            prerelease=False,
+        )
+        self.assertEqual(release_notes.compared([earlier], "v2", False), earlier)
+        self.assertIsNone(release_notes.compared([earlier], "v2-preview.2", True))
+
     def test_the_latest_other_release_of_the_channel_with_installers_is_compared(self):
         listing = [
             release("v3-preview.9", "2026-11-09T00:00:00Z", APP),
@@ -72,6 +82,15 @@ class UpdateNoticeTests(unittest.TestCase):
 
 
 class TextTests(unittest.TestCase):
+    def test_unnotarized_stable_notes_describe_each_platform(self):
+        for unsigned, expected in ((True, "未署名"), (False, "署名済み")):
+            text = release_notes.stable(
+                MODEL, None, macos_package="pkg", unsigned_windows=unsigned
+            )
+            self.assertIn("未署名・未公証のPKG", text)
+            self.assertIn(f"WindowsのEXEは{expected}", text)
+            self.assertNotIn("DMG", text)
+
     def test_a_preview_names_the_model_the_notice_and_the_installer_tests(self):
         previous = release(
             "v1-preview.4", "2026-11-01T00:00:00Z", {"tsumugi.gguf": OTHER}
@@ -90,11 +109,11 @@ class TextTests(unittest.TestCase):
         )
         self.assertTrue(paragraphs[2].startswith("`v1-preview.4` と比べて、"))
         self.assertIn(MODEL["sha256"], paragraphs[3])
-        self.assertIn("インストーラーは添付の SHA256SUMS で照合できます。", paragraphs[3])
-        self.assertIn("`tsumugi.gguf`", paragraphs[4])
-        self.assertEqual(
-            paragraphs[5], "[インストーラーの検査](https://ci.invalid/1)"
+        self.assertIn(
+            "インストーラーは添付の SHA256SUMS で照合できます。", paragraphs[3]
         )
+        self.assertIn("`tsumugi.gguf`", paragraphs[4])
+        self.assertEqual(paragraphs[5], "[インストーラーの検査](https://ci.invalid/1)")
         self.assertTrue(text.endswith("検査](https://ci.invalid/1)\n"))
 
     def test_a_stable_release_keeps_its_guidance_and_adds_the_notice(self):

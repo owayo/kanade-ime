@@ -3,7 +3,13 @@
 import argparse
 from pathlib import Path
 
-from bundled_model import INSTALLERS, WINDOWS_INSTALLER, locked_model, releases
+from bundled_model import (
+    INSTALLERS,
+    PREVIEW_INSTALLERS,
+    WINDOWS_INSTALLER,
+    locked_model,
+    releases,
+)
 
 # The engine stops using an imported model that is not the bundled one. The
 # candidate window then asks for the settings, and the settings say what to do.
@@ -23,13 +29,16 @@ def compared(listing: list, tag: str, prerelease: bool) -> dict | None:
 
     """
     # Preview releases have used different macOS formats and sometimes only Windows.
-    installers = {WINDOWS_INSTALLER} if prerelease else set(INSTALLERS)
+    formats = [(WINDOWS_INSTALLER,)] if prerelease else [INSTALLERS, PREVIEW_INSTALLERS]
     earlier = [
         release
         for release in listing
         if release["tag_name"] != tag
         and release["prerelease"] == prerelease
-        and installers <= {asset["name"] for asset in release["assets"]}
+        and any(
+            set(installers) <= {asset["name"] for asset in release["assets"]}
+            for installers in formats
+        )
     ]
     return max(earlier, key=lambda release: release["published_at"], default=None)
 
@@ -103,18 +112,34 @@ def preview(version: str, model: dict, previous: dict | None, ci: str) -> str:
     return "\n\n".join(paragraphs) + "\n"
 
 
-def stable(model: dict, previous: dict | None) -> str:
+def stable(
+    model: dict,
+    previous: dict | None,
+    *,
+    macos_package: str = "dmg",
+    unsigned_windows: bool = False,
+) -> str:
     """Compose the text that precedes the generated notes of a stable release.
 
     Returns:
         Markdown paragraphs.
 
     """
+    mac = (
+        "macOSは未署名・未公証のPKGを開きます。"
+        if macos_package == "pkg"
+        else "macOSはDMG内の「Kanade インストーラー.app」を起動します。DMGはDeveloper IDで署名・公証済みです。"
+    )
+    windows = (
+        "WindowsのEXEは未署名です。"
+        if unsigned_windows
+        else "WindowsのEXEは署名済みです。"
+    )
     guidance = (
         "Windows x64とApple Silicon Mac向けの日本語入力IMEです。\n"
         "SHA256SUMSで照合してから、インストーラーを開いてください。\n"
-        "macOSはDMG内の「Kanade インストーラー.app」、WindowsはEXEを起動します。\n"
-        "導入手順とネイティブ検証の状況も確認してください。"
+        f"{mac}{windows}\n"
+        "[配布とインストール](https://github.com/owayo/kanade-ime/blob/main/docs/distribution.md)"
     )
     attached = (
         f"`{model['file']}` は同梱しているモデルの写しです。"
@@ -147,10 +172,17 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--version", help="the workspace version of a preview")
     parser.add_argument("--ci", help="the installer tests of a preview")
+    parser.add_argument("--macos-package", choices=["dmg", "pkg"], default="dmg")
+    parser.add_argument("--unsigned-windows", action="store_true")
     args = parser.parse_args()
     model = locked_model()
     if args.channel == "stable":
-        text = stable(model, previous_release(args.repo, args.tag, False))
+        text = stable(
+            model,
+            previous_release(args.repo, args.tag, False),
+            macos_package=args.macos_package,
+            unsigned_windows=args.unsigned_windows,
+        )
     elif not args.version or not args.ci:
         parser.error("preview requires --version and --ci")
     else:

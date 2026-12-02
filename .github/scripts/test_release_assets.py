@@ -118,6 +118,39 @@ class InstallerIntegrityTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "asset names differ"):
                     assets.verify(folder, tag, "example/ime", preview=True)
 
+    def test_stable_pkg_requires_a_regular_release_and_the_pkg_asset(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            self.populate(folder)
+            with self.assertRaises(ValueError):
+                assets.checksums(folder, 2, macos_package="pkg")
+            (folder / assets.INSTALLERS[0]).rename(
+                folder / assets.PREVIEW_INSTALLERS[0]
+            )
+            assets.checksums(folder, 2, macos_package="pkg")
+            tag = "v26.12.100"
+            metadata = {
+                "name": tag,
+                "tag_name": tag,
+                "prerelease": False,
+                "assets": [
+                    asset(index, path.name, path.read_bytes())
+                    | {"size": path.stat().st_size}
+                    for index, path in enumerate(folder.iterdir())
+                ],
+            }
+            with patch.object(
+                assets.subprocess,
+                "check_output",
+                side_effect=lambda *a, **kw: json.dumps(metadata).encode(),
+            ):
+                assets.verify(folder, tag, "example/ime", macos_package="pkg")
+                with self.assertRaisesRegex(ValueError, "asset names differ"):
+                    assets.verify(folder, tag, "example/ime", macos_package="dmg")
+                metadata["prerelease"] = True
+                with self.assertRaisesRegex(ValueError, "channel differs"):
+                    assets.verify(folder, tag, "example/ime", macos_package="pkg")
+
     def test_unpacked_executable_missing_installer_and_extra_platform_are_refused(self):
         for name in [
             "kanade-ui.exe",

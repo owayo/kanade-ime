@@ -7,6 +7,11 @@ on:
         type: choice
         options: [stable, preview]
         default: stable
+      macos_package:
+        description: Stable macOS installer (pkg is unnotarized, dmg requires Developer ID and notarization)
+        type: choice
+        options: [pkg, dmg]
+        default: pkg
       dry_run:
         description: Check the release without publishing
         type: boolean
@@ -106,11 +111,14 @@ jobs:
     outputs:
       version: ${{ steps.bump.outputs.version }}
       tag: ${{ steps.bump.outputs.tag }}
+      sign_windows: ${{ steps.credentials.outputs.sign_windows }}
     steps:
       - name: Check publication prerequisites
+        id: credentials
         if: ${{ !inputs.dry_run }}
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          MACOS_PACKAGE: ${{ inputs.macos_package }}
           HAS_MAC_CERT: ${{ secrets.MACOS_CERT_P12 != '' }}
           HAS_MAC_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD != '' }}
           HAS_MAC_IDENTITY: ${{ vars.MACOS_SIGN_IDENTITY != '' }}
@@ -122,12 +130,22 @@ jobs:
         run: |
           set -euo pipefail
           test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"
-          for name in HAS_MAC_CERT HAS_MAC_PASSWORD HAS_MAC_IDENTITY HAS_NOTARY_KEY HAS_NOTARY_ID HAS_NOTARY_ISSUER HAS_WIN_CERT HAS_WIN_PASSWORD; do
-            if [ "${!name}" != true ]; then
-              echo "::error::Missing publication prerequisite: $name"
-              exit 1
-            fi
-          done
+          case "$MACOS_PACKAGE" in
+            dmg)
+              for name in HAS_MAC_CERT HAS_MAC_PASSWORD HAS_MAC_IDENTITY HAS_NOTARY_KEY HAS_NOTARY_ID HAS_NOTARY_ISSUER; do
+                if [ "${!name}" != true ]; then
+                  echo "::error::Missing notarized DMG prerequisite: $name"
+                  exit 1
+                fi
+              done ;;
+            pkg) ;;
+            *) exit 1 ;;
+          esac
+          if [ "$HAS_WIN_CERT" != "$HAS_WIN_PASSWORD" ] || { [ "$MACOS_PACKAGE" = dmg ] && [ "$HAS_WIN_CERT" != true ]; }; then
+            echo "::error::Windows signing requires both WINDOWS_CERT_PFX and WINDOWS_CERT_PASSWORD"
+            exit 1
+          fi
+          echo "sign_windows=$HAS_WIN_CERT" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
         with:
           submodules: recursive
@@ -139,10 +157,11 @@ jobs:
       - name: Require CI for this commit
         if: ${{ !inputs.dry_run }}
         env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --status success --json conclusion --jq 'length > 0' | python3 -c 'import sys; assert sys.stdin.read().strip() == "true", "CI must pass for this commit"'
+          gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch "$DEFAULT_BRANCH" --event push --commit "$GITHUB_SHA" --status success --json conclusion --jq 'length > 0' | python3 -c 'import sys; assert sys.stdin.read().strip() == "true", "CI must pass for this commit"'
       - name: Compute the next version
         id: bump
         run: |
@@ -170,7 +189,7 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add Cargo.toml Cargo.lock packaging/macos/Info.plist packaging/macos/Settings.plist
-          git commit -m "chore(release): ${TAG}へ更新" -m "ワークスペースとmacOSのアプリ情報を同じ版に揃え、WindowsとmacOSの署名済みインストーラーのビルド元を固定する。"
+          git commit -m "chore(release): ${TAG}へ更新" -m "ワークスペースとmacOSのアプリ情報を同じ版に揃え、WindowsとmacOSのインストーラーのビルド元を固定する。"
           git tag -a "$TAG" -m "リリース $TAG"
           git push --atomic origin "HEAD:refs/heads/$DEFAULT_BRANCH" "refs/tags/$TAG"
   build:
@@ -186,7 +205,7 @@ jobs:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
-            asset_name: kanade-ime-aarch64-apple-darwin.dmg
+            asset_name: kanade-ime-aarch64-apple-darwin.${{ inputs.macos_package }}
           # Use the same clang-cl / MSVC STL combination tested by installer CI.
           - os: windows-2022
             target: x86_64-pc-windows-msvc
@@ -203,16 +222,12 @@ jobs:
         with:
           minimum_release_age: 14d
           cache: false
-      - name: Add the Rust target
-        run: rustup target add ${{ matrix.target }}
       - name: Fetch the bundled model
         env:
           GH_TOKEN: ${{ github.token }}
         run: python .github/scripts/bundled_model.py --fetch
-      - name: Build the native release binaries
-        run: cargo build --release --locked --target ${{ matrix.target }} -p kanade-engine -p kanade-imk -p kanade-ui -p kanade-tip -p kanade-llm -p kanade-indexer --features kanade-ui/native,kanade-llm/llama
       - name: Import macOS signing credentials
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && inputs.macos_package == 'dmg'
         shell: bash
         env:
           CERTIFICATE: ${{ secrets.MACOS_CERT_P12 }}
@@ -237,7 +252,7 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
           security list-keychains -d user -s "$keychain" login.keychain-db
       - name: Package and notarize macOS
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && inputs.macos_package == 'dmg'
         shell: bash
         env:
           CODESIGN_IDENTITY: ${{ vars.MACOS_SIGN_IDENTITY }}
@@ -246,8 +261,11 @@ jobs:
           NOTARY_KEY_ID: ${{ vars.NOTARY_KEY_ID }}
           NOTARY_ISSUER: ${{ vars.NOTARY_ISSUER }}
         run: bash .github/scripts/package-macos.sh
+      - name: Build the unnotarized current-user PKG
+        if: runner.os == 'macOS' && inputs.macos_package == 'pkg'
+        run: bash .github/scripts/test-macos-package.sh --pkg-only
       - name: Import Windows signing credentials
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && needs.prepare-release.outputs.sign_windows == 'true'
         shell: pwsh
         env:
           CERTIFICATE: ${{ secrets.WINDOWS_CERT_PFX }}
@@ -259,10 +277,12 @@ jobs:
           $password = ConvertTo-SecureString $env:CERT_PASSWORD -AsPlainText -Force
           $certificate = Import-PfxCertificate -FilePath $path -CertStoreLocation Cert:\CurrentUser\My -Password $password
           "WINDOWS_CERT_THUMBPRINT=$($certificate.Thumbprint)" >> $env:GITHUB_ENV
-      - name: Package and sign Windows
+      - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./.github/scripts/package-windows.ps1
+        env:
+          SIGN_WINDOWS: ${{ needs.prepare-release.outputs.sign_windows }}
+        run: ./.github/scripts/package-windows.ps1 -Unsigned:($env:SIGN_WINDOWS -eq 'false')
       - name: Verify Windows installation and rollback
         if: runner.os == 'Windows'
         shell: pwsh
@@ -273,27 +293,37 @@ jobs:
           archive: false
           if-no-files-found: error
       - name: Remove macOS signing credentials
-        if: ${{ always() && runner.os == 'macOS' }}
+        if: ${{ always() && runner.os == 'macOS' && inputs.macos_package == 'dmg' }}
         shell: bash
         run: |
           security delete-keychain "$RUNNER_TEMP/release.keychain-db" || true
           rm -f "$RUNNER_TEMP/signing.p12" "$RUNNER_TEMP/notary.p8"
       - name: Remove Windows signing credentials
-        if: ${{ always() && runner.os == 'Windows' }}
+        if: ${{ always() && runner.os == 'Windows' && needs.prepare-release.outputs.sign_windows == 'true' }}
         shell: pwsh
         run: |
           if ($env:WINDOWS_CERT_THUMBPRINT) {
             Remove-Item "Cert:\CurrentUser\My\$env:WINDOWS_CERT_THUMBPRINT" -DeleteKey -Force
           }
           Remove-Item (Join-Path $env:RUNNER_TEMP signing.pfx) -Force -ErrorAction SilentlyContinue
-  release:
+  test-pkg:
     needs: [prepare-release, build]
-    if: ${{ !inputs.dry_run }}
+    if: inputs.macos_package == 'pkg'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/test-macos-pkg.yml
+    with:
+      revision: ${{ needs.prepare-release.outputs.tag }}
+  release:
+    needs: [prepare-release, build, test-pkg]
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.test-pkg.result == 'success' || inputs.macos_package == 'dmg') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
       MISE_DISABLE_TOOLS: rust,bazelisk,cargo:owayo/astro-sight
+      MACOS_PACKAGE: ${{ inputs.macos_package }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -318,7 +348,7 @@ jobs:
       - name: Validate the release files and write SHA256SUMS
         env:
           EXPECTED: ${{ needs.build.outputs.assets }}
-        run: python3 .github/scripts/release-assets.py checksums release --expected "$EXPECTED"
+        run: python3 .github/scripts/release-assets.py checksums release --expected "$EXPECTED" --macos-package "$MACOS_PACKAGE"
       - name: Check the checksum manifest with the system hasher
         run: cd release && sha256sum --check SHA256SUMS
       # The text tells people who update what the bundled model needs from them.
@@ -326,9 +356,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare-release.outputs.tag }}
+          SIGN_WINDOWS: ${{ needs.prepare-release.outputs.sign_windows }}
         run: |
           set -euo pipefail
-          python3 .github/scripts/release_notes.py stable \
+          flags=(--macos-package "$MACOS_PACKAGE")
+          if [ "$SIGN_WINDOWS" = false ]; then flags+=(--unsigned-windows); fi
+          python3 .github/scripts/release_notes.py stable "${flags[@]}" \
             --tag "$TAG" --repo "$GITHUB_REPOSITORY" --output release-notes.md
           cat release-notes.md >> "$GITHUB_STEP_SUMMARY"
       - uses: softprops/action-gh-release@v3
@@ -336,10 +369,11 @@ jobs:
           tag_name: ${{ needs.prepare-release.outputs.tag }}
           name: ${{ needs.prepare-release.outputs.tag }}
           generate_release_notes: true
+          make_latest: "true"
           fail_on_unmatched_files: true
           overwrite_files: false
           files: |
-            release/kanade-ime-aarch64-apple-darwin.dmg
+            release/kanade-ime-aarch64-apple-darwin.${{ inputs.macos_package }}
             release/kanade-ime-x86_64-pc-windows-msvc.exe
             release/tsumugi.gguf
             release/SHA256SUMS
@@ -348,7 +382,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare-release.outputs.tag }}
-        run: python3 .github/scripts/release-assets.py verify release --tag "$TAG" --repo "$GITHUB_REPOSITORY"
+        run: python3 .github/scripts/release-assets.py verify release --tag "$TAG" --repo "$GITHUB_REPOSITORY" --macos-package "$MACOS_PACKAGE"
       # A copy attached to an earlier release for builds is no longer needed.
       - name: Remove copies of the model from earlier releases
         env:

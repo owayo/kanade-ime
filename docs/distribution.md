@@ -1,6 +1,6 @@
 # 配布とインストール
 
-配布先はGitHub Releasesです。Apple Silicon Mac向けには正式版の公証済みDMGとプレビュー版の未公証PKGを配布します。Windows x64向けはどちらもEXEで、32bitアプリ向け入力DLLを含むMSIを内包します。Linux、Intel Mac、Windows ARM64のインストーラーは作りません。
+配布先はGitHub Releasesです。Apple Silicon Mac向けの正式版は通常、未署名・未公証のPKGです。公証付きで公開する版には、署名・公証済みのDMGを添付します。プレビュー版は未署名・未公証のPKGです。Windows x64向けのEXEは、32bitアプリ向け入力DLLを含むMSIを内包します。Windowsの署名状態は各Releaseの本文で確認できます。Linux、Intel Mac、Windows ARM64のインストーラーは作りません。
 
 検証状況は[実装状況](https://github.com/owayo/kanade-ime/blob/main/docs/status.md)を確認してください。署名・公証とネイティブ入力の検証は、コンパイルとは別に行います。
 
@@ -10,8 +10,8 @@
 
 | 対象 | ファイル | 内容 |
 |---|---|---|
-| Apple Silicon Mac（正式版） | `kanade-ime-aarch64-apple-darwin.dmg` | 日本語のGUIインストーラー、Kanade本体、Tsumugi |
-| Apple Silicon Mac（プレビュー版） | `kanade-ime-aarch64-apple-darwin.pkg` | macOS標準インストーラーで導入するKanade本体、Tsumugi |
+| Apple Silicon Mac（正式版・プレビュー版） | `kanade-ime-aarch64-apple-darwin.pkg` | macOS標準インストーラーで導入するKanade本体、Tsumugi |
+| Apple Silicon Mac（公証済みの正式版） | `kanade-ime-aarch64-apple-darwin.dmg` | 日本語のGUIインストーラー、Kanade本体、Tsumugi |
 | Windows x64 | `kanade-ime-x86_64-pc-windows-msvc.exe` | 日本語のセットアップ画面、Tsumugi を含むMSI |
 
 同じ Release にある `tsumugi.gguf` は、インストーラーが同梱しているモデルの写しです。インストーラーのビルドが取得するために添付しています。利用するときにダウンロードする必要はありません。
@@ -21,6 +21,24 @@ Windows の開発用チェックアウトでは、`install.bat` を実行する�
 配布 EXE を使う場合は、チェックアウトの外で `install.bat` と EXE を同じフォルダーに置いて実行できます。Windows では Tsumugi をインストール先の `models/` に、macOS では Kanade 内の設定アプリに配置します。インストール中にモデルのライセンスと端末内処理に同意すると、現在のユーザー用にモデルを検証し、AI 変換を有効にします。スキップした場合も[設定画面から有効にできます](usage.md#ローカルaiによる候補の並べ替え)。同梱モデルが替わらない版に更新したときは、並べ替えを有効にしていれば、Kanade がモデルを検証し直します。`install.bat` はその検証が終わるのを待ちます。同梱モデルが替わった版に更新したときは、モデルを取り込み直すまで候補の並べ替えが働きません。その手順も同じページにあります。
 
 ## macOS
+
+<a name="macos-プレビュー版のpkg"></a>
+
+### macOS のPKG
+
+正式版・プレビュー版ともにPKGは未署名・未公証です。中のKanadeアプリには、アプリと変換エンジンが接続相手を確認できるよう、ビルド時に作成した証明書でコード署名しています。Apple SiliconのmacOS 14以降で、現在のユーザーにインストールします。
+
+1. ダウンロード先で `shasum -a 256 kanade-ime-aarch64-apple-darwin.pkg` を実行し、同じリリースの `SHA256SUMS` にあるPKGの行と照合します。一致したら入力中の文章を確定し、PKGを開きます。
+2. macOSがPKGを止めた場合は、システム設定の「プライバシーとセキュリティ」で、そのPKGの「このまま開く」を選びます。[Appleの案内](https://support.apple.com/ja-jp/102445)
+3. macOS 標準のインストーラーでモデルの利用条件を確認します。AI 変換を使う場合は「モデルのライセンスと端末内処理に同意して AI 変換を使う」にチェックを入れ、「インストール」を選びます。入力ソースにKanadeが表示されないときは、ログアウト・再ログインしてから「キーボード」の設定で追加します。
+
+Kanadeを選んだままPKGで更新し、ASCII入力ソースへの切り替えを確認できなかった場合は、インストールが失敗として終わり、既存のKanadeはそのまま残ります。入力メニューでABCを選んでから、PKGを開き直してください。この手順も実機ではまだ確認していません。
+
+削除するには、入力中の文章を確定してから、ターミナルで次を実行します。個人設定と学習データは保持します。切り替えを確認できなかった場合は、理由と手順を表示して終了コード75で終わります。入力メニューでABCを選んでから、もう一度実行してください。
+
+```sh
+"$HOME/Library/Input Methods/Kanade.app/Contents/MacOS/kanade-installer" install-macos --uninstall
+```
 
 ### 正式版のDMG
 
@@ -37,25 +55,9 @@ Kanadeを選んだまま更新し、ASCII入力ソースへの切り替えを確
 
 削除する場合は、同じDMGのインストーラーで「アンインストール」を選びます。個人設定と学習データは保持します。
 
-正式版はDeveloper IDで署名し、Appleの公証を受けます。本体とインストーラーに公証チケットを付けてからDMGを作り、DMGも署名・公証してチケットを付けます。
+DMGで配布する正式版はDeveloper IDで署名し、Appleの公証を受けます。本体とインストーラーに公証チケットを付けてからDMGを作り、DMGも署名・公証してチケットを付けます。
 
 ソースからの開発用インストールは[開発・操作の詳細](https://github.com/owayo/kanade-ime/blob/main/docs/usage.md)を参照してください。ローカル開発の証明書と配布用のDeveloper IDは用途が異なります。
-
-### macOS プレビュー版のPKG
-
-PKGは未署名・未公証です。Apple SiliconのmacOS 14以降で、現在のユーザーにインストールします。
-
-1. ダウンロード先で `shasum -a 256 kanade-ime-aarch64-apple-darwin.pkg` を実行し、同じリリースの `SHA256SUMS` にあるPKGの行と照合します。一致したら入力中の文章を確定し、PKGを開きます。
-2. macOSがPKGを止めた場合は、システム設定の「プライバシーとセキュリティ」で、そのPKGの「このまま開く」を選びます。[Appleの案内](https://support.apple.com/ja-jp/102445)
-3. macOS 標準のインストーラーでモデルの利用条件を確認します。AI 変換を使う場合は「モデルのライセンスと端末内処理に同意して AI 変換を使う」にチェックを入れ、「インストール」を選びます。入力ソースにKanadeが表示されないときは、ログアウト・再ログインしてから「キーボード」の設定で追加します。
-
-Kanadeを選んだままPKGで更新し、ASCII入力ソースへの切り替えを確認できなかった場合は、インストールが失敗として終わり、既存のKanadeはそのまま残ります。入力メニューでABCを選んでから、PKGを開き直してください。この手順も実機ではまだ確認していません。
-
-削除するには、入力中の文章を確定してから、ターミナルで次を実行します。個人設定と学習データは保持します。切り替えを確認できなかった場合は、理由と手順を表示して終了コード75で終わります。入力メニューでABCを選んでから、もう一度実行してください。
-
-```sh
-"$HOME/Library/Input Methods/Kanade.app/Contents/MacOS/kanade-installer" install-macos --uninstall
-```
 
 ## Windows
 
@@ -80,7 +82,9 @@ EXEはWiX Burnのセットアップです。MSIはProgram Files配下にエン�
 
 インストーラーはKanade本体を内部に持ち、macOSによるアプリの一時移動にも対応します。入力ソースの切り替えとアプリの置き換えは、既存の共通ヘルパーへ委譲します。ペイロードは実行前に署名を検証する構成です。
 
-`Release` の手動実行で `channel` を選びます。既定の `stable` は署名・公証した正式版を配布します。`dry_run` では正式版の次の版を計算します。
+`Release` の手動実行で `channel=stable` を選ぶと、次の版を採番し、そのタグから両OSのインストーラーをビルドして「Latest」として公開します。`dry_run` では次の版を確認できます。
+
+正式版の `macos_package` は `pkg` が既定です。macOSの配布用証明書と公証情報は不要です。Windowsの署名用証明書とパスワードを両方設定するとEXEに署名し、両方とも未設定なら未署名のEXEを公開します。`macos_package=dmg` を選ぶ場合は、macOSのDeveloper IDと公証情報に加えてWindowsの署名情報も必要です。必要な情報の不足やWindowsの設定漏れは、採番とタグ作成の前に検出します。
 
 `preview` の公開対象は、既定ブランチの同じコミットでCIに合格したWindows x64向け未署名EXEと、Apple Silicon Mac向け未署名・未公証PKGです。どちらもTsumugiを1個同梱します。CIのmacOSランナーでは、CI用証明書への信頼を削除してからPKGをインストールし、アプリの署名、同梱モデル、エンジン接続を確認します。`dry_run` は、両インストーラーとモデルのチェックサム照合までです。
 
@@ -100,14 +104,14 @@ python3 .github/scripts/bundled_model.py --attach <GGUF>
 gh release delete-asset <前の Release のタグ> tsumugi-<モデルの版>.gguf
 ```
 
-本番実行には、既定ブランチの対象コミットでCIが成功していることと、配布用の署名・公証情報が必要です。公開前に[ネイティブ検証項目](https://github.com/owayo/kanade-ime/blob/main/docs/status.md#native-release-gates)も確認してください。署名情報がなければ採番やタグ作成より前に止まります。情報の名前はworkflowの事前検査と署名ステップで確認できます。
+正式版の公開には、既定ブランチの対象コミットでCIが成功していることが必要です。署名に使う設定の名前は `.github/workflows/release.yml` の事前検査と署名ステップで確認できます。[ネイティブ検証項目](https://github.com/owayo/kanade-ime/blob/main/docs/status.md#native-release-gates)
 
 採番は`cargo xtask bump-version`を使います。日本時間の`yy.m.counter`で、ワークスペースと両方のmacOSアプリを一括更新します。インストーラーの版は本体から生成します。同じタグがある場合は止めます。ブランチとタグは`git push --atomic`で一度に送信します。
 
-ビルドではキャッシュを使いません。macOSではGUIインストーラーをテストします。DMG本体に加え、マウント後の署名・チェックサム・事前検査も検証対象です。インストーラー内部の`KanadeInstaller --dry-run`は導入前の検査だけを実行し、`--uninstall-dry-run`は削除前の検査だけを実行します。
+ビルドではキャッシュを使いません。正式版のPKGは公開前にビルドとは別のmacOSランナーでインストールし、実際に配置されたアプリの署名と版、同梱ファイルのハッシュ、変換エンジンへの接続、モデルの利用に同意した場合の有効化を確認します。DMGで配布するときはGUIインストーラーをテストし、DMG本体とマウント後の署名・チェックサムを検証します。インストーラー内部の`KanadeInstaller --dry-run`は導入前の検査だけを実行し、`--uninstall-dry-run`は削除前の検査だけを実行します。
 
-WindowsはMSIの登録失敗の取り消しと、EXE経由の新規インストール・削除を使い捨てのCIランナーで確認します。Burnの内部エンジン、MSIと各実行ファイルを署名した後、EXE全体を署名します。実際のアプリでのキー入力とAppContainer対応には、別途ネイティブ検証が必要です。
+WindowsはMSIの登録失敗の取り消しと、EXE経由の新規インストール・削除を使い捨てのCIランナーで確認します。署名付きで配布するときは、Burnの内部エンジン、MSIと各実行ファイルを署名した後、EXE全体を署名します。実際のアプリでのキー入力とAppContainer対応には、別途ネイティブ検証が必要です。
 
-DMGとEXEは変形せずジョブ間で受け渡します。公開前に、インストーラーと同梱モデルの対象名・件数・通常ファイルであることを確認し、`SHA256SUMS`を作成します。公開後の照合対象は、名前、サイズ、状態とGitHubが返すSHA-256です。公開したインストーラーと`SHA256SUMS`は差し替えません。Release に後から足すのは、次の版で同梱するモデルの写しだけです。
+インストーラーは変形せずジョブ間で受け渡します。公開前に、インストーラーと同梱モデルの対象名・件数・通常ファイルであることを確認し、`SHA256SUMS`を作成します。公開後の照合対象は、名前、サイズ、状態とGitHubが返すSHA-256です。公開したインストーラーと`SHA256SUMS`は差し替えません。Release に後から足すのは、次の版で同梱するモデルの写しだけです。
 
 Homebrewとwingetの更新ジョブはありません。

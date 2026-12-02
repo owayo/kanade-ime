@@ -18,7 +18,9 @@ from bundled_model import (
 )
 
 
-def checksums(folder: Path, expected: int, *, preview: bool = False) -> None:
+def checksums(
+    folder: Path, expected: int, *, preview: bool = False, macos_package: str = "dmg"
+) -> None:
     """Reject unexpected files and hash the installers and the model they bundle.
 
     Raises:
@@ -27,7 +29,7 @@ def checksums(folder: Path, expected: int, *, preview: bool = False) -> None:
     """
     model = locked_model()
     entries = sorted(folder.iterdir())
-    installers = PREVIEW_INSTALLERS if preview else INSTALLERS
+    installers = PREVIEW_INSTALLERS if preview or macos_package == "pkg" else INSTALLERS
     names = {*installers, model["file"]}
     if expected != len(installers) or {p.name for p in entries} != names:
         raise ValueError(
@@ -47,7 +49,14 @@ def checksums(folder: Path, expected: int, *, preview: bool = False) -> None:
     (folder / "SHA256SUMS").write_text("".join(lines))
 
 
-def verify(folder: Path, tag: str, repo: str, *, preview: bool = False) -> None:
+def verify(
+    folder: Path,
+    tag: str,
+    repo: str,
+    *,
+    preview: bool = False,
+    macos_package: str = "dmg",
+) -> None:
     """Match the public release metadata to the locally checked files.
 
     Raises:
@@ -68,7 +77,7 @@ def verify(folder: Path, tag: str, repo: str, *, preview: bool = False) -> None:
     if release["prerelease"] != preview:
         raise ValueError("published release channel differs")
     assets = {p["name"]: p for p in release["assets"]}
-    installers = PREVIEW_INSTALLERS if preview else INSTALLERS
+    installers = PREVIEW_INSTALLERS if preview or macos_package == "pkg" else INSTALLERS
     expected = {*installers, locked_model()["file"], "SHA256SUMS"}
     if set(assets) != expected:
         raise ValueError("published release asset names differ")
@@ -131,16 +140,28 @@ if __name__ == "__main__":
     parser.add_argument("folder", type=Path, nargs="?")
     parser.add_argument("--expected", type=int, default=2)
     parser.add_argument("--preview", action="store_true")
+    parser.add_argument("--macos-package", choices=["dmg", "pkg"], default="dmg")
     parser.add_argument("--tag")
     parser.add_argument("--repo")
     args = parser.parse_args()
     if args.mode != "prune" and args.folder is None:
         parser.error(f"{args.mode} requires a folder")
     if args.mode == "checksums":
-        checksums(args.folder, args.expected, preview=args.preview)
+        checksums(
+            args.folder,
+            args.expected,
+            preview=args.preview,
+            macos_package=args.macos_package,
+        )
     elif not args.tag or not args.repo:
         parser.error(f"{args.mode} requires --tag and --repo")
     elif args.mode == "verify":
-        verify(args.folder, args.tag, args.repo, preview=args.preview)
+        verify(
+            args.folder,
+            args.tag,
+            args.repo,
+            preview=args.preview,
+            macos_package=args.macos_package,
+        )
     else:
         prune(args.tag, args.repo)

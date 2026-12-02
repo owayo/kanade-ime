@@ -110,12 +110,14 @@ Windows 開発版 `7280e30` と Tsumugi 26.11.105 で、「載ります」を一
 <!-- standard:install:start -->
 ### GitHub Releases から
 
-プレビュー版は、タグに `-preview.` が付いたリリースにあります。Windows x64 の EXE は未署名、Apple Silicon Mac の PKG は未署名・未公証です。正式版の Mac 向け DMG は Developer ID で署名し、Apple の公証を受けます。同じリリースの `SHA256SUMS` でファイルを照合できます。[GitHub Releases](https://github.com/owayo/kanade-ime/releases)
+正式版は GitHub Releases の「Latest」から取得できます。Mac 向けは通常、未署名・未公証の PKG です。DMG で配布する場合は Developer ID で署名し、Apple の公証を受けます。Windows 向け EXE の署名の有無は各リリースの本文に記載します。ダウンロードしたファイルは、開く前に同じリリースの `SHA256SUMS` で照合してください。[最新の正式版](https://github.com/owayo/kanade-ime/releases/latest)
+
+プレビュー版には `-preview.` を含むタグが付きます。Mac 向けの PKG は未署名・未公証、Windows 向けの EXE は未署名です。[すべてのリリース](https://github.com/owayo/kanade-ime/releases)
 
 | プラットフォーム | ファイル |
 |---|---|
-| macOS (Apple Silicon、正式版) | `kanade-ime-aarch64-apple-darwin.dmg` |
-| macOS (Apple Silicon、プレビュー版) | `kanade-ime-aarch64-apple-darwin.pkg` |
+| macOS (Apple Silicon、正式版・プレビュー版) | `kanade-ime-aarch64-apple-darwin.pkg` |
+| macOS (Apple Silicon、公証済みの正式版) | `kanade-ime-aarch64-apple-darwin.dmg` |
 | Windows (x86_64) | `kanade-ime-x86_64-pc-windows-msvc.exe` |
 
 ### ソースから
@@ -131,11 +133,11 @@ make install
 `make install` は `INSTALL_DIR` にアプリを入れます (既定の場所は `Makefile` にあります)。場所を変えるときは `INSTALL_DIR` を指定します。
 <!-- standard:install:end -->
 
-Windows のセットアップ EXE と macOS の DMG は Tsumugi を同梱しています。Windows では「半角／全角」でかな入力と半角英数を切り替えられます。チェックアウトで `install.bat` を実行すると、現在の HEAD からインストーラーを作って起動します。同じコミットで作成済みの EXE は SHA-256 を照合して再利用します。配布 EXE を使う場合は、チェックアウトの外でバッチと EXE を同じフォルダーに置いてください。
+Windows と macOS のインストーラーは Tsumugi を同梱しています。Windows では「半角／全角」でかな入力と半角英数を切り替えられます。チェックアウトで `install.bat` を実行すると、現在の HEAD からインストーラーを作って起動します。同じコミットで作成済みの EXE は SHA-256 を照合して再利用します。配布 EXE を使う場合は、チェックアウトの外でバッチと EXE を同じフォルダーに置いてください。
 
-Macのプレビュー版はPKGを開きます。警告が出た場合の許可手順と、インストール後の入力ソースの追加方法は配布ガイドにあります。[macOS プレビュー版のインストール手順](docs/distribution.md#macos-プレビュー版のpkg)
+Mac で PKG を開いたときに警告が出た場合の許可手順と、入力ソースの追加方法は配布ガイドにあります。[macOS の PKG のインストール手順](docs/distribution.md#macos-のpkg)
 
-Apple Silicon Macで正式版の公開前に試す場合は、手元のコード署名用証明書を使ってソースからインストールできます。Kanadeを選んだまま更新して、入力ソースの切り替えを確認できずに止まったときは、入力メニューでABCを選んでからやり直します。[macOS の開発用インストール](docs/usage.md#macos-の開発用バンドル)
+Apple Silicon Mac で開発版を試す場合は、手元のコード署名用証明書を使ってソースからインストールできます。Kanadeを選んだまま更新して、入力ソースの切り替えを確認できずに止まったときは、入力メニューでABCを選んでからやり直します。[macOS の開発用インストール](docs/usage.md#macos-の開発用バンドル)
 
 ## 使い方
 
