@@ -595,6 +595,28 @@ fn waiting_romaji_is_restored_as_part_of_the_acknowledged_reading() {
 }
 
 #[test]
+fn a_new_frontend_can_restore_with_a_version_three_engine() {
+    let (mut client, mut doc) = held_after(Err(io::ErrorKind::TimedOut.into()));
+    let mut wire = Wire::new(
+        2,
+        vec![
+            on(2, response(1, 1, "かんじ", "かんじ", None)),
+            on(2, response(2, 1, "かんじ", "漢字", None)),
+        ],
+    );
+    wire.version = RESTORE_VERSION;
+    let sent = wire.sent.clone();
+    client.reattach(wire).unwrap();
+    assert!(client.key(special(SpecialKey::Space), private(), false, &mut doc));
+    assert_eq!(doc.marked, "漢字");
+    assert!(doc.commits.is_empty());
+    assert!(matches!(
+        sent.borrow()[0].body,
+        Some(request::Body::Restore(_))
+    ));
+}
+
+#[test]
 fn an_engine_without_restore_is_not_asked_and_the_hold_stays() {
     let (mut client, mut doc) = held_after(Err(io::ErrorKind::TimedOut.into()));
     let mut wire = Wire::new(2, vec![on(2, response(1, 1, "あ", "あ", None))]);

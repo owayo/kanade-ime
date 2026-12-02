@@ -150,6 +150,24 @@ fn candidate_updates_do_not_edit_acknowledge_or_consume_a_key_sequence() {
 }
 
 #[test]
+fn suggestions_never_request_or_replace_a_refinement() {
+    let mut suggestion = page(1);
+    suggestion.suggestion = true;
+    let mut forged = page(2);
+    forged.suggestion = true;
+    let (mut client, mut doc, calls) = prepared(vec![Ok(update(Some(forged), false, revision()))]);
+    assert!(
+        client
+            .poll_with_preview(&suggestion, &mut doc)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(calls.borrow().exchanges.len(), 2);
+    assert!(client.poll_candidates(&page(1)).is_err());
+    assert_eq!(doc.edits, 1);
+}
+
+#[test]
 fn another_contexts_update_is_ignored() {
     let (mut client, doc, _) = prepared(vec![Ok(update(
         Some(page(2)),

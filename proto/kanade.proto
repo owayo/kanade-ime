@@ -41,7 +41,9 @@ enum CandidateSource { MOZC = 0; LEARNED = 1; PROJECT = 2; LLM = 3; DATE = 4; EM
 message CandidateItem { CandidateHandle handle = 1; string value = 2; string reading = 3; string annotation = 4; CandidateSource source = 5; uint32 number = 6; bool ai_recommended = 7; }
 // SETUP_REQUIRED: the model the settings switched on is not served until the user acts in the settings. Older frontends show it as UNSPECIFIED.
 enum RefinementOutcome { REFINEMENT_OUTCOME_UNSPECIFIED = 0; REFINEMENT_OUTCOME_EVALUATED = 1; REFINEMENT_OUTCOME_UNAVAILABLE = 2; REFINEMENT_OUTCOME_TIMED_OUT = 3; REFINEMENT_OUTCOME_SETUP_REQUIRED = 4; }
-message CandidatePage { uint64 candidate_revision = 1; uint32 total = 2; uint32 start = 3; uint32 selected = 4; repeated CandidateItem items = 5; string footer = 6; float font_size = 7; bool refinement_pending = 8; RefinementOutcome refinement_outcome = 9; }
+// Version 4 peers can display suggestions during composition. Until the user navigates,
+// suggestion_selected is false and selected does not identify a highlighted item.
+message CandidatePage { uint64 candidate_revision = 1; uint32 total = 2; uint32 start = 3; uint32 selected = 4; repeated CandidateItem items = 5; string footer = 6; float font_size = 7; bool refinement_pending = 8; RefinementOutcome refinement_outcome = 9; bool suggestion = 10; bool suggestion_selected = 11; }
 // `idle_space`: with nothing composed, an unmodified Space belongs to the input method, which types a fullwidth space for it. It describes the settings the worker holds. Unset, the application receives the key.
 enum KeypadPolicy { KEYPAD_POLICY_UNSUPPORTED = 0; KEYPAD_POLICY_PLATFORM_DEFAULT = 1; KEYPAD_POLICY_COMPOSE = 2; KEYPAD_POLICY_DIRECT = 3; }
 message KeyPolicySummary { bool composing = 1; bool enabled = 2; bool can_undo_learning = 3; bool idle_space = 4; KeypadPolicy keypad_policy = 5; }
