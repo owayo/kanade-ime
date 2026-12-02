@@ -1,7 +1,7 @@
 [tools]
 rust = { version = "1.100.0", profile = "minimal", components = ["rustfmt", "clippy"] }
 bazelisk = "1.30.0"
-python = "3.15.1"
+python = "3.15.2"
 # The project dictionary APIs are newer than the tagged binary release.
 "cargo:owayo/astro-sight" = { version = "rev:429f894188842b0ba183db766793d4aafca19e12", crate = "astro-sight", bin = "astro-sight", locked = true }
 
