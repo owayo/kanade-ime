@@ -89,6 +89,35 @@ impl SymbolMethod {
     }
 }
 
+/// Sources and maximum number of candidates offered while still composing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SuggestionSettings {
+    pub history: bool,
+    pub dictionary: bool,
+    pub size: u32,
+}
+impl Default for SuggestionSettings {
+    fn default() -> Self {
+        Self {
+            history: true,
+            dictionary: true,
+            size: 3,
+        }
+    }
+}
+impl SuggestionSettings {
+    /// The pinned desktop predictor accepts one to nine suggestions.
+    pub(crate) fn size(self) -> u32 {
+        self.size.clamp(1, 9)
+    }
+    pub(crate) fn write(self, upstream: &mut Config, learning: bool) {
+        upstream.use_history_suggest = Some(learning && self.history);
+        upstream.use_dictionary_suggest = Some(self.dictionary);
+        upstream.suggestions_size = Some(self.size());
+    }
+}
+
 /// The settings a worker is started with and told when the user changes
 /// them. The default types what Kanade typed before these could be chosen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -97,6 +126,7 @@ pub struct InputSettings {
     pub numpad: NumpadCharacterForm,
     pub punctuation: PunctuationMethod,
     pub symbols: SymbolMethod,
+    pub suggestions: SuggestionSettings,
 }
 impl InputSettings {
     /// Whether a Space typed while nothing is composed becomes a fullwidth
@@ -277,6 +307,7 @@ mod tests {
             punctuation: PunctuationMethod::CommaPeriod,
             symbols: SymbolMethod::SquareBracketSlash,
             numpad: NumpadCharacterForm::DirectInput,
+            ..Default::default()
         }
         .write(&mut upstream);
         let cleared = Config {

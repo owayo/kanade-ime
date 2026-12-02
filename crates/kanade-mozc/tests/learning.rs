@@ -1,5 +1,8 @@
 use kanade_ipc::{Key, Privacy, SpecialKey};
-use kanade_mozc::{ConversionEngine, LearningKind, Mozc, SessionId, Snapshot};
+use kanade_mozc::{
+    ConversionEngine, Error, InputSettings, LearningKind, Mozc, SessionId, Snapshot,
+    SuggestionSettings,
+};
 
 fn type_text(mozc: &mut Mozc, id: SessionId, text: &str) -> Snapshot {
     let mut result = Snapshot::default();
@@ -29,6 +32,176 @@ fn conversion(mozc: &mut Mozc, id: SessionId) -> Snapshot {
         "",
     )
     .unwrap()
+}
+
+fn sources(history: bool, dictionary: bool, size: u32) -> InputSettings {
+    InputSettings {
+        suggestions: SuggestionSettings {
+            history,
+            dictionary,
+            size,
+        },
+        ..Default::default()
+    }
+}
+
+#[test]
+#[ignore = "requires the locked Mozc artifact; make contract"]
+fn dictionary_suggestions_commit_the_requested_id_and_expire_with_the_reply() {
+    let profile = tempfile::tempdir().unwrap();
+    let mut mozc = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
+    mozc.set_privacy(Privacy::Normal).unwrap();
+    let id = mozc.create_session().unwrap();
+    for limit in [1, 3, 9] {
+        mozc.set_input(sources(false, true, limit)).unwrap();
+        let composing = type_text(&mut mozc, id, "nihongo");
+        assert!(composing.suggesting && !composing.converting);
+        assert_eq!(kanade_ipc::reading(&composing.preedit), "にほんご");
+        assert_eq!(composing.candidates.len(), limit as usize);
+        let last = composing.candidates.last().unwrap();
+        if limit > 1 {
+            assert_ne!(last.value, composing.candidates[0].value);
+        }
+        assert!(matches!(
+            mozc.select(id, &last.value),
+            Err(Error::StaleCandidate)
+        ));
+        let chosen = mozc.submit_suggestion(id, &last.value).unwrap();
+        let commit = chosen.commit.unwrap();
+        assert!(chosen.consumed && chosen.undo_mozc_commit);
+        assert_eq!(commit.value, last.value);
+        assert!(!chosen.suggesting && chosen.preedit.segments.is_empty());
+        assert!(matches!(
+            mozc.submit_suggestion(id, &last.value),
+            Err(Error::StaleCandidate)
+        ));
+    }
+    let earlier = type_text(&mut mozc, id, "nihongo");
+    let later = type_text(&mut mozc, id, "ga");
+    let expired = earlier
+        .candidates
+        .iter()
+        .find(|old| {
+            later
+                .candidates
+                .iter()
+                .all(|current| current.value != old.value)
+        })
+        .unwrap();
+    assert!(matches!(
+        mozc.submit_suggestion(id, &expired.value),
+        Err(Error::StaleCandidate)
+    ));
+    assert_eq!(kanade_ipc::reading(&later.preedit), "にほんごが");
+    mozc.reset(id).unwrap();
+    let suggestions = type_text(&mut mozc, id, "nihon");
+    let converted = mozc
+        .key(
+            id,
+            &Key {
+                special: SpecialKey::Space as i32,
+                ..Default::default()
+            },
+            "",
+        )
+        .unwrap();
+    assert!(converted.converting && !converted.suggesting);
+    assert!(matches!(
+        mozc.submit_suggestion(id, &suggestions.candidates[0].value),
+        Err(Error::StaleCandidate)
+    ));
+    mozc.reset(id).unwrap();
+    mozc.set_input(sources(false, false, 9)).unwrap();
+    let off = type_text(&mut mozc, id, "nihongo");
+    assert!(!off.suggesting && off.candidates.is_empty());
+    assert_eq!(mozc.submit(id).unwrap().commit.unwrap().value, "にほんご");
+    mozc.set_input(sources(false, true, 9)).unwrap();
+    mozc.set_suggestions(false);
+    let offline = type_text(&mut mozc, id, "nihon");
+    assert!(!offline.suggesting && offline.candidates.is_empty());
+}
+
+#[test]
+#[ignore = "requires the locked Mozc artifact; make contract"]
+fn history_suggestions_keep_prior_entries_and_skip_registration_while_disabled() {
+    let profile = tempfile::tempdir().unwrap();
+    let mut mozc = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
+    mozc.set_privacy(Privacy::Normal).unwrap();
+    let id = mozc.create_session().unwrap();
+    mozc.set_input(sources(true, false, 9)).unwrap();
+    // No dictionary suggestions, even for a common reading.
+    assert!(!type_text(&mut mozc, id, "nihon").suggesting);
+    mozc.reset(id).unwrap();
+    mozc.add_history("かなでれきし", "HistoryBefore").unwrap();
+    let normal = type_text(&mut mozc, id, "kanaderekishi");
+    assert!(normal.candidates.iter().any(|c| c.value == "HistoryBefore"));
+    mozc.set_privacy(Privacy::Private).unwrap();
+    assert!(matches!(
+        mozc.submit_suggestion(id, "HistoryBefore"),
+        Err(Error::StaleCandidate)
+    ));
+    // A system shortcut is answered from the cached preedit without a worker call.
+    // Its reply must not repeat the normal context's suggestion in this field.
+    let system = mozc
+        .key(
+            id,
+            &Key {
+                text: "s".into(),
+                modifiers: kanade_ipc::MOD_META,
+                ..Default::default()
+            },
+            "",
+        )
+        .unwrap();
+    assert!(!system.consumed && !system.suggesting && system.candidates.is_empty());
+    mozc.reset(id).unwrap();
+    for privacy in [Privacy::Private, Privacy::Unknown] {
+        mozc.set_privacy(privacy).unwrap();
+        let protected = type_text(&mut mozc, id, "kanaderekishi");
+        assert!(!protected.suggesting && protected.candidates.is_empty());
+        mozc.reset(id).unwrap();
+        mozc.add_history("かなでれきし", "HistoryProtected")
+            .unwrap();
+    }
+    mozc.set_privacy(Privacy::Normal).unwrap();
+    mozc.set_input(sources(false, true, 9)).unwrap();
+    let disabled = type_text(&mut mozc, id, "kanaderekishi");
+    assert!(
+        disabled
+            .candidates
+            .iter()
+            .all(|c| c.value != "HistoryBefore")
+    );
+    mozc.reset(id).unwrap();
+    mozc.add_history("かなでれきし", "HistoryDisabled").unwrap();
+    let converted = conversion(&mut mozc, id);
+    let value = &converted.candidates[1].value;
+    mozc.select(id, value).unwrap();
+    assert_eq!(&mozc.submit(id).unwrap().commit.unwrap().value, value);
+    mozc.set_input(sources(true, false, 9)).unwrap();
+    let returned = type_text(&mut mozc, id, "kanaderekishi");
+    assert!(returned.suggesting);
+    assert!(
+        returned
+            .candidates
+            .iter()
+            .any(|c| c.value == "HistoryBefore")
+    );
+    assert!(
+        returned
+            .candidates
+            .iter()
+            .all(|c| c.value != "HistoryProtected" && c.value != "HistoryDisabled")
+    );
+    mozc.reset(id).unwrap();
+    let unrecorded = type_text(&mut mozc, id, "kami");
+    assert!(unrecorded.candidates.iter().all(|c| &c.value != value));
+    mozc.reset(id).unwrap();
+    conversion(&mut mozc, id);
+    mozc.select(id, value).unwrap();
+    mozc.submit(id).unwrap();
+    let recorded = type_text(&mut mozc, id, "kami");
+    assert!(recorded.candidates.iter().any(|c| &c.value == value));
 }
 
 #[test]
