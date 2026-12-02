@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Who owns a Space typed while nothing is composed, as both native
-//! frontends decide it from the policy the engine publishes.
+//! Ownership of Space and physical keypad keys on a live input connection.
 use kanade_ipc::{frontend::*, *};
 use std::{
     cell::{Cell, RefCell},
@@ -25,6 +24,7 @@ enum Answer {
 /// was changed meanwhile, in each reply.
 struct Engine {
     welcome: Option<bool>,
+    keypad: KeypadPolicy,
     event: u64,
     replies: Option<bool>,
     answers: VecDeque<Answer>,
@@ -37,6 +37,7 @@ impl Engine {
     fn new(welcome: Option<bool>, replies: Option<bool>, answers: &[Answer]) -> Self {
         Self {
             welcome,
+            keypad: KeypadPolicy::Unsupported,
             event: 0,
             replies,
             answers: answers.iter().copied().collect(),
@@ -64,6 +65,7 @@ impl Transport for Engine {
                         key_policy: self.welcome.map(|idle_space| KeyPolicySummary {
                             enabled: true,
                             idle_space,
+                            keypad_policy: self.keypad as i32,
                             ..Default::default()
                         }),
                     })),
@@ -112,6 +114,7 @@ impl Transport for Engine {
                     enabled: true,
                     composing: composed,
                     idle_space: self.replies.unwrap_or(false),
+                    keypad_policy: self.keypad as i32,
                     ..Default::default()
                 }),
             })),
@@ -179,6 +182,89 @@ fn context(privacy: Privacy) -> Context {
 /// What a frontend returns to its host: whether the input method took the key.
 fn press(client: &mut Client<Engine>, doc: &mut Doc, key: Key) -> bool {
     client.deliver(key, context(Privacy::Normal), doc)
+}
+
+#[test]
+fn only_unmodified_physical_keypad_characters_follow_the_keypad_policy() {
+    for fallback in [KeypadFallback::AsText, KeypadFallback::ToApplication] {
+        for mode in [
+            KeypadPolicy::Unsupported,
+            KeypadPolicy::PlatformDefault,
+            KeypadPolicy::Compose,
+            KeypadPolicy::Direct,
+        ] {
+            for composing in [false, true] {
+                let policy = KeyPolicySummary {
+                    enabled: true,
+                    composing,
+                    keypad_policy: mode as i32,
+                    ..Default::default()
+                };
+                let owns = match mode {
+                    KeypadPolicy::Unsupported | KeypadPolicy::PlatformDefault => {
+                        fallback == KeypadFallback::AsText
+                    }
+                    KeypadPolicy::Compose => true,
+                    KeypadPolicy::Direct => composing,
+                };
+                for c in "0123456789.+-*/=,".chars() {
+                    let mut key = Key {
+                        keypad: fallback as i32,
+                        ..letter(&c.to_string(), 0)
+                    };
+                    assert_eq!(policy.would_consume(&key), owns);
+                    for modifier in [MOD_SHIFT, MOD_CONTROL, MOD_ALT, MOD_META] {
+                        key.modifiers = modifier;
+                        let native_shift = modifier == MOD_SHIFT
+                            && fallback == KeypadFallback::AsText
+                            && matches!(
+                                mode,
+                                KeypadPolicy::Unsupported | KeypadPolicy::PlatformDefault
+                            );
+                        assert_eq!(policy.would_consume(&key), native_shift);
+                    }
+                }
+                assert!(policy.would_consume(&letter("1", 0)));
+                assert!(!policy.would_consume(&Key {
+                    keypad: fallback as i32,
+                    ..letter("q", 0)
+                }));
+            }
+        }
+    }
+}
+
+#[test]
+fn first_key_after_a_change_or_downgrade_is_delivered_once_with_its_native_fallback() {
+    for fallback in [KeypadFallback::AsText, KeypadFallback::ToApplication] {
+        // The first new-engine key resolves an idle Direct -> Compose change
+        // in that same exchange. Older peers get the original native route.
+        for mode in [KeypadPolicy::Direct, KeypadPolicy::Unsupported] {
+            let consumed = mode != KeypadPolicy::Unsupported || fallback == KeypadFallback::AsText;
+            let mut peer = Engine::steady(
+                Some(false),
+                &[if consumed {
+                    Answer::Composed
+                } else {
+                    Answer::Declined
+                }],
+            );
+            peer.keypad = mode;
+            let passed = peer.passed.clone();
+            let acks = peer.acks.clone();
+            let mut client = Client::connect(peer).unwrap();
+            let key = Key {
+                keypad: fallback as i32,
+                ..letter("1", 0)
+            };
+            let mut doc = Doc::default();
+            assert_eq!(client.key_policy().keypad_policy(), mode);
+            assert_eq!(press(&mut client, &mut doc, key), consumed);
+            assert_eq!(*passed.borrow(), [!consumed]);
+            assert_eq!(acks.get(), 1);
+            assert_eq!(doc.edits, usize::from(consumed));
+        }
+    }
 }
 
 #[test]

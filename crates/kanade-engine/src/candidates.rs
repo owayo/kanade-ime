@@ -455,6 +455,7 @@ impl<C: ConversionEngine> Engine<C> {
             .text
             .parse::<usize>()
             .ok()
+            .filter(|_| !self.configured_keypad(key))
             .filter(|n| (1..=page_size).contains(n));
         let (slot, submit) = if let Some(digit) = digit {
             (
@@ -500,10 +501,26 @@ impl<C: ConversionEngine> Engine<C> {
             .get(session.selected_choice)
             .cloned()
             .ok_or(Code::Stale)?;
-        let committed = self
+        let mut committed = self
             .choose(session, &choice, true)?
             .commit
             .ok_or(Code::Unavailable)?;
+        if self.input.numpad == kanade_mozc::NumpadCharacterForm::DirectInput
+            && frontend::is_keypad_character(key)
+        {
+            // Choosing a synthetic preview resets the worker. Sending a
+            // direct keypad key to that idle worker would pass it to the app
+            // after the candidate edit. Apply both as one acknowledged edit.
+            committed.value.push_str(&key.text);
+            committed.reading.push_str(&key.text);
+            committed.transient = true;
+            session.automatic = false;
+            return Ok(Snapshot {
+                consumed: true,
+                commit: Some(committed),
+                ..Default::default()
+            });
+        }
         let mut context = String::new();
         if session.privacy == Privacy::Normal {
             context.push_str(preceding);

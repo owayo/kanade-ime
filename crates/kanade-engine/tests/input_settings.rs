@@ -659,3 +659,106 @@ fn space_converts_a_reading_and_moves_through_candidates_under_every_setting() {
         assert_eq!(committed(&idle), (form != NARROW).then_some("\u{3000}"));
     }
 }
+
+#[test]
+fn keypad_uses_applied_settings_and_observations_do_not_edit_candidates() {
+    use kanade_mozc::NumpadCharacterForm::{DirectInput, FullWidth};
+    let mut f = fixture();
+    let mut peer = f.open();
+    let pad = Key {
+        keypad: KeypadFallback::ToApplication as i32,
+        ..typed("2")
+    };
+    // With no setting the historical TSF passthrough still wins, even if
+    // a frontend requested ownership based on an outdated policy.
+    let old = f.press(&mut peer, pad.clone());
+    assert!(!old.consumed);
+    assert_eq!(
+        old.key_policy.unwrap().keypad_policy(),
+        KeypadPolicy::PlatformDefault
+    );
+    assert_eq!(f.count("key"), 0);
+    assert_eq!(
+        f.engine.configure(Config {
+            numpad_character_form: FullWidth,
+            ..Default::default()
+        }),
+        InputChange::Applied
+    );
+    f.press(&mut peer, typed("ぬ"));
+    let converted = f.press(&mut peer, special(SpecialKey::Space));
+    assert_eq!(shown(&converted), "一");
+    assert_eq!(
+        f.engine.configure(Config {
+            numpad_character_form: DirectInput,
+            ..Default::default()
+        }),
+        InputChange::Deferred
+    );
+    let key_calls = f.count("key");
+    for (key, passed) in [
+        (pad.clone(), true),
+        (
+            Key {
+                modifiers: MOD_CONTROL,
+                ..pad.clone()
+            },
+            false,
+        ),
+        (
+            Key {
+                text: "x".into(),
+                ..pad.clone()
+            },
+            false,
+        ),
+    ] {
+        let observation = f.send(&mut peer, key, passed);
+        assert!(!observation.consumed && observation.commit.is_none());
+        assert_eq!(shown(&observation), "一");
+        assert_eq!(
+            observation.key_policy.unwrap().keypad_policy(),
+            KeypadPolicy::Compose
+        );
+        f.ack(&peer, &observation, true).unwrap();
+    }
+    assert_eq!(f.count("key"), key_calls);
+    let digit = f.send(&mut peer, typed("2"), false);
+    assert_eq!(committed(&digit), Some("二")); // number-row shortcut
+    assert_eq!(f.engine.settle_input(), InputChange::Deferred);
+    f.ack(&peer, &digit, true).unwrap();
+    assert_eq!(f.engine.settle_input(), InputChange::Applied);
+    let direct = f.press(&mut peer, pad);
+    assert!(!direct.consumed && direct.commit.is_none());
+    assert_eq!(
+        direct.key_policy.unwrap().keypad_policy(),
+        KeypadPolicy::Direct
+    );
+}
+
+#[test]
+fn a_keypad_decimal_is_not_sentence_punctuation() {
+    let mut f = fixture();
+    assert_eq!(
+        f.engine.configure(Config {
+            numpad_character_form: kanade_mozc::NumpadCharacterForm::FullWidth,
+            punctuation_method: WESTERN,
+            punctuation_commit: true,
+            ..Default::default()
+        }),
+        InputChange::Applied
+    );
+    let mut peer = f.open();
+    let decimal = f.press(
+        &mut peer,
+        Key {
+            keypad: KeypadFallback::AsText as i32,
+            ..typed(".")
+        },
+    );
+    assert_eq!(shown(&decimal), "．");
+    assert!(decimal.commit.is_none());
+    f.press(&mut peer, special(SpecialKey::Enter));
+    let punctuation = f.press(&mut peer, typed("."));
+    assert_eq!(committed(&punctuation), Some("．"));
+}

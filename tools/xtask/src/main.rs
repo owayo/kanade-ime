@@ -136,6 +136,8 @@ fn generate(root: &Path) -> Result<()> {
         .field_attribute("kanade.Hello.management_only", "#[serde(default)]")
         .field_attribute("kanade.Welcome.space_event", "#[serde(default)]")
         .field_attribute("kanade.KeyPolicySummary.idle_space", "#[serde(default)]")
+        .field_attribute("kanade.Key.keypad", "#[serde(default)]")
+        .field_attribute("kanade.KeyPolicySummary.keypad_policy", "#[serde(default)]")
         .field_attribute("kanade.CandidateItem.ai_recommended", "#[serde(default)]")
         .field_attribute(
             "kanade.CandidatePage.refinement_outcome",

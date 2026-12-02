@@ -135,8 +135,8 @@ pub fn settings_document() -> Result<(SettingsFields, Stores)> {
     Ok((fields, stores))
 }
 /// How far saved settings have reached the conversion worker. The settings
-/// file is saved in every case. Only the input settings (the width of an idle
-/// space, punctuation and symbols) can lag behind it.
+/// file is saved in every case. Only the character input settings can lag
+/// behind it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
     /// In force.
@@ -224,7 +224,7 @@ pub mod native;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kanade_mozc::{PunctuationMethod, SpaceCharacterForm, SymbolMethod};
+    use kanade_mozc::{NumpadCharacterForm, PunctuationMethod, SpaceCharacterForm, SymbolMethod};
     use serde_json::json;
 
     #[test]
@@ -234,6 +234,7 @@ mod tests {
         let query: SettingsQuery = serde_json::from_str(&request.json).unwrap();
         for name in [
             "space_character_form",
+            "numpad_character_form",
             "punctuation_method",
             "symbol_method",
         ] {
@@ -250,6 +251,7 @@ mod tests {
         assert!(stores.supports_setting("punctuation_commit"));
         for name in [
             "space_character_form",
+            "numpad_character_form",
             "punctuation_method",
             "symbol_method",
         ] {
@@ -279,6 +281,7 @@ mod tests {
         let defaults = Config::default();
         let chosen = Config {
             space_character_form: SpaceCharacterForm::FullWidth,
+            numpad_character_form: NumpadCharacterForm::DirectInput,
             punctuation_method: PunctuationMethod::CommaPeriod,
             symbol_method: SymbolMethod::SquareBracketSlash,
             ..Default::default()
@@ -292,6 +295,7 @@ mod tests {
             sent(&defaults, &chosen),
             json!({
                 "space_character_form": "full_width",
+                "numpad_character_form": "direct_input",
                 "punctuation_method": "comma_period",
                 "symbol_method": "square_bracket_slash",
             })
@@ -301,6 +305,7 @@ mod tests {
             sent(&chosen, &defaults),
             json!({
                 "space_character_form": "half_width",
+                "numpad_character_form": "platform_default",
                 "punctuation_method": "touten_kuten",
                 "symbol_method": "corner_bracket_middle_dot",
             })

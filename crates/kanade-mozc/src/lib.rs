@@ -4,7 +4,9 @@ pub mod dictionary;
 #[cfg(feature = "fault-injection")]
 pub mod fault;
 mod input;
-pub use input::{InputSettings, PunctuationMethod, SpaceCharacterForm, SymbolMethod};
+pub use input::{
+    InputSettings, NumpadCharacterForm, PunctuationMethod, SpaceCharacterForm, SymbolMethod,
+};
 use kanade_ipc::{
     self as ipc, Commit, Key, Preedit, Privacy, Segment, SpecialKey, Word,
     diagnostics::{Detail, Event, Outcome, Step},
@@ -936,10 +938,18 @@ impl Mozc {
         key: &Key,
         preceding: &str,
     ) -> Result<Snapshot> {
-        if left_to_the_system(key) {
-            // The worker has no Command modifier. Without it the chord would
-            // be typed into the composition as a letter, and a Space that the
-            // system uses to switch input sources would convert.
+        let platform_text = self.input.numpad == NumpadCharacterForm::PlatformDefault
+            && key.keypad() == ipc::KeypadFallback::AsText;
+        let pass_keypad = ipc::frontend::is_keypad(key)
+            && (!ipc::frontend::is_keypad_character(key)
+                || if platform_text {
+                    key.modifiers & !ipc::MOD_SHIFT != 0
+                } else {
+                    key.modifiers != 0 || self.input.numpad == NumpadCharacterForm::PlatformDefault
+                });
+        if left_to_the_system(key) || pass_keypad {
+            // System chords and keypad events owned by the application
+            // cannot edit or disturb the worker's current composition.
             let session = self.sessions.get(&id).ok_or(Error::Protocol)?;
             return Ok(Snapshot {
                 consumed: false,
@@ -949,6 +959,12 @@ impl Mozc {
             });
         }
         let special = match SpecialKey::try_from(key.special).map_err(|_| Error::Protocol)? {
+            SpecialKey::None
+                if ipc::frontend::is_keypad(key)
+                    && self.input.numpad != NumpadCharacterForm::PlatformDefault =>
+            {
+                keypad_special(&key.text)
+            }
             SpecialKey::None => None,
             SpecialKey::Space => Some(pb::key_event::SpecialKey::Space),
             SpecialKey::Enter => Some(pb::key_event::SpecialKey::Enter),
@@ -976,6 +992,33 @@ impl Mozc {
                 event.key_string = Some(key.text.clone());
             }
         }
+        // Mozc normalizes a keypad digit to an ASCII shortcut before
+        // inserting it during conversion. Send just its normalized text and
+        // input style in that state, so a keypad digit types while number-row
+        // shortcuts and the worker's selection configuration keep working.
+        if self.sessions.get(&id).is_some_and(|s| s.last.converting)
+            && ipc::frontend::is_keypad(key)
+            && let [digit @ b'1'..=b'9'] = key.text.as_bytes()
+            && self.input.numpad != NumpadCharacterForm::PlatformDefault
+        {
+            use pb::key_event::InputStyle;
+            let (text, style) = match self.input.numpad {
+                NumpadCharacterForm::HalfWidth => (char::from(*digit), InputStyle::AsIs),
+                NumpadCharacterForm::DirectInput => (char::from(*digit), InputStyle::DirectInput),
+                NumpadCharacterForm::InputMode | NumpadCharacterForm::FullWidth => (
+                    char::from_u32(u32::from('０') + u32::from(*digit - b'0')).unwrap(),
+                    if self.input.numpad == NumpadCharacterForm::InputMode {
+                        InputStyle::FollowMode
+                    } else {
+                        InputStyle::AsIs
+                    },
+                ),
+                NumpadCharacterForm::PlatformDefault => unreachable!(),
+            };
+            event.special_key = None;
+            event.key_string = Some(text.into());
+            event.input_style = Some(style as i32);
+        }
         let modifiers = worker_modifiers(key);
         for (mask, modifier) in [
             (ipc::MOD_SHIFT, pb::key_event::ModifierKey::Shift),
@@ -1002,7 +1045,19 @@ impl Mozc {
                 ..Default::default()
             },
         )?;
-        self.snapshot(id, out)
+        let snapshot = self.snapshot(id, out)?;
+        if self.input.numpad == NumpadCharacterForm::DirectInput
+            && ipc::frontend::is_keypad(key)
+            && snapshot.consumed
+            && snapshot.commit.is_none()
+            && !snapshot.preedit.segments.is_empty()
+        {
+            // During ordinary composition Mozc leaves the reading and the
+            // direct numeral in preedit. Commit both in the same frontend
+            // event, with a single document acknowledgement and undo.
+            return self.submit(id);
+        }
+        Ok(snapshot)
     }
     fn snapshot(&mut self, id: SessionId, output: pb::Output) -> Result<Snapshot> {
         let session = self.sessions.get_mut(&id).ok_or(Error::Protocol)?;
@@ -1349,6 +1404,30 @@ fn left_to_the_system(key: &Key) -> bool {
         && (key.special == SpecialKey::None as i32 || key.special == SpecialKey::Space as i32)
 }
 
+fn keypad_special(text: &str) -> Option<pb::key_event::SpecialKey> {
+    use pb::key_event::SpecialKey as Pad;
+    Some(match text {
+        "0" => Pad::Numpad0,
+        "1" => Pad::Numpad1,
+        "2" => Pad::Numpad2,
+        "3" => Pad::Numpad3,
+        "4" => Pad::Numpad4,
+        "5" => Pad::Numpad5,
+        "6" => Pad::Numpad6,
+        "7" => Pad::Numpad7,
+        "8" => Pad::Numpad8,
+        "9" => Pad::Numpad9,
+        "*" => Pad::Multiply,
+        "+" => Pad::Add,
+        "-" => Pad::Subtract,
+        "." => Pad::Decimal,
+        "/" => Pad::Divide,
+        "=" => Pad::Equals,
+        "," => Pad::Comma,
+        _ => return None,
+    })
+}
+
 fn worker_modifiers(key: &Key) -> u32 {
     // Symbol text already includes the keyboard layout and Shift result.
     // Preserve the existing shifted alphanumeric and shortcut behavior.
@@ -1411,6 +1490,7 @@ mod key_tests {
             text: text.into(),
             special: special as i32,
             modifiers,
+            ..Default::default()
         };
         for modifiers in [ipc::MOD_META, ipc::MOD_META | ipc::MOD_SHIFT] {
             assert!(left_to_the_system(&chord("s", SpecialKey::None, modifiers)));
@@ -1459,6 +1539,7 @@ mod held_tests {
     }
     const COMMA: InputSettings = InputSettings {
         space: SpaceCharacterForm::FullWidth,
+        numpad: NumpadCharacterForm::PlatformDefault,
         punctuation: PunctuationMethod::CommaPeriod,
         symbols: SymbolMethod::CornerBracketMiddleDot,
     };

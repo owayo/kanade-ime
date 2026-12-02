@@ -63,6 +63,24 @@ pub fn is_plain_space(key: &Key) -> bool {
     key.special == SpecialKey::Space as i32 && key.modifiers == 0 && key.text.is_empty()
 }
 
+/// A physical keypad digit or operator, including a chord the host owns.
+pub fn is_keypad(key: &Key) -> bool {
+    matches!(
+        key.keypad(),
+        KeypadFallback::AsText | KeypadFallback::ToApplication
+    )
+}
+
+/// The printable keys for which the pinned worker has a keypad key code.
+pub fn is_keypad_character(key: &Key) -> bool {
+    is_keypad(key)
+        && key.special == SpecialKey::None as i32
+        && matches!(
+            key.text.as_bytes(),
+            [b'0'..=b'9' | b'.' | b',' | b'+' | b'-' | b'*' | b'/' | b'=']
+        )
+}
+
 /// Matches the pinned keymap's explicit history-removal command, not text deletion.
 pub fn is_history_delete(key: &Key) -> bool {
     key.text.is_empty() && key.special == SpecialKey::Delete as i32 && key.modifiers == MOD_CONTROL
@@ -157,6 +175,18 @@ impl KeyPolicySummary {
         if !self.enabled {
             return false;
         }
+        if is_keypad(key) {
+            return is_keypad_character(key)
+                && match self.keypad_policy() {
+                    KeypadPolicy::Unsupported | KeypadPolicy::PlatformDefault => {
+                        // Older IMK frontends handled keypad text, including
+                        // a printable character produced with Shift.
+                        key.keypad() == KeypadFallback::AsText && starts_composition(key)
+                    }
+                    KeypadPolicy::Compose => key.modifiers == 0,
+                    KeypadPolicy::Direct => key.modifiers == 0 && self.composing,
+                };
+        }
         // Command+Space and Win+Space switch input sources or open a system
         // search. The worker cannot be told of the modifier and would take
         // the key for a plain Space, so the chord is never the input method's.
@@ -179,6 +209,7 @@ impl<T: Transport> Client<T> {
     pub fn connect(mut transport: T) -> io::Result<Self> {
         let welcome = handshake(&mut transport)?;
         let idle_space = idle_space(&welcome);
+        let keypad_policy = welcome.key_policy.unwrap_or_default().keypad_policy;
         Ok(Self {
             resolves_idle_space: welcome.key_policy.is_some(),
             #[cfg(windows)]
@@ -198,6 +229,7 @@ impl<T: Transport> Client<T> {
             policy: KeyPolicySummary {
                 enabled: true,
                 idle_space,
+                keypad_policy,
                 ..Default::default()
             },
             blocked: false,
@@ -226,6 +258,7 @@ impl<T: Transport> Client<T> {
         // The settings may have changed while this client was not connected.
         // A held composition keeps the rest of its policy until it is restored.
         self.policy.idle_space = idle_space(&welcome);
+        self.policy.keypad_policy = welcome.key_policy.unwrap_or_default().keypad_policy;
         self.resolves_idle_space = welcome.key_policy.is_some();
         #[cfg(windows)]
         {
@@ -318,7 +351,14 @@ impl<T: Transport> Client<T> {
     ) -> Option<bool> {
         let privacy = Privacy::try_from(context.privacy).unwrap_or(Privacy::Unknown);
         let route_space = self.resolves_idle_space && self.policy.enabled && is_plain_space(&key);
-        let passed = !route_space && !self.would_consume(&key, privacy);
+        // A supporting engine resolves the applied setting in the key exchange,
+        // including the first key after settings change on an idle connection.
+        let route_keypad = self.policy.enabled
+            && self.policy.keypad_policy() != KeypadPolicy::Unsupported
+            && (key.modifiers == 0
+                || (key.keypad() == KeypadFallback::AsText && key.modifiers == MOD_SHIFT))
+            && is_keypad_character(&key);
+        let passed = !(route_space || route_keypad || self.would_consume(&key, privacy));
         self.key_result(key, context, passed, document)
     }
     /// None when the key did not get a valid reply. An applied reply still

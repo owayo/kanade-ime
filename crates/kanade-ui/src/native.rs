@@ -683,7 +683,9 @@ impl Settings {
     /// choices of punctuation and symbols are named by the characters
     /// themselves.
     fn characters_section(&self, cx: &mut Context<Self>) -> gpui::Div {
-        use kanade_mozc::{PunctuationMethod, SpaceCharacterForm, SymbolMethod};
+        use kanade_mozc::{
+            NumpadCharacterForm, PunctuationMethod, SpaceCharacterForm, SymbolMethod,
+        };
         fn typed<const N: usize>(marks: [char; N]) -> gpui::SharedString {
             marks.iter().collect::<String>().into()
         }
@@ -703,6 +705,26 @@ impl Settings {
                             ],
                             current: self.config.space_character_form,
                             change: |config, form| config.space_character_form = form,
+                        },
+                        cx,
+                    ))
+                    .child(separator())
+                })
+                .when(self.stores.supports_setting("numpad_character_form"), |card| {
+                    card.child(self.choice(
+                        Choice {
+                            id: "numpad-character-form",
+                            label: "テンキーの入力",
+                            detail: "テンキーの数字と演算記号に適用します。「半角」は変換前の文字として入力し、「直接入力」はその場で確定します。",
+                            options: vec![
+                                ("従来の動作".into(), NumpadCharacterForm::PlatformDefault),
+                                ("入力モードに従う".into(), NumpadCharacterForm::InputMode),
+                                ("全角".into(), NumpadCharacterForm::FullWidth),
+                                ("半角".into(), NumpadCharacterForm::HalfWidth),
+                                ("直接入力".into(), NumpadCharacterForm::DirectInput),
+                            ],
+                            current: self.config.numpad_character_form,
+                            change: |config, form| config.numpad_character_form = form,
                         },
                         cx,
                     ))

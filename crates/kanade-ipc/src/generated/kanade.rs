@@ -58,6 +58,9 @@ pub struct Key {
     pub special: i32,
     #[prost(uint32, tag = "3")]
     pub modifiers: u32,
+    #[prost(enumeration = "KeypadFallback", tag = "4")]
+    #[serde(default)]
+    pub keypad: i32,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -410,7 +413,6 @@ pub struct CandidatePage {
     #[serde(default)]
     pub refinement_outcome: i32,
 }
-/// `idle_space`: with nothing composed, an unmodified Space belongs to the input method, which types a fullwidth space for it. It describes the settings the worker holds. Unset, the application receives the key.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct KeyPolicySummary {
@@ -423,6 +425,9 @@ pub struct KeyPolicySummary {
     #[prost(bool, tag = "4")]
     #[serde(default)]
     pub idle_space: bool,
+    #[prost(enumeration = "KeypadPolicy", tag = "5")]
+    #[serde(default)]
+    pub keypad_policy: i32,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -649,6 +654,38 @@ impl SpecialKey {
         }
     }
 }
+/// A physical numeric keypad digit or operator carries its text as well, so
+/// peers without keypad settings keep their native handling.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum KeypadFallback {
+    Standard = 0,
+    AsText = 1,
+    ToApplication = 2,
+}
+impl KeypadFallback {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Standard => "KEYPAD_FALLBACK_STANDARD",
+            Self::AsText => "KEYPAD_FALLBACK_AS_TEXT",
+            Self::ToApplication => "KEYPAD_FALLBACK_TO_APPLICATION",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "KEYPAD_FALLBACK_STANDARD" => Some(Self::Standard),
+            "KEYPAD_FALLBACK_AS_TEXT" => Some(Self::AsText),
+            "KEYPAD_FALLBACK_TO_APPLICATION" => Some(Self::ToApplication),
+            _ => None,
+        }
+    }
+}
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -769,6 +806,40 @@ impl RefinementOutcome {
             "REFINEMENT_OUTCOME_UNAVAILABLE" => Some(Self::Unavailable),
             "REFINEMENT_OUTCOME_TIMED_OUT" => Some(Self::TimedOut),
             "REFINEMENT_OUTCOME_SETUP_REQUIRED" => Some(Self::SetupRequired),
+            _ => None,
+        }
+    }
+}
+/// `idle_space`: with nothing composed, an unmodified Space belongs to the input method, which types a fullwidth space for it. It describes the settings the worker holds. Unset, the application receives the key.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum KeypadPolicy {
+    Unsupported = 0,
+    PlatformDefault = 1,
+    Compose = 2,
+    Direct = 3,
+}
+impl KeypadPolicy {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unsupported => "KEYPAD_POLICY_UNSUPPORTED",
+            Self::PlatformDefault => "KEYPAD_POLICY_PLATFORM_DEFAULT",
+            Self::Compose => "KEYPAD_POLICY_COMPOSE",
+            Self::Direct => "KEYPAD_POLICY_DIRECT",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "KEYPAD_POLICY_UNSUPPORTED" => Some(Self::Unsupported),
+            "KEYPAD_POLICY_PLATFORM_DEFAULT" => Some(Self::PlatformDefault),
+            "KEYPAD_POLICY_COMPOSE" => Some(Self::Compose),
+            "KEYPAD_POLICY_DIRECT" => Some(Self::Direct),
             _ => None,
         }
     }
