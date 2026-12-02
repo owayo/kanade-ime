@@ -81,6 +81,9 @@ unsafe extern "system" {
         initial: i32,
         name: *const u16,
     ) -> Handle;
+    fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;
+    fn SetEvent(event: Handle) -> i32;
+    fn ResetEvent(event: Handle) -> i32;
     fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
     fn CloseHandle(handle: Handle) -> i32;
     fn GetCurrentProcess() -> Handle;
@@ -185,6 +188,67 @@ fn owned(handle: Handle) -> io::Result<Owned> {
 }
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
+}
+
+// A manual-reset event broadcasts the applied setting to idle TSF clients.
+// Its random name is sent on the verified engine connection. An engine never
+// adopts an existing event. All handles disappear when their owners exit.
+fn space_event_name(id: u64) -> Vec<u16> {
+    wide(&format!("Local\\Kanade.IdleSpace.{id:016x}"))
+}
+const SYNCHRONIZE: u32 = 0x0010_0000;
+
+pub struct SpacePublisher {
+    pub id: u64,
+    event: Owned,
+}
+impl SpacePublisher {
+    pub fn create(fullwidth: bool) -> io::Result<Self> {
+        use std::hash::{BuildHasher, RandomState};
+        let id = RandomState::new().hash_one(std::process::id()).max(1);
+        let name = space_event_name(id);
+        let handle = unsafe { CreateEventW(null(), 1, fullwidth.into(), name.as_ptr()) };
+        let status = io::Error::last_os_error();
+        let event = owned(handle)?;
+        if status.raw_os_error() == Some(183) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        // AppContainers have their own namespace. Those clients learn the
+        // width on the authenticated input pipe using the normal Test/Down path.
+        Ok(Self { id, event })
+    }
+    pub fn publish(&self, fullwidth: bool) {
+        // The engine owns the handle for the publisher's lifetime.
+        unsafe {
+            if fullwidth {
+                SetEvent(self.event.0);
+            } else {
+                ResetEvent(self.event.0);
+            }
+        }
+    }
+}
+
+pub struct SpaceReader {
+    event: Owned,
+}
+impl SpaceReader {
+    pub fn open(id: u64) -> Option<Self> {
+        if id == 0 {
+            return None;
+        }
+        let name = space_event_name(id);
+        owned(unsafe { OpenEventW(SYNCHRONIZE, 0, name.as_ptr()) })
+            .ok()
+            .map(|event| Self { event })
+    }
+    pub fn fullwidth(&self) -> Option<bool> {
+        match unsafe { WaitForSingleObject(self.event.0, 0) } {
+            0 => Some(true),
+            258 => Some(false),
+            _ => None,
+        }
+    }
 }
 fn session(pid: u32) -> io::Result<u32> {
     let mut id = 0;

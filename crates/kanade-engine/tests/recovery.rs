@@ -128,6 +128,7 @@ fn open(engine: &mut Engine<Backend>, max_version: u32) -> Peer {
         .open(&Hello {
             min_version: 1,
             max_version,
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(welcome.version, max_version.min(CURRENT_VERSION));

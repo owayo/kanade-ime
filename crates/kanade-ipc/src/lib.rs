@@ -271,6 +271,7 @@ mod tests {
             negotiate(&Hello {
                 min_version,
                 max_version,
+                ..Default::default()
             })
         };
         assert_eq!(offer(1, 1), Some(1));

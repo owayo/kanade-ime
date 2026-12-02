@@ -1,8 +1,58 @@
+use kanade_mozc::{InputSettings, PunctuationMethod, SpaceCharacterForm, SymbolMethod};
 use serde::{Deserialize, Serialize};
 use std::{
     io,
     path::{Path, PathBuf},
 };
+/// The settings of a version before the three input settings read a file
+/// that names one of them as unreadable. `save` therefore leaves each of
+/// them out of the file while it has its default, so that a file of someone
+/// who never chose stays readable by that version.
+const OMITTED_AT_DEFAULT: [&str; 3] = [
+    "space_character_form",
+    "punctuation_method",
+    "symbol_method",
+];
+/// The complete flat JSON shape accepted by the settings UI before it could
+/// name the fields it understands. New settings are negotiated individually.
+const LEGACY_FIELDS: &[&str] = &[
+    "learning_excluded_apps",
+    "learning",
+    "live_conversion",
+    "llm",
+    "writing_assistance",
+    "project_dictionary",
+    "calculated_dates",
+    "emoji_dictionary",
+    "page_size",
+    "font_size",
+    "punctuation_commit",
+];
+
+pub type SettingsFields = serde_json::Map<String, serde_json::Value>;
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SettingsQuery {
+    pub fields: Vec<String>,
+}
+impl SettingsQuery {
+    pub fn all() -> serde_json::Result<Self> {
+        Ok(Self {
+            fields: Config::default()
+                .fields()?
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect(),
+        })
+    }
+    pub fn select(&self, config: &Config) -> serde_json::Result<SettingsFields> {
+        let mut fields = config.fields()?;
+        fields
+            .retain(|name, _| LEGACY_FIELDS.contains(&name.as_str()) || self.fields.contains(name));
+        Ok(fields)
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -17,6 +67,12 @@ pub struct Config {
     pub page_size: u32,
     pub font_size: f32,
     pub punctuation_commit: bool,
+    /// The width of a Space typed while nothing is composed.
+    pub space_character_form: SpaceCharacterForm,
+    /// What `,` and `.` type.
+    pub punctuation_method: PunctuationMethod,
+    /// What `[`, `]` and `/` type.
+    pub symbol_method: SymbolMethod,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,15 +121,34 @@ impl Default for Config {
             page_size: kanade_ipc::PAGE_SIZE as u32,
             font_size: 17.0,
             punctuation_commit: false,
+            // An idle Space went to the application before there was a
+            // choice, and punctuation and symbols were the upstream defaults.
+            space_character_form: SpaceCharacterForm::HalfWidth,
+            punctuation_method: PunctuationMethod::ToutenKuten,
+            symbol_method: SymbolMethod::CornerBracketMiddleDot,
         }
     }
 }
 impl Config {
+    pub fn fields(&self) -> serde_json::Result<SettingsFields> {
+        serde_json::from_value(serde_json::to_value(self)?)
+    }
+    /// A full replacement keeps the original defaults for omitted legacy
+    /// settings. Fields added later are preserved unless present in the write.
+    pub(crate) fn replace(&self, mut fields: SettingsFields) -> serde_json::Result<Self> {
+        for (name, value) in self.fields()? {
+            if !LEGACY_FIELDS.contains(&name.as_str()) {
+                fields.entry(name).or_insert(value);
+            }
+        }
+        serde_json::from_value(serde_json::Value::Object(fields))
+    }
     /// What the engine uses while its settings file exists but cannot be read.
     /// The file may say that a feature is off, so every feature a user
     /// switches stays off rather than taking its default. Learning off also
     /// keeps Mozc from learning. The candidate count and the text size, which
-    /// switch nothing on, keep their defaults.
+    /// switch nothing on, keep their defaults, and so do the input settings:
+    /// with them an idle Space stays the application's.
     pub fn unreadable() -> Self {
         Self {
             learning: false,
@@ -87,6 +162,14 @@ impl Config {
     }
     pub fn learning_allowed(&self, app: &str) -> bool {
         self.learning && kanade_ipc::learning_app_allowed(app, &self.learning_excluded_apps)
+    }
+    /// How the worker is to type a space, punctuation and symbols.
+    pub fn input(&self) -> InputSettings {
+        InputSettings {
+            space: self.space_character_form,
+            punctuation: self.punctuation_method,
+            symbols: self.symbol_method,
+        }
     }
     pub fn validate(&self) -> io::Result<()> {
         // `llm` is accepted here; administration additionally requires a
@@ -116,7 +199,15 @@ impl Config {
         let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         std::fs::create_dir_all(parent)?;
         let temp = path.with_extension("next");
-        let data = toml::to_string_pretty(self).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let invalid = |_| io::Error::from(io::ErrorKind::InvalidInput);
+        let mut stored = toml::Table::try_from(self).map_err(invalid)?;
+        let defaults = toml::Table::try_from(Self::default()).map_err(invalid)?;
+        for key in OMITTED_AT_DEFAULT {
+            if stored.get(key) == defaults.get(key) {
+                stored.remove(key);
+            }
+        }
+        let data = toml::to_string_pretty(&stored).map_err(|_| io::ErrorKind::InvalidInput)?;
         let mut options = std::fs::File::options();
         options.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -241,7 +332,145 @@ mod tests {
         assert!(!config.learning_allowed("com.example.Editor"));
         assert_eq!(config.page_size, Config::default().page_size);
         assert_eq!(config.font_size, Config::default().font_size);
+        // An idle Space stays the application's, and nothing else is typed
+        // differently from a first start.
+        assert_eq!(config.input(), InputSettings::default());
         config.validate().unwrap();
+    }
+    /// The keys of a saved settings file.
+    fn saved_keys(path: &Path) -> Vec<String> {
+        let text = std::fs::read_to_string(path).unwrap();
+        toml::from_str::<toml::Table>(&text)
+            .unwrap()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect()
+    }
+    #[test]
+    fn a_file_from_before_the_input_settings_reads_with_what_was_typed_then() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.toml");
+        // Written by the previous version, with every key it knew.
+        std::fs::write(
+            &path,
+            "learning_excluded_apps = [\"com.example.Secret\"]\nlearning = false\n\
+             live_conversion = false\nllm = false\nwriting_assistance = false\n\
+             project_dictionary = true\ncalculated_dates = false\nemoji_dictionary = false\n\
+             page_size = 7\nfont_size = 24.0\npunctuation_commit = true\n",
+        )
+        .unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.input(), InputSettings::default());
+        assert_eq!(config.input(), Config::default().input());
+        assert_eq!(config.space_character_form, SpaceCharacterForm::HalfWidth);
+        // What the file does say is kept.
+        assert!(!config.learning && config.project_dictionary && config.punctuation_commit);
+        assert_eq!(config.learning_excluded_apps, ["com.example.Secret"]);
+        assert_eq!((config.page_size, config.font_size), (7, 24.0));
+        // Saved again without a choice, the previous version can still read
+        // it: it refuses a file with a key it does not know.
+        config.save(&path).unwrap();
+        let keys = saved_keys(&path);
+        assert_eq!(keys.len(), 11, "{keys:?}");
+        for key in OMITTED_AT_DEFAULT {
+            assert!(!keys.iter().any(|saved| saved == key), "{key}");
+        }
+        let again = Config::load(&path).unwrap();
+        assert_eq!(
+            toml::Table::try_from(&again).unwrap(),
+            toml::Table::try_from(&config).unwrap()
+        );
+    }
+    #[test]
+    fn every_choice_is_saved_by_name_and_a_default_leaves_the_file_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.toml");
+        for space in SpaceCharacterForm::ALL {
+            for punctuation in PunctuationMethod::ALL {
+                for symbols in SymbolMethod::ALL {
+                    let config = Config {
+                        space_character_form: space,
+                        punctuation_method: punctuation,
+                        symbol_method: symbols,
+                        font_size: 20.0,
+                        ..Default::default()
+                    };
+                    config.save(&path).unwrap();
+                    let loaded = Config::load(&path).unwrap();
+                    assert_eq!(loaded.input(), config.input());
+                    assert_eq!(loaded.font_size, 20.0);
+                    // Only a choice other than the default is in the file.
+                    let keys = saved_keys(&path);
+                    let defaults = InputSettings::default();
+                    for (key, chosen) in [
+                        ("space_character_form", space != defaults.space),
+                        ("punctuation_method", punctuation != defaults.punctuation),
+                        ("symbol_method", symbols != defaults.symbols),
+                    ] {
+                        assert_eq!(keys.iter().any(|saved| saved == key), chosen, "{key}");
+                    }
+                }
+            }
+        }
+        std::fs::write(
+            &path,
+            "space_character_form = \"input_mode\"\npunctuation_method = \"comma_period\"\n\
+             symbol_method = \"square_bracket_slash\"\n",
+        )
+        .unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.space_character_form, SpaceCharacterForm::InputMode);
+        assert_eq!(config.punctuation_method, PunctuationMethod::CommaPeriod);
+        assert_eq!(config.symbol_method, SymbolMethod::SquareBracketSlash);
+        // The same names travel through the management interface, which
+        // never leaves one out: a change back to a default is sent as such.
+        let json = serde_json::to_value(Config::default()).unwrap();
+        assert_eq!(json["space_character_form"], "half_width");
+        assert_eq!(json["punctuation_method"], "touten_kuten");
+        assert_eq!(json["symbol_method"], "corner_bracket_middle_dot");
+        let json = serde_json::to_value(&config).unwrap();
+        assert_eq!(json["space_character_form"], "input_mode");
+        let back: Config = serde_json::from_value(json).unwrap();
+        assert_eq!(back.input(), config.input());
+    }
+    #[test]
+    fn a_value_this_version_does_not_know_makes_the_file_unreadable_and_leaves_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.toml");
+        for text in [
+            // A choice added by a later version.
+            "space_character_form = \"quarter_width\"\n",
+            "punctuation_method = \"ideographic\"\n",
+            "symbol_method = \"angle_bracket\"\n",
+            // The upstream spelling or number, a switch, a list, nothing.
+            "punctuation_method = \"COMMA_PERIOD\"\n",
+            "space_character_form = 2\n",
+            "symbol_method = true\n",
+            "punctuation_method = [\"comma_period\"]\n",
+            "space_character_form = \"\"\n",
+            // A key of a later version beside known ones.
+            "space_character_form = \"full_width\"\nnumpad_character_form = \"half_width\"\n",
+            // Cut off in the middle of a value.
+            "font_size = 20.0\npunctuation_method = \"comma_",
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(
+                Config::load(&path).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "{text}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+        // The management interface refuses the same values before anything
+        // is saved.
+        for json in [
+            r#"{"space_character_form":"quarter_width"}"#,
+            r#"{"punctuation_method":1}"#,
+            r#"{"symbol_method":null}"#,
+            r#"{"numpad_character_form":"half_width"}"#,
+        ] {
+            assert!(serde_json::from_str::<Config>(json).is_err(), "{json}");
+        }
     }
     #[test]
     fn app_scope_is_bound_to_its_snapshot_and_preserves_other_settings() {

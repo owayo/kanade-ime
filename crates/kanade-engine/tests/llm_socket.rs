@@ -48,6 +48,7 @@ fn manage(socket: &Path, action: manage::Action, value: serde_json::Value) -> se
             body: Some(request::Body::Hello(Hello {
                 min_version: 2,
                 max_version: 2,
+                ..Default::default()
             })),
         },
     )

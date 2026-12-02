@@ -3,6 +3,8 @@
 pub mod dictionary;
 #[cfg(feature = "fault-injection")]
 pub mod fault;
+mod input;
+pub use input::{InputSettings, PunctuationMethod, SpaceCharacterForm, SymbolMethod};
 use kanade_ipc::{
     self as ipc, Commit, Key, Preedit, Privacy, Segment, SpecialKey, Word,
     diagnostics::{Detail, Event, Outcome, Step},
@@ -153,6 +155,23 @@ pub trait ConversionEngine {
     fn create_session(&mut self) -> Result<SessionId>;
     fn delete_session(&mut self, session: SessionId) -> Result<()>;
     fn set_privacy(&mut self, privacy: Privacy) -> Result<()>;
+    /// Makes the worker type a space, punctuation and symbols as `input`
+    /// says, and keeps whether it learns. Sends nothing while the worker
+    /// already types that way. Every session loses what it could undo, so
+    /// this is for a moment without a composition or an unacknowledged edit.
+    /// After an error the worker may type either way: replace it before it
+    /// is given input.
+    fn set_input(&mut self, input: InputSettings) -> Result<()> {
+        if self.input() == input {
+            Ok(())
+        } else {
+            Err(io::Error::from(io::ErrorKind::Unsupported).into())
+        }
+    }
+    /// How the worker types: as it was started, or as it was last told.
+    fn input(&self) -> InputSettings {
+        InputSettings::default()
+    }
     fn key(&mut self, session: SessionId, key: &Key, preceding: &str) -> Result<Snapshot>;
     fn select(&mut self, session: SessionId, value: &str) -> Result<Snapshot>;
     /// Explicitly erase only a currently displayed candidate at upstream index zero.
@@ -549,6 +568,35 @@ struct Session {
     last: Snapshot,
     candidates: Vec<pb::CandidateWord>,
 }
+/// What a live worker holds: how it types and whether it learns. One
+/// configuration writes both, so both are known or neither is.
+#[derive(Default)]
+struct Held(Option<(InputSettings, bool)>);
+impl Held {
+    /// Whether `wanted` has to be written. If so, what the worker holds is
+    /// not known from here on: from the first call of a write to its last
+    /// sync it may hold either state, and a write that stops halfway leaves
+    /// it that way. The next request then writes again instead of taking the
+    /// state for held: a private context must never meet a worker that
+    /// learns.
+    fn begin(&mut self, wanted: (InputSettings, bool)) -> bool {
+        if self.0 == Some(wanted) {
+            return false;
+        }
+        self.0 = None;
+        true
+    }
+    /// The write that `begin` asked for reached its last sync.
+    fn written(&mut self, wanted: (InputSettings, bool)) {
+        self.0 = Some(wanted);
+    }
+    /// Whether the worker learns. A worker in an unknown state is taken not
+    /// to: the next write then switches learning off, and a context that may
+    /// learn switches it on before its key.
+    fn learning(&self) -> bool {
+        self.0.is_some_and(|(_, learning)| learning)
+    }
+}
 /// A live worker is ready once its artifact matched the lock, it reported the
 /// locked version and it holds the configuration of an unknown input context.
 /// One start may take this long for all of it together, whether it is the
@@ -560,9 +608,11 @@ const START_BUDGET: Duration = Duration::from_secs(30);
 pub struct Mozc {
     process: Process,
     sessions: HashMap<SessionId, Session>,
-    /// Whether the worker learns. Not known while that is being changed, nor
-    /// after a change that stopped halfway.
-    learning: Option<bool>,
+    held: Held,
+    /// How the worker is to type. Every configuration carries it, and a
+    /// replacement starts with it. Only `set_input` and `restart_with`
+    /// change it, so a change of privacy never brings in other settings.
+    input: InputSettings,
     binary: PathBuf,
     profile: PathBuf,
     deadline: Option<Instant>,
@@ -626,14 +676,26 @@ impl Mozc {
     }
     /// Starts the worker of live input and returns it once it is ready: it
     /// reported the locked version and learns nothing, as an unknown input
-    /// context requires. A failure names the step that did not finish.
+    /// context requires. A failure names the step that did not finish. The
+    /// worker types as Kanade does by default.
     pub fn start(binary: &Path, profile: &Path) -> std::result::Result<Self, StartError> {
-        Self::launch(binary, profile, false, START_BUDGET)
+        Self::start_with(binary, profile, InputSettings::default())
+    }
+    /// Like `start`, with the saved input settings. They are part of the one
+    /// configuration that makes the worker ready, so a worker never serves
+    /// with the defaults first.
+    pub fn start_with(
+        binary: &Path,
+        profile: &Path,
+        input: InputSettings,
+    ) -> std::result::Result<Self, StartError> {
+        Self::launch(binary, profile, false, START_BUDGET, input)
     }
     /// Start optional sentence exploration in its own disposable profile. A
     /// probe is asked for its version only and sets its own privacy.
     pub fn start_probe(binary: &Path, profile: &Path) -> Result<Self> {
-        Ok(Self::launch(binary, profile, true, START_BUDGET)?)
+        let input = InputSettings::default();
+        Ok(Self::launch(binary, profile, true, START_BUDGET, input)?)
     }
     /// The steps of a live start draw on one budget, counted from before the
     /// artifact is read. A call gets what is left of it, not a limit of its
@@ -650,6 +712,7 @@ impl Mozc {
         profile: &Path,
         probe: bool,
         budget: Duration,
+        input: InputSettings,
     ) -> std::result::Result<Self, StartError> {
         let left = |until: Instant| until.saturating_duration_since(Instant::now());
         let ready_by = Instant::now() + budget;
@@ -694,7 +757,8 @@ impl Mozc {
         let mut worker = Self {
             process,
             sessions: HashMap::new(),
-            learning: None,
+            held: Held::default(),
+            input,
             binary: binary.to_owned(),
             profile: profile.to_owned(),
             deadline: None,
@@ -707,8 +771,8 @@ impl Mozc {
             // The first connection, and every one that follows a replacement,
             // opens in an unknown context. Writing that setting belongs to
             // the start, so no connection pays for it with an ordinary call.
-            worker.write_learning(false, |_| left(ready_by))?;
-            worker.learning = Some(false);
+            // The input settings go with it in the same configuration.
+            worker.configure(input, false, |_| left(ready_by))?;
         }
         Ok(worker)
     }
@@ -734,18 +798,27 @@ impl Mozc {
     /// process is stopped and reaped first, because a profile admits one
     /// worker. The new one takes its place only once it is ready, as after
     /// `start`. Until then, and after a failure, this worker stays stopped.
+    /// The replacement types as this worker was last told to.
     pub fn restart(&mut self) -> std::result::Result<(), StartError> {
+        self.restart_with(self.input)
+    }
+    /// Like `restart`, with the input settings saved by now. A replacement
+    /// ends every session, so nothing waits for them any longer.
+    pub fn restart_with(&mut self, input: InputSettings) -> std::result::Result<(), StartError> {
         self.process.retire();
         // Its sessions ended with the process. If the replacement fails,
         // none of them may answer from what it last showed: a key that is
         // never sent to the worker would otherwise still get a reply.
         self.sessions.clear();
-        self.learning = None;
+        self.held = Held::default();
+        // A later attempt starts with these as well.
+        self.input = input;
         let mut fresh = Self::launch(
             &self.binary,
             &self.profile,
             self.process.probe,
             self.start_budget,
+            input,
         )?;
         fresh.request_timeout = self.request_timeout;
         fresh.suggestions = self.suggestions;
@@ -775,10 +848,27 @@ impl Mozc {
         let limit = self.limit();
         Ok(self.process.call(step, input, limit)?)
     }
-    /// Writes whether the worker learns: four calls, in the order that keeps
-    /// the history. `limit` is asked before each for the time it may take.
-    fn write_learning(
+    /// Makes the worker type as `input` says and learn or not, unless it
+    /// does already. What it holds is not known while that is written, nor
+    /// after a write that stopped halfway.
+    fn configure(
         &mut self,
+        input: InputSettings,
+        learning: bool,
+        limit: impl Fn(&Self) -> Duration,
+    ) -> std::result::Result<(), Fault> {
+        if self.held.begin((input, learning)) {
+            self.write_configuration(input, learning, limit)?;
+            self.held.written((input, learning));
+        }
+        Ok(())
+    }
+    /// Writes how the worker types and whether it learns: four calls, in the
+    /// order that keeps the history. `limit` is asked before each for the
+    /// time it may take.
+    fn write_configuration(
+        &mut self,
+        input: InputSettings,
         learning: bool,
         limit: impl Fn(&Self) -> Duration,
     ) -> std::result::Result<(), Fault> {
@@ -796,6 +886,7 @@ impl Mozc {
         config.session_keymap = Some(mozc::config::config::SessionKeymap::Msime as i32);
         config.history_learning_level = Some(if learning { 0 } else { 1 });
         config.incognito_mode = Some(!learning);
+        input.write(&mut config);
         // Mozc reads its learning from disk again whenever the configuration
         // changes, but keeps the prediction history in memory until a sync
         // writes it. Without this sync the reload discards everything learned
@@ -845,9 +936,10 @@ impl Mozc {
         key: &Key,
         preceding: &str,
     ) -> Result<Snapshot> {
-        if key.special == SpecialKey::None as i32 && key.modifiers & ipc::MOD_META != 0 {
+        if left_to_the_system(key) {
             // The worker has no Command modifier. Without it the chord would
-            // be typed into the composition as a letter.
+            // be typed into the composition as a letter, and a Space that the
+            // system uses to switch input sources would convert.
             let session = self.sessions.get(&id).ok_or(Error::Protocol)?;
             return Ok(Snapshot {
                 consumed: false,
@@ -1077,19 +1169,20 @@ impl ConversionEngine for Mozc {
     fn set_privacy(&mut self, privacy: Privacy) -> Result<()> {
         // The worker has one setting for this: it learns, or it keeps
         // nothing. Unknown and private contexts share the second, so moving
-        // between them sends nothing.
+        // between them sends nothing. The input settings stay the ones the
+        // worker was last told: a key never brings in a change of them.
         let learning = privacy == Privacy::Normal;
-        if self.learning == Some(learning) {
-            return Ok(());
-        }
-        // From the first call to the last sync the worker may hold either
-        // setting. A change that stops halfway leaves that unknown, so the
-        // next request writes the setting again instead of taking it for
-        // done: a private context must never meet a worker that learns.
-        self.learning = None;
-        self.write_learning(learning, Self::limit)?;
-        self.learning = Some(learning);
-        Ok(())
+        Ok(self.configure(self.input, learning, Self::limit)?)
+    }
+    fn set_input(&mut self, input: InputSettings) -> Result<()> {
+        // Whether the worker learns is not this caller's to decide. A context
+        // that needs it otherwise says so before its key.
+        let learning = self.held.learning();
+        self.input = input;
+        Ok(self.configure(input, learning, Self::limit)?)
+    }
+    fn input(&self) -> InputSettings {
+        self.input
     }
     fn key(&mut self, id: SessionId, key: &Key, preceding: &str) -> Result<Snapshot> {
         self.send_key(Step::SendKey, id, key, preceding)
@@ -1249,6 +1342,13 @@ impl ConversionEngine for Mozc {
     }
 }
 
+/// A Command chord on a character or on Space. The worker cannot be told of
+/// the modifier, and the system or the application owns the chord.
+fn left_to_the_system(key: &Key) -> bool {
+    key.modifiers & ipc::MOD_META != 0
+        && (key.special == SpecialKey::None as i32 || key.special == SpecialKey::Space as i32)
+}
+
 fn worker_modifiers(key: &Key) -> u32 {
     // Symbol text already includes the keyboard layout and Shift result.
     // Preserve the existing shifted alphanumeric and shortcut behavior.
@@ -1304,6 +1404,110 @@ mod key_tests {
             };
             assert_eq!(worker_modifiers(&key), ipc::MOD_SHIFT);
         }
+    }
+    #[test]
+    fn command_chords_on_characters_and_space_never_reach_the_worker() {
+        let chord = |text: &str, special: SpecialKey, modifiers| Key {
+            text: text.into(),
+            special: special as i32,
+            modifiers,
+        };
+        for modifiers in [ipc::MOD_META, ipc::MOD_META | ipc::MOD_SHIFT] {
+            assert!(left_to_the_system(&chord("s", SpecialKey::None, modifiers)));
+            assert!(left_to_the_system(&chord("", SpecialKey::Space, modifiers)));
+            // Editing keys keep reaching the worker, as before.
+            for special in [SpecialKey::Enter, SpecialKey::Backspace, SpecialKey::Left] {
+                assert!(!left_to_the_system(&chord("", special, modifiers)));
+            }
+        }
+        for modifiers in [0, ipc::MOD_SHIFT, ipc::MOD_CONTROL, ipc::MOD_ALT] {
+            assert!(!left_to_the_system(&chord(
+                "s",
+                SpecialKey::None,
+                modifiers
+            )));
+            assert!(!left_to_the_system(&chord(
+                "",
+                SpecialKey::Space,
+                modifiers
+            )));
+        }
+    }
+}
+
+/// What a worker is known to hold decides which requests write a
+/// configuration. No worker is involved.
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+
+    /// Follows `Mozc::configure` with a write that succeeds or stops halfway,
+    /// and keeps what was written.
+    struct Worker {
+        held: Held,
+        writes: Vec<(InputSettings, bool)>,
+    }
+    impl Worker {
+        fn configure(&mut self, wanted: (InputSettings, bool), completes: bool) {
+            if self.held.begin(wanted) {
+                self.writes.push(wanted);
+                if completes {
+                    self.held.written(wanted);
+                }
+            }
+        }
+    }
+    const COMMA: InputSettings = InputSettings {
+        space: SpaceCharacterForm::FullWidth,
+        punctuation: PunctuationMethod::CommaPeriod,
+        symbols: SymbolMethod::CornerBracketMiddleDot,
+    };
+    #[test]
+    fn a_configuration_is_written_only_when_the_worker_does_not_hold_it() {
+        let plain = InputSettings::default();
+        let mut worker = Worker {
+            held: Held::default(),
+            writes: vec![],
+        };
+        // A start writes once, whatever the settings.
+        worker.configure((COMMA, false), true);
+        assert_eq!(worker.writes, [(COMMA, false)]);
+        // The same settings again, and a move between an unknown and a
+        // private context, which both keep learning off, write nothing.
+        for _ in 0..3 {
+            worker.configure((COMMA, false), true);
+        }
+        assert_eq!(worker.writes.len(), 1);
+        // Learning and the input settings each change with one write that
+        // carries the other unchanged.
+        worker.configure((COMMA, true), true);
+        assert!(worker.held.learning());
+        worker.configure((plain, worker.held.learning()), true);
+        assert_eq!(
+            worker.writes,
+            [(COMMA, false), (COMMA, true), (plain, true)]
+        );
+        worker.configure((plain, true), true);
+        assert_eq!(worker.writes.len(), 3);
+    }
+    #[test]
+    fn a_write_that_stopped_halfway_is_not_taken_for_done() {
+        let plain = InputSettings::default();
+        let mut worker = Worker {
+            held: Held(Some((plain, true))),
+            writes: vec![],
+        };
+        // The write stops before its last sync: the worker may type either
+        // way, and may or may not learn.
+        worker.configure((COMMA, true), false);
+        assert!(worker.held.0.is_none());
+        // It is taken not to learn, so a write made for the input settings
+        // alone switches learning off rather than on.
+        assert!(!worker.held.learning());
+        // Asking for what it held before the failed write still writes.
+        worker.configure((plain, true), true);
+        assert_eq!(worker.writes, [(COMMA, true), (plain, true)]);
+        assert!(worker.held.learning());
     }
 }
 
@@ -1495,6 +1699,10 @@ mod deadline_tests {
     /// The limit for calls whose time a test is not about. On a loaded
     /// machine the program that replies can take seconds to start.
     const PATIENT: Duration = Duration::from_secs(30);
+    /// The input settings of a worker started without any.
+    fn plain() -> InputSettings {
+        InputSettings::default()
+    }
     fn version() -> pb::Output {
         let lock: toml::Value =
             toml::from_str(include_str!("../../../locks/mozc.lock.toml")).unwrap();
@@ -1731,6 +1939,67 @@ mod deadline_tests {
         assert_eq!(requests(temp.path()), kinds(&written));
     }
     #[test]
+    fn an_input_change_is_one_configuration_and_a_repeat_sends_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        // Every later configuration is answered like the first.
+        let binary = worker(temp.path(), &[version()], "while :; do ready; done");
+        let mut mozc = Mozc::start(&binary, &temp.path().join("profile")).unwrap();
+        mozc.set_request_timeout(PATIENT);
+        assert_eq!(mozc.input(), plain());
+        // A worker started without settings holds the defaults: asking for
+        // them sends nothing.
+        mozc.set_input(plain()).unwrap();
+        assert_eq!(requests(temp.path()), kinds(&READY));
+        let comma = InputSettings {
+            punctuation: PunctuationMethod::CommaPeriod,
+            ..plain()
+        };
+        // The change is the same four calls as a change of learning.
+        mozc.set_input(comma).unwrap();
+        let changed = [&READY[..], &CONFIGURATION].concat();
+        assert_eq!(requests(temp.path()), kinds(&changed));
+        assert_eq!(mozc.input(), comma);
+        // The same settings again, and contexts that keep learning off.
+        mozc.set_input(comma).unwrap();
+        mozc.set_privacy(Privacy::Private).unwrap();
+        mozc.set_privacy(Privacy::Unknown).unwrap();
+        assert_eq!(requests(temp.path()), kinds(&changed));
+        // A change of learning carries the input settings, and a change of
+        // them keeps learning: one configuration each.
+        mozc.set_privacy(Privacy::Normal).unwrap();
+        mozc.set_input(plain()).unwrap();
+        mozc.set_privacy(Privacy::Normal).unwrap();
+        assert_eq!(
+            requests(temp.path()),
+            kinds(&[&changed[..], &CONFIGURATION.repeat(2)].concat())
+        );
+    }
+    #[test]
+    fn an_input_change_that_failed_midway_is_not_taken_for_done() {
+        let temp = tempfile::tempdir().unwrap();
+        // The second configuration is taken by the worker, which then refuses
+        // the sync that follows it.
+        let binary = worker(
+            temp.path(),
+            &[version(), refused()],
+            "answer C; answer D; answer D; answer 1\nready",
+        );
+        let mut mozc = Mozc::start(&binary, &temp.path().join("profile")).unwrap();
+        mozc.set_request_timeout(PATIENT);
+        let comma = InputSettings {
+            punctuation: PunctuationMethod::CommaPeriod,
+            ..plain()
+        };
+        assert!(matches!(mozc.set_input(comma), Err(Error::Protocol)));
+        // The worker still answers, but how it types is no longer known. The
+        // context that comes next finds nothing held and writes it all again.
+        assert!(mozc.healthy());
+        mozc.set_privacy(Privacy::Unknown).unwrap();
+        let written = [&READY[..], &CONFIGURATION.repeat(2)].concat();
+        assert_eq!(requests(temp.path()), kinds(&written));
+        assert_eq!(mozc.input(), comma);
+    }
+    #[test]
     fn the_steps_of_a_start_share_one_budget() {
         let temp = tempfile::tempdir().unwrap();
         // Three of the calls are each answered 0.2 seconds after the worker
@@ -1744,8 +2013,8 @@ mod deadline_tests {
         );
         let budget = Duration::from_millis(500);
         let started = Instant::now();
-        let Err(failure) = Mozc::launch(&binary, &temp.path().join("profile"), false, budget)
-        else {
+        let profile = temp.path().join("profile");
+        let Err(failure) = Mozc::launch(&binary, &profile, false, budget, plain()) else {
             panic!("the start outlasted its budget");
         };
         assert!(started.elapsed() >= budget);
@@ -1756,7 +2025,7 @@ mod deadline_tests {
         let temp = tempfile::tempdir().unwrap();
         let binary = worker(temp.path(), &[version()], "");
         let profile = temp.path().join("profile");
-        let Err(failure) = Mozc::launch(&binary, &profile, false, Duration::ZERO) else {
+        let Err(failure) = Mozc::launch(&binary, &profile, false, Duration::ZERO, plain()) else {
             panic!("a worker started without any time to do so");
         };
         // Reading the artifact cannot be interrupted. Nothing follows it:
@@ -1777,7 +2046,7 @@ mod deadline_tests {
         // A probe's artifact and process are not timed: its process is
         // created on its profile, and what has run out is the time for its
         // version, which is counted from then.
-        let Err(failure) = Mozc::launch(&binary, &profile, true, Duration::ZERO) else {
+        let Err(failure) = Mozc::launch(&binary, &profile, true, Duration::ZERO, plain()) else {
             panic!("a probe answered in no time");
         };
         assert_eq!(

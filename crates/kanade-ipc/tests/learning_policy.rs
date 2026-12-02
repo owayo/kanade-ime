@@ -27,6 +27,8 @@ fn wire(policy: Option<LearningPolicy>, legacy: Vec<String>) -> Wire {
             connection: 1,
             learning_apps: legacy,
             learning_policy: policy,
+            key_policy: None,
+            space_event: 0,
         },
         open: Rc::new(Cell::new(true)),
     }

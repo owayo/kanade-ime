@@ -158,13 +158,27 @@ impl Settings {
         let before = self.config.clone();
         change(&mut self.config);
         match crate::save_changes(&before, &self.config) {
-            Ok(()) => {
-                self.status = if before.learning != self.config.learning
-                    || before.learning_excluded_apps != self.config.learning_excluded_apps
-                {
-                    "保存しました。学習設定の変更後は入力ソースを切り替えてください。"
-                } else {
-                    "保存しました。"
+            Ok(reach) => {
+                // The file is saved in every case. The input settings can
+                // reach the conversion worker later than that.
+                self.status = match reach {
+                    crate::Reach::Deferred => {
+                        "保存しました。入力文字の設定は、入力中の文字を確定した後に反映します。"
+                    }
+                    crate::Reach::Failed => {
+                        "保存しました。変換エンジンに反映できなかったため、変換の準備をやり直しています。"
+                    }
+                    crate::Reach::Unconfirmed => {
+                        "保存しました。変換エンジンへの反映は確認できていません。"
+                    }
+                    crate::Reach::Applied
+                        if before.learning != self.config.learning
+                            || before.learning_excluded_apps
+                                != self.config.learning_excluded_apps =>
+                    {
+                        "保存しました。学習設定の変更後は入力ソースを切り替えてください。"
+                    }
+                    crate::Reach::Applied => "保存しました。",
                 }
                 .into()
             }
@@ -258,7 +272,7 @@ fn card() -> gpui::Div {
 fn separator() -> gpui::Div {
     div().h(px(1.0)).bg(rgb(LINE))
 }
-fn caption(label: &'static str, detail: &'static str) -> gpui::Div {
+fn caption(label: &'static str, detail: impl Into<gpui::SharedString>) -> gpui::Div {
     div()
         .flex()
         .flex_1()
@@ -266,10 +280,20 @@ fn caption(label: &'static str, detail: &'static str) -> gpui::Div {
         .flex_col()
         .gap_1()
         .child(label)
-        .child(div().text_sm().text_color(rgb(MUTED)).child(detail))
+        .child(div().text_sm().text_color(rgb(MUTED)).child(detail.into()))
 }
 /// One end of a numeric setting: element ID, accessible label and the change.
 type SettingStep = (&'static str, &'static str, fn(&mut Config));
+/// A setting with a few values, of which exactly one holds.
+struct Choice<T> {
+    id: &'static str,
+    label: &'static str,
+    detail: &'static str,
+    /// What each value is called on screen, in the order shown.
+    options: Vec<(gpui::SharedString, T)>,
+    current: T,
+    change: fn(&mut Config, T),
+}
 impl Settings {
     /// Whether the settings can be changed now. Not while the engine cannot
     /// read its settings file, which it then never writes.
@@ -323,7 +347,7 @@ impl Settings {
         &self,
         id: &'static str,
         label: &'static str,
-        detail: &'static str,
+        detail: impl Into<gpui::SharedString>,
         on: bool,
         change: fn(&mut Config),
         cx: &mut Context<Self>,
@@ -369,6 +393,93 @@ impl Settings {
                     .when(active, |pill| pill.bg(rgb(ACCENT)).text_color(rgb(CARD)))
                     .when(!active, |pill| pill.bg(rgb(HOVER)).text_color(rgb(MUTED)))
                     .child(state),
+            )
+    }
+    /// A group of radio buttons for a setting with a few values. Each
+    /// button is a tab stop and is chosen with Enter or Space, like the
+    /// buttons and switches beside it, and reports whether it is the chosen
+    /// one. Until the settings are loaded none is shown as chosen.
+    fn choice<T: Copy + PartialEq + 'static>(
+        &self,
+        choice: Choice<T>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let Choice {
+            id,
+            label,
+            detail,
+            options,
+            current,
+            change,
+        } = choice;
+        let ready = self.ready();
+        let loaded = self.settings_loaded;
+        let buttons = options
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, value))| {
+                let chosen = loaded && value == current;
+                let button = gpui::SharedString::from(format!("{id}-{index}"));
+                control::Control::new(button.clone(), div().id(button))
+                    .role(gpui::Role::RadioButton)
+                    .aria_label(format!("{label}：{name}"))
+                    .aria_toggled(if chosen {
+                        gpui::Toggled::True
+                    } else {
+                        gpui::Toggled::False
+                    })
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(CARD))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(HOVER)))
+                    // The mark and the border keep showing the choice while
+                    // the focus colours the button.
+                    .when(chosen, |button| {
+                        button
+                            .bg(rgb(HOVER))
+                            .text_color(rgb(ACCENT))
+                            .border_color(rgb(ACCENT))
+                    })
+                    .inactive(!ready)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.update(|config| change(config, value));
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(10.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgb(if chosen { ACCENT } else { MUTED }))
+                            .when(chosen, |mark| mark.bg(rgb(ACCENT))),
+                    )
+                    .child(name)
+            });
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .when(!ready, |row| row.opacity(0.5))
+            .child(caption(label, detail))
+            .child(
+                div()
+                    .id(id)
+                    .role(gpui::Role::RadioGroup)
+                    .aria_label(label)
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(buttons),
             )
     }
     fn stepper(
@@ -542,37 +653,104 @@ impl Settings {
         let page = div().flex().flex_col().gap_4();
         #[cfg(windows)]
         let page = page.child(self.default_input_section(cx));
-        page
-            .child(self.model_section(cx))
-            .child(section("入力と追加候補").child(
-                card()
-                                .child(self.toggle(
-                                    "punctuation-commit",
-                                    "句読点で確定",
-                                    "変換前の読みに「。」「、」「？」「！」を続けて入力すると、そのまま確定します。",
-                                    self.config.punctuation_commit,
-                                    |c| c.punctuation_commit = !c.punctuation_commit,
-                                    cx,
-                                ))
-                                .child(separator())
-                                .child(self.toggle(
-                                    "calculated-dates",
-                                    "日付の候補",
-                                    "「こんげつまつ」などの読みに、計算した日付の候補を追加します。",
-                                    self.config.calculated_dates,
-                                    |c| c.calculated_dates = !c.calculated_dates,
-                                    cx,
-                                ))
-                                .child(separator())
-                                .child(self.toggle(
-                                    "emoji-dictionary",
-                                    "絵文字の候補",
-                                    "読みに一致する絵文字の候補を追加します。",
-                                    self.config.emoji_dictionary,
-                                    |c| c.emoji_dictionary = !c.emoji_dictionary,
-                                    cx,
-                                ))
-            ))
+        page.child(self.model_section(cx))
+            .child(self.characters_section(cx))
+            .child(
+                section("追加候補").child(
+                    card()
+                        .child(self.toggle(
+                            "calculated-dates",
+                            "日付の候補",
+                            "「こんげつまつ」などの読みに、計算した日付の候補を追加します。",
+                            self.config.calculated_dates,
+                            |c| c.calculated_dates = !c.calculated_dates,
+                            cx,
+                        ))
+                        .child(separator())
+                        .child(self.toggle(
+                            "emoji-dictionary",
+                            "絵文字の候補",
+                            "読みに一致する絵文字の候補を追加します。",
+                            self.config.emoji_dictionary,
+                            |c| c.emoji_dictionary = !c.emoji_dictionary,
+                            cx,
+                        )),
+                ),
+            )
+    }
+
+    /// What the keys for a space, punctuation and symbols type. The
+    /// choices of punctuation and symbols are named by the characters
+    /// themselves.
+    fn characters_section(&self, cx: &mut Context<Self>) -> gpui::Div {
+        use kanade_mozc::{PunctuationMethod, SpaceCharacterForm, SymbolMethod};
+        fn typed<const N: usize>(marks: [char; N]) -> gpui::SharedString {
+            marks.iter().collect::<String>().into()
+        }
+        let [comma, period] = self.config.punctuation_method.marks();
+        section("入力文字").child(
+            card()
+                .when(self.stores.supports_setting("space_character_form"), |card| {
+                    card.child(self.choice(
+                        Choice {
+                            id: "space-character-form",
+                            label: "スペースの入力",
+                            detail: "未確定の文字がないときに Space キーで入力する空白です。「入力モードに従う」は、ひらがな入力では全角です。読みの入力中は、どれを選んでも Space キーで変換します。",
+                            options: vec![
+                                ("入力モードに従う".into(), SpaceCharacterForm::InputMode),
+                                ("常に全角".into(), SpaceCharacterForm::FullWidth),
+                                ("常に半角".into(), SpaceCharacterForm::HalfWidth),
+                            ],
+                            current: self.config.space_character_form,
+                            change: |config, form| config.space_character_form = form,
+                        },
+                        cx,
+                    ))
+                    .child(separator())
+                })
+                .when(self.stores.supports_setting("punctuation_method"), |card| {
+                    card.child(self.choice(
+                        Choice {
+                            id: "punctuation-method",
+                            label: "句読点",
+                            detail: "「,」と「.」のキーで入力する文字です。",
+                            options: PunctuationMethod::ALL
+                                .map(|method| (typed(method.marks()), method))
+                                .into(),
+                            current: self.config.punctuation_method,
+                            change: |config, method| config.punctuation_method = method,
+                        },
+                        cx,
+                    ))
+                    .child(separator())
+                })
+                .when(self.stores.supports_setting("symbol_method"), |card| {
+                    card.child(self.choice(
+                        Choice {
+                            id: "symbol-method",
+                            label: "記号",
+                            detail: "「[」「]」「/」のキーで入力する文字です。",
+                            options: SymbolMethod::ALL
+                                .map(|method| (typed(method.marks()), method))
+                                .into(),
+                            current: self.config.symbol_method,
+                            change: |config, method| config.symbol_method = method,
+                        },
+                        cx,
+                    ))
+                    .child(separator())
+                })
+                .child(self.toggle(
+                    "punctuation-commit",
+                    "句読点で確定",
+                    format!(
+                        "変換前の読みに「{period}」「{comma}」「？」「！」を続けて入力すると、そのまま確定します。"
+                    ),
+                    self.config.punctuation_commit,
+                    |c| c.punctuation_commit = !c.punctuation_commit,
+                    cx,
+                )),
+        )
     }
 
     fn appearance_page(&self, cx: &mut Context<Self>) -> gpui::Div {

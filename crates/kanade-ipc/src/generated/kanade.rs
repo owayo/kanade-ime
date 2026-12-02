@@ -9,6 +9,7 @@ pub struct Revision {
     #[prost(uint64, tag = "3")]
     pub composition: u64,
 }
+/// A management client needs no conversion session. Older engines ignore this flag.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Hello {
@@ -16,8 +17,13 @@ pub struct Hello {
     pub min_version: u32,
     #[prost(uint32, tag = "2")]
     pub max_version: u32,
+    #[prost(bool, tag = "3")]
+    #[serde(default)]
+    pub management_only: bool,
 }
 /// The legacy allowlist stays empty on new engines so older frontends fail closed.
+/// `key_policy` is the policy before the first key. An engine from before the field sends none, and an idle Space then passes to the application as it always did.
+/// On Windows a nonzero space_event identifies the engine's event for the applied idle Space setting.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Welcome {
@@ -29,6 +35,11 @@ pub struct Welcome {
     pub learning_apps: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(message, optional, tag = "4")]
     pub learning_policy: ::core::option::Option<LearningPolicy>,
+    #[prost(message, optional, tag = "5")]
+    pub key_policy: ::core::option::Option<KeyPolicySummary>,
+    #[prost(fixed64, tag = "6")]
+    #[serde(default)]
+    pub space_event: u64,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -399,6 +410,7 @@ pub struct CandidatePage {
     #[serde(default)]
     pub refinement_outcome: i32,
 }
+/// `idle_space`: with nothing composed, an unmodified Space belongs to the input method, which types a fullwidth space for it. It describes the settings the worker holds. Unset, the application receives the key.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct KeyPolicySummary {
@@ -408,6 +420,9 @@ pub struct KeyPolicySummary {
     pub enabled: bool,
     #[prost(bool, tag = "3")]
     pub can_undo_learning: bool,
+    #[prost(bool, tag = "4")]
+    #[serde(default)]
+    pub idle_space: bool,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]

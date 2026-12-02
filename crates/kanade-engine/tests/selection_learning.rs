@@ -21,6 +21,7 @@ impl Editor {
             .open(&Hello {
                 min_version: 2,
                 max_version: 2,
+                ..Default::default()
             })
             .unwrap();
         Self {

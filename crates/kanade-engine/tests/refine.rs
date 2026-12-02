@@ -457,6 +457,7 @@ fn fixture_with_backend(config: Config, backend: Backend) -> Fixture {
         .open(&Hello {
             min_version: OLDEST_VERSION,
             max_version: CURRENT_VERSION,
+            ..Default::default()
         })
         .unwrap();
     Fixture {
@@ -1007,7 +1008,7 @@ fn events_and_setting_changes_cancel_the_job_and_reject_its_result() {
                 .unwrap();
         }),
         ("setting switched off", |f, _| {
-            f.engine.configure(settings(false))
+            f.engine.configure(settings(false));
         }),
         ("reranker replaced", |f, _| f.engine.set_reranker(None)),
     ];

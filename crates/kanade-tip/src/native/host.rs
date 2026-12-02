@@ -1358,6 +1358,14 @@ enum Reply {
     Decline,
     Lose,
     Stall,
+    /// An idle Space that the engine types as a fullwidth space.
+    Wide,
+    /// A key left to the application. The reply says that an idle Space is
+    /// the input method's from now on: the setting was changed.
+    PassWidened,
+    /// A key the engine declines. The reply says that an idle Space is the
+    /// application's from now on.
+    DeclineNarrowed,
 }
 
 /// A single connection. Each step expects one physical key, including the
@@ -1391,11 +1399,33 @@ fn serve_keys(
     rejected: Option<u64>,
     expected: &'static [SpecialKey],
 ) -> Result<std::thread::JoinHandle<std::io::Result<()>>> {
+    serve_policy(false, 0, steps, rejected, expected)
+}
+
+/// An engine whose settings make an idle Space a fullwidth space.
+fn serve_wide(steps: &'static [Reply]) -> Result<std::thread::JoinHandle<std::io::Result<()>>> {
+    serve_policy(true, 0, steps, None, &[])
+}
+
+fn serve_policy(
+    wide: bool,
+    space_event: u64,
+    steps: &'static [Reply],
+    rejected: Option<u64>,
+    expected: &'static [SpecialKey],
+) -> Result<std::thread::JoinHandle<std::io::Result<()>>> {
     let mut listener = listener()?;
     Ok(std::thread::spawn(move || {
         let pipe = accept_session(&mut listener)?;
         drop(listener);
-        reply_to_session(pipe, steps.iter().copied(), rejected, expected)
+        reply_to_policy(
+            pipe,
+            wide,
+            space_event,
+            steps.iter().copied(),
+            rejected,
+            expected,
+        )
     }))
 }
 
@@ -1406,7 +1436,20 @@ fn accept_session(listener: &mut Listener) -> std::io::Result<Pipe> {
 }
 
 fn reply_to_session(
+    pipe: Pipe,
+    steps: impl IntoIterator<Item = Reply>,
+    rejected: Option<u64>,
+    expected: &[SpecialKey],
+) -> std::io::Result<()> {
+    reply_to_policy(pipe, false, 0, steps, rejected, expected)
+}
+
+/// `wide`: whether the welcome and the replies say that an idle Space is the
+/// input method's. Two of the steps change it for the replies that follow.
+fn reply_to_policy(
     mut pipe: Pipe,
+    mut wide: bool,
+    space_event: u64,
     steps: impl IntoIterator<Item = Reply>,
     rejected: Option<u64>,
     expected: &[SpecialKey],
@@ -1420,8 +1463,14 @@ fn reply_to_session(
             body: Some(ipc::response::Body::Welcome(ipc::Welcome {
                 version: ipc::CURRENT_VERSION,
                 connection: 1,
+                space_event,
                 learning_policy: Some(ipc::LearningPolicy {
                     enabled: true,
+                    ..Default::default()
+                }),
+                key_policy: Some(ipc::KeyPolicySummary {
+                    enabled: true,
+                    idle_space: wide,
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1484,8 +1533,20 @@ fn reply_to_session(
         }
         assert_eq!(
             key.passed_through,
-            matches!(step, Reply::Pass | Reply::PassBackspace)
+            matches!(
+                step,
+                Reply::Pass | Reply::PassBackspace | Reply::PassWidened
+            )
         );
+        if matches!(step, Reply::Wide) {
+            // The physical key without a modifier, sent as the input method's.
+            assert!(key.key.as_ref().is_some_and(ipc::frontend::is_plain_space));
+        }
+        match step {
+            Reply::PassWidened => wide = true,
+            Reply::DeclineNarrowed => wide = false,
+            _ => {}
+        }
         if matches!(
             step,
             Reply::PrivateCommit | Reply::PrivateCompose | Reply::NormalCommit
@@ -1552,6 +1613,7 @@ fn reply_to_session(
                 | Reply::PrivateCommit
                 | Reply::NormalCommit
                 | Reply::CommitAndCompose
+                | Reply::Wide
         );
         ipc::send(
             &mut pipe,
@@ -1570,10 +1632,10 @@ fn reply_to_session(
                         cursor_utf16: width,
                     }),
                     commit: commit.then(|| ipc::Commit {
-                        value: if step == Reply::CommitConverted {
-                            "漢字"
-                        } else {
-                            "字"
+                        value: match step {
+                            Reply::CommitConverted => "漢字",
+                            Reply::Wide => "\u{3000}",
+                            _ => "字",
                         }
                         .into(),
                         ..Default::default()
@@ -1592,6 +1654,7 @@ fn reply_to_session(
                     key_policy: Some(ipc::KeyPolicySummary {
                         enabled: true,
                         composing,
+                        idle_space: wide,
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -4505,6 +4568,313 @@ fn outage_uses_the_connected_starter_policy_in_writable_fields() -> Result<()> {
             assert_eq!(HINTS.get(), 1);
             assert_eq!(START_PROBES.get(), 3);
             Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// The Space key. Who owns it while nothing is composed is a setting.
+const SPACE: usize = 0x20;
+
+/// What the text service answers a first Test, a second Test of the same
+/// message, and the Down that follows.
+fn stages(host: &Host, key: HostKey) -> Result<[bool; 3]> {
+    let sink: ITfKeyEventSink = host.tip.to_interface();
+    let (w, l) = (WPARAM(key.vk), LPARAM(key.flags as isize));
+    set_held(key.vk, true)?;
+    unsafe {
+        Ok([
+            sink.OnTestKeyDown(&host.context, w, l)?.as_bool(),
+            sink.OnTestKeyDown(&host.context, w, l)?.as_bool(),
+            sink.OnKeyDown(&host.context, w, l)?.as_bool(),
+        ])
+    }
+}
+
+/// The document after the two letters it starts with.
+fn typed_after_the_letters(host: &Host) -> String {
+    let text = host.store.text.borrow();
+    String::from_utf16_lossy(text.get(2..).unwrap_or_default())
+}
+
+#[test]
+fn idle_space_is_the_applications_while_the_setting_is_halfwidth() -> Result<()> {
+    for source in [KeySource::Wpf, KeySource::Hook] {
+        with_host(|host| {
+            // One observation for each press. The peer accepts nothing else:
+            // no key of the input method's own, and no second observation
+            // for a Test that is repeated.
+            let server = serve(&[Reply::Pass, Reply::Pass, Reply::Pass])?;
+            let key = source.key(SPACE, false);
+            assert_eq!(stages(host, key)?, [false, false, false]);
+            // A repeat of the held key is a new message, and the
+            // application's as well. So is the next press.
+            assert!(!key.down(host, true)?);
+            key.check_up(host, false)?;
+            assert_eq!(stages(host, key)?, [false, false, false]);
+            key.check_up(host, false)?;
+            // The text service edited nothing: the application types.
+            assert_eq!(typed_after_the_letters(host), "");
+            assert_eq!(host.store.compositions.get(), 0);
+            assert_eq!(host.store.ends.get(), 0);
+            assert_eq!(HINTS.get(), 0);
+            host.tip.shared.client.borrow_mut().take();
+            finish(server)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn idle_space_is_one_fullwidth_edit_while_the_setting_says_so() -> Result<()> {
+    for source in [KeySource::Wpf, KeySource::Hook] {
+        with_host(|host| {
+            // One key and one acknowledged edit for each press.
+            let server = serve_wide(&[Reply::Wide, Reply::Wide, Reply::Wide])?;
+            let key = source.key(SPACE, false);
+            let sink: ITfKeyEventSink = host.tip.to_interface();
+            let (w, l) = (WPARAM(key.vk), LPARAM(key.flags as isize));
+            set_held(key.vk, true)?;
+            // Test claims the key from what the welcome said. It asks nobody
+            // and edits nothing, however often it is repeated.
+            for _ in 0..2 {
+                assert!(unsafe { sink.OnTestKeyDown(&host.context, w, l)? }.as_bool());
+                assert_eq!(typed_after_the_letters(host), "");
+            }
+            assert!(unsafe { sink.OnKeyDown(&host.context, w, l)? }.as_bool());
+            assert_eq!(typed_after_the_letters(host), "\u{3000}");
+            assert_eq!(host.store.ends.get(), 1);
+            // A held key types one space for each repeat.
+            assert!(key.down(host, true)?);
+            assert!(key.down(host, true)?);
+            assert_eq!(typed_after_the_letters(host), "\u{3000}\u{3000}\u{3000}");
+            assert_eq!(host.store.ends.get(), 3);
+            assert_eq!(host.store.compositions.get(), 0);
+            assert!(host.composition_ranges()?.is_empty());
+            // The application gets neither the presses nor the release.
+            key.check_up(host, true)?;
+            assert_eq!(HINTS.get(), 0);
+            host.tip.shared.client.borrow_mut().take();
+            finish(server)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn idle_space_without_a_test_follows_the_same_setting() -> Result<()> {
+    for wide in [false, true] {
+        with_host(|host| {
+            // Without a Test, Down uses the same setting as Test.
+            let server = if wide {
+                serve_wide(&[Reply::Wide])?
+            } else {
+                serve(&[Reply::Decline])?
+            };
+            assert_eq!(host.down(SPACE)?, wide);
+            host.check_up(SPACE, wide)?;
+            let expected = if wide { "\u{3000}" } else { "" };
+            assert_eq!(typed_after_the_letters(host), expected);
+            assert_eq!(host.store.ends.get(), u32::from(wide));
+            assert_eq!(HINTS.get(), 0);
+            host.tip.shared.client.borrow_mut().take();
+            finish(server)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_connected_host_uses_the_published_width_on_the_next_space() -> Result<()> {
+    with_host(|host| {
+        let published = ipc::windows::SpacePublisher::create(false).map_err(|_| failure())?;
+        let server = serve_policy(false, published.id, &[Reply::Wide, Reply::Pass], None, &[])?;
+        assert!(host.tip.shared.connect(false) == Connection::Attached);
+        let key = KeySource::Wpf.key(SPACE, false);
+        published.publish(true);
+        assert_eq!(stages(host, key)?, [true, true, true]);
+        key.check_up(host, true)?;
+        published.publish(false);
+        assert_eq!(stages(host, key)?, [false, false, false]);
+        key.check_up(host, false)?;
+        assert_eq!(typed_after_the_letters(host), "\u{3000}");
+        assert_eq!(host.store.ends.get(), 1);
+        host.tip.shared.client.borrow_mut().take();
+        finish(server)
+    })
+}
+
+#[test]
+fn a_setting_made_fullwidth_meanwhile_takes_the_first_space_once() -> Result<()> {
+    with_host(|host| {
+        // The connection was welcomed while the space was halfwidth. The
+        // reply to the observation at Test says that it is fullwidth now.
+        let server = serve(&[Reply::PassWidened, Reply::Wide, Reply::Wide])?;
+        let key = KeySource::Wpf.key(SPACE, false);
+        let sink: ITfKeyEventSink = host.tip.to_interface();
+        let (w, l) = (WPARAM(key.vk), LPARAM(key.flags as isize));
+        set_held(key.vk, true)?;
+        // Test takes the key after all, and has edited nothing for it.
+        assert!(unsafe { sink.OnTestKeyDown(&host.context, w, l)? }.as_bool());
+        assert!(unsafe { sink.OnTestKeyDown(&host.context, w, l)? }.as_bool());
+        assert_eq!(typed_after_the_letters(host), "");
+        // Down types the one fullwidth space; the application types none.
+        assert!(unsafe { sink.OnKeyDown(&host.context, w, l)? }.as_bool());
+        assert_eq!(typed_after_the_letters(host), "\u{3000}");
+        assert_eq!(host.store.ends.get(), 1);
+        key.check_up(host, true)?;
+        // The next press is the input method's from its first Test.
+        assert_eq!(stages(host, key)?, [true, true, true]);
+        assert_eq!(typed_after_the_letters(host), "\u{3000}\u{3000}");
+        key.check_up(host, true)?;
+        host.tip.shared.client.borrow_mut().take();
+        finish(server)
+    })
+}
+
+#[test]
+fn a_setting_made_halfwidth_meanwhile_leaves_the_first_space_to_the_application() -> Result<()> {
+    with_host(|host| {
+        let server = serve_wide(&[Reply::DeclineNarrowed, Reply::Pass])?;
+        let key = KeySource::Wpf.key(SPACE, false);
+        // Test claims the key by what this connection last heard. The engine
+        // declines it at Down, so the application types its own space and
+        // the text service inserts none.
+        assert_eq!(stages(host, key)?, [true, true, false]);
+        key.check_up(host, false)?;
+        assert_eq!(typed_after_the_letters(host), "");
+        assert_eq!(host.store.ends.get(), 0);
+        // From the next press on the key is not claimed at all.
+        assert_eq!(stages(host, key)?, [false, false, false]);
+        key.check_up(host, false)?;
+        assert_eq!(typed_after_the_letters(host), "");
+        assert_eq!(HINTS.get(), 0);
+        host.tip.shared.client.borrow_mut().take();
+        finish(server)
+    })
+}
+
+#[test]
+fn a_space_passed_at_test_stays_passed_when_the_setting_changes_before_down() -> Result<()> {
+    with_host(|host| {
+        let narrow = serve(&[Reply::Pass])?;
+        assert!(!host.test(SPACE)?);
+        // Before Down the text service hears, on a new connection, that the
+        // space is fullwidth now.
+        host.tip.shared.client.borrow_mut().take();
+        finish(narrow)?;
+        let wide = serve_wide(&[])?;
+        assert!(host.tip.shared.connect(false) == Connection::Attached);
+        let space = translate(WPARAM(SPACE), LPARAM(1)).ok_or_else(failure)?;
+        assert!(host.tip.shared.engine_owns(&space));
+        // This press was already left to the application. It is not also
+        // typed by the text service: the new peer is sent nothing.
+        assert!(!host.test(SPACE)?);
+        assert!(!host.down(SPACE)?);
+        host.check_up(SPACE, false)?;
+        assert_eq!(typed_after_the_letters(host), "");
+        assert_eq!(host.store.ends.get(), 0);
+        host.tip.shared.client.borrow_mut().take();
+        finish(wide)
+    })
+}
+
+#[test]
+fn a_claimed_idle_space_passes_in_a_field_that_became_protected_before_down() -> Result<()> {
+    with_host(|host| {
+        let server = serve_wide(&[])?;
+        assert!(host.test(SPACE)?);
+        host.store.set_scope(IS_PASSWORD);
+        // Nothing of a password field reaches the engine, and the
+        // application receives the key.
+        assert!(!host.down(SPACE)?);
+        host.check_up(SPACE, false)?;
+        assert_eq!(typed_after_the_letters(host), "");
+        assert_eq!(host.store.preceding_reads.get(), 0);
+        assert_eq!(HINTS.get(), 0);
+        finish(server)
+    })
+}
+
+#[test]
+fn a_claimed_idle_space_reaches_the_application_once_the_engine_is_away() -> Result<()> {
+    with_host(|host| {
+        let server = serve_wide(&[])?;
+        assert!(host.tip.shared.connect(false) == Connection::Attached);
+        // The engine is gone right after Test found the connection open.
+        ENDPOINT.with_borrow_mut(Option::take);
+        CLOSE_AFTER_PROBE.set(true);
+        assert!(host.test(SPACE)?);
+        // Unlike a key that starts a composition, the Space is not dropped:
+        // the application types it, and no notice is shown.
+        assert!(!host.down(SPACE)?);
+        host.check_up(SPACE, false)?;
+        assert_eq!(typed_after_the_letters(host), "");
+        assert_eq!(HINTS.get(), 0);
+        assert_eq!(START_PROBES.get(), 0);
+        // While it stays away the key is not claimed any more.
+        assert_eq!(stages(host, KeySource::Wpf.key(SPACE, false))?, [false; 3]);
+        host.check_up(SPACE, false)?;
+        finish(server)
+    })
+}
+
+#[test]
+fn a_modified_idle_space_is_never_claimed_by_the_setting() -> Result<()> {
+    with_host(|host| {
+        // Each chord is observed once as the application's own.
+        let server = serve_wide(&[Reply::Pass; 6])?;
+        for modifier in [VK_SHIFT, VK_LWIN, VK_RWIN] {
+            let modifier = usize::from(modifier.0);
+            set_held(modifier, true)?;
+            assert_eq!(stages(host, KeySource::Wpf.key(SPACE, false))?, [false; 3]);
+            host.check_up(SPACE, false)?;
+            assert!(!host.down(SPACE)?);
+            host.check_up(SPACE, false)?;
+            set_held(modifier, false)?;
+        }
+        assert_eq!(typed_after_the_letters(host), "");
+        assert_eq!(host.store.ends.get(), 0);
+        host.tip.shared.client.borrow_mut().take();
+        finish(server)
+    })
+}
+
+#[test]
+fn reentry_idle_space_follows_the_setting() -> Result<()> {
+    for wide in [false, true] {
+        with_host(|host| {
+            let server = if wide {
+                serve_wide(&[Reply::Compose, Reply::Commit, Reply::Wide])?
+            } else {
+                serve(&[Reply::Compose, Reply::Commit])?
+            };
+            press(&host.tip, &host.context, starter()?)?;
+            let keys = host.tip.to_interface();
+            let context = host.context.clone();
+            let claimed = Rc::new(Cell::new(None));
+            let nested = claimed.clone();
+            // The Space arrives while the commit of Enter is being applied.
+            // Nothing is composed after that commit, so the setting decides.
+            host.store.callback.set(Some((
+                DuringEdit::AfterWriteLock,
+                Box::new(move || {
+                    nested.set(Some(deliver(&keys, &context, SPACE)?));
+                    Ok(())
+                }),
+            )));
+            press(&host.tip, &host.context, 0x0d)?;
+            assert_eq!(claimed.get(), Some(wide));
+            // A claimed Space waits for the commit and its acknowledgement,
+            // then types one fullwidth space after the committed text. One
+            // that is not claimed went to the application at once.
+            let expected = if wide { "字\u{3000}" } else { "字" };
+            assert_eq!(typed_after_the_letters(host), expected);
+            assert_eq!(host.store.ends.get(), 1 + u32::from(wide));
+            assert!(host.composition_ranges()?.is_empty());
+            assert_eq!(HINTS.get(), 0);
+            host.tip.shared.client.borrow_mut().take();
+            finish(server)
         })?;
     }
     Ok(())

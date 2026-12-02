@@ -29,6 +29,21 @@ pub mod exit {
     pub const USAGE: u8 = 64;
 }
 
+/// How far the saved input settings (the width of an idle space, punctuation
+/// and symbols) have reached the worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputChange {
+    /// The worker types as the settings say: it did already, or was told now.
+    Applied,
+    /// A composition is displayed or a document edit awaits its
+    /// acknowledgement. Telling the worker ends what its sessions can undo,
+    /// which a rejected edit still needs, so it is told once neither is left.
+    Deferred,
+    /// The worker did not take them and may type either way. It must be
+    /// replaced before it is given input.
+    Failed,
+}
+
 type Code = failure::Code;
 impl Engine<kanade_mozc::Mozc> {
     pub fn clear_mozc_learning(&mut self, kind: kanade_mozc::LearningKind) -> Result<(), Code> {
@@ -48,13 +63,17 @@ impl Engine<kanade_mozc::Mozc> {
         Ok(())
     }
     /// Drops every session and replaces the worker. A failure names the step
-    /// at which the new worker did not become ready.
+    /// at which the new worker did not become ready. The replacement starts
+    /// with the input settings saved by now: no session is left to wait for.
     pub fn recover_worker(&mut self) -> Result<(), kanade_mozc::StartError> {
         for session in self.sessions.values_mut() {
             refine::cancel(self.llm.as_deref(), session);
         }
         self.sessions.clear();
-        self.backend.restart()
+        let input = self.settings.input();
+        self.backend.restart_with(input)?;
+        self.applied_input(input);
+        Ok(())
     }
 }
 struct Pending {
@@ -110,6 +129,12 @@ pub struct Engine<C> {
     emoji: &'static kanade_emoji::Catalog,
     projects: std::sync::Arc<kanade_indexer::Catalog>,
     settings: config::Config,
+    /// How the worker types a space, punctuation and symbols now. It differs
+    /// from `settings` while a change waits for input to end. Frontends are
+    /// told of this one, and what counts as punctuation follows it.
+    input: kanade_mozc::InputSettings,
+    #[cfg(windows)]
+    space_event: Option<kanade_ipc::windows::SpacePublisher>,
     backend: C,
     probe: Option<sentence::probe::Worker>,
     sessions: HashMap<u64, Session>,
@@ -151,7 +176,9 @@ impl<C: ConversionEngine> Engine<C> {
     pub fn set_projects(&mut self, projects: std::sync::Arc<kanade_indexer::Catalog>) {
         self.projects = projects;
     }
-    pub fn configure(&mut self, settings: config::Config) {
+    /// Takes the saved settings into force. Everything but the input
+    /// settings holds from the next key on; see `settle_input` for those.
+    pub fn configure(&mut self, settings: config::Config) -> InputChange {
         for session in self.sessions.values_mut() {
             if !settings.learning_allowed(&session.app) {
                 session.selection_intents.clear();
@@ -171,6 +198,47 @@ impl<C: ConversionEngine> Engine<C> {
             }
         }
         self.settings = settings;
+        self.settle_input()
+    }
+    /// Tells the worker the saved input settings if it does not type that way
+    /// yet. Nothing is sent for settings it holds, so a change of anything
+    /// else costs no worker call. While a composition is displayed or a
+    /// document edit awaits its acknowledgement the change waits: call this
+    /// again once a request or a closed connection may have ended that. It is
+    /// never called for a key, whose time limit a configuration would use up.
+    pub fn settle_input(&mut self) -> InputChange {
+        let wanted = self.settings.input();
+        if wanted == self.input {
+            return InputChange::Applied;
+        }
+        if self.composing() {
+            return InputChange::Deferred;
+        }
+        match self.backend.set_input(wanted) {
+            Ok(()) => {
+                self.applied_input(wanted);
+                InputChange::Applied
+            }
+            Err(_) => InputChange::Failed,
+        }
+    }
+    fn applied_input(&mut self, input: kanade_mozc::InputSettings) {
+        #[cfg(windows)]
+        if self.input.fullwidth_idle_space() != input.fullwidth_idle_space()
+            && let Some(event) = &self.space_event
+        {
+            event.publish(input.fullwidth_idle_space());
+        }
+        self.input = input;
+    }
+    /// What a frontend may decide without asking, for a session in this state.
+    fn key_policy(&self, composing: bool, can_undo_learning: bool) -> KeyPolicySummary {
+        KeyPolicySummary {
+            composing,
+            enabled: true,
+            can_undo_learning,
+            idle_space: self.input.fullwidth_idle_space(),
+        }
     }
     pub fn new(backend: C, learning: Option<LearningService>) -> Self {
         let epoch = SystemTime::now()
@@ -182,6 +250,11 @@ impl<C: ConversionEngine> Engine<C> {
             emoji: kanade_emoji::Catalog::bundled(),
             projects: Default::default(),
             settings: config::Config::default(),
+            // The backend was started with the saved input settings, or with
+            // the defaults, which are those of `settings` here.
+            input: backend.input(),
+            #[cfg(windows)]
+            space_event: None,
             probe: backend.probe_binary().map(sentence::probe::Worker::new),
             backend,
             sessions: HashMap::new(),
@@ -252,6 +325,12 @@ impl<C: ConversionEngine> Engine<C> {
                 enabled: self.settings.learning,
                 excluded_apps: self.settings.learning_excluded_apps.clone(),
             }),
+            // Before the first key: who owns a Space with nothing composed.
+            key_policy: Some(self.key_policy(false, false)),
+            #[cfg(windows)]
+            space_event: self.space_event.as_ref().map_or(0, |event| event.id),
+            #[cfg(not(windows))]
+            space_event: 0,
         })
     }
     pub fn close(&mut self, connection: u64) {
@@ -393,9 +472,16 @@ impl<C: ConversionEngine> Engine<C> {
                 session.manual |= overlay.is_some() && !history_delete;
                 let mut snapshot = match overlay {
                     Some(snapshot) => snapshot,
-                    // The application owns this key. In particular, Mozc
-                    // would commit a space even with an empty composition.
-                    None if key.passed_through && !was_composing => Snapshot::default(),
+                    // A native host delivering Space in one call lets the
+                    // current setting decide. The application inserts its
+                    // own halfwidth space. It needs no Mozc key dispatch.
+                    None if !was_composing
+                        && (key.passed_through
+                            || (frontend::is_plain_space(input)
+                                && !self.input.fullwidth_idle_space())) =>
+                    {
+                        Snapshot::default()
+                    }
                     None => {
                         let snapshot = self
                             .backend
@@ -423,9 +509,12 @@ impl<C: ConversionEngine> Engine<C> {
                         .map(|s| s.value.as_str())
                         .collect::<String>();
                     let mut chars = value.chars().rev();
+                    // The marks the worker types now. After a change that
+                    // still waits for input to end, these are the old ones.
+                    let marks = self.input.punctuation.marks();
                     if chars
                         .next()
-                        .is_some_and(|c| matches!(c, '。' | '、' | '？' | '！' | '?' | '!'))
+                        .is_some_and(|c| marks.contains(&c) || matches!(c, '？' | '！' | '?' | '!'))
                         && !chars.next().is_some_and(char::is_numeric)
                         && snapshot.preedit.cursor_utf16 == utf16_len(&value)
                     {
@@ -939,11 +1028,7 @@ impl<C: ConversionEngine> Engine<C> {
             preedit: Some(snapshot.preedit.clone()),
             commit: snapshot.commit.clone(),
             candidates: page,
-            key_policy: Some(KeyPolicySummary {
-                composing,
-                enabled: true,
-                can_undo_learning: snapshot.commit.is_some(),
-            }),
+            key_policy: Some(self.key_policy(composing, snapshot.commit.is_some())),
         };
         session.pending = Some(Pending {
             undo_mozc_commit: snapshot.undo_mozc_commit,

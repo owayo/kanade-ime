@@ -49,12 +49,13 @@ fn manage(socket: &std::path::Path, action: manage::Action) -> serde_json::Value
             body: Some(request::Body::Hello(Hello {
                 min_version: 2,
                 max_version: 2,
+                management_only: true,
             })),
         },
     )
     .unwrap();
     let response: Response = receive(&mut stream).unwrap();
-    assert!(matches!(response.body, Some(response::Body::Welcome(_))));
+    assert!(matches!(response.body, Some(response::Body::Welcome(w)) if w.connection == 0));
     send(
         &mut stream,
         &Request {
@@ -69,13 +70,6 @@ fn manage(socket: &std::path::Path, action: manage::Action) -> serde_json::Value
     let Some(response::Body::Management(response)) = response.body else {
         panic!("expected management response");
     };
-    send(
-        &mut stream,
-        &Request {
-            body: Some(request::Body::Close(true)),
-        },
-    )
-    .unwrap();
     serde_json::from_str(&response.json).unwrap()
 }
 #[test]
@@ -789,6 +783,7 @@ fn a_frame_left_unfinished_is_closed_while_other_connections_continue() {
             body: Some(request::Body::Hello(Hello {
                 min_version: 1,
                 max_version: CURRENT_VERSION,
+                ..Default::default()
             })),
         },
     )

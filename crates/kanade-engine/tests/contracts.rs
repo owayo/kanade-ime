@@ -9,6 +9,7 @@ fn engine() -> (tempfile::TempDir, Engine<Mozc>, u64, Revision) {
         .open(&Hello {
             min_version: 1,
             max_version: 2,
+            ..Default::default()
         })
         .unwrap();
     let rev = Revision {
@@ -178,6 +179,7 @@ fn failed_document_application_ends_the_old_session() {
         .open(&Hello {
             min_version: 1,
             max_version: 2,
+            ..Default::default()
         })
         .unwrap();
     assert_ne!(welcome.connection, id);
@@ -659,6 +661,7 @@ fn character_conversion_is_not_replaced_by_learned_kanji() {
         .open(&Hello {
             min_version: 2,
             max_version: 2,
+            ..Default::default()
         })
         .unwrap();
     let mut editor = Editor {
@@ -748,6 +751,7 @@ fn dictionary_correction_persists_after_ack_and_is_revoked_after_deletion() {
         .open(&Hello {
             min_version: 2,
             max_version: 2,
+            ..Default::default()
         })
         .unwrap();
     let mut editor = Editor {
@@ -890,6 +894,7 @@ fn candidate_history_deletion_is_scoped_cached_and_does_not_replay_commits() {
         .open(&Hello {
             min_version: 2,
             max_version: 2,
+            ..Default::default()
         })
         .unwrap();
     let mut editor = Editor {
@@ -1199,6 +1204,7 @@ fn calculated_dates_are_not_added_to_persistent_mozc_history() {
         .open(&Hello {
             min_version: 2,
             max_version: 2,
+            ..Default::default()
         })
         .unwrap();
     editor.id = welcome.connection;
@@ -1569,6 +1575,7 @@ fn emoji_transient_commits_do_not_create_prediction_history() {
         .open(&Hello {
             min_version: 2,
             max_version: 2,
+            ..Default::default()
         })
         .unwrap();
     editor.id = welcome.connection;

@@ -1,4 +1,4 @@
-use crate::{Engine, config};
+use crate::{Engine, InputChange, config};
 mod admin;
 mod dictionary;
 #[cfg(unix)]
@@ -69,7 +69,9 @@ enum Work {
         SyncSender<Result<(), failure::Code>>,
     ),
     Projects(Arc<kanade_indexer::Catalog>, SyncSender<()>),
-    Configure(config::Config, SyncSender<()>),
+    /// Saved settings, answered with how far the input settings among them
+    /// have reached the worker.
+    Configure(config::Config, SyncSender<InputChange>),
     WorkerRunning(SyncSender<Option<bool>>),
     Open(Hello, Instant, SyncSender<Result<Welcome, failure::Code>>),
     Request(
@@ -205,6 +207,17 @@ impl Connections {
 fn recover(engine: &mut Engine<Mozc>) -> anyhow::Result<()> {
     let pause = Duration::from_millis(200);
     Ok(restart(|| engine.recover_worker(), pause, record_with)?)
+}
+/// Hands the worker input settings that were saved while a composition was
+/// displayed or a document edit awaited its acknowledgement, once neither is
+/// left. This runs after the reply to the request that ended them was sent,
+/// never within a key. A worker that did not take them may type either way,
+/// so it is replaced before it is given input.
+fn settle(engine: &mut Engine<Mozc>) -> anyhow::Result<()> {
+    if engine.settle_input() == InputChange::Failed {
+        recover(engine)?;
+    }
+    Ok(())
 }
 /// One admitted connection. The slot is returned when its thread ends,
 /// however it ends: a panic there must not use up the limit for good.
@@ -368,16 +381,20 @@ pub fn serve(path: &Path, worker: &Path, data: &Path) -> anyhow::Result<()> {
         lock
     };
     let (settings, learning) = open_stores(data)?;
+    let in_force = settings.clone().unwrap_or_else(config::Config::unreadable);
     let project_changes = kanade_indexer::watch::catalog_changes(&data.join("kanade/projects"));
     let started = Instant::now();
-    let backend = Mozc::start(worker, &data.join("mozc")).inspect_err(|failure| {
+    // The saved input settings are part of the configuration that makes the
+    // worker ready, within the budget of its start. It never serves with the
+    // defaults first, and nothing is written a second time for them.
+    let profile = data.join("mozc");
+    let backend = Mozc::start_with(worker, &profile, in_force.input()).inspect_err(|failure| {
         let stopped_at = Some((failure.stage, failure.outcome));
         let detail = Detail::start(stopped_at, started.elapsed(), None);
         record_with(Event::FatalWorkerStart, detail);
     })?;
     let projects =
         Arc::new(kanade_indexer::Catalog::load(&data.join("kanade/projects")).unwrap_or_default());
-    let in_force = settings.clone().unwrap_or_else(config::Config::unreadable);
     // Model records are read and the worker is started on background threads.
     let llm = kanade_llm::Manager::open(
         data.join("kanade/llm"),
@@ -392,6 +409,11 @@ pub fn serve(path: &Path, worker: &Path, data: &Path) -> anyhow::Result<()> {
         llm.clone(),
     ));
     let mut engine = Engine::new(backend, learning);
+    #[cfg(windows)]
+    {
+        engine.space_event =
+            ipc::windows::SpacePublisher::create(engine.input.fullwidth_idle_space()).ok();
+    }
     engine.set_reranker(Some(Box::new(llm.service())));
     engine.set_calendar(crate::dates::Calendar::local());
     engine.configure(in_force);
@@ -575,8 +597,11 @@ fn turn(
             let _ = ack.send(());
         }
         Ok(Work::Configure(settings, ack)) => {
-            engine.configure(settings);
-            let _ = ack.send(());
+            let change = engine.configure(settings);
+            let _ = ack.send(change);
+            if change == InputChange::Failed {
+                recover(engine)?;
+            }
         }
         Ok(Work::WorkerRunning(reply)) => {
             let running = engine.backend.running().ok();
@@ -623,9 +648,16 @@ fn turn(
             let _ = reply.send(result);
             if failed {
                 recover(engine)?;
+            } else {
+                // The request may have ended the last composition or
+                // acknowledged the last edit that saved settings waited for.
+                settle(engine)?;
             }
         }
-        Ok(Work::Close(id)) => engine.close(id),
+        Ok(Work::Close(id)) => {
+            engine.close(id);
+            settle(engine)?;
+        }
         Ok(Work::ListenerLost) => {
             let _ = engine.sync();
             let _ = engine.flush_learning();
@@ -680,6 +712,25 @@ fn serve_connection(
         Some(request::Body::Hello(hello)) => hello,
         _ => return Err(io::ErrorKind::InvalidData.into()),
     };
+    if hello.management_only {
+        let version = negotiate(&hello).ok_or(io::ErrorKind::InvalidData)?;
+        ipc::send(
+            &mut stream,
+            &Response {
+                body: Some(response::Body::Welcome(Welcome {
+                    version,
+                    ..Default::default()
+                })),
+            },
+        )?;
+        #[cfg(windows)]
+        stream.begin(ipc::FRAME_TIMEOUT);
+        let Some(request::Body::Manage(manage)) = ipc::receive::<Request, _>(&mut stream)?.body
+        else {
+            return Err(io::ErrorKind::InvalidData.into());
+        };
+        return serve_management(&mut stream, &manage, tx, admin);
+    }
     // Transfer ownership directly to the waiting connection. A buffered
     // welcome could be dropped after recv_timeout without closing its session.
     let (reply, response) = mpsc::sync_channel(0);
@@ -735,19 +786,7 @@ fn serve_connection(
                 break;
             }
             if let Some(request::Body::Manage(manage)) = request.body.as_ref() {
-                #[cfg(windows)]
-                stream.verify_management_peer(
-                    &std::env::current_exe()?.with_file_name("kanade-ui.exe"),
-                )?;
-                let management = admin.handle(manage, tx)?;
-                #[cfg(windows)]
-                stream.begin(Duration::from_secs(5));
-                ipc::send(
-                    &mut stream,
-                    &Response {
-                        body: Some(response::Body::Management(management)),
-                    },
-                )?;
+                serve_management(&mut stream, manage, tx, admin)?;
                 continue;
             }
             let one_way = matches!(request.body, Some(request::Body::Ack(_)));
@@ -797,6 +836,25 @@ fn serve_connection(
     }
 }
 
+fn serve_management(
+    stream: &mut NativeStream,
+    manage: &Manage,
+    tx: &SyncSender<Work>,
+    admin: &Arc<admin::Administration>,
+) -> io::Result<()> {
+    #[cfg(windows)]
+    stream.verify_management_peer(&std::env::current_exe()?.with_file_name("kanade-ui.exe"))?;
+    let management = admin.handle(manage, tx)?;
+    #[cfg(windows)]
+    stream.begin(Duration::from_secs(5));
+    ipc::send(
+        stream,
+        &Response {
+            body: Some(response::Body::Management(management)),
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -811,6 +869,7 @@ mod tests {
         let hello = Hello {
             min_version: CURRENT_VERSION,
             max_version: CURRENT_VERSION,
+            ..Default::default()
         };
         let (tx, rx) = mpsc::sync_channel(0);
         drop(rx);
@@ -831,6 +890,7 @@ mod tests {
         let hello = Hello {
             min_version: CURRENT_VERSION,
             max_version: CURRENT_VERSION,
+            ..Default::default()
         };
         // It reached the engine's thread only after the limit for queued
         // work, as it does while that thread replaces a worker.
@@ -875,6 +935,7 @@ mod tests {
                 .open(&Hello {
                     min_version: CURRENT_VERSION,
                     max_version: CURRENT_VERSION,
+                    ..Default::default()
                 })
                 .unwrap();
             engine.close(welcome.connection);
@@ -949,7 +1010,7 @@ mod tests {
             while let Ok(work) = rx.recv() {
                 if let Work::Configure(settings, ack) = work {
                     configured.push(settings);
-                    let _ = ack.send(());
+                    let _ = ack.send(InputChange::Applied);
                 }
             }
             configured
@@ -1022,6 +1083,486 @@ mod tests {
             configured.iter().map(|c| c.font_size).collect::<Vec<_>>(),
             [24.0, 20.0]
         );
+    }
+    /// An administration over an empty data directory. A thread stands for
+    /// the engine: it answers each configuration it is handed with the next
+    /// of the given answers, and gives none once they have run out.
+    struct Managed {
+        data: tempfile::TempDir,
+        admin: Arc<admin::Administration>,
+        tx: SyncSender<Work>,
+        engine: std::thread::JoinHandle<Vec<config::Config>>,
+    }
+    impl Managed {
+        fn new(answers: &[InputChange]) -> Self {
+            let data = tempfile::tempdir().unwrap();
+            let llm = kanade_llm::Manager::open(
+                data.path().join("kanade/llm"),
+                data.path().join("no-worker"),
+                false,
+            );
+            // A first start: no settings file, so the defaults were read.
+            let settings = Some(config::Config::default());
+            let admin = admin::Administration::new(
+                data.path().to_owned(),
+                settings,
+                None,
+                Arc::default(),
+                llm,
+            );
+            let admin = Arc::new(admin.with_patience(Duration::from_millis(100)));
+            let (tx, rx) = mpsc::sync_channel::<Work>(4);
+            let mut answers = VecDeque::from(answers.to_vec());
+            let engine = std::thread::spawn(move || {
+                let mut configured = vec![];
+                let mut unanswered = vec![];
+                while let Ok(work) = rx.recv() {
+                    if let Work::Configure(settings, ack) = work {
+                        configured.push(settings);
+                        match answers.pop_front() {
+                            Some(answer) => drop(ack.send(answer)),
+                            // Kept, so that the wait for it runs out.
+                            None => unanswered.push(ack),
+                        }
+                    }
+                }
+                configured
+            });
+            Self {
+                data,
+                admin,
+                tx,
+                engine,
+            }
+        }
+        fn ask(
+            &self,
+            action: manage::Action,
+            json: serde_json::Value,
+        ) -> io::Result<serde_json::Value> {
+            let request = Manage {
+                action: action as i32,
+                json: if json.is_null() {
+                    String::new()
+                } else {
+                    json.to_string()
+                },
+                ..Default::default()
+            };
+            let reply = self.admin.handle(&request, &self.tx)?;
+            Ok(serde_json::from_str(&reply.json).unwrap())
+        }
+        /// Saves a change of some settings, as the settings window does.
+        fn change(&self, changes: serde_json::Value) -> io::Result<serde_json::Value> {
+            let edit = serde_json::json!({ "changes": changes });
+            self.ask(manage::Action::SetSettings, edit)
+        }
+        fn shown(&self) -> serde_json::Value {
+            self.ask(
+                manage::Action::GetSettings,
+                serde_json::to_value(config::SettingsQuery::all().unwrap()).unwrap(),
+            )
+            .unwrap()
+        }
+        fn file(&self) -> PathBuf {
+            self.data.path().join("kanade/settings.toml")
+        }
+        /// The keys of the saved file.
+        fn saved_keys(&self) -> Vec<String> {
+            let text = std::fs::read_to_string(self.file()).unwrap();
+            let table: toml::Table = toml::from_str(&text).unwrap();
+            table.into_iter().map(|(key, _)| key).collect()
+        }
+        /// Ends the engine thread and returns what it was handed.
+        fn configured(self) -> Vec<config::Config> {
+            drop(self.tx);
+            self.engine.join().unwrap()
+        }
+    }
+    #[test]
+    fn old_and_new_settings_clients_share_a_file_without_losing_unrecognized_fields() {
+        use manage::Action::{GetSettings, SetLearningExclusions, SetSettings};
+        use serde_json::{Value, json};
+        let managed = Managed::new(&[InputChange::Applied; 5]);
+        let mut old = json!({
+            "learning_excluded_apps": [], "learning": true, "live_conversion": false,
+            "llm": false, "writing_assistance": false, "project_dictionary": false,
+            "calculated_dates": true, "emoji_dictionary": true,
+            "page_size": kanade_ipc::PAGE_SIZE, "font_size": 17.0, "punctuation_commit": false
+        });
+        // The legacy GET has an empty JSON field. Its strict decoder knows
+        // exactly these eleven names, even after the newer settings change.
+        assert_eq!(managed.ask(GetSettings, Value::Null).unwrap(), old);
+        let chosen = json!({"space_character_form":"full_width","punctuation_method":"comma_period","symbol_method":"square_bracket_slash"});
+        managed.change(chosen.clone()).unwrap();
+        assert_eq!(managed.ask(GetSettings, Value::Null).unwrap(), old);
+        // A client can understand any subset, including fields a later engine
+        // may implement. The existing baseline stays present.
+        let mut subset = old.clone();
+        subset["space_character_form"] = "full_width".into();
+        assert_eq!(
+            managed
+                .ask(
+                    GetSettings,
+                    json!({"fields":["space_character_form","future_setting"]})
+                )
+                .unwrap(),
+            subset
+        );
+        old["font_size"] = 22.0.into();
+        managed.ask(SetSettings, old.clone()).unwrap();
+        let current = managed.shown();
+        for (name, value) in chosen.as_object().unwrap() {
+            assert_eq!(&current[name], value);
+        }
+        assert_eq!(current["font_size"], 22.0);
+        let excluded = managed
+            .ask(
+                SetLearningExclusions,
+                json!({"previous":[],"apps":["com.example.Editor"]}),
+            )
+            .unwrap();
+        old["learning_excluded_apps"] = json!(["com.example.Editor"]);
+        assert_eq!(excluded, old);
+        // A full export from a newer client includes the extension even at
+        // its default. A partial edit can explicitly reset a second field.
+        let mut replacement = old.clone();
+        replacement["symbol_method"] = "corner_bracket_middle_dot".into();
+        managed.ask(SetSettings, replacement).unwrap();
+        managed
+            .change(json!({"space_character_form":"half_width"}))
+            .unwrap();
+        let saved = config::Config::load(&managed.file())
+            .unwrap()
+            .fields()
+            .unwrap();
+        assert_eq!(saved["space_character_form"], "half_width");
+        assert_eq!(saved["punctuation_method"], "comma_period");
+        assert_eq!(saved["symbol_method"], "corner_bracket_middle_dot");
+        assert_eq!(
+            saved["learning_excluded_apps"],
+            old["learning_excluded_apps"]
+        );
+        assert_eq!(managed.configured().len(), 5);
+    }
+    #[test]
+    fn saving_settings_names_how_far_the_input_settings_reached_the_worker() {
+        use InputChange::{Applied, Deferred, Failed};
+        let managed = Managed::new(&[Applied, Deferred, Failed]);
+        let mut spaces = vec![];
+        for (space, reach) in [
+            ("full_width", "applied"),
+            ("input_mode", "deferred"),
+            ("half_width", "failed"),
+            // The engine does not answer within the wait.
+            ("full_width", "unconfirmed"),
+        ] {
+            let reply = managed
+                .change(serde_json::json!({ "space_character_form": space }))
+                .unwrap();
+            assert_eq!(reply["saved"], true, "{space}");
+            assert_eq!(reply["input"], reach, "{space}");
+            // The file is saved whatever became of the worker, and these are
+            // the settings in force for whoever asks next.
+            let saved = config::Config::load(&managed.file()).unwrap();
+            let name = serde_json::to_value(saved.space_character_form).unwrap();
+            assert_eq!(name, space);
+            assert_eq!(managed.shown()["space_character_form"], space);
+            spaces.push(saved.space_character_form);
+        }
+        // The engine was handed each of them, in order, including the one it
+        // did not answer in time: that one takes force in its turn.
+        let configured = managed.configured();
+        let handed: Vec<_> = configured.iter().map(|c| c.space_character_form).collect();
+        assert_eq!(handed, spaces);
+    }
+    #[test]
+    fn settings_saved_after_the_engine_queue_closes_are_reported_as_unconfirmed() {
+        let mut managed = Managed::new(&[]);
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(rx);
+        managed.tx = tx;
+        let reply = managed
+            .change(serde_json::json!({"space_character_form":"full_width"}))
+            .unwrap();
+        assert_eq!(
+            reply,
+            serde_json::json!({"saved":true, "input":"unconfirmed"})
+        );
+        assert!(
+            config::Config::load(&managed.file())
+                .unwrap()
+                .input()
+                .fullwidth_idle_space()
+        );
+        assert_eq!(managed.shown()["space_character_form"], "full_width");
+        assert!(managed.configured().is_empty());
+    }
+    #[test]
+    fn a_value_this_version_does_not_know_is_refused_before_anything_is_saved() {
+        let managed = Managed::new(&[]);
+        for changes in [
+            serde_json::json!({ "punctuation_method": "ideographic" }),
+            serde_json::json!({ "space_character_form": 2 }),
+            serde_json::json!({ "symbol_method": null }),
+            serde_json::json!({ "numpad_character_form": "half_width" }),
+            // One good value does not carry a bad one through.
+            serde_json::json!({ "font_size": 20.0, "symbol_method": "SQUARE_BRACKET_SLASH" }),
+        ] {
+            assert!(managed.change(changes.clone()).is_err(), "{changes}");
+        }
+        // The whole settings at once are checked the same way.
+        let mut whole = managed.shown();
+        whole["punctuation_method"] = "ideographic".into();
+        assert!(managed.ask(manage::Action::SetSettings, whole).is_err());
+        assert!(!managed.file().exists());
+        assert_eq!(managed.shown()["punctuation_method"], "touten_kuten");
+        assert!(managed.configured().is_empty());
+    }
+    #[test]
+    fn a_choice_changed_back_to_its_default_is_saved_as_the_default() {
+        use kanade_mozc::PunctuationMethod::{CommaPeriod, ToutenKuten};
+        let named = |keys: &[String], key: &str| keys.iter().any(|saved| saved == key);
+        let managed = Managed::new(&[InputChange::Applied; 3]);
+        let chosen = serde_json::json!({
+            "space_character_form": "full_width",
+            "punctuation_method": "comma_period",
+            "font_size": 20.0,
+        });
+        managed.change(chosen).unwrap();
+        let keys = managed.saved_keys();
+        assert!(named(&keys, "space_character_form"), "{keys:?}");
+        assert!(named(&keys, "punctuation_method"));
+        // The symbols were never chosen, so the file does not name them.
+        assert!(!named(&keys, "symbol_method"));
+        // The settings window sends the keys whose value changed. Going back
+        // to a default is such a change, and what is shown never omits one.
+        let shown = managed.shown();
+        assert_eq!(shown["space_character_form"], "full_width");
+        assert_eq!(shown["symbol_method"], "corner_bracket_middle_dot");
+        managed
+            .change(serde_json::json!({ "space_character_form": "half_width" }))
+            .unwrap();
+        let saved = config::Config::load(&managed.file()).unwrap();
+        assert!(!saved.input().fullwidth_idle_space());
+        // The other choice and the unrelated setting are kept.
+        assert_eq!(saved.punctuation_method, CommaPeriod);
+        assert_eq!(saved.font_size, 20.0);
+        let keys = managed.saved_keys();
+        assert!(!named(&keys, "space_character_form"), "{keys:?}");
+        assert!(named(&keys, "punctuation_method"));
+        assert_eq!(managed.shown()["space_character_form"], "half_width");
+        // The whole settings saved at once give the same file.
+        let mut whole = managed.shown();
+        whole["punctuation_method"] = "touten_kuten".into();
+        managed.ask(manage::Action::SetSettings, whole).unwrap();
+        assert!(!named(&managed.saved_keys(), "punctuation_method"));
+        let handed: Vec<_> = managed
+            .configured()
+            .iter()
+            .map(|settings| {
+                let input = settings.input();
+                (input.fullwidth_idle_space(), input.punctuation)
+            })
+            .collect();
+        assert_eq!(
+            handed,
+            [
+                (true, CommaPeriod),
+                (false, CommaPeriod),
+                (false, ToutenKuten)
+            ]
+        );
+    }
+    /// One frontend of an engine that is driven turn by turn.
+    struct Driven {
+        engine: Engine<Mozc>,
+        last_sync: Instant,
+        connection: u64,
+        revision: Revision,
+        seq: u64,
+        idle_space: bool,
+    }
+    impl Driven {
+        fn start(engine: Engine<Mozc>) -> Self {
+            let mut driven = Self {
+                engine,
+                last_sync: Instant::now(),
+                connection: 0,
+                revision: Revision::default(),
+                seq: 0,
+                idle_space: false,
+            };
+            driven.connect();
+            driven
+        }
+        fn turn(&mut self, work: Work) {
+            turn(&mut self.engine, Ok(work), &mut self.last_sync).unwrap();
+        }
+        fn connect(&mut self) {
+            let hello = Hello {
+                min_version: CURRENT_VERSION,
+                max_version: CURRENT_VERSION,
+                ..Default::default()
+            };
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.turn(Work::Open(hello, Instant::now() + ipc::QUEUE_TIMEOUT, tx));
+            let welcome = rx.try_recv().unwrap().unwrap();
+            self.connection = welcome.connection;
+            self.revision = Revision {
+                connection: welcome.connection,
+                context: 1,
+                composition: 0,
+            };
+            self.seq = 0;
+            self.idle_space = welcome.key_policy.unwrap().idle_space;
+        }
+        fn request(&mut self, body: request::Body) -> Result<Option<Response>, failure::Code> {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let request = Request { body: Some(body) };
+            let deadline = Instant::now() + ipc::QUEUE_TIMEOUT;
+            self.turn(Work::Request(self.connection, request, deadline, tx));
+            rx.try_recv().unwrap()
+        }
+        /// Sends a key and returns its reply without acknowledging it.
+        fn send(&mut self, key: Key) -> KeyReply {
+            self.seq += 1;
+            let reply = self.request(request::Body::Key(KeyRequest {
+                revision: Some(self.revision),
+                event_seq: self.seq,
+                key: Some(key),
+                context: Some(Context {
+                    privacy: Privacy::Private as i32,
+                    ..Default::default()
+                }),
+                passed_through: false,
+            }));
+            let Some(response::Body::Key(reply)) = reply.unwrap().unwrap().body else {
+                panic!("expected a key reply");
+            };
+            self.revision = reply.revision.unwrap();
+            self.idle_space = reply.key_policy.unwrap().idle_space;
+            reply
+        }
+        fn acknowledge(&mut self, reply: &KeyReply) {
+            let ack = Ack {
+                revision: reply.revision,
+                event_seq: reply.event_seq,
+                applied: true,
+            };
+            assert_eq!(self.request(request::Body::Ack(ack)), Ok(None));
+        }
+        fn press(&mut self, key: Key) -> KeyReply {
+            let reply = self.send(key);
+            self.acknowledge(&reply);
+            reply
+        }
+        fn typed(&mut self, text: &str) -> KeyReply {
+            self.press(Key {
+                text: text.into(),
+                ..Default::default()
+            })
+        }
+        fn special(&mut self, key: SpecialKey) -> KeyReply {
+            self.press(Key {
+                special: key as i32,
+                ..Default::default()
+            })
+        }
+        fn configure(&mut self, settings: config::Config) -> InputChange {
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.turn(Work::Configure(settings, tx));
+            rx.try_recv().unwrap()
+        }
+    }
+    fn displayed(reply: &KeyReply) -> String {
+        reply.preedit.as_ref().map(surface).unwrap_or_default()
+    }
+    fn inserted(reply: &KeyReply) -> Option<&str> {
+        reply.commit.as_ref().map(|commit| commit.value.as_str())
+    }
+    #[test]
+    #[ignore = "requires the locked Mozc worker"]
+    fn saved_input_settings_reach_the_worker_between_compositions_and_survive_its_replacement() {
+        use kanade_mozc::{PunctuationMethod, SpaceCharacterForm, SymbolMethod};
+        let profile = tempfile::tempdir().unwrap();
+        let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
+        let mut driven = Driven::start(Engine::new(worker, None));
+        // By default an idle Space is the application's: the worker declines
+        // it even from a frontend that sends it as its own.
+        assert!(!driven.idle_space);
+        let space = driven.special(SpecialKey::Space);
+        assert!(!space.consumed && space.commit.is_none());
+        let chosen = config::Config {
+            space_character_form: SpaceCharacterForm::FullWidth,
+            punctuation_method: PunctuationMethod::CommaPeriod,
+            symbol_method: SymbolMethod::SquareBracketSlash,
+            ..Default::default()
+        };
+        // Saved during a composition: nothing is typed differently until it
+        // has ended and its last edit was acknowledged.
+        assert_eq!(displayed(&driven.typed("a")), "あ");
+        assert_eq!(driven.configure(chosen.clone()), InputChange::Deferred);
+        assert_eq!(displayed(&driven.typed(",")), "あ、");
+        assert_eq!(displayed(&driven.typed("[")), "あ、「");
+        assert!(!driven.idle_space);
+        let enter = driven.send(Key {
+            special: SpecialKey::Enter as i32,
+            ..Default::default()
+        });
+        assert_eq!(inserted(&enter), Some("あ、「"));
+        assert_eq!(driven.engine.settle_input(), InputChange::Deferred);
+        // The turn that takes the acknowledgement also hands the settings
+        // over. The connection stays open and hears of them with its next
+        // reply.
+        driven.acknowledge(&enter);
+        assert_eq!(driven.engine.input, chosen.input());
+        assert_eq!(displayed(&driven.typed(",")), "，");
+        assert!(driven.idle_space);
+        assert_eq!(displayed(&driven.typed("[")), "，［");
+        assert_eq!(displayed(&driven.typed("/")), "，［／");
+        assert_eq!(inserted(&driven.special(SpecialKey::Enter)), Some("，［／"));
+        let space = driven.special(SpecialKey::Space);
+        assert!(space.consumed);
+        assert_eq!(inserted(&space), Some("\u{3000}"));
+        assert!(displayed(&space).is_empty());
+        // With a reading the same key converts.
+        driven.typed("a");
+        let converted = driven.special(SpecialKey::Space);
+        assert!(converted.consumed && converted.commit.is_none());
+        assert!(converted.candidates.is_some());
+        driven.special(SpecialKey::Enter);
+        // Saved with nothing composed: in force at once.
+        let japanese = config::Config {
+            punctuation_method: PunctuationMethod::ToutenKuten,
+            ..chosen.clone()
+        };
+        assert_eq!(driven.configure(japanese.clone()), InputChange::Applied);
+        assert_eq!(driven.configure(japanese), InputChange::Applied);
+        assert_eq!(displayed(&driven.typed(",")), "、");
+        driven.special(SpecialKey::Enter);
+        // A replacement of the worker starts with what is saved by then,
+        // including a change that was still waiting.
+        driven.typed("a");
+        assert_eq!(driven.configure(chosen.clone()), InputChange::Deferred);
+        driven.engine.backend.terminate().unwrap();
+        turn(
+            &mut driven.engine,
+            Err(mpsc::RecvTimeoutError::Timeout),
+            &mut driven.last_sync,
+        )
+        .unwrap();
+        assert!(driven.engine.backend.running().unwrap());
+        assert_eq!(driven.engine.input, chosen.input());
+        assert_eq!(driven.engine.settle_input(), InputChange::Applied);
+        driven.connect();
+        assert!(driven.idle_space);
+        assert_eq!(
+            inserted(&driven.special(SpecialKey::Space)),
+            Some("\u{3000}")
+        );
+        assert_eq!(displayed(&driven.typed(",")), "，");
+        assert_eq!(displayed(&driven.typed("]")), "，］");
     }
     #[cfg(unix)]
     #[test]

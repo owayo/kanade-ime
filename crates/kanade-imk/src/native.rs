@@ -220,10 +220,11 @@ define_class!(
                 let client = self.ivars().engine.try_borrow_mut().ok().and_then(|mut c| c.take());
                 let Some(mut client) = client else { return false; };
                 let context = self.context(sender, &client);
-                let privacy = Privacy::try_from(context.privacy).unwrap_or(Privacy::Unknown);
-                let passed = !client.would_consume(&key, privacy);
                 self.stop_refinement();
-                let consumed = client.key(key, context, passed, &mut NativeDocument { controller:self, sender });
+                // The engine's policy decides who owns the key. A Space typed while
+                // nothing is composed is this input method's only while the settings
+                // make it a fullwidth space; otherwise the application types it.
+                let consumed = client.deliver(key, context, &mut NativeDocument { controller:self, sender });
                 // Candidates of a lost session cannot be chosen any more.
                 if client.is_held() { self.hide(); }
                 if let Ok(mut stored) = self.ivars().engine.try_borrow_mut() { *stored = Some(client); }

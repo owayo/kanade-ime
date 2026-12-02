@@ -2,9 +2,12 @@ syntax = "proto3";
 package kanade;
 
 message Revision { uint64 connection = 1; uint64 context = 2; uint64 composition = 3; }
-message Hello { uint32 min_version = 1; uint32 max_version = 2; }
+// A management client needs no conversion session. Older engines ignore this flag.
+message Hello { uint32 min_version = 1; uint32 max_version = 2; bool management_only = 3; }
 // The legacy allowlist stays empty on new engines so older frontends fail closed.
-message Welcome { uint32 version = 1; uint64 connection = 2; repeated string learning_apps = 3; LearningPolicy learning_policy = 4; }
+// `key_policy` is the policy before the first key. An engine from before the field sends none, and an idle Space then passes to the application as it always did.
+// On Windows a nonzero space_event identifies the engine's event for the applied idle Space setting.
+message Welcome { uint32 version = 1; uint64 connection = 2; repeated string learning_apps = 3; LearningPolicy learning_policy = 4; KeyPolicySummary key_policy = 5; fixed64 space_event = 6; }
 message LearningPolicy { bool enabled = 1; repeated string excluded_apps = 2; }
 enum Privacy { UNKNOWN = 0; NORMAL = 1; PRIVATE = 2; PASSWORD = 3; }
 enum SpecialKey { NONE = 0; SPACE = 1; ENTER = 2; BACKSPACE = 3; ESCAPE = 4; LEFT = 5; RIGHT = 6; UP = 7; DOWN = 8; TAB = 9; DELETE = 10; HOME = 11; END = 12; }
@@ -36,7 +39,8 @@ message CandidateItem { CandidateHandle handle = 1; string value = 2; string rea
 // SETUP_REQUIRED: the model the settings switched on is not served until the user acts in the settings. Older frontends show it as UNSPECIFIED.
 enum RefinementOutcome { REFINEMENT_OUTCOME_UNSPECIFIED = 0; REFINEMENT_OUTCOME_EVALUATED = 1; REFINEMENT_OUTCOME_UNAVAILABLE = 2; REFINEMENT_OUTCOME_TIMED_OUT = 3; REFINEMENT_OUTCOME_SETUP_REQUIRED = 4; }
 message CandidatePage { uint64 candidate_revision = 1; uint32 total = 2; uint32 start = 3; uint32 selected = 4; repeated CandidateItem items = 5; string footer = 6; float font_size = 7; bool refinement_pending = 8; RefinementOutcome refinement_outcome = 9; }
-message KeyPolicySummary { bool composing = 1; bool enabled = 2; bool can_undo_learning = 3; }
+// `idle_space`: with nothing composed, an unmodified Space belongs to the input method, which types a fullwidth space for it. It describes the settings the worker holds. Unset, the application receives the key.
+message KeyPolicySummary { bool composing = 1; bool enabled = 2; bool can_undo_learning = 3; bool idle_space = 4; }
 message KeyReply { Revision revision = 1; uint64 event_seq = 2; uint64 state_revision = 3; bool consumed = 4; Preedit preedit = 5; Commit commit = 6; CandidatePage candidates = 7; KeyPolicySummary key_policy = 8; }
 message Failure { enum Code { INVALID = 0; STALE = 1; SEQUENCE = 2; UNAVAILABLE = 3; PRIVACY = 4; } Code code = 1; }
 // Whether the engine could read a file of its data directory when it started. A missing file reads as its defaults.
