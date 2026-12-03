@@ -2175,15 +2175,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hasami"
-version = "26.12.100"
-source = "git+https://github.com/owayo/hasami?tag=v26.12.100#3fa3ea123af8d6fca64aadccfd719083e4e0df68"
-dependencies = [
- "bytemuck",
- "memmap2",
-]
-
-[[package]]
 name = "hash32"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2675,7 +2666,7 @@ dependencies = [
 name = "kanade-emoji"
 version = "26.11.120"
 dependencies = [
- "hasami 26.12.100",
+ "hasami",
  "serde",
  "serde_json",
 ]
@@ -2685,7 +2676,7 @@ name = "kanade-engine"
 version = "26.11.120"
 dependencies = [
  "anyhow",
- "hasami 26.12.100",
+ "hasami",
  "kanade-emoji",
  "kanade-engine",
  "kanade-indexer",
@@ -2733,7 +2724,7 @@ name = "kanade-indexer"
 version = "26.11.120"
 dependencies = [
  "anyhow",
- "hasami 26.12.100",
+ "hasami",
  "libc",
  "notify",
  "serde",
@@ -2756,7 +2747,7 @@ dependencies = [
 name = "kanade-learn"
 version = "26.11.120"
 dependencies = [
- "hasami 26.12.100",
+ "hasami",
  "kanade-ipc",
  "serde",
  "serde_json",
@@ -3310,7 +3301,7 @@ source = "git+https://github.com/owayo/noslop?tag=v26.11.102#dded6bf641577ae27f8
 dependencies = [
  "aho-corasick",
  "anstyle",
- "hasami 26.11.106",
+ "hasami",
  "html5gum",
  "pulldown-cmark",
  "rayon",
@@ -6685,7 +6676,7 @@ name = "xtask"
 version = "26.11.120"
 dependencies = [
  "anyhow",
- "hasami 26.12.100",
+ "hasami",
  "kanade-emoji",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
