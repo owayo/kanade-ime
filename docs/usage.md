@@ -226,8 +226,8 @@ macOS では、入力メニューの「Kanade の設定…」から開けます�
 
 変換ワーカーの記録に付く値は、次のように読みます。
 
-- `call` は応答を得られなかった呼び出しです。`version` は版の確認、`get-config`・`sync-before-config`・`set-config`・`sync-after-config` は学習する・しないの切り替えと入力文字の設定の書き込み（この順に4つ呼び出す）、`create-session`・`delete-session` は接続ごとのセッション、`send-key` はキー、`restore` は保持していた読みの復元です。変換中の操作は `select-candidate`（候補の選択）・`submit`（確定）・`reset-context`（入力のリセット）・`revert`（確定した語の学習の取り消し）・`delete-candidate-from-history`（候補の学習履歴の削除）、学習と辞書の管理は `add-history`・`sync`・`reload`・`clear-history`・`clear-prediction`・`dictionary-control`・`shutdown` です。
-- `stage` はワーカーの準備が止まった段階です。`verify-artifact`（実行ファイルと manifest の照合）、`spawn`（プロファイルのロックとプロセスの生成）、`version`、`get-config`、`sync-before-config`、`set-config`、`sync-after-config` の順に進みます。最後の4つは、「学習しない」設定と入力文字の設定の書き込みです。
+- `call` は応答を得られなかった呼び出しです。`version` は版の確認、`get-config`・`sync-before-config`・`set-config`・`sync-after-config` は入力文字の設定の書き込み（この順に4つ呼び出す）、`set-request` は学習する・しないの切り替え、`create-session`・`delete-session` は接続ごとのセッション、`send-key` はキー、`restore` は保持していた読みの復元です。変換中の操作は `select-candidate`（候補の選択）・`submit`（確定）・`reset-context`（入力のリセット）・`revert`（確定した語の学習の取り消し）・`delete-candidate-from-history`（候補の学習履歴の削除）、学習と辞書の管理は `add-history`・`sync`・`reload`・`clear-history`・`clear-prediction`・`dictionary-control`・`shutdown` です。
+- `stage` はワーカーの準備が止まった段階です。`verify-artifact`（実行ファイルと manifest の照合）、`spawn`（プロファイルのロックとプロセスの生成）、`version`、`get-config`、`sync-before-config`、`set-config`、`sync-after-config`、`set-request` の順に進みます。入力文字の設定を反映した後、最初のキーを受け付ける前に学習を無効にします。
 - `result` には上の表の値のほか、`invalid-reply`（応答を読み取れない、またはワーカーが失敗を返した）、`mismatch`（実行ファイルか版が固定したものと違う）、`io`（ファイルの読み込みかプロセスの生成に失敗した）、`profile-locked`（プロファイルを別のプロセスが使っている）があります。
 - `elapsed_ms` は待った時間、`budget_ms` はその呼び出しに与えた期限で、どちらもミリ秒です。`stage` の付く記録と `worker-restarted` の `elapsed_ms` は、1回の試行全体の時間です。入れ替えでは、前のワーカーを止める時間も含みます。
 - 同じ記録が続くと1行にまとめ、まとめた回数を `repeated=` に書きます。時間だけが違う記録は同じ記録として数え、まとめた行にはその中で最も長かった `elapsed_ms` を書きます。

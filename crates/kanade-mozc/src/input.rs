@@ -111,8 +111,8 @@ impl SuggestionSettings {
     pub(crate) fn size(self) -> u32 {
         self.size.clamp(1, 9)
     }
-    pub(crate) fn write(self, upstream: &mut Config, learning: bool) {
-        upstream.use_history_suggest = Some(learning && self.history);
+    pub(crate) fn write(self, upstream: &mut Config) {
+        upstream.use_history_suggest = Some(self.history);
         upstream.use_dictionary_suggest = Some(self.dictionary);
         upstream.suggestions_size = Some(self.size());
     }
