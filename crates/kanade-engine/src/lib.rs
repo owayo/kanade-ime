@@ -362,18 +362,23 @@ impl<C: ConversionEngine> Engine<C> {
     pub fn close(&mut self, connection: u64) {
         if let Some(mut session) = self.sessions.remove(&connection) {
             refine::cancel(self.llm.as_deref(), &mut session);
-            // The frontend left without acknowledging this commit, so the
-            // document may never have received it. Do not let the worker keep
-            // what it learned from it.
-            if session
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.undo_mozc_commit)
-            {
-                let _ = self.backend.undo_learning(session.id);
-            }
+            let _ = self.revert_pending_commit(&session);
             let _ = self.backend.delete_session(session.id);
         }
+    }
+    /// Roll back only the commit whose document acknowledgement is missing.
+    /// A context reset or session deletion destroys the worker's undo state.
+    fn revert_pending_commit(&mut self, session: &Session) -> Result<(), Code> {
+        if session
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.undo_mozc_commit)
+        {
+            self.backend
+                .undo_learning(session.id)
+                .map_err(|_| Code::Unavailable)?;
+        }
+        Ok(())
     }
     /// False once the worker process must be replaced. Other failures end one
     /// session and leave the worker, and every other composition, running.
@@ -765,18 +770,16 @@ impl<C: ConversionEngine> Engine<C> {
                 if pending.seq != ack.event_seq || ack.revision != Some(pending.revision) {
                     return Err(Code::Stale);
                 }
-                let pending = session.pending.take().ok_or(Code::Sequence)?;
                 if !ack.applied {
                     session.detector.cancel();
                     session.visible = None;
-                    if pending.undo_mozc_commit {
-                        let _ = self.backend.undo_learning(session.id);
-                    }
+                    self.revert_pending_commit(session)?;
                     self.backend
                         .reset(session.id)
                         .map_err(|_| Code::Unavailable)?;
                     return Err(Code::Unavailable);
                 }
+                let pending = session.pending.take().ok_or(Code::Sequence)?;
                 if let Some(commit) = pending.commit {
                     self.next_receipt =
                         self.next_receipt.checked_add(1).ok_or(Code::Unavailable)?;
@@ -829,6 +832,7 @@ impl<C: ConversionEngine> Engine<C> {
                 if reset.context <= session.revision.context {
                     return Err(Code::Stale);
                 }
+                self.revert_pending_commit(session)?;
                 refine::cancel(self.llm.as_deref(), session);
                 session.manual = false;
                 session.frozen = None;

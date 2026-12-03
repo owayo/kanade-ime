@@ -211,6 +211,8 @@ enum Broken {
     Read(io::Error),
 }
 struct Job {
+    #[cfg(feature = "fault-injection")]
+    step: Step,
     input: Vec<u8>,
     response: SyncSender<std::result::Result<Vec<u8>, Broken>>,
 }
@@ -315,7 +317,7 @@ impl Process {
                         .and_then(|()| ipc::read_frame(&mut output).map_err(Broken::Read));
                     #[cfg(feature = "fault-injection")]
                     if let Some(delay) = &mut delay {
-                        delay.hold(&job.input, result.is_ok());
+                        delay.hold(job.step, result.is_ok());
                     }
                     let failed = result.is_err();
                     let _ = job.response.send(result);
@@ -413,6 +415,8 @@ impl Process {
         let broken = || Error::Io(io::ErrorKind::BrokenPipe.into());
         let (tx, rx) = mpsc::sync_channel(1);
         let job = Job {
+            #[cfg(feature = "fault-injection")]
+            step,
             input,
             response: tx,
         };
@@ -878,11 +882,12 @@ impl Mozc {
         };
         let read = plain(Op::GetConfig);
         let output = self.process.call(Step::GetConfig, read, limit(self))?;
-        let mut config = output.config.ok_or(Fault {
+        let saved = output.config.ok_or(Fault {
             step: Step::GetConfig,
             outcome: Outcome::InvalidReply,
             error: Error::Protocol,
         })?;
+        let mut config = saved.clone();
         config.session_keymap = Some(mozc::config::config::SessionKeymap::Msime as i32);
         // Older workers persisted the last context's privacy here. Restore
         // the normal baseline; SET_REQUEST protects each private context.
@@ -891,18 +896,20 @@ impl Mozc {
         config.incognito_mode = Some(false);
         input.write(&mut config);
         input.suggestions.write(&mut config);
-        // Mozc reads its learning from disk again whenever the configuration
-        // changes, but keeps the prediction history in memory until a sync
-        // writes it. Without this sync the reload discards everything learned
-        // since the last one.
-        let sync = plain(Op::SyncData);
-        self.process
-            .call(Step::SyncBeforeConfig, sync, limit(self))?;
-        let write = pb::Input {
-            config: Some(config),
-            ..plain(Op::SetConfig)
-        };
-        self.process.call(Step::SetConfig, write, limit(self))?;
+        // SET_CONFIG reloads history even for an identical config. Before a
+        // real change, flush any learning that the reload would overwrite.
+        if config != saved {
+            self.process
+                .call(Step::SyncBeforeConfig, plain(Op::SyncData), limit(self))?;
+            self.process.call(
+                Step::SetConfig,
+                pb::Input {
+                    config: Some(config),
+                    ..plain(Op::SetConfig)
+                },
+                limit(self),
+            )?;
+        }
         // The prediction history is read back on a background thread. Until
         // that finishes, predictions leave it out and the file being read
         // replaces anything learned meanwhile. A sync waits for the read.
@@ -1940,6 +1947,41 @@ mod deadline_tests {
         let asked = [&READY[..], &[Op::CreateSession]].concat();
         assert_eq!(requests(temp.path()), kinds(&asked));
     }
+    #[test]
+    fn startup_with_matching_settings_syncs_without_reloading_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = mozc::config::Config {
+            session_keymap: Some(mozc::config::config::SessionKeymap::Msime as i32),
+            history_learning_level: Some(
+                mozc::config::config::HistoryLearningLevel::DefaultHistory as i32,
+            ),
+            incognito_mode: Some(false),
+            ..Default::default()
+        };
+        plain().write(&mut config);
+        plain().suggestions.write(&mut config);
+        let saved = pb::Output {
+            config: Some(config),
+            ..Default::default()
+        };
+        let binary = scripted(
+            temp.path(),
+            &[version(), saved],
+            "answer 1; while :; do answer D; done",
+        );
+        let mut mozc = Mozc::start(&binary, &temp.path().join("profile")).unwrap();
+        mozc.set_privacy(Privacy::Private).unwrap();
+        assert_eq!(
+            requests(temp.path()),
+            kinds(&[
+                Op::GetServerVersion,
+                Op::GetConfig,
+                Op::SyncData,
+                Op::SetRequest,
+            ])
+        );
+    }
+
     #[test]
     fn a_slow_history_reload_does_not_block_a_privacy_change() {
         let temp = tempfile::tempdir().unwrap();
