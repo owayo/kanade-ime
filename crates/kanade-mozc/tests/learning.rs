@@ -47,6 +47,74 @@ fn sources(history: bool, dictionary: bool, size: u32) -> InputSettings {
 
 #[test]
 #[ignore = "requires the locked Mozc artifact; make contract"]
+fn protected_conversions_do_not_train_history_after_restart() {
+    let profile = tempfile::tempdir().unwrap();
+    let mut mozc = Mozc::start_with(
+        &kanade_mozc::default_worker(),
+        profile.path(),
+        sources(true, false, 9),
+    )
+    .unwrap();
+    let id = mozc.create_session().unwrap();
+    let initial = conversion(&mut mozc, id);
+    let baseline = initial.preedit.segments[0].value.clone();
+    let alternative = initial
+        .candidates
+        .iter()
+        .find(|candidate| !candidate.transliteration && candidate.value != baseline)
+        .unwrap()
+        .value
+        .clone();
+    mozc.reset(id).unwrap();
+
+    for privacy in [Privacy::Private, Privacy::Unknown] {
+        mozc.set_privacy(Privacy::Normal).unwrap();
+        mozc.set_privacy(privacy).unwrap();
+        for _ in 0..4 {
+            conversion(&mut mozc, id);
+            mozc.select(id, &alternative).unwrap();
+            assert_eq!(mozc.submit(id).unwrap().commit.unwrap().value, alternative);
+        }
+    }
+    mozc.sync().unwrap();
+    mozc.restart().unwrap();
+    mozc.set_privacy(Privacy::Normal).unwrap();
+    let id = mozc.create_session().unwrap();
+    assert!(!type_text(&mut mozc, id, "kami").suggesting);
+    mozc.reset(id).unwrap();
+    assert_eq!(
+        conversion(&mut mozc, id).preedit.segments[0].value,
+        baseline
+    );
+    mozc.reset(id).unwrap();
+    // Train the same choice as a positive control. A restarted worker must
+    // hide that history until its next normal context.
+    for _ in 0..4 {
+        conversion(&mut mozc, id);
+        mozc.select(id, &alternative).unwrap();
+        mozc.submit(id).unwrap();
+    }
+    mozc.sync().unwrap();
+    mozc.restart().unwrap();
+    let id = mozc.create_session().unwrap();
+    assert!(!type_text(&mut mozc, id, "kami").suggesting);
+    mozc.reset(id).unwrap();
+    mozc.set_privacy(Privacy::Normal).unwrap();
+    assert!(
+        type_text(&mut mozc, id, "kami")
+            .candidates
+            .iter()
+            .any(|c| c.value == alternative)
+    );
+    mozc.reset(id).unwrap();
+    assert_eq!(
+        conversion(&mut mozc, id).preedit.segments[0].value,
+        alternative
+    );
+}
+
+#[test]
+#[ignore = "requires the locked Mozc artifact; make contract"]
 fn dictionary_suggestions_commit_the_requested_id_and_expire_with_the_reply() {
     let profile = tempfile::tempdir().unwrap();
     let mut mozc = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();

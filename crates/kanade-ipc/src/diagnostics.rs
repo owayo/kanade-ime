@@ -308,8 +308,7 @@ fn source_name(path: &str) -> ([u8; SITE_BYTES], u8) {
 /// predefined name; nothing of what was asked or answered is kept.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Step {
-    // Starting a worker. The four configuration calls are also made when a
-    // running worker changes between learning and not learning.
+    // Starting a worker and applying its input settings and privacy.
     VerifyArtifact,
     Spawn,
     Version,
@@ -317,6 +316,7 @@ pub enum Step {
     SyncBeforeConfig,
     SetConfig,
     SyncAfterConfig,
+    SetRequest,
     // Calls to a running worker.
     CreateSession,
     DeleteSession,
@@ -346,6 +346,7 @@ impl Step {
             Self::SyncBeforeConfig => "sync-before-config",
             Self::SetConfig => "set-config",
             Self::SyncAfterConfig => "sync-after-config",
+            Self::SetRequest => "set-request",
             Self::CreateSession => "create-session",
             Self::DeleteSession => "delete-session",
             Self::SendKey => "send-key",
@@ -953,6 +954,7 @@ mod tests {
             Step::SyncBeforeConfig,
             Step::SetConfig,
             Step::SyncAfterConfig,
+            Step::SetRequest,
             Step::CreateSession,
             Step::DeleteSession,
             Step::SendKey,

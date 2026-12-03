@@ -17,6 +17,7 @@ type Calls = Arc<Mutex<Vec<String>>>;
 struct Backend {
     calls: Calls,
     next: u64,
+    refuse_undo: bool,
     readings: HashMap<SessionId, String>,
 }
 impl Backend {
@@ -98,7 +99,11 @@ impl ConversionEngine for Backend {
     }
     fn undo_learning(&mut self, _: SessionId) -> Result<()> {
         self.log("undo");
-        Ok(())
+        if self.refuse_undo {
+            Err(Error::Protocol)
+        } else {
+            Ok(())
+        }
     }
     fn sync(&mut self) -> Result<()> {
         Ok(())
@@ -502,5 +507,59 @@ fn closing_with_an_unacknowledged_commit_takes_back_what_the_worker_learned() {
             &["undo", "delete"]
         };
         assert_eq!(*calls.lock().unwrap(), expected);
+    }
+}
+
+#[test]
+fn resetting_a_context_reverts_only_its_unacknowledged_commit() {
+    for (acknowledged, refuse_undo) in [(false, false), (true, false), (false, true)] {
+        let backend = Backend {
+            refuse_undo,
+            ..Default::default()
+        };
+        let calls = backend.calls.clone();
+        let mut engine = Engine::new(backend, None);
+        let peer = open(&mut engine, CURRENT_VERSION);
+        let input =
+            reply(engine.handle(peer.connection, key(peer.revision, 1, typed("か"), false)));
+        engine.handle(peer.connection, ack(&input, true)).unwrap();
+        let commit = reply(engine.handle(
+            peer.connection,
+            key(input.revision.unwrap(), 2, enter(), false),
+        ));
+        assert_eq!(commit.commit.as_ref().unwrap().value, "か");
+        if acknowledged {
+            engine.handle(peer.connection, ack(&commit, true)).unwrap();
+        }
+        calls.lock().unwrap().clear();
+        let reset = Request {
+            body: Some(request::Body::Reset(Reset { context: 2 })),
+        };
+        let result = engine.handle(peer.connection, reset);
+        if refuse_undo {
+            assert_eq!(result, Err(failure::Code::Unavailable));
+            assert_eq!(*calls.lock().unwrap(), ["undo", "delete"]);
+            assert_eq!(
+                engine.handle(peer.connection, ack(&commit, true)),
+                Err(failure::Code::Stale)
+            );
+            assert!(engine.worker_healthy());
+            continue;
+        }
+        let response = result.unwrap().unwrap();
+        assert_eq!(response.body, Some(response::Body::Ack(true)));
+        let expected: &[&str] = if acknowledged {
+            &["reset"]
+        } else {
+            &["undo", "reset"]
+        };
+        assert_eq!(*calls.lock().unwrap(), expected);
+        assert!(engine.handle(peer.connection, ack(&commit, true)).is_err());
+        let fresh = Revision {
+            context: 2,
+            ..peer.revision
+        };
+        let next = reply(engine.handle(peer.connection, key(fresh, 1, typed("な"), false)));
+        assert_eq!(reading(next.preedit.as_ref().unwrap()), "な");
     }
 }

@@ -156,7 +156,7 @@ verify: prepare ## バージョン、生成済みデータとMozcの固定を検
 native-check: ## macOSの設定画面を検証する
 	@if [ "$$(uname -s)" = Darwin ]; then $(RUN) cargo check $(CARGO_FLAGS) -p kanade-ui --features native; fi
 
-contract: export RUST_TEST_THREADS = 1 ## 実ワーカーの検証を直列で実行する
+contract: export RUST_TEST_THREADS = 1
 contract: worker ## 実ワーカーの変換・反映・復旧を検証する
 	$(RUN) cargo run $(CARGO_FLAGS) -p kanade-eval -- contract
 	$(RUN) cargo test $(CARGO_FLAGS) -p kanade-eval -- --ignored
