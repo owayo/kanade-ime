@@ -147,6 +147,12 @@ $legacyMsi = $null
 $sameMsi = $null
 $sameSetup = $null
 $editor = $null
+# Compile outside the startup deadline. The host needs a real window and a loaded
+# 64-bit TIP throughout both upgrades so Restart Manager can detect it.
+$editorExe = Join-Path $env:RUNNER_TEMP ('kanade-test-editor-' + [Guid]::NewGuid() + '.exe')
+$compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+& $compiler /nologo /target:winexe /platform:x64 /reference:System.Windows.Forms.dll "/out:$editorExe" (Join-Path $PSScriptRoot 'hold-installed-tip.cs')
+if ($LASTEXITCODE -ne 0) { throw 'Could not compile the test editor' }
 try {
     Invoke-Msi @('/i', $msi, '/qn', '/norestart', 'KANADE_TEST_ROLLBACK=1', '/l*v', 'artifacts/windows/rollback.log') @(1603)
     if (-not (Select-String -Path artifacts/windows/rollback.log -SimpleMatch 'CustomAction TestRollback returned actual error code 1' -Quiet)) { throw 'The requested failure action did not execute' }
@@ -158,14 +164,24 @@ try {
     Invoke-Msi @('/i', $legacyMsi, '/qn', '/norestart', '/l*v', 'artifacts/windows/legacy.log') @(0, 3010)
     $runKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run'
     if (-not (Get-ItemPropertyValue $runKey -Name Kanade) -or (Get-LogonTask)) { throw 'Unexpected legacy startup state' }
-    $readyFile = Join-Path $env:RUNNER_TEMP ('editor-ready-' + [Guid]::NewGuid())
-    $holder = (Resolve-Path .github/scripts/hold-installed-tip.ps1).Path
-    $editor = Start-Process powershell.exe -WindowStyle Hidden -PassThru -ArgumentList "-NoProfile -STA -File `"$holder`" -ReadyFile `"$readyFile`""
-    for ($i = 0; $i -lt 100 -and -not (Test-Path $readyFile); $i++) {
-        if ($editor.HasExited) { throw 'Test editor exited before loading the TIP' }
-        Start-Sleep -Milliseconds 100
-    }
-    if (-not (Test-Path $readyFile)) { throw 'Test editor did not load the installed TIP' }
+    $eventName = 'KanadeInstallerTest-' + [Guid]::NewGuid()
+    $ready = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, $eventName)
+    try {
+        $editorLog = Join-Path (Get-Location) 'artifacts/windows/test-editor.log'
+        [IO.File]::WriteAllText($editorLog, "Starting test editor`n")
+        $start = [Diagnostics.ProcessStartInfo]::new()
+        $start.FileName = $editorExe
+        $start.UseShellExecute = $false
+        $start.ArgumentList.Add($eventName)
+        $start.ArgumentList.Add($editorLog)
+        $editor = [Diagnostics.Process]::Start($start)
+        $startup = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $ready.WaitOne(250)) {
+            if ($editor.HasExited) { throw "Test editor exited ($($editor.ExitCode)) before readiness. $(Get-Content -Raw $editorLog)" }
+            if ($startup.Elapsed.TotalSeconds -ge 90) { throw "Test editor startup timed out. $(Get-Content -Raw $editorLog)" }
+        }
+        if ($editor.HasExited) { throw 'Test editor exited after signaling readiness' }
+    } finally { $ready.Dispose() }
     Invoke-Setup @('/install', '/quiet', '/norestart', '/log', 'artifacts/windows/install.log') @(0, 3010)
     if ($editor.HasExited) { throw 'Silent major upgrade closed the running editor' }
     Assert-LogonTask
@@ -283,6 +299,8 @@ try {
 } catch { $failure = $_ }
 finally {
     if ($editor -and -not $editor.HasExited) { $editor.Kill(); $editor.WaitForExit() }
+    if ($editor) { $editor.Dispose() }
+    Remove-Item -LiteralPath $editorExe -Force -ErrorAction SilentlyContinue
     if ($sameSetup) {
         try { Invoke-Installer $sameSetup @('/uninstall', '/quiet', '/norestart', '/log', 'artifacts/windows/same-version-uninstall.log') @(0, 1605, 3010) }
         catch { $cleanupFailure = $_ }
