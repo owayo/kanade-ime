@@ -232,7 +232,7 @@ impl Service {
         }))
     }
     /// Starts serving the file at `path` as the registered `model`. Queued
-    /// jobs, results and cached scores of any earlier model, profile or
+    /// jobs, results and cached answers of any earlier model, profile or
     /// configuration are dropped.
     pub fn activate(&self, path: PathBuf, model: &'static Model) {
         let mut state = self.0.lock();
@@ -256,7 +256,7 @@ impl Service {
         drop(state);
         self.0.wake.notify_all();
     }
-    /// Stops the worker and forgets every job, result and cached score.
+    /// Stops the worker and forgets every job, result and cached answer.
     pub fn deactivate(&self) {
         let mut state = self.0.lock();
         reset(&mut state);
