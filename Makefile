@@ -189,7 +189,7 @@ dictionary: prepare ## 固定した学習辞書とライセンス表示を取得
 
 depup: ## 固定したdepupのタスクで依存を更新する
 ifeq ($(SYSTEM_TOOLS),1)
-	depup --rust --mise --exclude hasami --exclude noslop --exclude gpui --exclude gpui_platform --exclude windows --exclude windows-core --exclude llama-cpp-sys-2 --install
+	depup --rust --mise --swift --exclude hasami --exclude noslop --exclude gpui --exclude gpui_platform --exclude windows --exclude windows-core --exclude llama-cpp-sys-2 --install
 else
 	"$(MISE)" run depup
 endif

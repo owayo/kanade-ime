@@ -1,0 +1,2 @@
+# Cargo workspace members (crates/* and tools/xtask) are detected automatically.
+packaging/macos/installer

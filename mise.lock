@@ -3,39 +3,34 @@
 lockfile_version = 3
 
 [[tools.bazelisk]]
-version = "1.30.0"
+version = "1.31.0"
 backend = "aqua:bazelbuild/bazelisk"
-specifiers = ["1.30.0"]
+specifiers = ["1.31.0"]
 
 [tools.bazelisk."platforms.linux-x64"]
-checksum = "sha256:a248ae2b2b62b5baebb748f6fba7203bff1a27e5d01b55399a8406744cb539e8"
-checksum_source = "mise-versions"
-url = "https://github.com/bazelbuild/bazelisk/releases/download/v1.30.0/bazelisk-linux-amd64"
-url_api = "https://api.github.com/repos/bazelbuild/bazelisk/releases/assets/660754143"
+checksum = "sha256:37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1"
+url = "https://github.com/bazelbuild/bazelisk/releases/download/v1.31.0/bazelisk-linux-amd64"
+url_api = "https://api.github.com/repos/bazelbuild/bazelisk/releases/assets/796371176"
 
 [tools.bazelisk."platforms.macos-arm64"]
-checksum = "sha256:555d2ff912ccd336d0060bdb5251ef2f62629c6f8fbadb59005a45d5625793ec"
-checksum_source = "mise-versions"
-url = "https://github.com/bazelbuild/bazelisk/releases/download/v1.30.0/bazelisk-darwin-arm64"
-url_api = "https://api.github.com/repos/bazelbuild/bazelisk/releases/assets/660754005"
+checksum = "sha256:c3e737c6728970d967a9b0a06d1314fe1b829224f13ffc2360b9b97dae8db0d8"
+url = "https://github.com/bazelbuild/bazelisk/releases/download/v1.31.0/bazelisk-darwin-arm64"
+url_api = "https://api.github.com/repos/bazelbuild/bazelisk/releases/assets/796370779"
 
 [tools.bazelisk."platforms.macos-x64"]
-checksum = "sha256:a0e6468b0c6b812f782d8cbfb05824121f6980c0bd70aaa1774fb8272bb7b2ad"
-checksum_source = "mise-versions"
-url = "https://github.com/bazelbuild/bazelisk/releases/download/v1.30.0/bazelisk-darwin-amd64"
-url_api = "https://api.github.com/repos/bazelbuild/bazelisk/releases/assets/660753873"
+checksum = "sha256:27d346ae674aed387a9b6b8f3b6ebd2aca43af9cf0f751b9544def0c95aeda67"
+url = "https://github.com/bazelbuild/bazelisk/releases/download/v1.31.0/bazelisk-darwin-amd64"
+url_api = "https://api.github.com/repos/bazelbuild/bazelisk/releases/assets/796369918"
 
 [tools.bazelisk."platforms.windows-arm64"]
-checksum = "sha256:cb832b1d157e0dc5f89108da426f9c6fe087f5b15873e072480ec49cc5afe488"
-checksum_source = "mise-versions"
-url = "https://github.com/bazelbuild/bazelisk/releases/download/v1.30.0/bazelisk-windows-arm64.exe"
-url_api = "https://api.github.com/repos/bazelbuild/bazelisk/releases/assets/660755051"
+checksum = "sha256:4fb1de3f6e66c88a33d7eb119350d32c229f058f6e50580891670781359d0e93"
+url = "https://github.com/bazelbuild/bazelisk/releases/download/v1.31.0/bazelisk-windows-arm64.exe"
+url_api = "https://api.github.com/repos/bazelbuild/bazelisk/releases/assets/796373610"
 
 [tools.bazelisk."platforms.windows-x64"]
-checksum = "sha256:5d14a31e9d8a363c48ba1900dbd56764d730835232eb0d113cce255856ffe3ef"
-checksum_source = "mise-versions"
-url = "https://github.com/bazelbuild/bazelisk/releases/download/v1.30.0/bazelisk-windows-amd64.exe"
-url_api = "https://api.github.com/repos/bazelbuild/bazelisk/releases/assets/660754731"
+checksum = "sha256:19ec714cfaae7bffbf9379c4f19cf7f7b22fce7f2573950f6815cb0da977e398"
+url = "https://github.com/bazelbuild/bazelisk/releases/download/v1.31.0/bazelisk-windows-amd64.exe"
+url_api = "https://api.github.com/repos/bazelbuild/bazelisk/releases/assets/796372387"
 
 [[tools."cargo:owayo/astro-sight"]]
 version = "rev:429f894188842b0ba183db766793d4aafca19e12"
@@ -54,25 +49,21 @@ specifiers = ["26.10.121"]
 
 [tools."github:owayo/depup"."platforms.linux-x64"]
 checksum = "sha256:d58f22e718a6d55bb088c8d32e1c55ef046b5d63113f4bce5da32c00b4bdf9df"
-checksum_source = "mise-versions"
 url = "https://github.com/owayo/depup/releases/download/v26.10.121/depup-x86_64-unknown-linux-gnu.tar.gz"
 url_api = "https://api.github.com/repos/owayo/depup/releases/assets/694346543"
 
 [tools."github:owayo/depup"."platforms.macos-arm64"]
 checksum = "sha256:aa226d02e1a6907178f3f347c3af522548eef8d850e23b3a9cdbf32d7c87cc8d"
-checksum_source = "mise-versions"
 url = "https://github.com/owayo/depup/releases/download/v26.10.121/depup-aarch64-apple-darwin.tar.gz"
 url_api = "https://api.github.com/repos/owayo/depup/releases/assets/694346548"
 
 [tools."github:owayo/depup"."platforms.macos-x64"]
 checksum = "sha256:6a9f21b59550a11c91fa108eef174ee199705823914edce9581eb75d6969f8a7"
-checksum_source = "mise-versions"
 url = "https://github.com/owayo/depup/releases/download/v26.10.121/depup-x86_64-apple-darwin.tar.gz"
 url_api = "https://api.github.com/repos/owayo/depup/releases/assets/694346547"
 
 [tools."github:owayo/depup"."platforms.windows-x64"]
 checksum = "sha256:c9b91585da7a8c41c70868c3af50b721ba913858f6a3494dfefabb7d77225686"
-checksum_source = "mise-versions"
 url = "https://github.com/owayo/depup/releases/download/v26.10.121/depup-x86_64-pc-windows-msvc.zip"
 url_api = "https://api.github.com/repos/owayo/depup/releases/assets/694346541"
 
@@ -107,9 +98,9 @@ url = "https://github.com/astral-sh/python-build-standalone/releases/download/20
 provenance = "github-attestations"
 
 [[tools.rust]]
-version = "1.100.0"
+version = "1.100.1"
 backend = "core:rust"
-specifiers = ["1.100.0"]
+specifiers = ["1.100.1"]
 
 [tools.rust.options]
 components = "clippy,rustfmt"
