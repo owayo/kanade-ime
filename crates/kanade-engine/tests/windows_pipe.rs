@@ -15,7 +15,7 @@ use std::{
     sync::{Arc, Barrier},
     time::{Duration, Instant},
 };
-use windows_support::{Engine, Frozen, children, wait_until};
+use windows_support::{Engine, Frozen, children, troubled, wait_until};
 
 const WORKER: &str = "kanade-mozc-worker.exe";
 
@@ -305,13 +305,10 @@ fn many_frontends_convert_at_once_without_losing_a_connection() {
         assert_eq!(frontend.join().unwrap(), "日本".repeat(ROUNDS));
     }
     assert!(engine.running());
+    // The worker served all of them: none of its calls failed and it was
+    // not replaced. On a loaded machine some are answered late.
     let events = engine.events();
-    assert!(
-        !events
-            .iter()
-            .any(|event| event.starts_with("worker-") || event.starts_with("fatal-")),
-        "{events:?}"
-    );
+    assert!(!events.iter().any(|event| troubled(event)), "{events:?}");
 }
 
 #[test]
@@ -519,6 +516,21 @@ fn a_slow_replacement_worker_is_waited_for_and_the_reading_is_restored() {
     assert_eq!(count("worker-restarted"), 1, "{events:?}");
     assert!(!events.iter().any(gave_up), "{events:?}");
     assert_eq!(children(engine.id(), WORKER).len(), 1);
+    // The reply that was held back came in time for a start and is on
+    // record as an answer that took long, with the wait and its limit.
+    let slow = events
+        .iter()
+        .find(|event| event.starts_with("worker-call-slow call=sync-after-config result=answered"))
+        .unwrap_or_else(|| panic!("{events:?}"));
+    let waited: u32 = slow
+        .split(' ')
+        .find_map(|field| field.strip_prefix("elapsed_ms="))
+        .and_then(|waited| waited.parse().ok())
+        .unwrap();
+    assert!(waited >= 1500, "{slow}");
+    // The worker that was frozen was stopped by the engine: it has no exit
+    // of its own on record.
+    assert_eq!(count("worker-exited"), 0, "{events:?}");
     // The delay was met, once, by the second worker.
     assert_eq!(
         std::fs::read_to_string(&record).unwrap(),
@@ -551,6 +563,22 @@ fn a_worker_that_ends_is_replaced_and_the_engine_stays() {
             .any(|event| event.starts_with("worker-restarted"))
     );
     assert!(!events.iter().any(|event| event.starts_with("fatal-")));
+    // Each worker that was ended from outside is recorded with the exit
+    // code it was given, which a closed pipe alone does not show.
+    let exited = |event: &&String| *event == "worker-exited code=1";
+    assert_eq!(events.iter().filter(exited).count(), 5, "{events:?}");
+    // The first worker and each replacement say how long they took to
+    // become ready and how much of that was the engine's own reading of the
+    // artifact and creating of the process.
+    let started = |name: &str| {
+        events
+            .iter()
+            .filter(|event| event.starts_with(name))
+            .filter(|event| event.contains(" verify_ms=") && event.contains(" spawn_ms="))
+            .count()
+    };
+    assert_eq!(started("worker-started elapsed_ms="), 1, "{events:?}");
+    assert_eq!(started("worker-restarted elapsed_ms="), 5, "{events:?}");
 }
 
 #[test]

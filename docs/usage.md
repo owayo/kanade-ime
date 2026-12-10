@@ -194,7 +194,7 @@ macOS では、入力メニューの「Kanade の設定…」から開けます�
 
 起動診断のログは `~/Library/Logs/Kanade/settings-imk.log` と `settings-ui.log` に保存します。時刻・プロセスIDと、メニュー操作の配送・起動・再表示・設定取得の状態、ウインドウが見えているかどうかだけを記録し、入力文字やキーは記録しません。各ファイルは64 KiBに達すると古い記録を消去します。
 
-接続切断・変換ワーカーの再起動・エンジンの終了理由は、データディレクトリの `logs/engine-events.log` に保存します。標準のmacOSインストールでは `~/Library/Application Support/kanade-ime/logs/engine-events.log`、Windowsでは `%LOCALAPPDATA%\kanade-ime\logs\engine-events.log` です。入力側の復旧とライフサイクルは `~/Library/Logs/Kanade/input-events.log` に記録します。いずれも時刻・プロセスID・あらかじめ決めた出来事の名前・同じ出来事が続いた回数だけで、入力文字、キー、アプリや文書の名前は記録しません。出来事によっては、終了コード、再起動の回数、panic が起きたスレッドの種類とソース上の位置が付きます。変換ワーカーの呼び出しと起動の記録には、あらかじめ決めた処理名・結果の名前と、ミリ秒単位の時間が付きます。panic のメッセージは入力中の文字を含むことがあるので記録しません。64 KiBで古い記録を消去します。
+接続切断・変換ワーカーの再起動・エンジンの終了理由は、データディレクトリの `logs/engine-events.log` に保存します。標準のmacOSインストールでは `~/Library/Application Support/kanade-ime/logs/engine-events.log`、Windowsでは `%LOCALAPPDATA%\kanade-ime\logs\engine-events.log` です。入力側の復旧とライフサイクルは `~/Library/Logs/Kanade/input-events.log` に記録します。いずれも時刻・プロセスID・あらかじめ決めた出来事の名前・同じ出来事が続いた回数だけで、入力文字、キー、アプリや文書の名前は記録しません。出来事によっては、終了コード、再起動の回数、panic が起きたスレッドの種類とソース上の位置が付きます。変換ワーカーと、ローカルモデルの推論ワーカーの呼び出しと起動の記録には、あらかじめ決めた処理名・結果の名前と、ミリ秒単位の時間が付きます。panic のメッセージは入力中の文字を含むことがあるので記録しません。64 KiBで古い記録を消去します。
 
 変換できないときは、エンジンのログで次の記録を確認できます。監視プロセスやパイプに関する記録は Windows 用です。各行の先頭は UNIX 時刻（秒）と、書いたプロセスのIDです。
 
@@ -211,10 +211,17 @@ macOS では、入力メニューの「Kanade の設定…」から開けます�
 | `worker-call-failed call=… result=… …` | ワーカーとの間のパイプで失敗した。`write-io` は要求の書き込み、`read-io` は応答の読み取りの失敗。`read-eof` はワーカーが応答せずにパイプを閉じた（終了した）。ワーカーを入れ替える |
 | `worker-transport-lost call=… result=… …` | エンジンの中でワーカーへ要求を運ぶスレッドを使えなかった。`submit-disconnected` は止めた後のワーカーを呼び出した、`reply-disconnected` はそのスレッドが結果を返さずに終わった、`submit-full` は前の要求が残っていた。ワーカーを入れ替える |
 | `sync-failed` | 入力のない間に行う学習の書き出しに失敗した。ワーカーを入れ替える |
-| `worker-restarted elapsed_ms=… attempt=…` | 変換ワーカーの入れ替えに成功した。`attempt` は何回目の試行で準備できたか。入力メニューの表示時や待機中にワーカーの停止を検知した場合も復旧する |
-| `worker-restart-failed stage=… result=… elapsed_ms=… attempt=…` | 入れ替えのワーカーを準備できなかった。`stage` は止まった段階。200ミリ秒、400ミリ秒と間を空けて3回目まで試す |
-| `fatal-worker-restart stage=… result=… elapsed_ms=… attempt=3` | 3回目の入れ替えにも失敗し、エンジンを終了した。macOS では LaunchAgent が、Windows では監視が起動し直す |
-| `fatal-worker-start stage=… result=… elapsed_ms=…` | エンジンの起動時に最初のワーカーを準備できず、エンジンを終了した |
+| `worker-call-slow call=… result=answered elapsed_ms=… budget_ms=…` | 変換ワーカーは期限内に応答したが、与えた期限の半分以上かかった（準備中の呼び出しは500ミリ秒以上）。ワーカーはそのまま使う。期限にどれだけ近づいていたかを後から確かめるための記録で、10分間に16件まで書く |
+| `worker-exited code=…` | 変換ワーカーのプロセスが自分で終了していた。`code` はその終了コード。エンジンが止めたワーカーには記録しない |
+| `worker-started elapsed_ms=… verify_ms=… spawn_ms=…` | エンジンの起動時に、最初の変換ワーカーの準備ができた |
+| `worker-restarted elapsed_ms=… verify_ms=… spawn_ms=… attempt=…` | 変換ワーカーの入れ替えに成功した。`attempt` は何回目の試行で準備できたか。入力メニューの表示時や待機中にワーカーの停止を検知した場合も復旧する |
+| `worker-restart-failed stage=… result=… elapsed_ms=… verify_ms=… spawn_ms=… attempt=…` | 入れ替えのワーカーを準備できなかった。`stage` は止まった段階。200ミリ秒、400ミリ秒と間を空けて3回目まで試す |
+| `fatal-worker-restart stage=… result=… elapsed_ms=… verify_ms=… spawn_ms=… attempt=3` | 3回目の入れ替えにも失敗し、エンジンを終了した。macOS では LaunchAgent が、Windows では監視が起動し直す |
+| `fatal-worker-start stage=… result=… elapsed_ms=… verify_ms=… spawn_ms=…` | エンジンの起動時に最初のワーカーを準備できず、エンジンを終了した |
+| `inference-worker-started elapsed_ms=…` | ローカルモデルの推論ワーカーがモデルを読み込み、候補を比べられるようになった。失敗が続いた後は、何回目の起動で成功したかを `attempt` に書く |
+| `inference-call-failed call=… result=… elapsed_ms=… budget_ms=…` | 推論ワーカーの呼び出しで使える応答を得られず、ワーカーを止めた。通常の変換は続く。次の起動まで1秒、10秒、60秒、10分と間を空け、その後の変換で起動する |
+| `inference-worker-exited code=…` | 推論ワーカーのプロセスが自分で終了していた。`code=12` はメモリを確保できずに終了した。`0xc0000409` のような大きな値は、システムが異常終了として扱った |
+| `inference-stopped` | 推論ワーカーが登録した実行環境と違う、または登録したモデルを読み込まなかったので、起動をやめた。設定でモデルを有効にし直すまで起動しない |
 | `request-expired-in-queue` | エンジンが取りかかる前に1.1秒を過ぎた要求や接続の開始を、処理せずに断った。ワーカーの入れ替えを待つ間に届いたものが当たる |
 | `request-abandoned-by-connection` | 接続元がエンジンの応答を待ち切れなかった。セッションを開く途中だった場合は、そのセッションを解放する |
 | `connection-refused-at-capacity` | 同時に接続できるアプリの上限（32）に達し、新しい接続を断った |
@@ -224,15 +231,16 @@ macOS では、入力メニューの「Kanade の設定…」から開けます�
 | `settings-unreadable` | 設定ファイルを読めなかった。切り替え式の機能をすべて止めて変換を続け、ファイルは書き換えない |
 | `learning-store-unreadable` | 学習の記録を読めなかった。Kanade の学習を止めて変換を続け、ファイルは書き換えない |
 
-変換ワーカーの記録に付く値は、次のように読みます。
+ワーカーの記録に付く値は、次のように読みます。
 
-- `call` は応答を得られなかった呼び出しです。`version` は版の確認、`get-config`・`sync-before-config`・`set-config`・`sync-after-config` は入力文字の設定の書き込み（この順に4つ呼び出す）、`set-request` は学習する・しないの切り替え、`create-session`・`delete-session` は接続ごとのセッション、`send-key` はキー、`restore` は保持していた読みの復元です。変換中の操作は `select-candidate`（候補の選択）・`submit`（確定）・`reset-context`（入力のリセット）・`revert`（確定した語の学習の取り消し）・`delete-candidate-from-history`（候補の学習履歴の削除）、学習と辞書の管理は `add-history`・`sync`・`reload`・`clear-history`・`clear-prediction`・`dictionary-control`・`shutdown` です。
+- `call` は応答を得られなかった呼び出しです（`worker-call-slow` では、応答に時間がかかった呼び出し）。`version` は版の確認、`get-config`・`sync-before-config`・`set-config`・`sync-after-config` は入力文字の設定の書き込み（この順に4つ呼び出す）、`set-request` は学習する・しないの切り替え、`create-session`・`delete-session` は接続ごとのセッション、`send-key` はキー、`restore` は保持していた読みの復元です。変換中の操作は `select-candidate`（候補の選択）・`submit`（確定）・`reset-context`（入力のリセット）・`revert`（確定した語の学習の取り消し）・`delete-candidate-from-history`（候補の学習履歴の削除）、学習と辞書の管理は `add-history`・`sync`・`reload`・`clear-history`・`clear-prediction`・`dictionary-control`・`shutdown` です。推論ワーカーでは、`spawn`（プロセスの生成）、`greeting`（起動直後の名乗り）、`load`（モデルの読み込み）、`score`（候補の比較）、`search`（文全体の探索）、`tokenize`（測定用の分割）です。
 - `stage` はワーカーの準備が止まった段階です。`verify-artifact`（実行ファイルと manifest の照合）、`spawn`（プロファイルのロックとプロセスの生成）、`version`、`get-config`、`sync-before-config`、`set-config`、`sync-after-config`、`set-request` の順に進みます。入力文字の設定を反映した後、最初のキーを受け付ける前に学習を無効にします。
-- `result` には上の表の値のほか、`invalid-reply`（応答を読み取れない、またはワーカーが失敗を返した）、`mismatch`（実行ファイルか版が固定したものと違う）、`io`（ファイルの読み込みかプロセスの生成に失敗した）、`profile-locked`（プロファイルを別のプロセスが使っている）があります。
-- `elapsed_ms` は待った時間、`budget_ms` はその呼び出しに与えた期限で、どちらもミリ秒です。`stage` の付く記録と `worker-restarted` の `elapsed_ms` は、1回の試行全体の時間です。入れ替えでは、前のワーカーを止める時間も含みます。
+- `result` には上の表の値のほか、`invalid-reply`（応答を読み取れない、またはワーカーが失敗を返した）、`mismatch`（実行ファイルか版が固定したものと違う）、`io`（ファイルの読み込みかプロセスの生成に失敗した）、`profile-locked`（プロファイルを別のプロセスが使っている）があります。推論ワーカーが要求を断った場合は、`refused-model-rejected` のように `refused-` で始まる理由の名前になります。
+- `elapsed_ms` は待った時間、`budget_ms` はその呼び出しに与えた期限で、どちらもミリ秒です。`stage` の付く記録と `worker-started`・`worker-restarted` の `elapsed_ms` は、1回の試行全体の時間です。入れ替えでは、前のワーカーを止める時間も含みます。
+- `verify_ms` は実行ファイルと manifest を読んで照合した時間、`spawn_ms` はプロセスを生成した時間です。どちらもエンジン自身の処理で、30秒の期限には数えません。起動が遅かったとき、`verify_ms` が大きければディスクの読み込みが、`elapsed_ms` との差が大きければワーカーの応答が遅かったと分かります。
 - 同じ記録が続くと1行にまとめ、まとめた回数を `repeated=` に書きます。時間だけが違う記録は同じ記録として数え、まとめた行にはその中で最も長かった `elapsed_ms` を書きます。
 
-ワーカーの準備は、照合から「学習しない」設定と入力文字の設定の書き込みまでを合わせて30秒まで待ちます。ファイルの読み込みやプロセスの生成は途中で打ち切れないので、`elapsed_ms` が30秒を超えることがあります。この間の呼び出しには残りの時間をそのまま与えるので、`budget_ms` は1秒より長くなります。準備が済んだ後の呼び出しは、キーの処理が合わせて400ミリ秒、それ以外が1秒です。`stage` の付く記録で `result` が `timed-out` か `expired` なら、30秒を使い切っています。
+ワーカーの準備では、プロセスを生成してから、版の確認、「学習しない」設定と入力文字の設定の書き込みまでの応答を、合わせて30秒まで待ちます。実行ファイルの照合とプロセスの生成は、相手の応答を待つ処理ではないので、この30秒には数えません。そのため `elapsed_ms` が30秒を超えることがあります。この間の呼び出しには残りの時間をそのまま与えるので、`budget_ms` は1秒より長くなります。準備が済んだ後の呼び出しは、キーの処理が合わせて400ミリ秒、それ以外が1秒です。`stage` の付く記録で `result` が `timed-out` か `expired` なら、ワーカーが30秒のうちに応答しませんでした。
 
 前回の `engine-started` から次の `engine-started` までに `engine-exited` がなければ、前のエンジンの終了コードはログから確認できません。途中に `watch-started` があっても同様です。作業中に入力 DLL が監視を起動した場合も、サインイン時と同じ `watch-started` が記録されます。この記録だけでは、前のエンジンに監視がなかったのか、監視も一緒に終了したのかは区別できません。
 
@@ -281,7 +289,7 @@ KANADE_UI="$HOME/Library/Input Methods/Kanade.app/Contents/Helpers/Settings.app/
 
 Kanade を更新すると、AI変換がオンの場合はモデルを自動で再検証します。AI変換がオフの場合は「再検証して使う」から再開できます。同梱モデルや利用条件が変わった場合は、新しい内容を確認して同意してください。検証の内容は[ローカルAIの仕様](llm.md)を参照してください。
 
-並べ替えを有効にしているのにモデルを使えず、設定での操作が要るときは、並べ替えの対象になる変換で、候補欄の下部に「AI は設定が必要・通常候補」と出ます。同梱モデルや利用条件が替わったとき、検証に通らなかったとき、モデルの処理が止まったときです。「入力・変換」の「AI変換」で理由と必要な操作が分かります。変換は通常候補のまま続けられます。取り込みや検証が進んでいる間は、この表示は出ません。
+並べ替えを有効にしているのにモデルを使えず、設定での操作が要るときは、並べ替えの対象になる変換で、候補欄の下部に「AI は設定が必要・通常候補」と出ます。同梱モデルや利用条件が替わったとき、検証に通らなかったとき、推論ワーカーが登録したモデルを読み込まなかったときです。「入力・変換」の「AI変換」で理由と必要な操作が分かります。変換は通常候補のまま続けられます。取り込みや検証が進んでいる間は、この表示は出ません。推論ワーカーがメモリ不足などで終了したときは、エンジンが間を空けて起動し直すので、設定での操作は要りません。起動し直すまでは「AI 評価できず・通常候補」と出ます。
 
 学習が有効で、学習の除外一覧に含まれないアプリの通常入力だけが対象です。カーソル直前の最大40文字・読み・候補を端末内の別プロセスで処理します。入力内容は外部へ送信せず、モデル処理用のログやファイルにも保存しません。
 

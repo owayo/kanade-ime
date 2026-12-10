@@ -10,7 +10,7 @@ use kanade_ipc::{
     diagnostics::{Detail, Event, Thread, record, record_with},
     *,
 };
-use kanade_mozc::{Mozc, StartError};
+use kanade_mozc::{Mozc, OwnWork, StartError};
 #[cfg(unix)]
 use std::fs;
 use std::fs::File;
@@ -102,6 +102,19 @@ fn settings_file(data: &Path) -> PathBuf {
 fn learning_file(data: &Path) -> PathBuf {
     data.join("kanade").join("learning.json")
 }
+/// Where the sentence search keeps its disposable profile: a directory of
+/// the data directory, which one engine uses at a time. An engine is ended
+/// from outside, at sign-out or by an update, and then removes nothing, so
+/// what an earlier engine left there is removed when the next one starts.
+/// In the system's directory for temporary files every such engine left a
+/// profile for good.
+fn search_profiles(data: &Path) -> PathBuf {
+    let directory = data.join("mozc-search");
+    // Left where it is if it cannot be removed: a profile in it is only
+    // ever used by the worker that created it.
+    let _ = std::fs::remove_dir_all(&directory);
+    directory
+}
 /// Reads the settings file and starts the learning store. Neither one that
 /// exists but cannot be read stops the engine, or is written while it runs:
 /// it may come from a newer version or be under repair. Settings that cannot
@@ -138,10 +151,11 @@ fn open_stores(
 /// Replaces a failed worker. One failed attempt does not end the engine: a
 /// fresh process can answer its first calls slowly, and exiting leaves every
 /// frontend without conversion until the service manager starts it again.
-/// Every attempt is reported with its number and how long it took; a failed
-/// one also with the step at which the new worker did not become ready.
+/// Every attempt is reported with its number, how long it took and how much
+/// of that the engine took itself; a failed one also with the step at which
+/// the new worker did not become ready.
 fn restart(
-    mut attempt: impl FnMut() -> Result<(), StartError>,
+    mut attempt: impl FnMut() -> Result<OwnWork, StartError>,
     pause: Duration,
     mut report: impl FnMut(Event, Detail),
 ) -> Result<(), StartError> {
@@ -150,15 +164,17 @@ fn restart(
     loop {
         let started = Instant::now();
         let failure = match attempt() {
-            Ok(()) => {
+            Ok(own) => {
                 let detail = Detail::start(None, started.elapsed(), Some(round));
+                let detail = detail.with_own_work(own.verify, own.spawn);
                 report(Event::WorkerRestarted, detail);
                 return Ok(());
             }
             Err(failure) => failure,
         };
         let stopped_at = Some((failure.stage, failure.outcome));
-        let detail = Detail::start(stopped_at, started.elapsed(), Some(round));
+        let detail = Detail::start(stopped_at, started.elapsed(), Some(round))
+            .with_own_work(failure.own.verify, failure.own.spawn);
         if round == ATTEMPTS {
             report(Event::FatalWorkerRestart, detail);
             return Err(failure);
@@ -390,9 +406,18 @@ pub fn serve(path: &Path, worker: &Path, data: &Path) -> anyhow::Result<()> {
     let profile = data.join("mozc");
     let backend = Mozc::start_with(worker, &profile, in_force.input()).inspect_err(|failure| {
         let stopped_at = Some((failure.stage, failure.outcome));
-        let detail = Detail::start(stopped_at, started.elapsed(), None);
+        let detail = Detail::start(stopped_at, started.elapsed(), None)
+            .with_own_work(failure.own.verify, failure.own.spawn);
         record_with(Event::FatalWorkerStart, detail);
     })?;
+    // How long the first worker took is recorded as for a replacement. At
+    // sign-in it is most of the time before the engine serves anybody.
+    let own = backend.own_work();
+    let detail = Detail::start(None, started.elapsed(), None);
+    record_with(
+        Event::WorkerStarted,
+        detail.with_own_work(own.verify, own.spawn),
+    );
     let projects =
         Arc::new(kanade_indexer::Catalog::load(&data.join("kanade/projects")).unwrap_or_default());
     // Model records are read and the worker is started on background threads.
@@ -409,6 +434,7 @@ pub fn serve(path: &Path, worker: &Path, data: &Path) -> anyhow::Result<()> {
         llm.clone(),
     ));
     let mut engine = Engine::new(backend, learning);
+    engine.keep_search_profiles_in(search_profiles(data));
     #[cfg(windows)]
     {
         engine.space_event =
@@ -949,6 +975,22 @@ mod tests {
         assert!(!sync_due(seconds(30), true));
         assert!(!sync_due(seconds(299), true));
         assert!(sync_due(seconds(300), true));
+    }
+    #[test]
+    fn what_an_ended_engine_left_of_its_sentence_search_is_removed_at_the_next_start() {
+        let data = tempfile::tempdir().unwrap();
+        // The profile of an engine that was ended from outside.
+        let left = data.path().join("mozc-search/.tmpAbCdEf");
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::write(left.join("segment.db"), [0; 64]).unwrap();
+        // Something else in the data directory.
+        std::fs::write(data.path().join("engine.lock"), "").unwrap();
+        let directory = search_profiles(data.path());
+        assert_eq!(directory, data.path().join("mozc-search"));
+        assert!(!directory.exists());
+        assert!(data.path().join("engine.lock").exists());
+        // Nothing to remove is not an error.
+        assert_eq!(search_profiles(data.path()), directory);
     }
     #[test]
     fn files_that_cannot_be_read_neither_stop_the_engine_nor_are_written() {
@@ -1670,12 +1712,18 @@ mod tests {
         connections.admit(&server).unwrap();
         assert_eq!(connections.open.len(), Connections::LIMIT);
     }
+    /// What the attempts in these tests took of the engine's own time.
+    const OWN: OwnWork = OwnWork {
+        verify: Duration::from_millis(37_347),
+        spawn: Duration::from_millis(12),
+    };
     /// A new worker that did not become ready, stopped at `stage`.
     fn stopped_at(stage: Step, outcome: Outcome) -> StartError {
         StartError {
             stage,
             outcome,
             error: kanade_mozc::Error::Timeout,
+            own: OWN,
         }
     }
     #[test]
@@ -1688,7 +1736,7 @@ mod tests {
                 match calls {
                     1 => Err(stopped_at(Step::SyncAfterConfig, Outcome::TimedOut)),
                     2 => Err(stopped_at(Step::Spawn, Outcome::Io)),
-                    _ => Ok(()),
+                    _ => Ok(OWN),
                 }
             },
             Duration::ZERO,
@@ -1723,6 +1771,13 @@ mod tests {
                 ..
             }
         ));
+        // Every one of them says what the engine itself took of the time.
+        for detail in [slow, unstartable, replaced] {
+            assert!(
+                matches!(detail, Detail::Start { own_ms, .. } if own_ms == Some((37_347, 12))),
+                "{detail:?}"
+            );
+        }
     }
     #[test]
     fn a_worker_that_never_returns_still_ends_the_engine() {

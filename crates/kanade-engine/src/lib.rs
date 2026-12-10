@@ -66,7 +66,8 @@ impl Engine<kanade_mozc::Mozc> {
     /// Drops every session and replaces the worker. A failure names the step
     /// at which the new worker did not become ready. The replacement starts
     /// with the input settings saved by now: no session is left to wait for.
-    pub fn recover_worker(&mut self) -> Result<(), kanade_mozc::StartError> {
+    /// Returns what the start took of the engine's own time.
+    pub fn recover_worker(&mut self) -> Result<kanade_mozc::OwnWork, kanade_mozc::StartError> {
         for session in self.sessions.values_mut() {
             refine::cancel(self.llm.as_deref(), session);
         }
@@ -74,7 +75,7 @@ impl Engine<kanade_mozc::Mozc> {
         let input = self.settings.input();
         self.backend.restart_with(input)?;
         self.applied_input(input);
-        Ok(())
+        Ok(self.backend.own_work())
     }
 }
 struct Pending {
@@ -168,6 +169,15 @@ impl<C: ConversionEngine> Engine<C> {
             && let Some(probe) = &mut self.probe
         {
             probe.stop();
+        }
+    }
+    /// Keeps the disposable profile of the sentence search under `directory`
+    /// instead of the system's directory for temporary files. The profile is
+    /// removed with its worker, but not by an engine that is ended from
+    /// outside. Whoever names the directory removes what is left in it.
+    pub fn keep_search_profiles_in(&mut self, directory: std::path::PathBuf) {
+        if let Some(probe) = &mut self.probe {
+            probe.keep_profiles_in(directory);
         }
     }
     pub fn set_date(&mut self, date: Option<dates::Date>) {
@@ -677,19 +687,35 @@ impl<C: ConversionEngine> Engine<C> {
                             self.settings.calculated_dates,
                         )
                         && let Some(page) = &mut reply.candidates
-                        && !matches!(
+                    {
+                        // What became of the focused segment's job. One that
+                        // was refused says that nothing is scored now. The
+                        // segment may also have had nothing to submit, as at
+                        // the beginning of a field: ask here as well whether
+                        // the model waits for the user, or the service for a
+                        // worker that failed. Nothing is searched or scored
+                        // for the text then, and the page says why. A
+                        // calendar year needs no model and is shown all the
+                        // same.
+                        let refused = matches!(
                             page.refinement_outcome(),
                             RefinementOutcome::Unavailable | RefinementOutcome::SetupRequired
-                        )
-                    {
-                        // The focused segment may have had nothing to submit,
-                        // as at the beginning of a field. Ask here as well
-                        // whether the model waits for the user: nothing is
-                        // searched or scored for the text then, and the page
-                        // says why. A calendar year needs no model.
-                        if pending.needs_model() && !page.refinement_pending && llm.setup_required()
-                        {
-                            page.refinement_outcome = RefinementOutcome::SetupRequired as i32;
+                        );
+                        let unserved = if !pending.needs_model() {
+                            None
+                        } else if refused {
+                            Some(page.refinement_outcome())
+                        } else if page.refinement_pending {
+                            None
+                        } else if llm.setup_required() {
+                            Some(RefinementOutcome::SetupRequired)
+                        } else if llm.paused() {
+                            Some(RefinementOutcome::Unavailable)
+                        } else {
+                            None
+                        };
+                        if let Some(outcome) = unserved {
+                            page.refinement_outcome = outcome as i32;
                         } else {
                             session.sentence = Some(pending);
                             page.refinement_pending = true;

@@ -70,11 +70,39 @@ pub enum Event {
     ProbeRequestExpired,
     ProbeCallFailed,
     ProbeTransportLost,
+    /// The engine's first worker became ready. Carries how long that took
+    /// and how much of it the engine took itself.
+    WorkerStarted,
     WorkerRestarted,
     WorkerRestartFailed,
+    /// The conversion worker was found to have ended by itself. Carries its
+    /// exit code. A worker that the engine stopped has no such record.
+    WorkerExited,
+    /// The worker answered a call in time, and took half or more of the
+    /// time the call had, where a call takes less than a millisecond.
+    /// Carries the call, the wait and the limit that the wait had. These
+    /// show how near the calls of a loaded machine come to their limits.
+    /// Only so many are recorded in a span of time; see the adapter.
+    WorkerCallSlow,
     RequestExpiredInQueue,
     RequestAbandonedByConnection,
     SyncFailed,
+    // The inference worker of the optional local model. It is off the key
+    // path, so none of these says anything about conversion.
+    /// The worker loaded the model and can score. Carries how long that
+    /// took and, after failures, which attempt in a row this was.
+    InferenceWorkerStarted,
+    /// A call got no usable answer and the worker was stopped. Carries the
+    /// call, how it ended, the wait and the limit of that wait.
+    InferenceCallFailed,
+    /// The worker's process was found to have ended by itself. Carries its
+    /// exit code. A process that could not get memory leaves with the code
+    /// kept for that; a large value is a status the system imposed.
+    InferenceWorkerExited,
+    /// The service stopped starting workers until the model is activated
+    /// again: the worker is not the registered runtime, or did not load the
+    /// registered model.
+    InferenceStopped,
     /// One peer could not be accepted; the listener continues.
     ConnectionRejected,
     /// Every connection slot is taken; the new peer was turned away.
@@ -149,11 +177,18 @@ impl Event {
             Self::ProbeRequestExpired => "probe-request-expired-before-send",
             Self::ProbeCallFailed => "probe-call-failed",
             Self::ProbeTransportLost => "probe-transport-lost",
+            Self::WorkerStarted => "worker-started",
             Self::WorkerRestarted => "worker-restarted",
             Self::WorkerRestartFailed => "worker-restart-failed",
+            Self::WorkerExited => "worker-exited",
+            Self::WorkerCallSlow => "worker-call-slow",
             Self::RequestExpiredInQueue => "request-expired-in-queue",
             Self::RequestAbandonedByConnection => "request-abandoned-by-connection",
             Self::SyncFailed => "sync-failed",
+            Self::InferenceWorkerStarted => "inference-worker-started",
+            Self::InferenceCallFailed => "inference-call-failed",
+            Self::InferenceWorkerExited => "inference-worker-exited",
+            Self::InferenceStopped => "inference-stopped",
             Self::ConnectionRejected => "connection-rejected",
             Self::ConnectionRefusedAtCapacity => "connection-refused-at-capacity",
             Self::ConnectionThreadFailed => "connection-thread-failed",
@@ -335,6 +370,13 @@ pub enum Step {
     ClearPrediction,
     DictionaryControl,
     Shutdown,
+    // The inference worker: the greeting that names its protocol and
+    // runtime, loading the model, and what a loaded worker is asked for.
+    Greeting,
+    Load,
+    Score,
+    Search,
+    Tokenize,
 }
 impl Step {
     pub fn code(self) -> &'static str {
@@ -363,6 +405,11 @@ impl Step {
             Self::ClearPrediction => "clear-prediction",
             Self::DictionaryControl => "dictionary-control",
             Self::Shutdown => "shutdown",
+            Self::Greeting => "greeting",
+            Self::Load => "load",
+            Self::Score => "score",
+            Self::Search => "search",
+            Self::Tokenize => "tokenize",
         }
     }
 }
@@ -396,6 +443,69 @@ pub enum Outcome {
     Io,
     /// Another process holds the lock of the worker's profile.
     ProfileLocked,
+    /// The reply arrived within the time allowed. Recorded only for a call
+    /// that took long; see `Event::WorkerCallSlow`.
+    Answered,
+    /// The inference worker answered, and refused what it was asked.
+    Refused(Refusal),
+}
+/// The fixed reason an inference worker gave for refusing a request. Each is
+/// one value of its protocol; none carries anything of the request.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refusal {
+    Malformed,
+    NotLoaded,
+    ModelUnreadable,
+    /// The runtime did not load the file. For the registered file, whose
+    /// digest was checked just before, this is how a runtime answers that
+    /// could not get memory, where such a request does not end the worker.
+    ModelRejected,
+    TooLong,
+    Deadline,
+    Decode,
+    Tokenizer,
+    Internal,
+    AlreadyLoaded,
+    ModelChanged,
+    UnknownModel,
+    ProfileMismatch,
+    Reserved,
+}
+impl Refusal {
+    pub const ALL: [Self; 14] = [
+        Self::Malformed,
+        Self::NotLoaded,
+        Self::ModelUnreadable,
+        Self::ModelRejected,
+        Self::TooLong,
+        Self::Deadline,
+        Self::Decode,
+        Self::Tokenizer,
+        Self::Internal,
+        Self::AlreadyLoaded,
+        Self::ModelChanged,
+        Self::UnknownModel,
+        Self::ProfileMismatch,
+        Self::Reserved,
+    ];
+    fn code(self) -> &'static str {
+        match self {
+            Self::Malformed => "refused-malformed",
+            Self::NotLoaded => "refused-not-loaded",
+            Self::ModelUnreadable => "refused-model-unreadable",
+            Self::ModelRejected => "refused-model-rejected",
+            Self::TooLong => "refused-too-long",
+            Self::Deadline => "refused-deadline",
+            Self::Decode => "refused-decode",
+            Self::Tokenizer => "refused-tokenizer",
+            Self::Internal => "refused-internal",
+            Self::AlreadyLoaded => "refused-already-loaded",
+            Self::ModelChanged => "refused-model-changed",
+            Self::UnknownModel => "refused-unknown-model",
+            Self::ProfileMismatch => "refused-profile-mismatch",
+            Self::Reserved => "refused-reserved",
+        }
+    }
 }
 impl Outcome {
     pub fn code(self) -> &'static str {
@@ -412,6 +522,8 @@ impl Outcome {
             Self::Mismatch => "mismatch",
             Self::Io => "io",
             Self::ProfileLocked => "profile-locked",
+            Self::Answered => "answered",
+            Self::Refused(refusal) => refusal.code(),
         }
     }
 }
@@ -435,10 +547,14 @@ pub enum Detail {
     /// One attempt to make a worker ready, and how long all of it took.
     /// `failure` is the step it stopped at and why. `attempt` counts the
     /// replacements tried for one failed worker; the engine's first worker
-    /// has none.
+    /// has none. `own_ms` is the part of the time that the engine itself
+    /// took, to read the artifact and to create the process. Nobody is
+    /// waited for in either, so no time limit bounds them, and a start that
+    /// was slow shows here whether a worker or this machine's disk was.
     Start {
         failure: Option<(Step, Outcome)>,
         elapsed_ms: u32,
+        own_ms: Option<(u32, u32)>,
         attempt: Option<u32>,
     },
 }
@@ -459,7 +575,26 @@ impl Detail {
         Self::Start {
             failure,
             elapsed_ms: milliseconds(elapsed),
+            own_ms: None,
             attempt,
+        }
+    }
+    /// Adds to the record of a start what the engine itself took to read the
+    /// artifact and to create the process. Any other record is left as it is.
+    pub fn with_own_work(self, verify: Duration, spawn: Duration) -> Self {
+        match self {
+            Self::Start {
+                failure,
+                elapsed_ms,
+                attempt,
+                ..
+            } => Self::Start {
+                failure,
+                elapsed_ms,
+                own_ms: Some((milliseconds(verify), milliseconds(spawn))),
+                attempt,
+            },
+            other => other,
         }
     }
     /// What two occurrences must share to be one run. A duration differs on
@@ -477,6 +612,7 @@ impl Detail {
             } => Self::Start {
                 failure,
                 elapsed_ms: 0,
+                own_ms: None,
                 attempt,
             },
             other => other,
@@ -491,6 +627,19 @@ impl Detail {
 }
 fn milliseconds(duration: Duration) -> u32 {
     u32::try_from(duration.as_millis()).unwrap_or(u32::MAX)
+}
+/// How a process ended, as the one number a record carries: its exit code,
+/// or on Unix the number a shell gives for the signal that ended it.
+pub fn exit_code(status: std::process::ExitStatus) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal as u32;
+        }
+    }
+    // A Windows exit code is unsigned; a status value fills 32 bits.
+    status.code().unwrap_or(-1) as u32
 }
 
 enum Message {
@@ -640,12 +789,16 @@ impl Line {
             Detail::Start {
                 failure,
                 elapsed_ms,
+                own_ms,
                 attempt,
             } => {
                 if let Some((step, outcome)) = failure {
                     let _ = write!(line, " stage={} result={}", step.code(), outcome.code());
                 }
                 let _ = write!(line, " elapsed_ms={elapsed_ms}");
+                if let Some((verify, spawn)) = own_ms {
+                    let _ = write!(line, " verify_ms={verify} spawn_ms={spawn}");
+                }
                 attempt.map_or(Ok(()), |attempt| write!(line, " attempt={attempt}"))
             }
         };
@@ -934,15 +1087,148 @@ mod tests {
             ),
             "7 pid=42 worker-restarted elapsed_ms=1820 attempt=1\n"
         );
+        // A start of the conversion worker also says how much of its time
+        // the engine took itself, reading the artifact and creating the
+        // process: the part that no time limit bounds.
+        let at_sign_in = Detail::start(None, millis(18_012), None);
+        assert_eq!(
+            format(
+                Event::WorkerStarted,
+                at_sign_in.with_own_work(millis(17_500), millis(210)),
+                0
+            ),
+            "7 pid=42 worker-started elapsed_ms=18012 verify_ms=17500 spawn_ms=210\n"
+        );
+        let unanswered = Detail::start(
+            Some((Step::Version, Outcome::TimedOut)),
+            millis(67_400),
+            Some(2),
+        );
+        assert_eq!(
+            format(
+                Event::WorkerRestartFailed,
+                unanswered.with_own_work(millis(37_347), millis(12)),
+                0
+            ),
+            "7 pid=42 worker-restart-failed stage=version result=timed-out elapsed_ms=67400 verify_ms=37347 spawn_ms=12 attempt=2\n"
+        );
+        // Only the record of a start has such a part.
+        let exit = Detail::ExitCode(1);
+        assert_eq!(exit.with_own_work(millis(1), millis(1)), exit);
         // A duration too long for the field is written as its largest value.
         assert_eq!(
             Detail::start(None, Duration::from_secs(u64::MAX), None),
             Detail::Start {
                 failure: None,
                 elapsed_ms: u32::MAX,
+                own_ms: None,
                 attempt: None
             }
         );
+    }
+    #[test]
+    fn the_inference_worker_is_recorded_by_call_outcome_and_exit_code() {
+        let format = |event, detail| {
+            Line {
+                at: 7,
+                event,
+                detail,
+                repeated: 0,
+            }
+            .format(42)
+        };
+        let millis = Duration::from_millis;
+        assert_eq!(
+            format(
+                Event::InferenceWorkerStarted,
+                Detail::start(None, millis(420), None)
+            ),
+            "7 pid=42 inference-worker-started elapsed_ms=420\n"
+        );
+        // After two failures in a row, the start that worked was the third.
+        assert_eq!(
+            format(
+                Event::InferenceWorkerStarted,
+                Detail::start(None, millis(455), Some(3))
+            ),
+            "7 pid=42 inference-worker-started elapsed_ms=455 attempt=3\n"
+        );
+        // A call says what it saw: here a pipe that closed. Why the process
+        // ended is in the record of its exit.
+        let load = |outcome| Detail::call(Step::Load, outcome, millis(5512), millis(20_000));
+        assert_eq!(
+            format(Event::InferenceCallFailed, load(Outcome::ReadEof)),
+            "7 pid=42 inference-call-failed call=load result=read-eof elapsed_ms=5512 budget_ms=20000\n"
+        );
+        assert_eq!(
+            format(
+                Event::InferenceCallFailed,
+                load(Outcome::Refused(Refusal::ModelRejected))
+            ),
+            "7 pid=42 inference-call-failed call=load result=refused-model-rejected elapsed_ms=5512 budget_ms=20000\n"
+        );
+        assert_eq!(
+            format(
+                Event::InferenceCallFailed,
+                Detail::call(Step::Score, Outcome::TimedOut, millis(900), millis(900))
+            ),
+            "7 pid=42 inference-call-failed call=score result=timed-out elapsed_ms=900 budget_ms=900\n"
+        );
+        // The code a worker keeps for memory it could not get is its own
+        // and small; a status the system imposed is written as documented.
+        assert_eq!(
+            format(Event::InferenceWorkerExited, Detail::ExitCode(12)),
+            "7 pid=42 inference-worker-exited code=12\n"
+        );
+        assert_eq!(
+            format(Event::InferenceWorkerExited, Detail::ExitCode(0xc000_0409)),
+            "7 pid=42 inference-worker-exited code=0xc0000409\n"
+        );
+        assert_eq!(
+            format(Event::InferenceStopped, Detail::None),
+            "7 pid=42 inference-stopped\n"
+        );
+        // The conversion worker has the same two kinds of record, and one
+        // for an answer that came in time and took long.
+        assert_eq!(
+            format(Event::WorkerExited, Detail::ExitCode(0xc000_0005)),
+            "7 pid=42 worker-exited code=0xc0000005\n"
+        );
+        assert_eq!(
+            format(
+                Event::WorkerCallSlow,
+                Detail::call(Step::SendKey, Outcome::Answered, millis(312), millis(400))
+            ),
+            "7 pid=42 worker-call-slow call=send-key result=answered elapsed_ms=312 budget_ms=400\n"
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_process_ended_by_a_signal_is_recorded_as_a_shell_would_report_it() {
+        let ended = |script: &str| {
+            let status = std::process::Command::new("sh")
+                .args(["-c", script])
+                .status()
+                .unwrap();
+            exit_code(status)
+        };
+        assert_eq!(ended("exit 12"), 12);
+        assert_eq!(ended("kill -9 $$"), 137);
+        assert_eq!(ended("kill -ABRT $$"), 134);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn an_exit_code_is_recorded_as_the_system_reports_it() {
+        let ended = |code: &str| {
+            let status = std::process::Command::new("cmd")
+                .args(["/d", "/c", "exit", code])
+                .status()
+                .unwrap();
+            exit_code(status)
+        };
+        assert_eq!(ended("12"), 12);
+        // A status value fills 32 bits and is not a negative number.
+        assert_eq!(ended("-1073740791"), 0xc000_0409);
     }
     #[test]
     fn every_step_and_outcome_has_its_own_name_of_plain_letters() {
@@ -971,9 +1257,14 @@ mod tests {
             Step::ClearPrediction,
             Step::DictionaryControl,
             Step::Shutdown,
+            Step::Greeting,
+            Step::Load,
+            Step::Score,
+            Step::Search,
+            Step::Tokenize,
         ]
         .map(Step::code);
-        let outcomes = [
+        let mut outcomes = [
             Outcome::Expired,
             Outcome::TimedOut,
             Outcome::WriteIo,
@@ -986,8 +1277,11 @@ mod tests {
             Outcome::Mismatch,
             Outcome::Io,
             Outcome::ProfileLocked,
+            Outcome::Answered,
         ]
-        .map(Outcome::code);
+        .map(Outcome::code)
+        .to_vec();
+        outcomes.extend(Refusal::ALL.map(|refusal| Outcome::Refused(refusal).code()));
         for names in [&steps[..], &outcomes[..]] {
             for (index, name) in names.iter().enumerate() {
                 assert!(!names[..index].contains(name), "{name}");
@@ -1039,12 +1333,17 @@ mod tests {
                 line(14, Event::WorkerRestarted, 0)
             ]
         );
-        // The same holds for attempts to start a worker.
+        // The same holds for attempts to start a worker, and for the part of
+        // their time that the engine took itself.
         let failed = |elapsed| {
             Detail::start(
                 Some((Step::Version, Outcome::TimedOut)),
                 Duration::from_millis(elapsed),
                 Some(1),
+            )
+            .with_own_work(
+                Duration::from_millis(elapsed - 30_000),
+                Duration::from_millis(7),
             )
         };
         let mut run = Run::default();

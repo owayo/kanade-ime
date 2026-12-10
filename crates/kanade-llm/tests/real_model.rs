@@ -422,13 +422,13 @@ fn the_worker_bounds_its_work_and_refuses_other_files() {
         marked.candidates[2].push_str(marker);
         assert_eq!(
             worker.score(&marked, limits::BUDGET_MS, Duration::from_secs(2)),
-            Err(Failure::Refused(Fault::Reserved))
+            Err(Failure::Unsent(Fault::Reserved))
         );
         let mut marked = job(&format!("今日{marker}は"));
         marked.suffix = "を聞く".into();
         assert_eq!(
             worker.score(&marked, limits::BUDGET_MS, Duration::from_secs(2)),
-            Err(Failure::Refused(Fault::Reserved))
+            Err(Failure::Unsent(Fault::Reserved))
         );
     }
     assert!(worker.alive());
@@ -991,13 +991,13 @@ mod fixtures {
         assert!(scores(&mut first, &bracket).unwrap()[0].is_some());
         assert_eq!(
             scores(&mut second, &bracket),
-            Err(Failure::Refused(Fault::Reserved))
+            Err(Failure::Unsent(Fault::Reserved))
         );
         let mut private = job("今日は");
         private.candidates[0] = "\u{E082}公園".into();
         assert_eq!(
             scores(&mut first, &private),
-            Err(Failure::Refused(Fault::Reserved))
+            Err(Failure::Unsent(Fault::Reserved))
         );
         assert!(scores(&mut second, &private).is_ok());
 

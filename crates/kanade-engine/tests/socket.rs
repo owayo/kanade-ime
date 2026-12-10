@@ -558,6 +558,14 @@ impl Fixture {
 fn named(event: &str, name: &str) -> bool {
     event.split(' ').next() == Some(name)
 }
+/// Whether a record tells of a worker that failed, ended or was replaced.
+/// A worker that started, and one that answered late and in time, are no
+/// such record.
+fn troubled(event: &str) -> bool {
+    event.starts_with("worker-")
+        && !named(event, "worker-started")
+        && !named(event, "worker-call-slow")
+}
 fn typing(client: &mut Client<DeadlineStream>, editor: &mut Editor, text: &str) {
     for ch in text.chars() {
         assert!(client.key(
@@ -611,10 +619,7 @@ fn a_slow_worker_keeps_its_process_its_connection_and_the_composition() {
     assert!(press(&mut client, &mut editor, SpecialKey::Enter));
     assert_eq!(editor.committed, "かな");
     let events = fixture.events();
-    assert!(
-        !events.iter().any(|event| event.starts_with("worker-")),
-        "{events:?}"
-    );
+    assert!(!events.iter().any(|event| troubled(event)), "{events:?}");
 }
 
 #[test]
@@ -861,8 +866,5 @@ fn shortcuts_and_a_rejected_edit_elsewhere_do_not_restart_the_worker() {
     assert_eq!(fixture.worker(), Some(worker));
     assert!(fixture.engine_is_running());
     let events = fixture.events();
-    assert!(
-        !events.iter().any(|event| event.starts_with("worker-")),
-        "{events:?}"
-    );
+    assert!(!events.iter().any(|event| troubled(event)), "{events:?}");
 }

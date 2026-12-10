@@ -13,6 +13,7 @@ use kanade_ipc::{Privacy, Revision};
 
 pub mod frame;
 pub mod manager;
+pub mod memory;
 pub mod process;
 pub mod profile;
 pub mod prompt;

@@ -21,6 +21,18 @@ pub const SLOW_CONFIGURATION: &str = "KANADE_FAULT_SLOW_CONFIGURATION";
 /// A file that receives one line for each reply held back, so a test can tell
 /// that the delay it asked for was met.
 pub const RECORD: &str = "KANADE_FAULT_RECORD";
+/// Makes reading the artifact of every live worker take this many
+/// milliseconds longer, as a busy disk does at sign-in. The wait is taken
+/// where the file is read, before any process exists.
+pub const SLOW_VERIFICATION: &str = "KANADE_FAULT_SLOW_VERIFICATION";
+
+/// Waits as `SLOW_VERIFICATION` says, if it says anything.
+pub(crate) fn hold_verification() {
+    let planned = std::env::var(SLOW_VERIFICATION).ok();
+    if let Some(delay) = planned.and_then(|delay| delay.parse().ok()) {
+        std::thread::sleep(Duration::from_millis(delay));
+    }
+}
 
 static LIVE_WORKERS: AtomicU32 = AtomicU32::new(0);
 

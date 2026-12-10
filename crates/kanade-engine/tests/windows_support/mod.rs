@@ -39,6 +39,14 @@ unsafe extern "system" {
     fn TerminateProcess(process: Handle, code: u32) -> i32;
     fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
     fn CloseHandle(handle: Handle) -> i32;
+    fn CreateJobObjectW(security: *const c_void, name: *const u16) -> Handle;
+    fn SetInformationJobObject(
+        job: Handle,
+        class: u32,
+        information: *const c_void,
+        length: u32,
+    ) -> i32;
+    fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
 }
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -53,7 +61,80 @@ unsafe extern "system" {
 }
 const SUSPEND_RESUME: u32 = 0x0800;
 const TERMINATE: u32 = 0x0001;
+const SET_QUOTA: u32 = 0x0100;
 const SYNCHRONIZE: u32 = 0x0010_0000;
+
+#[repr(C)]
+#[derive(Default)]
+struct BasicLimits {
+    process_user_time: i64,
+    job_user_time: i64,
+    flags: u32,
+    minimum_working_set: usize,
+    maximum_working_set: usize,
+    active_processes: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+/// `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`.
+#[repr(C)]
+#[derive(Default)]
+struct ExtendedLimits {
+    basic: BasicLimits,
+    io: [u64; 6],
+    process_memory: usize,
+    job_memory: usize,
+    peak_process_memory: usize,
+    peak_job_memory: usize,
+}
+/// A limit on the memory that each process of a job may commit, as a
+/// machine sets one for every process when it has no memory left. A process
+/// put under it stays there, and so does every process it creates from then
+/// on. Nothing is ended when the limit is let go.
+pub struct MemoryLimit(Handle);
+impl MemoryLimit {
+    /// Puts `process` under a limit of `megabytes` for itself and for each
+    /// process it creates from now on. Those it has already created are not
+    /// under it.
+    pub fn on(process: u32, megabytes: usize) -> Self {
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        assert!(!job.is_null(), "cannot create a job");
+        let limit = Self(job);
+        limit.set(Some(megabytes));
+        let handle = open(process, SET_QUOTA | TERMINATE);
+        let assigned = unsafe { AssignProcessToJobObject(job, handle) };
+        unsafe { CloseHandle(handle) };
+        assert_ne!(assigned, 0, "{}", io::Error::last_os_error());
+        limit
+    }
+    /// Changes the limit; `None` lifts it.
+    pub fn set(&self, megabytes: Option<usize>) {
+        // JOB_OBJECT_LIMIT_PROCESS_MEMORY
+        let mut limits = ExtendedLimits::default();
+        if let Some(megabytes) = megabytes {
+            limits.basic.flags = 0x100;
+            limits.process_memory = megabytes << 20;
+        }
+        // JobObjectExtendedLimitInformation
+        let set = unsafe {
+            SetInformationJobObject(
+                self.0,
+                9,
+                (&raw const limits).cast(),
+                std::mem::size_of::<ExtendedLimits>() as u32,
+            )
+        };
+        assert_ne!(set, 0, "{}", io::Error::last_os_error());
+    }
+}
+impl Drop for MemoryLimit {
+    fn drop(&mut self) {
+        // The processes may live on; they are not to stay limited.
+        self.set(None);
+        unsafe { CloseHandle(self.0) };
+    }
+}
 
 fn open(process: u32, access: u32) -> Handle {
     let handle = unsafe { OpenProcess(access, 0, process) };
@@ -176,6 +257,14 @@ pub fn events(path: &Path) -> Vec<String> {
         .filter_map(|line| line.splitn(3, ' ').nth(2).map(str::to_owned))
         .collect()
 }
+/// Whether a record tells of a worker that failed, ended or was replaced,
+/// or of an engine that ended for it. A worker that started, and one that
+/// answered late and in time, are no such record.
+pub fn troubled(event: &str) -> bool {
+    let fine = ["worker-started ", "worker-call-slow "];
+    event.starts_with("fatal-")
+        || (event.starts_with("worker-") && !fine.iter().any(|name| event.starts_with(name)))
+}
 pub fn label(name: &str) -> String {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     format!(
@@ -249,6 +338,19 @@ impl Engine {
             std::fs::write(path, contents).unwrap();
         }
         let mut engine = Self::spawn_in(&label(name), data, |_| {});
+        engine.wait_for_start(1);
+        engine
+    }
+    /// Starts with a data directory that `populate` filled and a command
+    /// changed by `prepare`, and waits for it to serve.
+    pub fn start_prepared(
+        name: &str,
+        populate: impl FnOnce(&Path),
+        prepare: impl FnOnce(&mut Command),
+    ) -> Self {
+        let data = tempfile::tempdir().unwrap();
+        populate(data.path());
+        let mut engine = Self::spawn_in(&label(name), data, prepare);
         engine.wait_for_start(1);
         engine
     }

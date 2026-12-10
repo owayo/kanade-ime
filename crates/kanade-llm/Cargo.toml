@@ -30,5 +30,10 @@ name = "kanade-llm-worker"
 path = "src/bin/worker.rs"
 required-features = ["llama"]
 
+# Runs itself again in a process for each case, with the worker's allocator.
+[[test]]
+name = "exhaustion"
+harness = false
+
 [lints]
 workspace = true

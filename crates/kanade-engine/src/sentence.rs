@@ -1399,6 +1399,14 @@ impl<C: ConversionEngine> Engine<C> {
         pending: &mut Pending,
     ) -> Scan {
         if pending.queue.is_none() {
+            // A service that takes no job is not searched for: the search
+            // would end in a job that is refused. This is asked here, where
+            // a search begins, because the service can have stopped since
+            // the key that reserved this comparison.
+            if llm.setup_required() || llm.paused() {
+                pending.search = None;
+                return Scan::Finished(None, refine::unscored(Some(llm)));
+            }
             let years = pending.year.is_some();
             let proposals = if let Some(worker) = probe {
                 if pending.search.is_none() {

@@ -16,6 +16,8 @@ struct Calls {
     keys: u32,
     selects: Vec<String>,
     submits: u32,
+    /// Sessions opened beside a conversion to look for other spellings.
+    searches: u32,
 }
 /// A minimal conversion backend: one composition, fixed candidates per segment.
 #[derive(Default)]
@@ -89,6 +91,12 @@ fn table(reading: &str) -> Vec<(String, Vec<&'static str>, usize)> {
             ("にせん".into(), vec!["二千"], 0),
             ("いちねんの".into(), vec!["一年の"], 0),
             ("あめ".into(), vec!["雨", "飴"], 0),
+        ],
+        // A year behind a segment that has choices to score.
+        "あめはにせんいちねん" => vec![
+            ("あめは".into(), vec!["雨は", "飴は"], 0),
+            ("にせん".into(), vec!["二千"], 0),
+            ("いちねん".into(), vec!["一年"], 0),
         ],
         other => one(other, vec!["候補一", "候補二"]),
     }
@@ -185,6 +193,7 @@ impl ConversionEngine for Backend {
     }
     fn create_session(&mut self) -> Result<SessionId> {
         if self.converting {
+            self.calls.lock().unwrap().searches += 1;
             self.probe = Some(Box::default());
             Ok(SessionId::scripted(2))
         } else {
@@ -283,6 +292,8 @@ struct Script {
     refuse: bool,
     /// The model waits for the user in the settings.
     setup_required: bool,
+    /// The service waits before it starts a worker again.
+    paused: bool,
     /// Jobs offered, including the refused ones.
     offered: u32,
     /// Windows handed over for a search, when searches are served.
@@ -302,6 +313,9 @@ struct Reranker(Arc<Mutex<Script>>);
 impl Rerank for Reranker {
     fn setup_required(&self) -> bool {
         self.0.lock().unwrap().setup_required
+    }
+    fn paused(&self) -> bool {
+        self.0.lock().unwrap().paused
     }
     fn submit(&self, job: Job) -> Option<u64> {
         let mut script = self.0.lock().unwrap();
@@ -721,6 +735,101 @@ fn a_model_that_waits_for_the_settings_is_reported_instead_of_scored() {
             "{name}"
         );
         assert!(f.llm.0.lock().unwrap().offered > 0, "{name}");
+    }
+}
+
+#[test]
+fn a_service_that_waits_for_its_worker_is_not_handed_a_search() {
+    let pause = |f: &mut Fixture| {
+        let mut script = f.llm.0.lock().unwrap();
+        script.refuse = true;
+        script.paused = true;
+    };
+    let searches = |f: &Fixture| f.calls.lock().unwrap().searches;
+    // The worker failed, and the service takes no job until a wait is over.
+    // A conversion whose whole text would be compared is not searched for
+    // that: the search would end in a job that is refused.
+    for (name, preceding) in [
+        ("beginning of a field", ""),
+        ("single choice in focus", "昨日は"),
+    ] {
+        // The service waits already when the conversion is made.
+        let mut f = fixture(settings(true));
+        f.context.preceding_text = preceding.into();
+        pause(&mut f);
+        let reply = f.convert("かめらでとります");
+        assert!(!page(&reply).refinement_pending, "{name}");
+        assert_eq!(
+            page(&reply).refinement_outcome(),
+            RefinementOutcome::Unavailable,
+            "{name}"
+        );
+        let response::Body::Candidates(update) = preview_poll(&mut f, &reply) else {
+            panic!("{name}: nothing may be previewed");
+        };
+        assert!(update.candidates.is_none() && !update.pending, "{name}");
+        assert_eq!(
+            update.refinement_outcome(),
+            RefinementOutcome::Unavailable,
+            "{name}"
+        );
+        // No job was offered, nothing was searched, and the user is not
+        // sent to the settings.
+        assert_eq!(f.llm.0.lock().unwrap().offered, 0, "{name}");
+        assert_eq!(searches(&f), 0, "{name}");
+
+        // The worker fails after the conversion and before its first poll.
+        let mut f = fixture(settings(true));
+        f.context.preceding_text = preceding.into();
+        let reply = f.convert("かめらでとります");
+        assert!(page(&reply).refinement_pending, "{name}");
+        pause(&mut f);
+        let response::Body::Candidates(update) = preview_poll(&mut f, &reply) else {
+            panic!("{name}: nothing may be previewed");
+        };
+        assert!(update.candidates.is_none() && !update.pending, "{name}");
+        assert_eq!(
+            update.refinement_outcome(),
+            RefinementOutcome::Unavailable,
+            "{name}"
+        );
+        assert_eq!(f.llm.0.lock().unwrap().offered, 0, "{name}");
+        assert_eq!(searches(&f), 0, "{name}");
+    }
+    // A service that is served is searched: the count above is of this.
+    let mut f = fixture(settings(true));
+    f.context.preceding_text.clear();
+    let reply = f.convert("かめらでとります");
+    preview_poll(&mut f, &reply);
+    assert_eq!(searches(&f), 1);
+
+    // A calendar year needs no model. It is shown without a search, whether
+    // the service waited before the conversion or only before the poll, and
+    // also where the focused segment had a job that was refused.
+    let mut config = settings(true);
+    config.calculated_dates = true;
+    for (reading, year, pause_first) in [
+        ("にせんいちねんのあめ", "2001年の雨", true),
+        ("にせんいちねんのあめ", "2001年の雨", false),
+        ("あめはにせんいちねん", "雨は2001年", true),
+    ] {
+        let mut f = fixture(config.clone());
+        if pause_first {
+            pause(&mut f);
+        }
+        let initial = f.convert(reading);
+        assert!(page(&initial).refinement_pending, "{reading}");
+        pause(&mut f);
+        assert_eq!(
+            previewed(&mut f, &initial).as_deref(),
+            Some(year),
+            "{reading}"
+        );
+        assert_eq!(searches(&f), 0, "{reading}");
+        // The segment in focus offered one job where it has choices, and
+        // only while the service still took jobs.
+        let jobs = usize::from(reading.starts_with("あめは") && !pause_first);
+        assert_eq!(f.llm.jobs(), jobs, "{reading}");
     }
 }
 
