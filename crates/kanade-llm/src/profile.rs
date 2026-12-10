@@ -290,14 +290,14 @@ pub static TSUMUGI: Profile = Profile {
 /// The fixed model used by the engine and isolated worker.
 pub static CATALOG: &[Model] = &[Model {
     id: "tsumugi-s-f16",
-    name: "Tsumugi 26.11.107",
+    name: "Tsumugi 26.12.100",
     file_name: "tsumugi.gguf",
     size: 66507360,
-    sha256: "557776033af93eda3cba793182bc3919d2f5752e5f5828c36cb39e50a2d8eb5b",
+    sha256: "7b06234057ac6446763d3f7a5acbba2cb275c5722d39df1fad8ef0f1c020f349",
     license: "LicenseRef-Kanade-Model-1.0",
     license_url: "https://github.com/owayo/kanade-ime/blob/main/docs/llm.md#tsumugi-model",
     source_url: "https://github.com/owayo/kanade-ime/blob/main/docs/llm.md",
-    revision: "da15ae2bd4d0aea635ebeece8c1d894157e057158367c2996b6ddab46bc8aa83",
+    revision: "1e5dd27bf3afc45cdc05a3a5177d33854dd2558efe612930f32e2c226bf67b7c",
     attribution: "Kanade",
     profile: &TSUMUGI,
     preview: Preview {
@@ -634,7 +634,7 @@ mod tests {
         assert_eq!(model.size, 66507360);
         assert_eq!(
             model.sha256,
-            "557776033af93eda3cba793182bc3919d2f5752e5f5828c36cb39e50a2d8eb5b"
+            "7b06234057ac6446763d3f7a5acbba2cb275c5722d39df1fad8ef0f1c020f349"
         );
         assert_eq!(model.license, "LicenseRef-Kanade-Model-1.0");
         let profile = model.profile;
@@ -839,7 +839,7 @@ mod tests {
         assert!(terms.contains("最大 40 文字"));
         assert_eq!(
             terms_sha256(model),
-            "a6b016522d0f08f81fc8ce464a863ea70b941d6facda78e24d984da346858166"
+            "8376d1e3b365942408646c720b8525828419f2fbdfd482da243ecc98ba3a16c1"
         );
         // Terms name the model, so no consent carries over to another one.
         assert_ne!(terms_sha256(fixture::alt()), terms_sha256(model));

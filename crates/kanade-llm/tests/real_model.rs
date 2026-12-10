@@ -266,7 +266,7 @@ fn tsumugi_scores_match_the_training_implementation() {
             "",
             "を聞く",
             &["公園", "講演", "公演", "後援"],
-            &[3238645405, 3205878681, 3227000891, 3230923377],
+            &[3239521645, 3205055798, 3229501033, 3231749984],
         ),
         // A space in the context: mapped by the profile, as it was by the
         // engine before.
@@ -276,7 +276,7 @@ fn tsumugi_scores_match_the_training_implementation() {
             "",
             "で遊んだ",
             &["公園", "講演"],
-            &[3164162003, 3233156734],
+            &[3163324822, 3233806181],
         ),
         (
             "彼は",
@@ -284,7 +284,7 @@ fn tsumugi_scores_match_the_training_implementation() {
             "今日は",
             "を渡る",
             &["橋", "箸", "端"],
-            &[3200510783, 3223356713, 3234366365],
+            &[3201295510, 3223105088, 3236708066],
         ),
         (
             "",
@@ -292,7 +292,7 @@ fn tsumugi_scores_match_the_training_implementation() {
             "雑誌に",
             "",
             &["乗ります", "載ります"],
-            &[3240912182, 3112091137],
+            &[3239823455, 3114384908],
         ),
     ];
     let mut worker = Worker::spawn(Path::new(WORKER)).unwrap();

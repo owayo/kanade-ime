@@ -18,17 +18,17 @@ backend = "cpu"
 build_env = "GGML_METAL=OFF"
 
 [model."tsumugi-s-f16"]
-version = "26.11.107"
+version = "26.12.100"
 profile = "tsumugi-s"
 source = "https://github.com/owayo/kanade-ime/blob/main/docs/llm.md"
-revision = "da15ae2bd4d0aea635ebeece8c1d894157e057158367c2996b6ddab46bc8aa83"
+revision = "1e5dd27bf3afc45cdc05a3a5177d33854dd2558efe612930f32e2c226bf67b7c"
 file = "tsumugi.gguf"
 release_repository = "owayo/kanade-ime"
 size = 66507360
-sha256 = "557776033af93eda3cba793182bc3919d2f5752e5f5828c36cb39e50a2d8eb5b"
+sha256 = "7b06234057ac6446763d3f7a5acbba2cb275c5722d39df1fad8ef0f1c020f349"
 license = "LicenseRef-Kanade-Model-1.0"
 attribution = "Kanade"
-terms_sha256 = "a6b016522d0f08f81fc8ce464a863ea70b941d6facda78e24d984da346858166"
+terms_sha256 = "8376d1e3b365942408646c720b8525828419f2fbdfd482da243ecc98ba3a16c1"
 # Score leads that change the displayed conversion, fitted to these weights.
 preview = "sentence=3 clause=3 runner_up=0.75 added=2 ending=1.5 rank=0.75 digits_seen=0 digits=4 shortlist=6 shortlist_cost=32 rounds=2 katakana=0 beam=2 change=1.5 dot=2"
 
