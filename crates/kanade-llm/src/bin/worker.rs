@@ -11,6 +11,7 @@ use kanade_llm::{
     Job, Lattice, Path, SPAN_STEP,
     frame::{self, Fault, Loaded, Reply, Request},
     limits,
+    memory::{self, LeaveWhenExhausted},
     profile::{self, Profile},
 };
 use sha2::{Digest, Sha256};
@@ -20,7 +21,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// A request for memory that cannot be satisfied ends the worker at once
+/// with the exit code kept for that. See `kanade_llm::memory`.
+#[global_allocator]
+static ALLOCATOR: LeaveWhenExhausted = LeaveWhenExhausted;
+
 fn main() {
+    // The runtime's allocations get the same end as this program's.
+    memory::leave_when_the_runtime_is_exhausted();
     let mut input = io::stdin().lock();
     let Some(mut output) = private_output() else {
         return;
@@ -520,6 +528,67 @@ mod llama {
         }
     }
 
+    /// The tokens handed to the runtime at once, each with its position, its
+    /// sequence and whether what follows it is wanted. The arrays are this
+    /// program's own memory. The runtime's constructor for them takes each
+    /// piece with `malloc` and checks none, so a piece it did not get would
+    /// be written through; an allocation of this program that fails ends
+    /// the worker with the exit code kept for that.
+    struct Batch {
+        tokens: Vec<sys::llama_token>,
+        positions: Vec<sys::llama_pos>,
+        /// How many sequences an entry belongs to: always one.
+        counts: Vec<i32>,
+        sequences: Vec<sys::llama_seq_id>,
+        /// For each entry, where its sequence stands in `sequences`; filled
+        /// in when the batch is handed over. One more entry, always null,
+        /// ends the list as the runtime's own does.
+        places: Vec<*mut sys::llama_seq_id>,
+        wanted: Vec<i8>,
+    }
+    impl Batch {
+        fn new(entries: usize) -> Self {
+            Self {
+                tokens: vec![0; entries],
+                positions: vec![0; entries],
+                counts: vec![1; entries],
+                sequences: vec![0; entries],
+                places: vec![ptr::null_mut(); entries + 1],
+                wanted: vec![0; entries],
+            }
+        }
+        /// Puts one token at `index`.
+        fn set(&mut self, index: usize, token: i32, position: usize, sequence: i32, wanted: bool) {
+            self.tokens[index] = token;
+            self.positions[index] = position as i32;
+            self.sequences[index] = sequence;
+            self.wanted[index] = wanted as i8;
+        }
+        /// The first `entries` tokens as the runtime reads them. What is
+        /// returned points into this batch and is for the call that follows.
+        fn first(&mut self, entries: usize) -> sys::llama_batch {
+            assert!(entries <= self.tokens.len());
+            let sequences = self.sequences.as_mut_ptr();
+            for (index, place) in self.places[..entries].iter_mut().enumerate() {
+                // SAFETY: `index` is inside the allocation of `sequences`.
+                *place = unsafe { sequences.add(index) };
+            }
+            sys::llama_batch {
+                n_tokens: entries as i32,
+                token: self.tokens.as_mut_ptr(),
+                embd: ptr::null_mut(),
+                pos: self.positions.as_mut_ptr(),
+                n_seq_id: self.counts.as_mut_ptr(),
+                seq_id: self.places.as_mut_ptr(),
+                logits: self.wanted.as_mut_ptr(),
+            }
+        }
+        /// Forgets the tokens of the request that used the batch last.
+        fn clear(&mut self) {
+            self.tokens.fill(0);
+        }
+    }
+
     /// Sequences of one context. A search holds one for every text it is
     /// still writing; they share the cells of what they have in common.
     const SEQUENCES: u32 = 128;
@@ -532,7 +601,7 @@ mod llama {
         model: *mut sys::llama_model,
         context: *mut sys::llama_context,
         vocab: *const sys::llama_vocab,
-        batch: sys::llama_batch,
+        batch: Batch,
         clock: Box<Clock>,
         vocab_size: usize,
         end: i32,
@@ -549,7 +618,6 @@ mod llama {
             // SAFETY: each pointer was returned by the matching constructor and
             // is released exactly once.
             unsafe {
-                sys::llama_batch_free(self.batch);
                 sys::llama_free(self.context);
                 sys::llama_model_free(self.model);
             }
@@ -624,7 +692,7 @@ mod llama {
                     return Err(Fault::ModelRejected);
                 }
                 let vocab = sys::llama_model_get_vocab(model);
-                let batch = sys::llama_batch_init(limits::CONTEXT_TOKENS as i32, 0, 1);
+                let batch = Batch::new(limits::CONTEXT_TOKENS as usize);
                 let mut runtime = Self {
                     prior: None,
                     model,
@@ -806,14 +874,9 @@ mod llama {
             self.clock.limit.store(u64::MAX, Ordering::Relaxed);
             self.free.clear();
             self.base = 0;
-            // SAFETY: the live context owns its memory and the batch was
-            // allocated for CONTEXT_TOKENS entries in Runtime::load.
-            unsafe {
-                sys::llama_memory_clear(sys::llama_get_memory(self.context), true);
-                std::slice::from_raw_parts_mut(self.batch.token, limits::CONTEXT_TOKENS as usize)
-                    .fill(0);
-                self.batch.n_tokens = 0;
-            }
+            // SAFETY: the live context owns its memory.
+            unsafe { sys::llama_memory_clear(sys::llama_get_memory(self.context), true) };
+            self.batch.clear();
         }
         fn score_before_deadline(
             &mut self,
@@ -914,20 +977,15 @@ mod llama {
             if position + tokens.len() > limits::CONTEXT_TOKENS as usize {
                 return Err(Fault::TooLong);
             }
-            // SAFETY: the batch was allocated for `CONTEXT_TOKENS` entries with
-            // one sequence id each, and `tokens` fits as checked above.
-            unsafe {
-                for (index, token) in tokens.iter().enumerate() {
-                    *self.batch.token.add(index) = *token;
-                    *self.batch.pos.add(index) = (position + index) as i32;
-                    *self.batch.n_seq_id.add(index) = 1;
-                    *(*self.batch.seq_id.add(index)) = 0;
-                    *self.batch.logits.add(index) = (all_logits || index + 1 == tokens.len()) as i8;
-                }
-                self.batch.n_tokens = tokens.len() as i32;
-                if sys::llama_decode(self.context, self.batch) != 0 {
-                    return Err(Fault::Decode);
-                }
+            for (index, token) in tokens.iter().enumerate() {
+                let wanted = all_logits || index + 1 == tokens.len();
+                self.batch.set(index, *token, position + index, 0, wanted);
+            }
+            let batch = self.batch.first(tokens.len());
+            // SAFETY: the batch holds `tokens.len()` entries of the arrays
+            // that this runtime owns, which fit as checked above.
+            if unsafe { sys::llama_decode(self.context, batch) } != 0 {
+                return Err(Fault::Decode);
             }
             Ok(())
         }
@@ -966,9 +1024,7 @@ mod llama {
                     return Err(Fault::TooLong);
                 }
                 let sequence = self.free.pop().ok_or(Fault::TooLong)?;
-                // SAFETY: both sequences are below SEQUENCES, the batch holds
-                // CONTEXT_TOKENS entries with one sequence each, and `index`
-                // is below that as checked above.
+                // SAFETY: both sequences are below SEQUENCES.
                 unsafe {
                     sys::llama_memory_seq_cp(
                         sys::llama_get_memory(self.context),
@@ -977,20 +1033,15 @@ mod llama {
                         -1,
                         -1,
                     );
-                    *self.batch.token.add(index) = step.token;
-                    *self.batch.pos.add(index) = position as i32;
-                    *self.batch.n_seq_id.add(index) = 1;
-                    *(*self.batch.seq_id.add(index)) = sequence;
-                    *self.batch.logits.add(index) = 1;
                 }
+                self.batch.set(index, step.token, position, sequence, true);
                 sequences.push(sequence);
             }
-            // SAFETY: the batch was filled for `steps.len()` entries above.
-            unsafe {
-                self.batch.n_tokens = steps.len() as i32;
-                if sys::llama_decode(self.context, self.batch) != 0 {
-                    return Err(Fault::Decode);
-                }
+            let batch = self.batch.first(steps.len());
+            // SAFETY: the batch holds `steps.len()` entries of the arrays
+            // that this runtime owns; no more than they hold, as checked above.
+            if unsafe { sys::llama_decode(self.context, batch) } != 0 {
+                return Err(Fault::Decode);
             }
             let mut out = Vec::with_capacity(sequences.len());
             for (index, sequence) in sequences.into_iter().enumerate() {

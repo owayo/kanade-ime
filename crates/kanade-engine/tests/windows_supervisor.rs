@@ -47,6 +47,24 @@ fn convert(client: &mut Client<Pipe>, editor: &mut Editor) -> bool {
 fn count(events: &[String], event: &str) -> usize {
     events.iter().filter(|line| *line == event).count()
 }
+/// The names of the events, without what they carry. An answer that came
+/// late and in time is left out: a loaded machine records some while a
+/// worker starts, and they change nothing of what happened.
+fn names(events: &[String]) -> Vec<&str> {
+    events
+        .iter()
+        .map(|event| event.split(' ').next().unwrap_or_default())
+        .filter(|name| *name != "worker-call-slow")
+        .collect()
+}
+/// The `name=number` fields of a record, in their order.
+fn numbers(fields: &str) -> Vec<(&str, u32)> {
+    fields
+        .split(' ')
+        .filter_map(|field| field.split_once('='))
+        .filter_map(|(name, value)| Some((name, value.parse().ok()?)))
+        .collect()
+}
 
 #[test]
 fn an_engine_that_cannot_start_is_tried_again_and_each_exit_is_recorded() {
@@ -92,11 +110,18 @@ fn an_engine_that_cannot_start_is_tried_again_and_each_exit_is_recorded() {
         ["", "code=1", "count=1", "code=1", "count=2"]
     );
     // There is no worker and no manifest, so the start stopped before any
-    // process existed. The record says so in predefined words and a duration.
+    // process existed. The record says so in predefined words and durations:
+    // of the attempt, of reading the artifact and of creating the process,
+    // which was not tried.
     for failed in [details[1], details[4]] {
-        let elapsed = failed.strip_prefix("stage=verify-artifact result=io elapsed_ms=");
+        let durations = failed
+            .strip_prefix("stage=verify-artifact result=io ")
+            .map(numbers);
         assert!(
-            elapsed.is_some_and(|elapsed| elapsed.parse::<u32>().is_ok()),
+            matches!(
+                durations.as_deref(),
+                Some([("elapsed_ms", _), ("verify_ms", _), ("spawn_ms", 0)])
+            ),
             "{failed}"
         );
     }
@@ -187,5 +212,62 @@ fn an_engine_started_by_other_means_is_taken_over_only_after_it_ends() {
     let mut editor = Editor::default();
     assert!(convert(&mut client, &mut editor));
     assert_eq!(editor.0, "日本");
-    assert_eq!(supervisor.events(), ["watch-started", "engine-started"]);
+    // The engine it started says how long its worker took to become ready.
+    let events = supervisor.events();
+    assert_eq!(
+        names(&events),
+        ["watch-started", "worker-started", "engine-started"],
+        "{events:?}"
+    );
+}
+
+/// At a sign-in the artifact of the worker took 37 seconds to read, of the
+/// 30 that a start had for everything. The start gave the verified artifact
+/// up, the engine exited and the supervisor started another. Here every
+/// reading takes longer than the budget, so an engine that counted it would
+/// never start.
+#[cfg(feature = "fault-injection")]
+#[test]
+#[ignore = "requires the locked worker and a debug engine; takes more than half a minute"]
+fn an_engine_starts_although_its_worker_takes_longer_to_verify_than_a_start_may_take() {
+    use kanade_mozc::fault;
+    let reading = Duration::from_secs(31);
+    let supervisor = Engine::spawn_with(&label("slow-disk"), |command| {
+        command
+            .arg("--supervise")
+            .env(fault::SLOW_VERIFICATION, reading.as_millis().to_string());
+    });
+    let started = wait_until(Duration::from_secs(90), || {
+        supervisor
+            .events()
+            .iter()
+            .any(|event| event == "engine-started" || event.starts_with("engine-exited"))
+    });
+    let events = supervisor.events();
+    assert!(started, "{events:?}");
+    // One engine, started once: nothing was given up and nothing restarted.
+    assert_eq!(
+        names(&events),
+        ["watch-started", "worker-started", "engine-started"],
+        "{events:?}"
+    );
+    // The record of the start says where the time went: all but a little of
+    // it was the engine's own reading, which no limit bounds.
+    let ready = events
+        .iter()
+        .find(|event| event.starts_with("worker-started "))
+        .expect("the start of the worker is recorded");
+    let [(_, elapsed), (_, verify), (_, spawn)] = numbers(ready)[..] else {
+        panic!("{events:?}");
+    };
+    let reading = reading.as_millis() as u32;
+    assert!(verify >= reading && elapsed >= verify + spawn, "{events:?}");
+    assert!(elapsed - verify < 30_000, "{events:?}");
+    // And the engine converts.
+    let pipe = wait_until(Duration::from_secs(10), || supervisor.pipe().is_ok());
+    assert!(pipe);
+    let mut client = supervisor.client().unwrap();
+    let mut editor = Editor::default();
+    assert!(convert(&mut client, &mut editor));
+    assert_eq!(editor.0, "日本");
 }

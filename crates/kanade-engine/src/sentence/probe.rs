@@ -47,6 +47,9 @@ impl Ticket {
 
 pub(crate) struct Worker {
     binary: PathBuf,
+    /// Where the profile of a search is created; the system's directory for
+    /// temporary files when none is named.
+    scratch: Option<PathBuf>,
     jobs: Option<SyncSender<Request>>,
 }
 
@@ -54,8 +57,15 @@ impl Worker {
     pub(crate) fn new(binary: &Path) -> Self {
         Self {
             binary: binary.to_owned(),
+            scratch: None,
             jobs: None,
         }
+    }
+
+    /// Creates the profiles of later searches under `directory`.
+    pub(crate) fn keep_profiles_in(&mut self, directory: PathBuf) {
+        self.stop();
+        self.scratch = Some(directory);
     }
 
     pub(crate) fn stop(&mut self) {
@@ -73,9 +83,10 @@ impl Worker {
         if self.jobs.is_none() {
             let (tx, rx) = mpsc::sync_channel(1);
             let binary = self.binary.clone();
+            let scratch = self.scratch.clone();
             std::thread::Builder::new()
                 .name(diagnostics::Thread::SENTENCE_SEARCH.into())
-                .spawn(move || run(&binary, rx))
+                .spawn(move || run(&binary, scratch.as_deref(), rx))
                 .ok()?;
             self.jobs = Some(tx);
         }
@@ -105,13 +116,22 @@ impl Worker {
     }
 }
 
-fn open(binary: &Path) -> kanade_mozc::Result<(Mozc, tempfile::TempDir)> {
-    let profile = tempfile::tempdir()?;
+/// Starts a search worker on a profile of its own, which is removed when
+/// the worker is let go. A process that is ended from outside removes
+/// nothing, so the profile is created where its owner looks for leftovers.
+fn open(binary: &Path, scratch: Option<&Path>) -> kanade_mozc::Result<(Mozc, tempfile::TempDir)> {
+    let profile = match scratch {
+        Some(directory) => {
+            std::fs::create_dir_all(directory)?;
+            tempfile::tempdir_in(directory)?
+        }
+        None => tempfile::tempdir()?,
+    };
     let mozc = Mozc::start_probe(binary, profile.path())?;
     Ok((mozc, profile))
 }
 
-fn run(binary: &Path, jobs: Receiver<Request>) {
+fn run(binary: &Path, scratch: Option<&Path>, jobs: Receiver<Request>) {
     let mut process = None;
     let mut retry_at = Instant::now();
     for request in jobs {
@@ -123,7 +143,7 @@ fn run(binary: &Path, jobs: Receiver<Request>) {
             continue;
         }
         if process.is_none() && Instant::now() >= retry_at {
-            process = open(binary).ok();
+            process = open(binary, scratch).ok();
             if process.is_none() {
                 diagnostics::record(diagnostics::Event::ProbeCallFailed);
                 retry_at = Instant::now() + Duration::from_secs(1);
@@ -163,5 +183,38 @@ fn run(binary: &Path, jobs: Receiver<Request>) {
             retry_at = Instant::now() + Duration::from_secs(1);
         }
         let _ = request.reply.send(result);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries(directory: &Path) -> usize {
+        std::fs::read_dir(directory).map_or(0, Iterator::count)
+    }
+    #[test]
+    fn a_profile_is_created_where_it_is_told_and_removed_with_its_worker() {
+        let temp = tempfile::tempdir().unwrap();
+        let scratch = temp.path().join("probe");
+        // A worker that cannot be started leaves nothing behind.
+        let absent = temp.path().join("absent-worker");
+        assert!(open(&absent, Some(&scratch)).is_err());
+        assert!(scratch.is_dir());
+        assert_eq!(entries(&scratch), 0);
+    }
+    #[test]
+    #[ignore = "requires the locked Mozc worker"]
+    fn the_profile_of_a_search_is_kept_under_the_named_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let scratch = temp.path().join("probe");
+        let (mozc, profile) = open(&kanade_mozc::default_worker(), Some(&scratch)).unwrap();
+        assert!(profile.path().starts_with(&scratch));
+        assert_eq!(entries(&scratch), 1);
+        // Let go in this order, as the search thread does: the worker
+        // first, then the profile it held open.
+        drop(mozc);
+        drop(profile);
+        assert_eq!(entries(&scratch), 0);
     }
 }

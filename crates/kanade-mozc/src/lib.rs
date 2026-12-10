@@ -15,12 +15,15 @@ use kanade_ipc::{
 use prost::Message;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::{self, File, TryLockError},
     io,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError},
+    sync::{
+        Mutex,
+        mpsc::{self, RecvTimeoutError, SyncSender, TrySendError},
+    },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -58,9 +61,19 @@ pub enum Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// What a start took of the engine's own time: to read and verify the
+/// artifact, and to create the process. Nobody is waited for in either, so
+/// the budget of a start does not count them. They are kept for the record
+/// of the start, which then shows whether a worker or the disk was slow.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OwnWork {
+    pub verify: Duration,
+    pub spawn: Duration,
+}
 /// A live worker that did not become ready. `stage` and `outcome` are the
 /// predefined names the event log uses for the step that failed and for how;
-/// `error` is what an ordinary call returns for the same failure.
+/// `error` is what an ordinary call returns for the same failure. `own` is
+/// what the attempt had taken of the engine's own time by then.
 #[derive(Debug, thiserror::Error)]
 #[error("worker did not become ready ({}: {})", .stage.code(), .outcome.code())]
 pub struct StartError {
@@ -68,11 +81,12 @@ pub struct StartError {
     pub outcome: Outcome,
     #[source]
     pub error: Error,
+    pub own: OwnWork,
 }
 impl StartError {
     /// A failure the start found itself, not one a call reported: of reading
-    /// the artifact, of creating the process, of a spent budget, of a reply
-    /// that names another release.
+    /// the artifact, of creating the process, of a reply that names another
+    /// release.
     fn of(stage: Step, error: Error) -> Self {
         let outcome = match &error {
             Error::Io(_) => Outcome::Io,
@@ -84,7 +98,12 @@ impl StartError {
             stage,
             outcome,
             error,
+            own: OwnWork::default(),
         }
+    }
+    fn after(mut self, own: OwnWork) -> Self {
+        self.own = own;
+        self
     }
 }
 impl From<StartError> for Error {
@@ -109,6 +128,7 @@ impl From<Fault> for StartError {
             stage: fault.step,
             outcome: fault.outcome,
             error: fault.error,
+            own: OwnWork::default(),
         }
     }
 }
@@ -248,10 +268,66 @@ struct Process {
     /// The process stopped answering, its pipe broke or its transport is
     /// gone; it must be replaced.
     failed: bool,
+    /// The end of the process is accounted for: it ended by itself and that
+    /// is recorded, or it is being stopped here.
+    ended: bool,
+    /// The exit code of a process that was found to have ended by itself.
+    exit: Option<u32>,
+    /// Its pipe closed or could not be written while the process was still
+    /// there: it is ending. Nothing is done to it until it is retired,
+    /// which gives it the time to end and looks how it did.
+    leaving: bool,
     jobs: Option<SyncSender<Job>>,
     thread: Option<JoinHandle<()>>,
     _lock: Option<ProfileLock>,
 }
+/// Whether an answer that came in time was slow: it took half or more of
+/// what the call was allowed, or of what an ordinary call is allowed where
+/// a start allowed it more. A call that is answered takes well under a
+/// millisecond, so such an answer is recorded although the call succeeded.
+/// These records show how near the calls of a loaded machine come to their
+/// limits, which a record of the calls that passed them cannot.
+fn slow(waited: Duration, limit: Duration) -> bool {
+    waited * 2 >= limit.min(ipc::WORKER_TIMEOUT)
+}
+/// Bounds the records of slow answers. The event log is emptied when it is
+/// full, so a machine on which every answer is slow would otherwise push
+/// out what was recorded before, within the hour.
+struct SlowAnswers {
+    /// When the latest records were made, the oldest first.
+    recorded: VecDeque<Instant>,
+}
+impl SlowAnswers {
+    /// So many records are made within any span of `WINDOW`. Equal ones in
+    /// a row are written as one line with a count.
+    const RECORDS: usize = 16;
+    const WINDOW: Duration = Duration::from_secs(600);
+    const fn new() -> Self {
+        Self {
+            recorded: VecDeque::new(),
+        }
+    }
+    /// Whether a slow answer at `now` is recorded.
+    fn admit(&mut self, now: Instant) -> bool {
+        let past = |at: &Instant| now.saturating_duration_since(*at) >= Self::WINDOW;
+        while self.recorded.front().is_some_and(past) {
+            self.recorded.pop_front();
+        }
+        let admitted = self.recorded.len() < Self::RECORDS;
+        if admitted {
+            self.recorded.push_back(now);
+        }
+        admitted
+    }
+}
+/// The records of slow answers that this process made of late. They are
+/// counted for the engine and not for one worker: a worker that is replaced
+/// does not bring a new allowance.
+static SLOW_ANSWERS: Mutex<SlowAnswers> = Mutex::new(SlowAnswers::new());
+/// A worker whose pipe closed is ending. When it is retired it is given
+/// this long to do so, so that its exit code can be recorded, before it is
+/// stopped.
+const LEAVING: Duration = Duration::from_millis(250);
 /// The event for each way a call fails: of the live worker, and of a probe.
 type Events = (Event, Event);
 const REQUEST_EXPIRED: Events = (Event::WorkerRequestExpired, Event::ProbeRequestExpired);
@@ -284,6 +360,7 @@ impl Process {
                 stage: Step::Spawn,
                 outcome: Outcome::ProfileLocked,
                 error: Error::Io(io::ErrorKind::WouldBlock.into()),
+                own: OwnWork::default(),
             },
             TryLockError::Error(error) => failed(error),
         })?;
@@ -322,6 +399,12 @@ impl Process {
                     let failed = result.is_err();
                     let _ = job.response.send(result);
                     if failed {
+                        // Nothing more is carried. The pipes stay open until
+                        // the owner lets the queue go: closing the worker's
+                        // input makes a worker that still runs leave by
+                        // itself, and the owner first looks whether the
+                        // process had ended without that.
+                        while rx.recv().is_ok() {}
                         break;
                     }
                 }
@@ -331,6 +414,9 @@ impl Process {
             child,
             probe,
             failed: false,
+            ended: false,
+            exit: None,
+            leaving: false,
             jobs: Some(tx),
             thread: Some(thread),
             _lock: Some(lock),
@@ -344,8 +430,8 @@ impl Process {
         limit: Duration,
     ) -> std::result::Result<pb::Output, Fault> {
         let session = input.id;
-        let reply = self.exchange(step, input.encode_to_vec(), limit)?;
-        pb::Output::decode(reply.as_slice())
+        let (reply, waited) = self.exchange(step, input.encode_to_vec(), limit)?;
+        let output = pb::Output::decode(reply.as_slice())
             .ok()
             .filter(|output| {
                 output.error_code.unwrap_or(0) == 0 && !(session.is_some() && output.id == Some(0))
@@ -354,18 +440,68 @@ impl Process {
                 step,
                 outcome: Outcome::InvalidReply,
                 error: Error::Protocol,
-            })
+            })?;
+        self.answered(step, waited, limit);
+        Ok(output)
+    }
+    /// Notes an answer that passed the checks of a reply. One that took
+    /// long is recorded although it came in time; see `slow`.
+    fn answered(&self, step: Step, waited: Duration, limit: Duration) {
+        if self.probe || !slow(waited, limit) {
+            return;
+        }
+        // Held for a few memory operations, and only after a slow answer.
+        let admitted = SLOW_ANSWERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .admit(Instant::now());
+        if admitted {
+            let detail = Detail::call(step, Outcome::Answered, waited, limit);
+            ipc::diagnostics::record_with(Event::WorkerCallSlow, detail);
+        }
     }
     /// Ends the process for good. Its transport thread ends once the pipe
     /// closes and is joined when the process is retired.
     fn stop(&mut self) {
         self.failed = true;
+        // A process that had already ended did so by itself; from here on
+        // its end is this side's doing.
+        self.note_exit(Duration::ZERO);
+        self.ended = true;
         self.child.stop();
         self.jobs = None;
+    }
+    /// Records the exit code of a live worker that has ended by itself, the
+    /// first time it is found so: a pipe that closed says that a worker is
+    /// gone, and only this says how. A process that is still ending is
+    /// given `patience` to finish.
+    fn note_exit(&mut self, patience: Duration) {
+        let until = Instant::now() + patience;
+        while !self.ended {
+            match self.child.0.try_wait() {
+                Ok(Some(status)) => {
+                    self.ended = true;
+                    let code = ipc::diagnostics::exit_code(status);
+                    self.exit = Some(code);
+                    if !self.probe {
+                        ipc::diagnostics::record_with(Event::WorkerExited, Detail::ExitCode(code));
+                    }
+                }
+                Ok(None) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                _ => break,
+            }
+        }
     }
     /// Stops the process and waits for everything that served it. Afterwards
     /// no call is in flight, the child is reaped and the profile is unlocked.
     fn retire(&mut self) {
+        if self.leaving {
+            // Not while a key waited for its reply: here, where the worker
+            // is replaced, it is given the time to finish ending.
+            self.note_exit(LEAVING);
+        }
         self.stop();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -391,8 +527,9 @@ impl Process {
         }
     }
     /// Hands one request to the transport thread and waits `limit` for its
-    /// reply. Every way of getting none has its own record. The record is
-    /// made, with the time the caller waited, before the worker is stopped:
+    /// reply, which is returned with the time the caller waited for it.
+    /// Every way of getting none has its own record. The record is made,
+    /// with the time the caller waited, before the worker is stopped:
     /// stopping waits for the process to end, and a record made after it
     /// would come late, or not at all if the engine ends meanwhile.
     fn exchange(
@@ -400,7 +537,7 @@ impl Process {
         step: Step,
         input: Vec<u8>,
         limit: Duration,
-    ) -> std::result::Result<Vec<u8>, Fault> {
+    ) -> std::result::Result<(Vec<u8>, Duration), Fault> {
         let started = Instant::now();
         if limit.is_zero() {
             let expired = (REQUEST_EXPIRED, Outcome::Expired, Error::Timeout);
@@ -420,7 +557,10 @@ impl Process {
             input,
             response: tx,
         };
-        let refused = match self.jobs.as_ref().map(|jobs| jobs.try_send(job)) {
+        // A worker that failed is asked nothing more, also while its pipes
+        // are still held open for it to end.
+        let jobs = self.jobs.as_ref().filter(|_| !self.failed);
+        let refused = match jobs.map(|jobs| jobs.try_send(job)) {
             Some(Ok(())) => None,
             // Calls are made one at a time, so nothing can be waiting here.
             Some(Err(TrySendError::Full(_))) => Some(Outcome::SubmitFull),
@@ -436,7 +576,7 @@ impl Process {
         let received = rx.recv_timeout(limit);
         let elapsed = started.elapsed();
         let failure = match received {
-            Ok(Ok(reply)) => return Ok(reply),
+            Ok(Ok(reply)) => return Ok((reply, elapsed)),
             Ok(Err(Broken::Write(error))) => (CALL_FAILED, Outcome::WriteIo, Error::Io(error)),
             Ok(Err(Broken::Read(error))) => {
                 let outcome = match error.kind() {
@@ -453,7 +593,20 @@ impl Process {
                 (TRANSPORT_LOST, Outcome::ReplyDisconnected, broken())
             }
         };
+        // A pipe that closed, or that could not be written, belongs to a
+        // worker that is gone or going.
+        let leaving = matches!(failure.1, Outcome::ReadEof | Outcome::WriteIo);
         let fault = self.fault(step, failure, elapsed, limit);
+        if leaving {
+            // Looked at once: the caller, which can be a key, is not held
+            // until the worker has finished ending.
+            self.note_exit(Duration::ZERO);
+            if !self.ended {
+                self.failed = true;
+                self.leaving = true;
+                return Err(fault);
+            }
+        }
         self.stop();
         Err(fault)
     }
@@ -584,11 +737,15 @@ struct Session {
 }
 /// A live worker is ready once its artifact matched the lock, it reported the
 /// locked version and it holds the configuration of an unknown input context.
-/// One start may take this long for all of it together, whether it is the
-/// engine's first worker or a replacement. The limit of an ordinary call does
-/// not apply inside a start: a cold process on a loaded machine can take
-/// seconds to read its history back, and a start given up for that is
-/// followed by a worker that is no warmer.
+/// The process may take this long to answer all the calls of a start
+/// together, whether it is the engine's first worker or a replacement. The
+/// limit of an ordinary call does not apply inside a start: a cold process on
+/// a loaded machine can take seconds to read its history back, and a start
+/// given up for that is followed by a worker that is no warmer.
+///
+/// Like every time limit here, this one detects a peer that stopped
+/// answering. It does not bound what the engine does itself before there is
+/// a peer; see `Mozc::launch`.
 const START_BUDGET: Duration = Duration::from_secs(30);
 pub struct Mozc {
     process: Process,
@@ -607,8 +764,11 @@ pub struct Mozc {
     identity: WorkerIdentity,
     request_timeout: Duration,
     suggestions: bool,
-    /// What a replacement of this worker may take to become ready.
+    /// What a replacement of this worker may take to answer the calls that
+    /// make it ready.
     start_budget: Duration,
+    /// What starting this worker took of the engine's own time.
+    own: OwnWork,
 }
 impl Mozc {
     pub fn reload_dictionary(&mut self, generation: u64) -> Result<dictionary::Reload> {
@@ -626,7 +786,7 @@ impl Mozc {
         input.push(operation);
         input.extend_from_slice(&generation.to_le_bytes());
         let limit = self.limit().min(ipc::WORKER_TIMEOUT);
-        let output = self
+        let (output, waited) = self
             .process
             .exchange(Step::DictionaryControl, input, limit)?;
         if output.len() != PREFIX.len() + 9 || !output.starts_with(PREFIX) {
@@ -645,6 +805,8 @@ impl Mozc {
                 .try_into()
                 .map_err(|_| Error::Protocol)?,
         );
+        self.process
+            .answered(Step::DictionaryControl, waited, limit);
         Ok(dictionary::Reload { generation, state })
     }
     /// Explicit administration; never called while a document edit is pending.
@@ -685,16 +847,26 @@ impl Mozc {
         let input = InputSettings::default();
         Ok(Self::launch(binary, profile, true, START_BUDGET, input)?)
     }
-    /// The steps of a live start draw on one budget, counted from before the
-    /// artifact is read. A call gets what is left of it, not a limit of its
-    /// own, and no step begins once the budget is spent. The budget is not
-    /// an exact end: reading a file or creating a process is not interrupted,
-    /// and a reply that arrives is taken even if the clock has just passed
-    /// it. A worker that answered is not thrown away for that.
+    /// Starts a worker and returns it once it is ready.
     ///
-    /// A probe has the time it always had: its artifact and its process are
-    /// not timed, and its version has the whole budget from the moment the
-    /// process exists. Nothing waits for a probe to start.
+    /// The budget is the time the worker may take to answer, for all the
+    /// calls of a start together. It limits how long somebody else is waited
+    /// for, so it is counted from the moment the process exists. A call gets
+    /// what is left of it, not a limit of its own, and a reply that arrives
+    /// is taken even if the clock has just passed the budget: a worker that
+    /// answered is not thrown away for that.
+    ///
+    /// What the engine does itself before that is not counted: reading the
+    /// artifact to verify it, and creating the process. Neither can be
+    /// interrupted, and neither waits for a peer that may have stopped. To
+    /// give a start up after one of them makes nothing shorter. It throws
+    /// away work that is done, and the next attempt reads the same file from
+    /// the same disk. A start that counted them ended an engine at sign-in,
+    /// when reading the artifact took 37 seconds. How long both took is kept
+    /// for the record of the start instead.
+    ///
+    /// The same holds for a live worker and for a probe. A probe is asked
+    /// for its version only and sets its own privacy.
     fn launch(
         binary: &Path,
         profile: &Path,
@@ -702,35 +874,62 @@ impl Mozc {
         budget: Duration,
         input: InputSettings,
     ) -> std::result::Result<Self, StartError> {
-        let left = |until: Instant| until.saturating_duration_since(Instant::now());
-        let ready_by = Instant::now() + budget;
-        // Reading a file and creating a process cannot be interrupted. Each
-        // is checked once it returned: a live start whose budget is spent
-        // goes no further.
-        let within = |stage| {
-            if !probe && left(ready_by).is_zero() {
-                Err(StartError::of(stage, Error::Timeout))
-            } else {
-                Ok(())
+        let verify = || {
+            #[cfg(feature = "fault-injection")]
+            if !probe {
+                fault::hold_verification();
             }
+            worker_identity(binary)
         };
+        Self::launch_verified(verify, binary, profile, probe, budget, input)
+    }
+    /// `launch`, with the reading of the artifact passed in. A test puts a
+    /// slow one in its place.
+    fn launch_verified(
+        verify: impl FnOnce() -> Result<WorkerIdentity>,
+        binary: &Path,
+        profile: &Path,
+        probe: bool,
+        budget: Duration,
+        input: InputSettings,
+    ) -> std::result::Result<Self, StartError> {
+        let mut own = OwnWork::default();
+        let began = Instant::now();
+        let identity = verify();
+        own.verify = began.elapsed();
         let identity =
-            worker_identity(binary).map_err(|error| StartError::of(Step::VerifyArtifact, error))?;
-        within(Step::VerifyArtifact)?;
-        let mut process = Process::spawn(binary, profile, probe)?;
-        within(Step::Spawn)?;
-        let ready_by = if probe {
-            Instant::now() + budget
-        } else {
-            ready_by
-        };
+            identity.map_err(|error| StartError::of(Step::VerifyArtifact, error).after(own))?;
+        let began = Instant::now();
+        let process = Process::spawn(binary, profile, probe);
+        own.spawn = began.elapsed();
+        let process = process.map_err(|failure| failure.after(own))?;
+        // From here on the worker has to answer.
+        let ready_by = Instant::now() + budget;
+        let mut worker =
+            Self::make_ready(process, identity, binary, profile, ready_by, budget, input)
+                .map_err(|failure| failure.after(own))?;
+        worker.own = own;
+        Ok(worker)
+    }
+    /// The calls that make a process a ready worker. All of them are to be
+    /// answered by `ready_by`.
+    fn make_ready(
+        mut process: Process,
+        identity: WorkerIdentity,
+        binary: &Path,
+        profile: &Path,
+        ready_by: Instant,
+        budget: Duration,
+        input: InputSettings,
+    ) -> std::result::Result<Self, StartError> {
+        let left = || ready_by.saturating_duration_since(Instant::now());
         let output = process.call(
             Step::Version,
             pb::Input {
                 r#type: Op::GetServerVersion as i32,
                 ..Default::default()
             },
-            left(ready_by),
+            left(),
         )?;
         let expected: toml::Value = toml::from_str(include_str!("../../../locks/mozc.lock.toml"))
             .map_err(|_| StartError::of(Step::Version, Error::Version))?;
@@ -742,6 +941,7 @@ impl Mozc {
         {
             return Err(StartError::of(Step::Version, Error::Version));
         }
+        let probe = process.probe;
         let mut worker = Self {
             process,
             sessions: HashMap::new(),
@@ -755,19 +955,25 @@ impl Mozc {
             request_timeout: ipc::WORKER_TIMEOUT,
             suggestions: true,
             start_budget: budget,
+            own: OwnWork::default(),
         };
         if !probe {
             // The first connection, and every one that follows a replacement,
             // opens in an unknown context. Writing that setting belongs to
             // the start, so no connection pays for it with an ordinary call.
             // Both steps share the startup budget.
-            worker.configure(input, false, |_| left(ready_by))?;
+            worker.configure(input, false, |_| left())?;
         }
         Ok(worker)
     }
     /// The artifact verified when this worker was started.
     pub fn identity(&self) -> &WorkerIdentity {
         &self.identity
+    }
+    /// What starting this worker took of the engine's own time, which the
+    /// budget of a start does not count.
+    pub fn own_work(&self) -> OwnWork {
+        self.own
     }
     /// Configure ordinary offline request waits. An active input-event deadline
     /// still takes precedence, so the synchronous key budget is never extended.
@@ -820,12 +1026,24 @@ impl Mozc {
         *self = fresh;
         Ok(())
     }
-    /// Observes the worker without sending it a conversion command.
+    /// Observes the worker without sending it a conversion command. A
+    /// worker found to have ended by itself is recorded with its exit code.
     pub fn running(&mut self) -> std::io::Result<bool> {
-        Ok(!self.process.failed && self.process.child.0.try_wait()?.is_none())
+        let ended = self.process.child.0.try_wait()?.is_some();
+        if ended {
+            self.process.note_exit(Duration::ZERO);
+        }
+        Ok(!self.process.failed && !ended)
     }
+    /// Ends the worker's process from here, as a test does to see what
+    /// follows. The worker is not told and nothing else is stopped.
     pub fn terminate(&mut self) -> Result<()> {
+        // One that has ended already did so by itself.
+        self.process.note_exit(Duration::ZERO);
         self.process.child.0.kill()?;
+        // Ended from here: not an end of its own, and no exit is recorded
+        // for it. Only now, for a process that could not be ended lives on.
+        self.process.ended = true;
         self.process.child.0.wait()?;
         Ok(())
     }
@@ -1215,6 +1433,9 @@ impl Mozc {
                 ..Default::default()
             },
         )?;
+        // The worker leaves because it was asked to. That is not an end of
+        // its own to record.
+        self.process.ended = true;
         Ok(())
     }
 }
@@ -1592,6 +1813,54 @@ mod start_tests {
         .unwrap();
     }
     #[test]
+    fn an_answer_is_slow_once_it_took_half_of_the_time_it_had() {
+        let millis = Duration::from_millis;
+        // A key has 400 ms for its calls.
+        assert!(!slow(millis(1), millis(400)));
+        assert!(!slow(millis(199), millis(400)));
+        assert!(slow(millis(200), millis(400)));
+        assert!(slow(millis(399), millis(400)));
+        // What a key has left for its second call.
+        assert!(slow(millis(60), millis(120)));
+        assert!(!slow(millis(59), millis(120)));
+        // Any other call has a second.
+        assert!(!slow(millis(499), ipc::WORKER_TIMEOUT));
+        assert!(slow(millis(500), ipc::WORKER_TIMEOUT));
+        // A call of a start has what is left of the start's budget. It is
+        // measured as an ordinary call is: seconds of waiting are slow
+        // although the budget allows them.
+        assert!(!slow(millis(499), START_BUDGET));
+        assert!(slow(millis(500), START_BUDGET));
+        assert!(slow(Duration::from_secs(4), START_BUDGET));
+    }
+    #[test]
+    fn slow_answers_are_recorded_so_often_and_no_more() {
+        let start = Instant::now();
+        let mut answers = SlowAnswers::new();
+        let second = Duration::from_secs(1);
+        let records = SlowAnswers::RECORDS as u32;
+        // Each of the first ones is recorded, however fast they follow.
+        for nth in 0..records {
+            assert!(answers.admit(start + second * nth), "{nth}");
+        }
+        // No other is, for as long as all of them are within the span.
+        assert!(!answers.admit(start + second * 30));
+        assert!(!answers.admit(start + SlowAnswers::WINDOW - second));
+        // One more is recorded for each of them that the span has left
+        // behind: never more than the bound within any span.
+        let later = start + SlowAnswers::WINDOW;
+        assert!(answers.admit(later));
+        assert!(!answers.admit(later));
+        assert!(answers.admit(later + second));
+        assert!(!answers.admit(later + second));
+        // After a quiet time the whole allowance is there again.
+        let quiet = later + SlowAnswers::WINDOW * 5;
+        for nth in 0..records {
+            assert!(answers.admit(quiet + second * nth), "{nth}");
+        }
+        assert!(!answers.admit(quiet + second * 20));
+    }
+    #[test]
     fn a_worker_that_cannot_be_verified_or_created_is_named_by_that_step() {
         let temp = tempfile::tempdir().unwrap();
         let profile = temp.path().join("profile");
@@ -1654,6 +1923,52 @@ mod start_tests {
         assert!(
             matches!(failure.error, Error::Io(error) if error.kind() == io::ErrorKind::WouldBlock)
         );
+    }
+    #[test]
+    fn a_start_goes_on_after_an_artifact_that_took_long_to_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        // The file its manifest describes, which the system cannot run.
+        let binary = temp.path().join("kanade-mozc-worker");
+        fs::write(&binary, "not a program").unwrap();
+        describe(&binary);
+        let reading = Duration::from_millis(60);
+        let slowly = |binary: &Path| {
+            let binary = binary.to_owned();
+            move || {
+                std::thread::sleep(reading);
+                worker_identity(&binary)
+            }
+        };
+        let start = |binary: &Path| {
+            // No time at all for a worker to answer: reading the artifact
+            // alone takes longer.
+            let plain = InputSettings::default();
+            let budget = Duration::ZERO;
+            Mozc::launch_verified(slowly(binary), binary, &profile, false, budget, plain)
+                .err()
+                .expect("a worker started")
+        };
+        // The time its own reading took did not end the start. It went on to
+        // create the process, and that is what failed.
+        let failure = start(&binary);
+        assert_eq!(
+            (failure.stage, failure.outcome),
+            (Step::Spawn, Outcome::Io),
+            "{failure}"
+        );
+        assert!(failure.own.verify >= reading);
+        // A reading that fails says how long it was tried, and nothing was
+        // created after it.
+        let missing = temp.path().join("absent/kanade-mozc-worker");
+        let failure = start(&missing);
+        assert_eq!(
+            (failure.stage, failure.outcome),
+            (Step::VerifyArtifact, Outcome::Io),
+            "{failure}"
+        );
+        assert!(failure.own.verify >= reading);
+        assert_eq!(failure.own.spawn, Duration::ZERO);
     }
 }
 
@@ -1801,6 +2116,44 @@ mod deadline_tests {
         }
     }
 
+    #[test]
+    fn a_caller_is_not_held_until_a_worker_whose_pipe_closed_has_ended() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        // It reads the next request, closes its pipe and takes its time over
+        // ending, longer than a worker is given for that.
+        let binary = worker(
+            temp.path(),
+            &[version()],
+            "request\nexec 1>&-\nsleep 5\nexit 7",
+        );
+        let mut mozc = Mozc::launch(&binary, &profile, false, PATIENT, plain()).unwrap();
+        assert!(mozc.create_session().is_err());
+        // The call ended with the pipe. It did not wait for the process,
+        // which still runs, and did nothing to it.
+        let process = &mut mozc.process;
+        assert!(process.failed && process.leaving && !process.ended);
+        assert_eq!(process.child.0.try_wait().unwrap(), None);
+        // Where the worker is replaced it is given its time, and stopped
+        // when that is over. It has no exit code of its own then.
+        let began = Instant::now();
+        mozc.process.retire();
+        assert!(began.elapsed() >= LEAVING);
+        assert!(began.elapsed() < Duration::from_secs(4));
+        assert!(mozc.process.ended);
+        assert_eq!(mozc.process.exit, None);
+        // It is asked nothing more.
+        assert!(mozc.create_session().is_err());
+
+        // One that ends at once is found to have ended by itself, with its
+        // code, at the call or when it is retired.
+        let binary = worker(temp.path(), &[version()], "request\nexit 7");
+        let mut mozc = Mozc::launch(&binary, &profile, false, PATIENT, plain()).unwrap();
+        assert!(mozc.create_session().is_err());
+        mozc.process.retire();
+        assert!(mozc.process.ended);
+        assert_eq!(mozc.process.exit, Some(7));
+    }
     #[test]
     fn a_slow_reply_is_delivered_and_the_worker_survives() {
         let temp = tempfile::tempdir().unwrap();
@@ -2135,39 +2488,80 @@ mod deadline_tests {
         assert!(matches!(failure.error, Error::Timeout), "{failure}");
     }
     #[test]
-    fn a_start_goes_no_further_once_its_budget_is_spent() {
-        let temp = tempfile::tempdir().unwrap();
-        let binary = worker(temp.path(), &[version()], "");
-        let profile = temp.path().join("profile");
-        let Err(failure) = Mozc::launch(&binary, &profile, false, Duration::ZERO, plain()) else {
-            panic!("a worker started without any time to do so");
-        };
-        // Reading the artifact cannot be interrupted. Nothing follows it:
-        // no profile was opened and no process created.
-        assert_eq!(
-            (failure.stage, failure.outcome),
-            (Step::VerifyArtifact, Outcome::TimedOut)
-        );
-        assert!(!profile.exists());
-        assert!(!temp.path().join("starts").exists());
+    fn a_start_is_timed_only_once_its_process_exists() {
+        // Given no time at all, a start still reads its artifact and creates
+        // its process on its profile: neither waits for anybody. What has
+        // run out is the time for the first answer, which is counted from
+        // then. A live worker and a probe are timed alike.
+        for probe in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let binary = scripted(temp.path(), &[version()], "");
+            let profile = temp.path().join("profile");
+            let started = Mozc::launch(&binary, &profile, probe, Duration::ZERO, plain());
+            let Err(failure) = started else {
+                panic!("a worker answered in no time");
+            };
+            assert_eq!(
+                (failure.stage, failure.outcome),
+                (Step::Version, Outcome::Expired),
+                "probe: {probe}"
+            );
+            assert!(profile.exists());
+        }
     }
     #[test]
-    fn a_probe_is_timed_only_once_its_process_exists() {
+    fn reading_the_artifact_slowly_does_not_use_up_the_time_to_answer() {
         let temp = tempfile::tempdir().unwrap();
+        // The worker answers its version and nothing after it.
         let binary = scripted(temp.path(), &[version()], "");
-        let profile = temp.path().join("search");
-        // Given no time at all, a live start stops once its artifact is read.
-        // A probe's artifact and process are not timed: its process is
-        // created on its profile, and what has run out is the time for its
-        // version, which is counted from then.
-        let Err(failure) = Mozc::launch(&binary, &profile, true, Duration::ZERO, plain()) else {
-            panic!("a probe answered in no time");
+        let profile = temp.path().join("profile");
+        // The artifact takes longer to read than the whole budget, as it
+        // did at a sign-in where the disk was busy.
+        let budget = Duration::from_millis(300);
+        let reading = budget + Duration::from_millis(100);
+        let slow = || {
+            std::thread::sleep(reading);
+            worker_identity(&binary)
         };
-        assert_eq!(
-            (failure.stage, failure.outcome),
-            (Step::Version, Outcome::Expired)
-        );
+        let began = Instant::now();
+        let started = Mozc::launch_verified(slow, &binary, &profile, false, budget, plain());
+        let Err(failure) = started else {
+            panic!("a worker that stopped answering became ready");
+        };
+        // The start went on to create the process and waited the whole
+        // budget for it. It stopped at a call that was not answered, and
+        // not because of what the engine itself had taken until then.
         assert!(profile.exists());
+        assert_eq!(failure.outcome, Outcome::TimedOut, "{failure}");
+        assert!(
+            !matches!(failure.stage, Step::VerifyArtifact | Step::Spawn),
+            "{failure}"
+        );
+        assert!(began.elapsed() >= reading + budget);
+        // The record of the start says where the time went.
+        assert!(failure.own.verify >= reading);
+        assert!(failure.own.verify + failure.own.spawn < began.elapsed());
+    }
+    #[test]
+    fn a_worker_that_was_read_slowly_becomes_ready_and_says_how_long_that_took() {
+        let temp = tempfile::tempdir().unwrap();
+        let binary = worker(temp.path(), &[version(), session(7)], "answer 1");
+        let profile = temp.path().join("profile");
+        let reading = Duration::from_millis(250);
+        let slow = || {
+            std::thread::sleep(reading);
+            worker_identity(&binary)
+        };
+        let mut mozc =
+            Mozc::launch_verified(slow, &binary, &profile, false, PATIENT, plain()).unwrap();
+        assert!(mozc.own_work().verify >= reading);
+        mozc.set_request_timeout(PATIENT);
+        assert_eq!(mozc.create_session().unwrap(), SessionId(7));
+        // A replacement reads the artifact again and reports its own times.
+        let first = mozc.own_work();
+        mozc.restart().unwrap();
+        assert_ne!(mozc.own_work(), first);
+        assert_ne!(mozc.own_work(), OwnWork::default());
     }
     #[test]
     fn a_probe_is_asked_for_its_version_and_nothing_else() {
@@ -2350,6 +2744,35 @@ mod evaluation_settings_tests {
         assert_eq!(mozc.submit(id).unwrap().commit.unwrap().value, "ご");
     }
 
+    #[test]
+    #[ignore = "requires the locked worker; make contract"]
+    fn the_worker_becomes_ready_after_an_artifact_that_took_longer_to_read_than_its_budget() {
+        let profile = tempfile::tempdir().unwrap();
+        let binary = default_worker();
+        // The worker has ten seconds to answer. Reading the artifact takes
+        // longer than that, as it took 37 seconds of a budget of 30 at a
+        // sign-in. A start that counted the reading would stop here.
+        let budget = Duration::from_secs(10);
+        let reading = budget + Duration::from_millis(300);
+        let slow = || {
+            std::thread::sleep(reading);
+            worker_identity(&binary)
+        };
+        let plain = InputSettings::default();
+        let began = Instant::now();
+        let mut mozc =
+            Mozc::launch_verified(slow, &binary, profile.path(), false, budget, plain).unwrap();
+        assert!(began.elapsed() >= reading);
+        let own = mozc.own_work();
+        assert!(
+            own.verify >= reading && own.spawn > Duration::ZERO,
+            "{own:?}"
+        );
+        // It is ready: the next call is an ordinary one.
+        let session = mozc.create_session().unwrap();
+        mozc.delete_session(session).unwrap();
+        mozc.shutdown().unwrap();
+    }
     #[test]
     #[ignore = "requires the locked worker; make contract"]
     fn an_expired_request_keeps_another_session_composing() {

@@ -11,6 +11,7 @@ use crate::{
     profile::Model,
     store::Reason,
 };
+use kanade_ipc::diagnostics::{self, Detail, Event};
 use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
@@ -53,6 +54,12 @@ pub trait Rerank: Send {
     /// starts a service that has stopped. While the engine can still bring
     /// the model into service by itself, nothing is asked of the user.
     fn setup_required(&self) -> bool {
+        false
+    }
+    /// No job is accepted for now, and nothing the user does changes that:
+    /// the worker failed and the service waits before it starts another. A
+    /// caller spares itself the work of preparing a job.
+    fn paused(&self) -> bool {
         false
     }
 }
@@ -127,16 +134,22 @@ pub enum Health {
     Running,
     /// The idle worker was released and can restart on demand.
     Idle,
-    /// Waiting before another start attempt.
+    /// The worker failed. No other is started before a wait is over, and
+    /// then only for a job.
     Backoff,
-    /// Stopped after repeated failures or an identity mismatch.
+    /// Stopped because the worker is not the registered runtime or did not
+    /// load the registered model, or because the thread that would start
+    /// one could not be created. Only activating the model again, which the
+    /// user does in the settings, tries anew.
     Faulted(Reason),
 }
 
 #[derive(Clone, Copy)]
 pub struct Tuning {
-    /// Waits before the second and third start attempts.
-    pub backoff: [Duration; 2],
+    /// How long no worker is started after the first, second, third and
+    /// every further failure in a row. A row ends with a request that a
+    /// worker answered.
+    pub backoff: [Duration; 4],
     /// An unused worker is stopped after this long.
     pub idle: Duration,
     pub result_ttl: Duration,
@@ -144,13 +157,19 @@ pub struct Tuning {
 impl Default for Tuning {
     fn default() -> Self {
         Self {
-            backoff: [Duration::from_secs(1), Duration::from_secs(10)],
+            backoff: [1, 10, 60, 600].map(Duration::from_secs),
             idle: Duration::from_secs(600),
             result_ttl: Duration::from_millis(limits::RESULT_TTL_MS),
         }
     }
 }
-const MAX_FAILURES: u32 = 3;
+impl Tuning {
+    /// The wait after `failures` failures in a row.
+    fn wait(&self, failures: u32) -> Duration {
+        let last = self.backoff.len() - 1;
+        self.backoff[(failures.saturating_sub(1) as usize).min(last)]
+    }
+}
 const MAX_RESULTS: usize = 8;
 
 /// What the worker is asked for.
@@ -191,6 +210,15 @@ struct State {
     /// The manager's part of `Rerank::setup_required`: nothing is served, and
     /// only the user can change that.
     setup_required: bool,
+    /// After a failure: until when no worker is started and no job is
+    /// accepted. The first job after it starts a worker.
+    retry_at: Option<Instant>,
+}
+impl State {
+    /// A worker failed and the wait that follows is not over.
+    fn waiting(&self) -> bool {
+        self.retry_at.is_some_and(|at| Instant::now() < at)
+    }
 }
 struct Shared {
     state: Mutex<State>,
@@ -226,6 +254,7 @@ impl Service {
                 stop: false,
                 scored: 0,
                 setup_required: false,
+                retry_at: None,
             }),
             wake: Condvar::new(),
             tuning,
@@ -241,15 +270,23 @@ impl Service {
         state.health = Health::Starting;
         // A model that is served does not wait for the user.
         state.setup_required = false;
-        if !state.running
-            && let Some(spawner) = state.spawner.take()
-        {
+        if !state.running && state.spawner.is_some() {
             let shared = self.0.clone();
             state.running = std::thread::Builder::new()
                 .name("kanade-llm".into())
-                .spawn(move || run(shared, spawner))
+                .spawn(move || {
+                    // Taken here and not before the thread exists: a thread
+                    // that could not be created leaves the spawner where
+                    // the next activation finds it.
+                    let spawner = shared.lock().spawner.take();
+                    if let Some(spawner) = spawner {
+                        run(shared, spawner);
+                    }
+                })
                 .is_ok();
             if !state.running {
+                // Nothing serves, and nothing here can try again by itself.
+                // Activating again does.
                 state.health = Health::Faulted(Reason::WorkerFailed);
             }
         }
@@ -295,6 +332,7 @@ fn reset(state: &mut State) {
     state.queue.clear();
     state.results.clear();
     state.discard_active = true;
+    state.retry_at = None;
 }
 impl Service {
     fn enqueue(&self, work: Work) -> Option<u64> {
@@ -311,6 +349,9 @@ impl Service {
             let state = self.0.lock();
             match (&state.target, state.health) {
                 (Some(_), Health::Faulted(_)) | (None, _) => return None,
+                // No job is kept for a worker that will not be started
+                // within the time a result is of use.
+                (Some(_), _) if state.waiting() => return None,
                 (Some(target), _) => (target.model, state.generation),
             }
         };
@@ -329,6 +370,7 @@ impl Service {
         if state.generation != generation
             || state.target.is_none()
             || matches!(state.health, Health::Faulted(_))
+            || state.waiting()
         {
             return None;
         }
@@ -391,9 +433,14 @@ impl Rerank for Service {
     }
     fn setup_required(&self) -> bool {
         let state = self.0.lock();
-        // A service that stopped, after a refused model or repeated failures,
-        // refuses every job and is not started again from here.
+        // A service that stopped because its worker is not the registered
+        // one refuses every job and is not started again from here. One that
+        // waits after a failure starts a worker by itself: nothing is asked
+        // of the user for that.
         state.setup_required || matches!(state.health, Health::Faulted(_))
+    }
+    fn paused(&self) -> bool {
+        self.0.lock().waiting()
     }
 }
 
@@ -409,9 +456,11 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
     let tuning = shared.tuning;
     let mut backend: Option<Box<dyn Backend>> = None;
     let mut generation = 0;
+    // Failures in a row, with no request between them that a worker answered.
     let mut failures = 0u32;
-    let mut retry_at: Option<Instant> = None;
-    let mut asleep = false;
+    // A worker that was released for being idle, or that failed, is started
+    // again by the next job and not before.
+    let mut on_demand = false;
     let mut last_use = Instant::now();
     let mut cache: VecDeque<([u8; 32], Outcome)> = VecDeque::new();
     // Identity of the model and profile the running backend was started for.
@@ -432,8 +481,8 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                 let wait = match (target, backend.is_some()) {
                     (None, _) => None,
                     (Some(_), false) if matches!(state.health, Health::Faulted(_)) => None,
-                    (Some(_), false) if asleep && state.queue.is_empty() => None,
-                    (Some(target), false) => match retry_at {
+                    (Some(_), false) if on_demand && state.queue.is_empty() => None,
+                    (Some(target), false) => match state.retry_at {
                         Some(at) if now < at => Some(at - now),
                         _ => {
                             state.health = Health::Starting;
@@ -472,48 +521,58 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                 backend = None;
                 cache.clear();
                 failures = 0;
-                retry_at = None;
-                asleep = false;
+                on_demand = false;
             }
             Action::Sleep => {
                 backend = None;
-                asleep = true;
+                on_demand = true;
             }
             Action::Start(target) => {
-                asleep = false;
+                on_demand = false;
                 identity = served(target.model);
+                let began = Instant::now();
                 let started = spawner.start(&target.path, target.model);
+                let took = began.elapsed();
                 let mut state = shared.lock();
                 let current = state.generation == generation;
-                match started {
-                    Ok(started) => {
-                        failures = 0;
-                        retry_at = None;
+                let outdated = match started {
+                    Ok(started) if current => {
+                        // Which attempt in a row this was, after failures.
+                        let attempt = (failures > 0).then_some(failures + 1);
+                        let detail = Detail::start(None, took, attempt);
+                        diagnostics::record_with(Event::InferenceWorkerStarted, detail);
+                        // A worker that loaded the model has not shown that
+                        // it scores. Only an answer ends a row of failures:
+                        // one that loads and then fails its first request
+                        // would otherwise be started again for every job.
                         last_use = Instant::now();
-                        if current {
-                            backend = Some(started);
-                            state.health = Health::Running;
-                        }
+                        backend = Some(started);
+                        state.health = Health::Running;
+                        state.retry_at = None;
+                        None
                     }
+                    // Started for a model that is no longer the one to serve.
+                    Ok(started) => Some(started),
                     Err(StartError::Rejected(reason)) => {
                         if current {
+                            diagnostics::record(Event::InferenceStopped);
                             fault(&mut state, reason);
                         }
+                        None
                     }
                     Err(StartError::Failed) => {
                         failures += 1;
-                        if failures >= MAX_FAILURES {
-                            if current {
-                                fault(&mut state, Reason::WorkerFailed);
-                            }
-                        } else {
-                            retry_at = Some(Instant::now() + tuning.backoff[failures as usize - 1]);
-                            if current {
-                                state.health = Health::Backoff;
-                            }
+                        on_demand = true;
+                        if current {
+                            postpone(&mut state, tuning.wait(failures));
                         }
+                        None
                     }
-                }
+                };
+                // Letting a worker go waits for its process to end. The key
+                // loop takes this lock, so that is done once it is released.
+                drop(state);
+                drop(outdated);
             }
             Action::Score(queued) => {
                 let mut outcome = None;
@@ -544,17 +603,18 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                                 }
                                 outcome = Some(found);
                             }
+                            // The worker read the request and refused it: it
+                            // is there and answers.
+                            Err(failure) if failure.answered() => failures = 0,
+                            // Refused here, before anything was written. The
+                            // worker is as it was.
                             Err(failure) if failure.recoverable() => {}
                             _ => {
-                                // Timeout, crash or malformed output: the process
-                                // is already killed. Restart with a delay.
+                                // Timeout, crash or malformed output: the
+                                // process is already stopped.
                                 backend = None;
                                 failures += 1;
-                                if failures < MAX_FAILURES {
-                                    retry_at = Some(
-                                        Instant::now() + tuning.backoff[failures as usize - 1],
-                                    );
-                                }
+                                on_demand = true;
                             }
                         }
                     }
@@ -572,17 +632,20 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                         }
                     }
                     if backend.is_none() {
-                        if failures >= MAX_FAILURES {
-                            fault(&mut state, Reason::WorkerFailed);
-                        } else {
-                            state.health = Health::Backoff;
-                        }
+                        postpone(&mut state, tuning.wait(failures));
                     }
                 }
                 state.active = None;
             }
         }
     }
+}
+/// After a failure: no worker is started and no job is accepted for `wait`.
+/// The jobs that waited are dropped; none of them would be scored in time.
+fn postpone(state: &mut State, wait: Duration) {
+    state.health = Health::Backoff;
+    state.retry_at = Some(Instant::now() + wait);
+    state.queue.clear();
 }
 fn fault(state: &mut State, reason: Reason) {
     state.health = Health::Faulted(reason);
@@ -705,6 +768,8 @@ mod tests {
         gate: Option<Arc<ScoreGate>>,
         /// Scoring calls answered with a fatal failure.
         crashes: Arc<AtomicU32>,
+        /// Scoring calls that the worker refuses and survives, and with what.
+        refusals: Arc<Mutex<Vec<Failure>>>,
         /// Model IDs the service asked a backend for, in order.
         models: Arc<Mutex<Vec<&'static str>>>,
         /// A search answers with a text that the lattice does not hold.
@@ -740,6 +805,9 @@ mod tests {
                 .is_ok()
             {
                 return Err(Failure::Timeout);
+            }
+            if let Some(refusal) = self.0.refusals.lock().unwrap().pop() {
+                return Err(refusal);
             }
             // Scores depend on the profile, as real ones do.
             let base = self.1.profile.end as f32;
@@ -782,10 +850,33 @@ mod tests {
     }
     fn tuning() -> Tuning {
         Tuning {
-            backoff: [Duration::from_millis(20), Duration::from_millis(40)],
+            // Longer than any test: a wait ends when a test says so, and a
+            // job is not dropped as too old because a loaded machine was
+            // slow to get to it.
+            backoff: [600, 1200, 1800, 2400].map(Duration::from_secs),
             idle: Duration::from_secs(60),
-            result_ttl: Duration::from_millis(limits::RESULT_TTL_MS),
+            result_ttl: Duration::from_secs(30),
         }
+    }
+    /// Lets the wait after a failure be over, as if its time had passed.
+    fn end_wait(service: &Service) {
+        service.0.lock().retry_at = Some(Instant::now());
+        service.0.wake.notify_all();
+    }
+    /// How long the service waits from now before it starts a worker again.
+    fn waits(service: &Service) -> Duration {
+        let at = service
+            .0
+            .lock()
+            .retry_at
+            .expect("the service does not wait");
+        at.saturating_duration_since(Instant::now())
+    }
+    /// Whether the wait in force is the one after `failures` in a row.
+    fn waits_as_after(service: &Service, failures: u32) -> bool {
+        let wait = tuning().wait(failures);
+        let left = waits(service);
+        left <= wait && left + Duration::from_secs(300) > wait
     }
     fn wait(service: &Service, id: u64) -> Poll {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -951,7 +1042,7 @@ mod tests {
         assert_eq!(service.scored(), 2);
     }
     #[test]
-    fn a_timed_out_worker_is_restarted_after_a_delay() {
+    fn a_failed_worker_is_started_again_by_a_job_once_a_wait_is_over() {
         let script = Script {
             crashes: Arc::new(AtomicU32::new(1)),
             ..Default::default()
@@ -960,27 +1051,131 @@ mod tests {
         service.activate("model".into(), tsumugi());
         let lost = service.submit(job("a")).unwrap();
         assert_eq!(wait(&service, lost), Poll::Gone);
-        until(&service, |h| h == Health::Running);
-        assert_eq!(script.starts.load(Ordering::SeqCst), 2);
-        let next = service.submit(job("a")).unwrap();
+        until(&service, |h| h == Health::Backoff);
+        assert!(waits_as_after(&service, 1));
+        // While the wait lasts no job is taken: none could be scored in
+        // time, and none starts a worker.
+        assert_eq!(service.submit(job("b")), None);
+        assert_eq!(service.submit_search(lattice("b")), None);
+        // The engine is told so, and nothing is asked of the user.
+        assert!(service.paused());
+        assert!(!service.setup_required());
+        // The wait is over. That alone starts nothing.
+        end_wait(&service);
+        assert!(!service.paused());
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(script.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(service.health(), Health::Backoff);
+        // The next job starts a worker, once, and is scored by it.
+        let next = service.submit(job("b")).unwrap();
         assert!(matches!(wait(&service, next), Poll::Ready(_)));
+        assert_eq!(script.starts.load(Ordering::SeqCst), 2);
+        assert_eq!(service.health(), Health::Running);
     }
     #[test]
-    fn repeated_failures_stop_the_service_until_reactivation() {
+    fn a_worker_that_loads_and_fails_its_first_request_is_started_ever_more_rarely() {
+        // Every worker loads the model and fails the first job it is given,
+        // as one does that gets the memory to load and none to score.
+        let script = Script {
+            crashes: Arc::new(AtomicU32::new(u32::MAX)),
+            ..Default::default()
+        };
+        let service = Service::with(script.clone(), tuning());
+        service.activate("model".into(), tsumugi());
+        for failures in 1..=6 {
+            let lost = service.submit(job(&failures.to_string())).unwrap();
+            assert_eq!(wait(&service, lost), Poll::Gone);
+            until(&service, |h| h == Health::Backoff);
+            // A worker that started has not ended the row: the wait grows
+            // with every failure, up to the longest.
+            assert!(waits_as_after(&service, failures), "{failures}");
+            assert_eq!(script.starts.load(Ordering::SeqCst), failures);
+            // One job is one start at most, however many are offered.
+            for _ in 0..8 {
+                assert_eq!(service.submit(job("more")), None);
+            }
+            end_wait(&service);
+        }
+        assert_eq!(tuning().wait(4), tuning().wait(6));
+        assert_eq!(service.scored(), 6);
+    }
+    #[test]
+    fn an_answer_of_the_worker_ends_a_row_of_failures() {
+        let script = Script {
+            crashes: Arc::new(AtomicU32::new(1)),
+            ..Default::default()
+        };
+        let service = Service::with(script.clone(), tuning());
+        service.activate("model".into(), tsumugi());
+        let fail = |tag: &str, failures: u32| {
+            script.crashes.store(1, Ordering::SeqCst);
+            let lost = service.submit(job(tag)).unwrap();
+            assert_eq!(wait(&service, lost), Poll::Gone);
+            until(&service, |h| h == Health::Backoff);
+            assert!(waits_as_after(&service, failures), "{tag}");
+            end_wait(&service);
+        };
+        fail("a", 1);
+        // Scores end the row: the next failure is a first one again.
+        let scored = service.submit(job("b")).unwrap();
+        assert!(matches!(wait(&service, scored), Poll::Ready(_)));
+        fail("c", 1);
+        // So does a refusal of the worker: it read the request and replied.
+        // Which refusal it was makes no difference.
+        for (tag, next, fault) in [("d", "e", Fault::Deadline), ("f", "g", Fault::TooLong)] {
+            let refusal = Failure::Refused(fault);
+            script.refusals.lock().unwrap().push(refusal);
+            let refused = service.submit(job(tag)).unwrap();
+            assert_eq!(wait(&service, refused), Poll::Gone);
+            assert_eq!(service.health(), Health::Running);
+            fail(next, 1);
+        }
+        // A request that was refused before anything of it was sent shows
+        // nothing about the worker, and the row goes on.
+        let unsent = Failure::Unsent(Fault::TooLong);
+        script.refusals.lock().unwrap().push(unsent);
+        let refused = service.submit(job("h")).unwrap();
+        assert_eq!(wait(&service, refused), Poll::Gone);
+        assert_eq!(service.health(), Health::Running);
+        fail("i", 2);
+        // Neither does a worker that only started.
+        fail("j", 3);
+    }
+    #[test]
+    fn a_worker_that_cannot_start_is_tried_again_only_for_a_job() {
         let script = Script {
             failing_starts: 100,
             ..Default::default()
         };
         let service = Service::with(script.clone(), tuning());
+        // Activating starts a worker without waiting for a job.
         service.activate("model".into(), tsumugi());
-        until(&service, |h| h == Health::Faulted(Reason::WorkerFailed));
-        assert_eq!(script.starts.load(Ordering::SeqCst), MAX_FAILURES);
-        assert_eq!(service.submit(job("a")), None);
-        std::thread::sleep(Duration::from_millis(80));
-        assert_eq!(script.starts.load(Ordering::SeqCst), MAX_FAILURES);
+        until(&service, |h| h == Health::Backoff);
+        assert_eq!(script.starts.load(Ordering::SeqCst), 1);
+        for failures in 1..=5 {
+            assert!(waits_as_after(&service, failures), "{failures}");
+            assert_eq!(service.submit(job("a")), None);
+            // Once the wait is over, nothing is started until a job comes.
+            end_wait(&service);
+            std::thread::sleep(Duration::from_millis(30));
+            assert_eq!(script.starts.load(Ordering::SeqCst), failures);
+            // The job that starts a worker which fails is dropped.
+            let id = service.submit(job("a")).unwrap();
+            assert_eq!(wait(&service, id), Poll::Gone);
+            until(&service, |h| {
+                h == Health::Backoff && script.starts.load(Ordering::SeqCst) == failures + 1
+            });
+        }
+        // The service never stops for good and never asks for the settings:
+        // the cause may be one that passes, such as memory.
+        assert!(!service.setup_required());
+        assert_eq!(service.scored(), 0);
+        // Activating again starts at once, and the row begins anew.
         service.activate("model".into(), tsumugi());
-        until(&service, |h| h == Health::Faulted(Reason::WorkerFailed));
-        assert_eq!(script.starts.load(Ordering::SeqCst), MAX_FAILURES * 2);
+        until(&service, |h| {
+            h == Health::Backoff && script.starts.load(Ordering::SeqCst) == 7
+        });
+        assert!(waits_as_after(&service, 1));
     }
     #[test]
     fn an_unqualified_model_is_never_retried() {
@@ -1008,40 +1203,34 @@ mod tests {
         service.activate("model".into(), tsumugi());
         until(&service, |h| h == Health::Faulted(Reason::ModelChanged));
         assert!(service.setup_required());
-        // A wait before another attempt is not the user's to end.
+        // A wait before another attempt is not the user's to end, however
+        // many attempts failed before it.
         let failing = Script {
             failing_starts: 100,
             ..Default::default()
         };
-        let waiting = Service::with(
-            failing.clone(),
-            Tuning {
-                backoff: [Duration::from_millis(1), Duration::from_secs(600)],
-                ..tuning()
-            },
-        );
+        let waiting = Service::with(failing.clone(), tuning());
         waiting.activate("model".into(), tsumugi());
-        until(&waiting, |h| {
-            h == Health::Backoff && failing.starts.load(Ordering::SeqCst) == 2
-        });
-        assert!(!waiting.setup_required());
-        // The stop after the last attempt is.
-        let failing = Script {
-            failing_starts: 100,
-            ..Default::default()
-        };
-        let service = Service::with(failing, tuning());
-        service.activate("model".into(), tsumugi());
-        until(&service, |h| h == Health::Faulted(Reason::WorkerFailed));
-        assert!(service.setup_required());
+        for starts in 1..=4 {
+            until(&waiting, |h| {
+                h == Health::Backoff && failing.starts.load(Ordering::SeqCst) == starts
+            });
+            assert!(!waiting.setup_required());
+            end_wait(&waiting);
+            assert!(!waiting.setup_required());
+            let _ = waiting.submit(job("a"));
+        }
         // Once it is switched off, the word is the manager's alone.
         service.deactivate();
         assert!(!service.setup_required());
         service.set_setup_required(true);
         assert!(service.setup_required());
         // A model that is served does not wait for the user.
-        service.activate("model".into(), tsumugi());
-        assert!(!service.setup_required());
+        let serving = Service::with(Script::default(), tuning());
+        serving.set_setup_required(true);
+        assert!(serving.setup_required());
+        serving.activate("model".into(), tsumugi());
+        assert!(!serving.setup_required());
     }
     #[test]
     fn an_idle_worker_is_stopped_and_started_again_on_demand() {
@@ -1153,8 +1342,13 @@ mod tests {
         service.activate("model".into(), tsumugi());
         let id = service.submit_search(lattice("a")).unwrap();
         assert_eq!(wait(&service, id), Poll::Gone);
-        until(&service, |h| h == Health::Running);
-        assert_eq!(script.starts.load(Ordering::SeqCst), 2);
+        until(&service, |h| h == Health::Backoff);
+        end_wait(&service);
+        let id = service.submit_search(lattice("b")).unwrap();
+        assert_eq!(wait(&service, id), Poll::Gone);
+        until(&service, |h| {
+            h == Health::Backoff && script.starts.load(Ordering::SeqCst) == 2
+        });
     }
     #[test]
     fn a_reserved_marker_of_the_active_profile_is_refused_before_queueing() {
