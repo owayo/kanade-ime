@@ -105,29 +105,29 @@ url = "https://github.com/Kitware/CMake/releases/download/v4.5.1/cmake-4.5.1-win
 url_api = "https://api.github.com/repos/Kitware/CMake/releases/assets/768373732"
 
 [[tools."github:owayo/depup"]]
-version = "26.11.105"
+version = "26.12.101"
 backend = "github:owayo/depup"
-specifiers = ["26.11.105"]
+specifiers = ["26.12.101"]
 
 [tools."github:owayo/depup"."platforms.linux-x64"]
-checksum = "sha256:dc98508526c04ed116d41719cb647b56e61015ff63079cfae44a306a6cf411ba"
-url = "https://github.com/owayo/depup/releases/download/v26.11.105/depup-x86_64-unknown-linux-gnu.tar.gz"
-url_api = "https://api.github.com/repos/owayo/depup/releases/assets/782455769"
+checksum = "sha256:0098efeb6252b9f9a634b2fa9df5fe932f9d7967b3be17afb8657a73b8a8814a"
+url = "https://github.com/owayo/depup/releases/download/v26.12.101/depup-x86_64-unknown-linux-gnu.tar.gz"
+url_api = "https://api.github.com/repos/owayo/depup/releases/assets/828130858"
 
 [tools."github:owayo/depup"."platforms.macos-arm64"]
-checksum = "sha256:77a3d5621a34a1b7fd63a900faa4839fe13c341ddae7b5d8e83a82f4d975cb86"
-url = "https://github.com/owayo/depup/releases/download/v26.11.105/depup-aarch64-apple-darwin.tar.gz"
-url_api = "https://api.github.com/repos/owayo/depup/releases/assets/782455770"
+checksum = "sha256:f69dfc7795f5e17123d1d2765f4330e42125c4272fd04f0525494738cf57501e"
+url = "https://github.com/owayo/depup/releases/download/v26.12.101/depup-aarch64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/owayo/depup/releases/assets/828130849"
 
 [tools."github:owayo/depup"."platforms.macos-x64"]
-checksum = "sha256:fb8674d91bacfb08821ded99d8e6ea462ae05836977fda79f37ff07e793b3799"
-url = "https://github.com/owayo/depup/releases/download/v26.11.105/depup-x86_64-apple-darwin.tar.gz"
-url_api = "https://api.github.com/repos/owayo/depup/releases/assets/782455768"
+checksum = "sha256:72304e30aed8fcc6e0613b7d68e016636963bd447486b35ee002e0e0f89d7ac0"
+url = "https://github.com/owayo/depup/releases/download/v26.12.101/depup-x86_64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/owayo/depup/releases/assets/828130850"
 
 [tools."github:owayo/depup"."platforms.windows-x64"]
-checksum = "sha256:930ace228717e8a9438271dd6b4b5a47909109ea8e62c8c3914ff1e80d04a063"
-url = "https://github.com/owayo/depup/releases/download/v26.11.105/depup-x86_64-pc-windows-msvc.zip"
-url_api = "https://api.github.com/repos/owayo/depup/releases/assets/782455771"
+checksum = "sha256:19def03fc2a4ac7713763a395bf248a590362c4ecfe3755454b01615a191bd96"
+url = "https://github.com/owayo/depup/releases/download/v26.12.101/depup-x86_64-pc-windows-msvc.zip"
+url_api = "https://api.github.com/repos/owayo/depup/releases/assets/828130847"
 
 [[tools.make]]
 version = "4.4.1"

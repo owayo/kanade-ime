@@ -28,8 +28,9 @@ sha2 = "0.11.3"
 libc = "0.2.191"
 tempfile = "3.27.0"
 notify = "9.0.0"
-hasami = { git = "https://github.com/owayo/hasami", tag = "v26.11.106", default-features = false, features = ["analyzer"] }
-noslop = { git = "https://github.com/owayo/noslop", tag = "v26.11.102", default-features = false }
+# 配布時に同じソースから告知を収集できるよう、noslop が使うタグにそろえる。
+hasami = { git = "https://github.com/owayo/hasami", tag = "v26.12.102", default-features = false, features = ["analyzer"] }
+noslop = { git = "https://github.com/owayo/noslop", tag = "v26.12.101", default-features = false }
 kanade-ipc = { path = "crates/kanade-ipc" }
 kanade-mozc = { path = "crates/kanade-mozc" }
 kanade-learn = { path = "crates/kanade-learn" }

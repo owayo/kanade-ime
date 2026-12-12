@@ -5,9 +5,9 @@ Kanade's original source is MIT licensed. Components retain their own licenses; 
 | Component | Pin | License and notice |
 |---|---|---|
 | Mozc | [Version and commit](../locks/mozc.lock.toml) | BSD 3-Clause; `third_party/mozc/LICENSE` and generated `credits_en.html` |
-| hasami | [v26.11.106](https://github.com/owayo/hasami/releases/tag/v26.11.106), pinned in Cargo.lock | MIT code; embedded exception data also uses NAIST-2003, Apache-2.0 and BSD-3-Clause. Include its LICENSE, THIRD_PARTY_LICENSES.md, Apache license and builtin_exceptions.NOTICE; IME APIs are included upstream |
+| hasami | [v26.12.102](https://github.com/owayo/hasami/releases/tag/v26.12.102), shared with noslop in Cargo.lock | MIT code; embedded exception data also uses NAIST-2003, Apache-2.0 and BSD-3-Clause. Include its LICENSE, THIRD_PARTY_LICENSES.md, Apache license and builtin_exceptions.NOTICE; IME APIs are included upstream |
 | Project analyzer | astro-sight `429f894188842b0ba183db766793d4aafca19e12` | MIT source and separately licensed dependencies. The macOS bundle includes `ANALYZER_LICENSES.md` with the pinned root, vendored packages and dependency notices; `project-analyzer.json` records its revision, version and signed-binary digest |
-| noslop | v26.11.101 | MIT; its repository LICENSE |
+| noslop | [v26.12.101](https://github.com/owayo/noslop/releases/tag/v26.12.101) | MIT; its repository LICENSE |
 | GPUI preview crates | =0.3.12 | Apache-2.0; crate license files |
 | Settings text entry | GPUI =0.3.12 input example, adapted locally | Apache-2.0; `crates/kanade-ui/LICENSE-APACHE`. The native text field retains the upstream notice and adds bounded drafts, horizontal scrolling and dictionary-field presentation. The UI crate combines MIT and Apache-2.0 source; the collected GPUI notice includes the full Apache license |
 | llama.cpp / Rust FFI | `locks/llm.lock.toml` and Cargo.lock | llama.cpp: MIT; llama-cpp-sys-2: MIT OR Apache-2.0. The optional worker's bundled runtime and available vendor notices are collected into CARGO_LICENSES.md |

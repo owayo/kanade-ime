@@ -30,6 +30,8 @@ make evaluate
 
 `make depup` または `mise run depup` を使います。Rust と Swift の依存、公開から 14 日以上経過した mise のツールを depup で更新し、続けて `cargo xtask update-mozc` を実行します。Mozc の更新先だけを変更なしで確認するには `mise exec -- cargo xtask update-mozc --dry-run` を使います。
 
+自動更新から除外している hasami と noslop を手動で更新するときは、hasami のタグを noslop の依存先とそろえ、`mise exec -- cargo xtask notices` で配布用の告知を収集できることを確認します。Windows の入力 DLL では `windows` と `windows-core` の版をそろえ、x64 と x86 の両方でビルドを確認します。
+
 [Mozc 公式の方針](https://github.com/google/mozc#release-plan)では Stable Release を設けていません。Kanade は公式リポジトリで `3.35.6354` のように数字をドットで 3 つに区切ったタグを数値順に比較し、最大の版を使います。日付、RC、開発ブランチの先端は対象外です。週次の互換性検査の `latest` も同じ基準です。単独の `depup --submodules` はブランチを追跡するため、Mozc の更新には使いません。
 
 更新時は、現在の固定先から履歴がつながること、タグと上流の版番号が一致すること、既存の通信形式に互換性があることを確認します。ロックや生成コードに手元の変更があると更新を止めます。更新後は `git diff --submodule=log` で差分を確認し、`make ci` と `make contract` で新しいワーカーを検証してください。`third_party/mozc`、`locks/mozc.lock.toml`、`crates/kanade-mozc/src/generated/` の差分はまとめてコミットします。

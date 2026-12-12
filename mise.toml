@@ -7,7 +7,7 @@ cmake = "4.5.1"
 ninja = "1.13.2"
 # プロジェクト辞書で使う API はタグ付き配布版より新しい。
 "cargo:owayo/astro-sight" = { version = "rev:429f894188842b0ba183db766793d4aafca19e12", crate = "astro-sight", bin = "astro-sight", locked = true }
-"github:owayo/depup" = "26.11.105"
+"github:owayo/depup" = "26.12.101"
 
 [env]
 USE_BAZEL_VERSION = "9.0.2"
