@@ -1,0 +1,141 @@
+use super::*;
+use kanade_mozc::FocusCandidate;
+
+fn conversion(parts: &[(&str, &str)], values: &[&str]) -> Snapshot {
+    let focused_segment = parts.len() - 1;
+    Snapshot {
+        converting: true,
+        focused_segment,
+        preedit: Preedit {
+            segments: parts
+                .iter()
+                .enumerate()
+                .map(|(i, &(reading, value))| Segment {
+                    reading: reading.into(),
+                    value: value.into(),
+                    focused: i == focused_segment,
+                    value_utf16: utf16_len(value),
+                })
+                .collect(),
+            cursor_utf16: parts.iter().map(|(_, v)| utf16_len(v)).sum(),
+        },
+        candidates: values
+            .iter()
+            .map(|&value| FocusCandidate {
+                reading: parts[focused_segment].0.into(),
+                value: value.into(),
+                annotation: String::new(),
+                history_deletable: false,
+                transliteration: false,
+            })
+            .collect(),
+        ..Snapshot::default()
+    }
+}
+
+fn choices_with_emoji(snapshot: &Snapshot) -> Vec<Choice> {
+    let mut choices = mozc_choices(snapshot, usize::MAX);
+    insert_emoji(
+        &mut choices,
+        kanade_emoji::Catalog::bundled(),
+        snapshot,
+        reading(&snapshot.preedit),
+    );
+    choices
+}
+
+#[test]
+fn a_miss_keeps_even_mozc_variation_sequences_in_order() {
+    let values = ["日本語", "❤", "❤️", "にほんご"];
+    let snapshot = conversion(&[("にほんご", "日本語")], &values);
+    let choices = choices_with_emoji(&snapshot);
+    assert!(choices.iter().all(|c| c.source == CandidateSource::Mozc));
+    assert!(choices.iter().map(|c| c.value.as_str()).eq(values));
+}
+
+#[test]
+fn both_lookups_replace_only_the_last_equivalent_slot() {
+    let snapshot = conversion(
+        &[("あかいはーと", "赤いハート")],
+        &["赤いハート", "❤", "赤いはーと", "❤︎", "♥"],
+    );
+    let choices = choices_with_emoji(&snapshot);
+    assert!(
+        choices
+            .iter()
+            .map(|c| c.value.as_str())
+            .eq(["赤いハート", "赤いはーと", "❤️", "♥"])
+    );
+    assert_eq!(choices[2].source, CandidateSource::Emoji);
+    assert!(choices[2].whole_reading);
+    assert_eq!(choices[2].reading, "あかいはーと");
+}
+
+#[test]
+fn segment_fallback_requires_three_characters_and_replaces_only_that_segment() {
+    for (reading, value, expected) in [("いぬ", "犬", None), ("ろけっと", "ロケット", Some("🚀"))]
+    {
+        let snapshot = conversion(&[("わたしの", "私の"), (reading, value)], &[value]);
+        let choices = choices_with_emoji(&snapshot);
+        if let Some(emoji) = expected {
+            let hit = choices.iter().find(|c| c.value == emoji).unwrap();
+            assert!(!hit.whole_reading);
+            assert_eq!(hit.reading, reading);
+        } else {
+            assert_eq!(choices.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn full_catalog_page_follows_six_ordinary_choices() {
+    let snapshot = conversion(
+        &[("かお", "顔")],
+        &["顔", "かお", "カオ", "佳央", "花緒", "佳緒", "香緒"],
+    );
+    let choices = choices_with_emoji(&snapshot);
+    let hits = kanade_emoji::Catalog::bundled().lookup("かお");
+    assert_eq!(hits.len(), kanade_emoji::LIMIT);
+    assert_eq!(choices.len(), 7 + hits.len());
+    assert!(
+        choices[6..choices.len() - 1]
+            .iter()
+            .map(|c| c.value.as_str())
+            .eq(hits)
+    );
+    assert_eq!(choices.last().unwrap().value, "香緒");
+}
+
+#[test]
+#[ignore = "候補生成の手動計測用。release で実行する"]
+fn benchmark_emoji_choices() {
+    use std::{hint::black_box, time::Instant};
+    const RUNS: u32 = 2000;
+    for (case, reading, value, count) in [
+        ("miss", "にほんご", "日本語", 9),
+        ("miss", "にほんご", "日本語", 128),
+        ("hit", "あかいはーと", "赤いハート", 9),
+        ("full", "かお", "顔", 128),
+    ] {
+        let mut values: Vec<_> = (0..count).map(|i| format!("候補{i}")).collect();
+        values[0] = value.into();
+        if case == "hit" {
+            values[1] = "❤".into();
+        }
+        let snapshot = conversion(
+            &[(reading, value)],
+            &values.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let run = || drop(black_box(choices_with_emoji(black_box(&snapshot))));
+        for _ in 0..500 {
+            run();
+        }
+        for _ in 0..7 {
+            let start = Instant::now();
+            for _ in 0..RUNS {
+                run();
+            }
+            println!("{case} {count} {} ns", (start.elapsed() / RUNS).as_nanos());
+        }
+    }
+}

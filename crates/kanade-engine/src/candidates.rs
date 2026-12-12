@@ -69,6 +69,77 @@ fn mozc_choices(snapshot: &Snapshot, limit: usize) -> Vec<Choice> {
         })
         .collect()
 }
+fn insert_emoji(
+    choices: &mut Vec<Choice>,
+    catalog: &kanade_emoji::Catalog,
+    snapshot: &Snapshot,
+    whole: String,
+) {
+    let focused = snapshot.preedit.segments.get(snapshot.focused_segment);
+    let surface: String = snapshot
+        .preedit
+        .segments
+        .iter()
+        .map(|s| s.value.as_str())
+        .collect();
+    let mut values = catalog.lookup(&whole);
+    values.extend(catalog.lookup(&surface));
+    let whole_reading = !values.is_empty();
+    if !whole_reading && let Some(segment) = focused {
+        // 短い文節は意味を絞り込めないため、3 文字以上に限る。
+        if segment.reading.chars().count() >= 3 {
+            values.extend(catalog.lookup(&segment.reading));
+            values.extend(catalog.lookup(&segment.value));
+        }
+    }
+    let choice_reading = if whole_reading {
+        whole
+    } else {
+        focused.map(|s| s.reading.clone()).unwrap_or_default()
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut extra = Vec::new();
+    let positions: std::collections::BTreeMap<_, _> = choices
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (kanade_emoji::identity(&c.value), i))
+        .collect();
+    for value in values {
+        let identity = kanade_emoji::identity(value);
+        if seen.contains(&identity) {
+            continue;
+        }
+        if seen.len() == kanade_emoji::LIMIT {
+            break;
+        }
+        seen.insert(identity.clone());
+        let choice = Choice {
+            value: value.into(),
+            reading: choice_reading.clone(),
+            annotation: String::new(),
+            source: CandidateSource::Emoji,
+            history_deletable: false,
+            whole_reading,
+            transliteration: false,
+        };
+        if let Some(&position) = positions.get(&identity) {
+            // 異体字セレクタだけが違う場合も、辞書の表記で確定する。
+            // Mozc は自身の候補とバイト列が違う表記を選べない。
+            choices[position] = choice;
+        } else {
+            extra.push(choice);
+        }
+    }
+    let mut retained = std::collections::BTreeSet::new();
+    choices.retain(|c| {
+        let identity = kanade_emoji::identity(&c.value);
+        !seen.contains(&identity)
+            || (c.source == CandidateSource::Emoji && retained.insert(identity))
+    });
+    let position = choices.len().min(6);
+    choices.splice(position..position, extra);
+}
+
 pub(super) fn remember_selection(session: &mut Session, choice: &Choice) {
     if session.privacy != Privacy::Normal
         || choice.source != CandidateSource::Mozc
@@ -217,69 +288,12 @@ impl<C: ConversionEngine> Engine<C> {
             session.date_candidates = None;
         }
         if self.settings.emoji_dictionary {
-            let whole = reading(&snapshot.preedit);
-            let surface: String = snapshot
-                .preedit
-                .segments
-                .iter()
-                .map(|s| s.value.as_str())
-                .collect();
-            let mut values = self.emoji.lookup(&whole);
-            values.extend(self.emoji.lookup(&surface));
-            let whole_reading = !values.is_empty();
-            if !whole_reading && let Some(segment) = focused {
-                // Very short segments are too ambiguous for a phrase fallback.
-                if segment.reading.chars().count() >= 3 {
-                    values.extend(self.emoji.lookup(&segment.reading));
-                    values.extend(self.emoji.lookup(&segment.value));
-                }
-            }
-            let choice_reading = if whole_reading {
-                whole
-            } else {
-                focused.map(|s| s.reading.clone()).unwrap_or_default()
-            };
-            let mut seen = std::collections::BTreeSet::new();
-            let mut extra = Vec::new();
-            let positions: std::collections::BTreeMap<_, _> = choices
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (kanade_emoji::identity(&c.value), i))
-                .collect();
-            for value in values {
-                let identity = kanade_emoji::identity(value);
-                if seen.contains(&identity) {
-                    continue;
-                }
-                if seen.len() == kanade_emoji::LIMIT {
-                    break;
-                }
-                seen.insert(identity.clone());
-                let choice = Choice {
-                    value: value.into(),
-                    reading: choice_reading.clone(),
-                    annotation: String::new(),
-                    source: CandidateSource::Emoji,
-                    history_deletable: false,
-                    whole_reading,
-                    transliteration: false,
-                };
-                if let Some(&position) = positions.get(&identity) {
-                    // Resolve VS variants through this catalogue rather than asking
-                    // Mozc to select a different byte sequence it does not own.
-                    choices[position] = choice;
-                } else {
-                    extra.push(choice);
-                }
-            }
-            let mut retained = std::collections::BTreeSet::new();
-            choices.retain(|c| {
-                let identity = kanade_emoji::identity(&c.value);
-                !seen.contains(&identity)
-                    || (c.source == CandidateSource::Emoji && retained.insert(identity))
-            });
-            let position = choices.len().min(6);
-            choices.splice(position..position, extra);
+            insert_emoji(
+                &mut choices,
+                self.emoji,
+                snapshot,
+                reading(&snapshot.preedit),
+            );
         }
         // Keep an applied background order while the same list stays on screen.
         let restored = session
@@ -609,3 +623,6 @@ pub(super) fn append_commit(mut prefix: Commit, suffix: Option<Commit>) -> Commi
     }
     prefix
 }
+
+#[cfg(test)]
+mod tests;
