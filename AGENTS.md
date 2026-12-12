@@ -5,6 +5,7 @@
 Reply in Japanese. Read `docs/architecture.md` and `docs/status.md` before changing boundaries.
 
 - Keep `third_party/mozc` identical to its pinned upstream commit. Cargo must never run Bazel.
+- Use `make depup` or `mise run depup` to track the latest three-part numeric Mozc tag. Preview it with `cargo xtask update-mozc --dry-run`. Keep the submodule, lock and generated bindings in one commit.
 - All Mozc C++ dependencies belong in `mozc-worker/worker_main.cc`; generated protocol types stay private to `kanade-mozc`.
 - Key processing is synchronous. A request is identified by connection epoch, context epoch and event sequence. Retries return the cached reply without invoking Mozc again.
 - A frontend acknowledges document edits. Never persist Kanade learning before a successful acknowledgement. Do not replay an uncertain event after reconnecting.
@@ -14,5 +15,6 @@ Reply in Japanese. Read `docs/architecture.md` and `docs/status.md` before chang
 - Use astro-sight refs for identifier searches; context while editing and impact/review after changes.
 - Public source, examples and metadata must use generic names and paths; never include internal domains, account addresses or workstation paths.
 - Validate using `cargo xtask check`; real-worker tests additionally need `cargo xtask build-worker` and `cargo run -p kanade-eval -- contract`.
+- For candidate ordering changes, run `mise exec -- cargo test --locked -p kanade-engine --lib candidates::tests`. The release benchmark in the README measures candidate construction with a synthetic snapshot. Use `make bench` for worker round trips.
 - `make setup` and `make ci` are the shared local/CI entry points. Release installers target Windows x64 and Apple Silicon macOS only; see `docs/distribution.md`.
 - Never qualify native installation or signing from compilation alone. The Windows MSI rehearsal runs only on disposable CI runners; macOS archive installers reuse the input-source handoff and preserve personal data.

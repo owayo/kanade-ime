@@ -10,11 +10,12 @@ Windows で次回のサインインから奏を使うには、「Kanade の設�
 
 ## ビルドと検証
 
-Rust、Bazelisk、開発用の astro-sight は mise で固定しています。Bazel 本体も `USE_BAZEL_VERSION` で指定し、ワーカーのビルドではロックに記録した版を使います。Xcode または対応する MSVC SDK、Git、curl は OS 側で用意します。Cargo の通常ビルドから Bazel は起動しません。
+Rust、Bazelisk、Python、Make、CMake、Ninja、astro-sight、depup は mise で固定しています。Bazel 本体も `USE_BAZEL_VERSION` で指定し、ワーカーのビルドではロックに記録した版を使います。Xcode または対応する MSVC SDK、Git、curl は OS 側で用意します。Cargo の通常ビルドから Bazel は起動しません。
 
 ```bash
 git clone --recurse-submodules https://github.com/owayo/kanade-ime.git
 cd kanade-ime
+mise install
 make setup
 make check
 make contract
@@ -23,7 +24,15 @@ make evaluate
 
 `make` だけでターゲット一覧を表示します。各ツールは `mise exec --` 経由で実行するため、シェルで mise を有効にしていなくても固定した版を使います。`SYSTEM_TOOLS=1` を指定すると PATH 上のツールを使います。
 
-`prepare` は固定した hasami のコミットと公開 API、サブモジュールの変更がないことを検証します。追加パッチは不要です。Mozc の作業ツリーは変更しません。`make check` は整形とClippyを、`make ci` はこれにワークスペースのテスト、MozcのSHAとprotoのハッシュ検証を加えて実行します。`make depup` で依存更新を実行できます。
+`make prepare` はサブモジュールと Cargo の依存を取得します。`make check` は整形、Clippy、版番号、Mozc のコミットと proto のハッシュを検査します。`make ci` はワークスペースのテストと配布物の検査も実行します。Windows ではワーカーのビルドと配布物のテストにシンボリックリンクを作成できる環境が必要です。
+
+## 依存と Mozc の更新
+
+`make depup` または `mise run depup` を使います。Rust と Swift の依存、公開から 14 日以上経過した mise のツールを depup で更新し、続けて `cargo xtask update-mozc` を実行します。Mozc の更新先だけを変更なしで確認するには `mise exec -- cargo xtask update-mozc --dry-run` を使います。
+
+[Mozc 公式の方針](https://github.com/google/mozc#release-plan)では Stable Release を設けていません。Kanade は公式リポジトリで `3.35.6354` のように数字をドットで 3 つに区切ったタグを数値順に比較し、最大の版を使います。日付、RC、開発ブランチの先端は対象外です。週次の互換性検査の `latest` も同じ基準です。単独の `depup --submodules` はブランチを追跡するため、Mozc の更新には使いません。
+
+更新時は、現在の固定先から履歴がつながること、タグと上流の版番号が一致すること、既存の通信形式に互換性があることを確認します。ロックや生成コードに手元の変更があると更新を止めます。更新後は `git diff --submodule=log` で差分を確認し、`make ci` と `make contract` で新しいワーカーを検証してください。`third_party/mozc`、`locks/mozc.lock.toml`、`crates/kanade-mozc/src/generated/` の差分はまとめてコミットします。
 
 `cargo xtask` は、起動したチェックアウトのファイルを読み書きし、その中で Cargo を実行します。チェックアウトの場所は `.cargo/config.toml` が渡すので、ターゲットディレクトリを別のチェックアウトと共有していても、場所が替われば xtask を作り直します。`cargo xtask check` の Clippy とテストは、チェックアウトごとに分けた `<ターゲットディレクトリ>/xtask-check/` の下に出力します。Cargo は更新日時で作り直すかを決めるため、別のチェックアウトと共有したりコピーしたりしたターゲットディレクトリで `cargo test` などを直接実行すると、そのチェックアウトでビルドした成果物を使うことがあります。
 

@@ -197,10 +197,11 @@ Macのデータは`~/Library/Application Support/kanade-ime`、Windowsのデー�
 ## 開発
 
 <!-- standard:dev:start -->
-[mise](https://mise.jdx.dev/) が必要です。ツールの版は `mise.toml` で固定しています。
+[mise](https://mise.jdx.dev/) が必要です。最初に `mise install` で `mise.toml` に固定したツールをそろえます。シェルで mise を有効にしていない場合は、`mise exec -- make setup` のように実行してください。
 
 ```bash
-make setup   # ツールチェーン (mise) と依存を取得する
+mise install # Make、CMake、Ninja などを導入する
+make setup   # サブモジュールと Cargo の依存を取得する
 make ci      # CI と同じ検査 (書き換えない)
 ```
 
@@ -217,6 +218,7 @@ make ci      # CI と同じ検査 (書き換えない)
 | `make fmt` | コードを整形する (書き換える) |
 | `make fmt-check` | 整形済みかを確かめる (書き換えない) |
 | `make check` | 整形と静的検査 (書き換えない) |
+| `make depup` | Rust、Swift、mise の依存と [Mozc の番号付きタグ](docs/usage.md#依存と-mozc-の更新) を更新する |
 | `make ci` | CI と同じ検査 (書き換えない) |
 | `make install` | リリース版のアプリを INSTALL_DIR に入れる |
 | `make uninstall` | INSTALL_DIR からアプリを取り除く |
@@ -228,6 +230,12 @@ make ci      # CI と同じ検査 (書き換えない)
 入力と候補表示はmacOSのInputMethodKitとWindowsのTSFで処理します。変換には別プロセスで動く無改造のMozc、設定画面にはGPUIを使います。
 
 Cargoの通常のビルドではBazelを起動しません。Mozcワーカーは`make worker`で明示的にビルドします。`make contract`は実ワーカーの変換・確定・復旧を、`make project-contract`はプロジェクト辞書の索引と通知を検証します。
+
+候補の生成時間は、次のコマンドで Mozc ワーカーを起動せずに測れます。通常候補の重複を除き、絵文字辞書を引いて候補をまとめるまでの時間を、1 回あたりのナノ秒で表示します。ワーカーとの通信時間は `make bench` で別に測れます。
+
+```bash
+mise exec -- cargo test --locked --release -p kanade-engine --lib benchmark_emoji_choices -- --ignored --nocapture --test-threads 1
+```
 
 `make version`で版の整合性を確認し、`make bump-version`で日本時間の年月とカウンターに基づいて一括更新します。通常のビルドでは版を変更しません。
 
