@@ -3,18 +3,17 @@ name = "kanade-engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
-# The package has a second binary for its tests; `cargo run` means the engine.
+# テスト用のバイナリもあるため、cargo run ではエンジンを起動する。
 default-run = "kanade-engine"
 
 [features]
-# Lets a test make the engine fail, or its worker answer late, on purpose. The
-# tests of this package turn it on through the development dependency below;
-# no shipped build has it.
+# エンジンの障害やワーカーの応答遅延を再現する。下の開発用依存で
+# テスト時だけ有効にし、配布用ビルドには含めない。
 fault-injection = ["kanade-mozc/fault-injection"]
 
-# Stands in for a frontend in a process of its own, in the tests of this
-# package. Built only with the test feature.
+# テスト時に別プロセスでフロントエンドの役割を担う。
 [[bin]]
 name = "kanade-stand-in"
 path = "tests/windows_support/stand_in.rs"

@@ -2696,7 +2696,6 @@ name = "kanade-eval"
 version = "26.12.103"
 dependencies = [
  "anyhow",
- "kanade-engine",
  "kanade-ipc",
  "kanade-mozc",
  "serde",
@@ -2740,7 +2739,6 @@ dependencies = [
  "libc",
  "prost",
  "serde",
- "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -9,7 +9,6 @@ rust-version.workspace = true
 anyhow.workspace = true
 kanade-ipc.workspace = true
 kanade-mozc.workspace = true
-kanade-engine.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

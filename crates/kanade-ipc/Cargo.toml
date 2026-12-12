@@ -8,7 +8,8 @@ rust-version.workspace = true
 [dependencies]
 prost.workspace = true
 serde.workspace = true
-thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
 [lints]

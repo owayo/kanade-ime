@@ -6,8 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-# Lets a test make the worker's replies arrive late on purpose. The engine's
-# own test feature turns it on; no shipped build has it.
+# エンジンのテストでワーカーの応答遅延を再現する。配布用ビルドには含めない。
 fault-injection = []
 
 [dependencies]
@@ -18,6 +17,8 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 sha2.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true
 
 [dev-dependencies]
