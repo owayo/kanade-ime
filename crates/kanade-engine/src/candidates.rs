@@ -17,7 +17,7 @@ impl Choice {
             if slot == Some(0) {
                 continue;
             }
-            // Keep native selection and learning for the same replacement.
+            // 同じ範囲を置き換えるときは元の選択方法と学習の扱いを保つ。
             let choice = match slot.map(|i| choices.remove(i)) {
                 Some(existing) if existing.whole_reading == whole => existing,
                 _ => Self {
@@ -69,75 +69,118 @@ fn mozc_choices(snapshot: &Snapshot, limit: usize) -> Vec<Choice> {
         })
         .collect()
 }
+
+fn insert_terms(
+    choices: &mut Vec<Choice>,
+    values: impl DoubleEndedIterator<Item = String>,
+    reading: &str,
+    annotation: &str,
+    source: CandidateSource,
+    whole_reading: bool,
+) {
+    // 先頭候補を残し、同じ表記がすでにあれば選択方法も出所も変えない。
+    for value in values.rev() {
+        if !choices.iter().any(|c| c.value == value) {
+            choices.insert(
+                choices.len().min(1),
+                Choice {
+                    value,
+                    reading: reading.into(),
+                    annotation: annotation.into(),
+                    source,
+                    history_deletable: false,
+                    whole_reading,
+                    transliteration: false,
+                },
+            );
+        }
+    }
+}
+
+fn emoji_matches<'a>(
+    catalog: &'a kanade_emoji::Catalog,
+    reading: &str,
+    value: &str,
+) -> Vec<&'a str> {
+    let mut hits = catalog.lookup(reading);
+    if value != reading {
+        hits.extend(catalog.lookup(value));
+    }
+    hits
+}
+
 fn insert_emoji(
     choices: &mut Vec<Choice>,
     catalog: &kanade_emoji::Catalog,
     snapshot: &Snapshot,
-    whole: String,
+    whole: &str,
 ) {
-    let focused = snapshot.preedit.segments.get(snapshot.focused_segment);
-    let surface: String = snapshot
-        .preedit
-        .segments
-        .iter()
-        .map(|s| s.value.as_str())
-        .collect();
-    let mut values = catalog.lookup(&whole);
-    values.extend(catalog.lookup(&surface));
+    let segments = &snapshot.preedit.segments;
+    let mut values = match segments.as_slice() {
+        [only] => emoji_matches(catalog, whole, &only.value),
+        _ => emoji_matches(catalog, whole, &surface(&snapshot.preedit)),
+    };
     let whole_reading = !values.is_empty();
-    if !whole_reading && let Some(segment) = focused {
-        // 短い文節は意味を絞り込めないため、3 文字以上に限る。
-        if segment.reading.chars().count() >= 3 {
-            values.extend(catalog.lookup(&segment.reading));
-            values.extend(catalog.lookup(&segment.value));
-        }
-    }
     let choice_reading = if whole_reading {
         whole
     } else {
-        focused.map(|s| s.reading.clone()).unwrap_or_default()
+        // 1 文節なら全体と同じ検索になる。短い文節は意味を絞り込めない。
+        let Some(segment) = segments.get(snapshot.focused_segment) else {
+            return;
+        };
+        if segments.len() == 1 || segment.reading.chars().nth(2).is_none() {
+            return;
+        }
+        values = emoji_matches(catalog, &segment.reading, &segment.value);
+        if values.is_empty() {
+            return;
+        }
+        &segment.reading
     };
-    let mut seen = std::collections::BTreeSet::new();
+
+    // 辞書の順序は保ち、照合用の索引は最大 32 件の絵文字だけに作る。
+    let mut slots = std::collections::BTreeMap::new();
     let mut extra = Vec::new();
-    let positions: std::collections::BTreeMap<_, _> = choices
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (kanade_emoji::identity(&c.value), i))
-        .collect();
     for value in values {
-        let identity = kanade_emoji::identity(value);
-        if seen.contains(&identity) {
+        let std::collections::btree_map::Entry::Vacant(slot) =
+            slots.entry(kanade_emoji::identity(value))
+        else {
             continue;
-        }
-        if seen.len() == kanade_emoji::LIMIT {
-            break;
-        }
-        seen.insert(identity.clone());
-        let choice = Choice {
+        };
+        slot.insert(extra.len());
+        extra.push(Some(Choice {
             value: value.into(),
-            reading: choice_reading.clone(),
+            reading: choice_reading.into(),
             annotation: String::new(),
             source: CandidateSource::Emoji,
             history_deletable: false,
             whole_reading,
             transliteration: false,
-        };
-        if let Some(&position) = positions.get(&identity) {
-            // 異体字セレクタだけが違う場合も、辞書の表記で確定する。
-            // Mozc は自身の候補とバイト列が違う表記を選べない。
-            choices[position] = choice;
-        } else {
-            extra.push(choice);
+        }));
+        if extra.len() == kanade_emoji::LIMIT {
+            break;
         }
     }
-    let mut retained = std::collections::BTreeSet::new();
-    choices.retain(|c| {
-        let identity = kanade_emoji::identity(&c.value);
-        !seen.contains(&identity)
-            || (c.source == CandidateSource::Emoji && retained.insert(identity))
-    });
+
+    // 異体字セレクタだけが違う候補は最後の位置を残し、辞書の表記で確定する。
+    let mut duplicates = false;
+    for choice in choices.iter_mut().rev() {
+        if let Some(&slot) = slots.get(&kanade_emoji::identity(&choice.value)) {
+            if let Some(hit) = extra[slot].take() {
+                *choice = hit;
+            } else {
+                duplicates = true;
+            }
+        }
+    }
+    if duplicates {
+        choices.retain(|c| {
+            c.source == CandidateSource::Emoji
+                || !slots.contains_key(&kanade_emoji::identity(&c.value))
+        });
+    }
     let position = choices.len().min(6);
-    choices.splice(position..position, extra);
+    choices.splice(position..position, extra.into_iter().flatten());
 }
 
 pub(super) fn remember_selection(session: &mut Session, choice: &Choice) {
@@ -183,8 +226,8 @@ impl<C: ConversionEngine> Engine<C> {
         let focused = snapshot.preedit.segments.get(snapshot.focused_segment);
         let selected = focused.map(|s| s.value.as_str()).unwrap_or("");
         let mut choices = mozc_choices(snapshot, usize::MAX);
+        let whole = reading(&snapshot.preedit);
         if let Some(segment) = focused {
-            let whole = reading(&snapshot.preedit);
             let multi = snapshot.preedit.segments.len() > 1;
             if let Some(words) = self.spellings.lookup(&whole) {
                 Choice::insert_spellings(&mut choices, &whole, words, multi);
@@ -198,104 +241,67 @@ impl<C: ConversionEngine> Engine<C> {
             {
                 Choice::insert_spellings(&mut choices, &whole, word, multi);
             }
-        }
-        if self.settings.learning
-            && session.privacy == Privacy::Normal
-            && let Some(segment) = focused
-        {
-            let terms = self
-                .learning
-                .as_ref()
-                .and_then(|l| l.read(|s| s.vocabulary(&segment.reading)))
-                .unwrap_or_default();
-            for value in terms.into_iter().take(16).rev() {
-                if !choices.iter().any(|c| c.value == value) {
-                    choices.insert(
-                        choices.len().min(1),
-                        Choice {
-                            value,
-                            reading: segment.reading.clone(),
-                            annotation: "学習した語".into(),
-                            source: CandidateSource::Learned,
-                            history_deletable: false,
-                            whole_reading: false,
-                            transliteration: false,
-                        },
-                    );
-                }
+            if self.settings.learning && session.privacy == Privacy::Normal {
+                let terms = self
+                    .learning
+                    .as_ref()
+                    .and_then(|l| l.read(|s| s.vocabulary(&segment.reading)))
+                    .unwrap_or_default();
+                insert_terms(
+                    &mut choices,
+                    terms.into_iter().take(16),
+                    &segment.reading,
+                    "学習した語",
+                    CandidateSource::Learned,
+                    false,
+                );
             }
-        }
-        if self.settings.project_dictionary
-            && let Some(segment) = focused
-        {
-            let whole = reading(&snapshot.preedit);
-            let mut values = self.projects.lookup(&session.app, &whole);
-            let whole_reading = !values.is_empty();
-            let choice_reading = if whole_reading {
-                whole
-            } else {
-                values = self.projects.lookup(&session.app, &segment.reading);
-                segment.reading.clone()
-            };
-            for value in values.into_iter().rev() {
-                if !choices.iter().any(|c| c.value == value) {
-                    choices.insert(
-                        choices.len().min(1),
-                        Choice {
-                            value,
-                            reading: choice_reading.clone(),
-                            annotation: "プロジェクトの語".into(),
-                            source: CandidateSource::Project,
-                            history_deletable: false,
-                            whole_reading,
-                            transliteration: false,
-                        },
-                    );
+            if self.settings.project_dictionary {
+                let mut values = self.projects.lookup(&session.app, &whole);
+                let whole_reading = !values.is_empty();
+                if !whole_reading && multi {
+                    values = self.projects.lookup(&session.app, &segment.reading);
                 }
+                insert_terms(
+                    &mut choices,
+                    values.into_iter(),
+                    if whole_reading {
+                        &whole
+                    } else {
+                        &segment.reading
+                    },
+                    "プロジェクトの語",
+                    CandidateSource::Project,
+                    whole_reading,
+                );
             }
         }
         if self.settings.calculated_dates {
-            let reading = reading(&snapshot.preedit);
             let date = session
                 .date_candidates
                 .as_ref()
-                .filter(|(old, _)| old == &reading)
+                .filter(|(old, _)| old == &whole)
                 .map(|(_, date)| *date)
                 .or_else(|| self.date.as_ref().and_then(dates::Calendar::current));
-            let values = date
-                .map(|date| date.candidates(&reading))
-                .unwrap_or_default();
+            let values = date.map(|date| date.candidates(&whole)).unwrap_or_default();
             session.date_candidates = date
                 .filter(|_| !values.is_empty())
-                .map(|date| (reading.clone(), date));
-            for value in values.into_iter().rev() {
-                if !choices.iter().any(|c| c.value == value) {
-                    choices.insert(
-                        choices.len().min(1),
-                        Choice {
-                            value,
-                            reading: reading.clone(),
-                            annotation: "日付".into(),
-                            source: CandidateSource::Date,
-                            history_deletable: false,
-                            whole_reading: true,
-                            transliteration: false,
-                        },
-                    );
-                }
-            }
+                .map(|date| (whole.clone(), date));
+            insert_terms(
+                &mut choices,
+                values.into_iter(),
+                &whole,
+                "日付",
+                CandidateSource::Date,
+                true,
+            );
         } else {
             session.date_candidates = None;
         }
         if self.settings.emoji_dictionary {
-            insert_emoji(
-                &mut choices,
-                self.emoji,
-                snapshot,
-                reading(&snapshot.preedit),
-            );
+            insert_emoji(&mut choices, self.emoji, snapshot, &whole);
         }
-        // Keep an applied background order while the same list stays on screen.
+        // 同じ一覧を表示している間は、バックグラウンドで決めた順序を保つ。
         let restored = session
             .frozen
             .as_ref()
@@ -401,8 +407,7 @@ impl<C: ConversionEngine> Engine<C> {
             if reading(&preview.preedit) != choice.reading {
                 return Err(Code::Stale);
             }
-            // Synthetic readings can span several Mozc segments. Replace exactly
-            // the whole displayed reading with the selected value.
+            // 複数の文節にまたがる候補は表示中の読み全体を置き換える。
             preview.preedit.segments = vec![Segment {
                 reading: choice.reading.clone(),
                 value: choice.value.clone(),
@@ -507,8 +512,7 @@ impl<C: ConversionEngine> Engine<C> {
             return Ok(Some(unchanged));
         };
         let result = self.choose(session, &choice, submit)?;
-        // Enter accepts the shown default; only navigation/digits express a
-        // new preference. A prior navigated choice remains pending until ACK.
+        // Enter は表示中の候補を確定するだけ。移動と数字で選んだ語は文書の反映通知まで保持する。
         if key.special != SpecialKey::Enter as i32 {
             remember_selection(session, &choice);
             session.automatic = false;
@@ -534,9 +538,8 @@ impl<C: ConversionEngine> Engine<C> {
         if self.input.numpad == kanade_mozc::NumpadCharacterForm::DirectInput
             && frontend::is_keypad_character(key)
         {
-            // Choosing a synthetic preview resets the worker. Sending a
-            // direct keypad key to that idle worker would pass it to the app
-            // after the candidate edit. Apply both as one acknowledged edit.
+            // 合成候補の確定でワーカーは待機状態に戻る。テンキーの直接入力が
+            // アプリに素通りしないよう、確定とキー入力を一度の編集で反映する。
             committed.value.push_str(&key.text);
             committed.reading.push_str(&key.text);
             committed.transient = true;
@@ -575,8 +578,7 @@ impl<C: ConversionEngine> Engine<C> {
     ) -> Result<Snapshot, Code> {
         let mut unchanged = session.snapshot.clone();
         unchanged.consumed = !passed;
-        // Never dispatch the upstream keymap's implicit focused-ID deletion for an
-        // invisible, private or synthetic choice, or a passed-through application key.
+        // 非表示・非公開・合成の候補や、アプリに渡したキーで Mozc の履歴を消さない。
         if passed || privacy != Privacy::Normal || !session.snapshot.converting {
             return Ok(unchanged);
         }
@@ -596,8 +598,7 @@ impl<C: ConversionEngine> Engine<C> {
             Err(kanade_mozc::Error::StaleCandidate) => return Ok(unchanged),
             Err(_) => return Err(Code::Unavailable),
         };
-        // A delayed synthetic-history insertion must not immediately restore this
-        // term. Leave unrelated receipts and Kanade correction records intact.
+        // 遅延登録で削除した語を復活させない。他の確定や訂正の記録は残す。
         let forget_pending = |s: &mut Session| {
             if let Some(visible) = s.visible.as_mut()
                 && visible.value == choice.value

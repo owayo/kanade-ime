@@ -39,7 +39,7 @@ fn choices_with_emoji(snapshot: &Snapshot) -> Vec<Choice> {
         &mut choices,
         kanade_emoji::Catalog::bundled(),
         snapshot,
-        reading(&snapshot.preedit),
+        &reading(&snapshot.preedit),
     );
     choices
 }
@@ -73,8 +73,11 @@ fn both_lookups_replace_only_the_last_equivalent_slot() {
 
 #[test]
 fn segment_fallback_requires_three_characters_and_replaces_only_that_segment() {
-    for (reading, value, expected) in [("いぬ", "犬", None), ("ろけっと", "ロケット", Some("🚀"))]
-    {
+    for (reading, value, expected) in [
+        ("いぬ", "犬", None),
+        ("はーと", "ハート", Some("❤️")),
+        ("ろけっと", "ロケット", Some("🚀")),
+    ] {
         let snapshot = conversion(&[("わたしの", "私の"), (reading, value)], &[value]);
         let choices = choices_with_emoji(&snapshot);
         if let Some(emoji) = expected {
@@ -85,6 +88,39 @@ fn segment_fallback_requires_three_characters_and_replaces_only_that_segment() {
             assert_eq!(choices.len(), 1);
         }
     }
+}
+
+#[test]
+fn terms_keep_the_first_choice_and_the_source_of_existing_values() {
+    let snapshot = conversion(&[("こうせい", "構成")], &["構成", "校正"]);
+    let mut choices = mozc_choices(&snapshot, usize::MAX);
+    insert_terms(
+        &mut choices,
+        ["公正", "校正", "更生"].into_iter().map(String::from),
+        "こうせい",
+        "学習した語",
+        CandidateSource::Learned,
+        false,
+    );
+    insert_terms(
+        &mut choices,
+        ["公正", "厚生"].into_iter().map(String::from),
+        "こうせい",
+        "プロジェクトの語",
+        CandidateSource::Project,
+        true,
+    );
+    assert!(
+        choices
+            .iter()
+            .map(|c| c.value.as_str())
+            .eq(["構成", "厚生", "公正", "更生", "校正"])
+    );
+    assert_eq!(choices[1].source, CandidateSource::Project);
+    assert!(choices[1].whole_reading);
+    assert_eq!(choices[2].source, CandidateSource::Learned);
+    assert!(!choices[2].whole_reading);
+    assert_eq!(choices[4].source, CandidateSource::Mozc);
 }
 
 #[test]
