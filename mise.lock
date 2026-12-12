@@ -2,6 +2,38 @@
 
 lockfile_version = 3
 
+[conda-packages.linux-x64."_openmp_mutex-4.5-20_gnu"]
+url = "https://conda.anaconda.org/conda-forge/linux-64/_openmp_mutex-4.5-20_gnu.conda"
+checksum = "sha256:1dd3fffd892081df9726d7eb7e0dea6198962ba775bd88842135a4ddb4deb3c9"
+
+[conda-packages.linux-x64."libgcc-16.2.0-ha9f2e26_8"]
+url = "https://conda.anaconda.org/conda-forge/linux-64/libgcc-16.2.0-ha9f2e26_8.conda"
+checksum = "sha256:95d27d2942f5fc6e381bfd5e3113476aa67e92a79f74c482685fb423cc114618"
+
+[conda-packages.linux-x64."libgomp-16.2.0-he0feb66_8"]
+url = "https://conda.anaconda.org/conda-forge/linux-64/libgomp-16.2.0-he0feb66_8.conda"
+checksum = "sha256:66aa3729152f1bad108959d3000dd2bdb21115cf0a126a74c8b063acc8af5edd"
+
+[conda-packages.windows-x64."_openmp_mutex-4.5-20_gnu"]
+url = "https://conda.anaconda.org/conda-forge/win-64/_openmp_mutex-4.5-20_gnu.conda"
+checksum = "sha256:8a1cee28bd0ee7451ada1cd50b64720e57e17ff994fc62dd8329bef570d382e4"
+
+[conda-packages.windows-x64."libgcc-16.2.0-h110b43a_8"]
+url = "https://conda.anaconda.org/conda-forge/win-64/libgcc-16.2.0-h110b43a_8.conda"
+checksum = "sha256:828ee6b74b515adc493b388e2f8c254e9d29fd1abf86d9d735883bc9bb89d9b2"
+
+[conda-packages.windows-x64."libgomp-16.2.0-h8ee18e1_8"]
+url = "https://conda.anaconda.org/conda-forge/win-64/libgomp-16.2.0-h8ee18e1_8.conda"
+checksum = "sha256:44cba56dc757b4bff56862cd4874d5ca47b12c3a8384b2407d11baf88892591f"
+
+[conda-packages.windows-x64."libwinpthread-12.0.0.r688.g6b2176247.1-h57928b3_0"]
+url = "https://conda.anaconda.org/conda-forge/win-64/libwinpthread-12.0.0.r688.g6b2176247.1-h57928b3_0.conda"
+checksum = "sha256:bab5558663cb0e964988b859abd69d0f2380b6ea9f140495ab543e51af13635d"
+
+[conda-packages.windows-x64."ucrt-10.0.28000.0-h57928b3_0"]
+url = "https://conda.anaconda.org/conda-forge/win-64/ucrt-10.0.28000.0-h57928b3_0.conda"
+checksum = "sha256:46c94185993682f9173d51757b10e4d1856b5c32bc9e4fc77f6be5bba9a14e77"
+
 [[tools.bazelisk]]
 version = "1.31.0"
 backend = "aqua:bazelbuild/bazelisk"
@@ -42,30 +74,128 @@ bin = "astro-sight"
 crate = "astro-sight"
 locked = "true"
 
+[[tools.cmake]]
+version = "4.5.1"
+backend = "aqua:Kitware/CMake"
+specifiers = ["4.5.1"]
+
+[tools.cmake."platforms.linux-x64"]
+checksum = "sha256:83b71181fb62b4fe8f26067a9321448572e7a43bd04ff6c7f54a24c33698f16d"
+url = "https://github.com/Kitware/CMake/releases/download/v4.5.1/cmake-4.5.1-linux-x86_64.tar.gz"
+url_api = "https://api.github.com/repos/Kitware/CMake/releases/assets/768368919"
+
+[tools.cmake."platforms.macos-arm64"]
+checksum = "sha256:e1fb288543e4eb2a410e385ecebc64323bda51f0205782f2b094ccd5d572ca2d"
+url = "https://github.com/Kitware/CMake/releases/download/v4.5.1/cmake-4.5.1-macos-universal.tar.gz"
+url_api = "https://api.github.com/repos/Kitware/CMake/releases/assets/768369798"
+
+[tools.cmake."platforms.macos-x64"]
+checksum = "sha256:e1fb288543e4eb2a410e385ecebc64323bda51f0205782f2b094ccd5d572ca2d"
+url = "https://github.com/Kitware/CMake/releases/download/v4.5.1/cmake-4.5.1-macos-universal.tar.gz"
+url_api = "https://api.github.com/repos/Kitware/CMake/releases/assets/768369798"
+
+[tools.cmake."platforms.windows-arm64"]
+checksum = "sha256:6782f11382941bb85c406eb3bd32a702222d8956535ae9cec5ee77395be2cc78"
+url = "https://github.com/Kitware/CMake/releases/download/v4.5.1/cmake-4.5.1-windows-arm64.zip"
+url_api = "https://api.github.com/repos/Kitware/CMake/releases/assets/768372708"
+
+[tools.cmake."platforms.windows-x64"]
+checksum = "sha256:bfe6eadb245dc8213e0d3feea316b520cb2aae92f5667ffd76059ba6b05c430c"
+url = "https://github.com/Kitware/CMake/releases/download/v4.5.1/cmake-4.5.1-windows-x86_64.zip"
+url_api = "https://api.github.com/repos/Kitware/CMake/releases/assets/768373732"
+
 [[tools."github:owayo/depup"]]
-version = "26.10.121"
+version = "26.11.105"
 backend = "github:owayo/depup"
-specifiers = ["26.10.121"]
+specifiers = ["26.11.105"]
 
 [tools."github:owayo/depup"."platforms.linux-x64"]
-checksum = "sha256:d58f22e718a6d55bb088c8d32e1c55ef046b5d63113f4bce5da32c00b4bdf9df"
-url = "https://github.com/owayo/depup/releases/download/v26.10.121/depup-x86_64-unknown-linux-gnu.tar.gz"
-url_api = "https://api.github.com/repos/owayo/depup/releases/assets/694346543"
+checksum = "sha256:dc98508526c04ed116d41719cb647b56e61015ff63079cfae44a306a6cf411ba"
+url = "https://github.com/owayo/depup/releases/download/v26.11.105/depup-x86_64-unknown-linux-gnu.tar.gz"
+url_api = "https://api.github.com/repos/owayo/depup/releases/assets/782455769"
 
 [tools."github:owayo/depup"."platforms.macos-arm64"]
-checksum = "sha256:aa226d02e1a6907178f3f347c3af522548eef8d850e23b3a9cdbf32d7c87cc8d"
-url = "https://github.com/owayo/depup/releases/download/v26.10.121/depup-aarch64-apple-darwin.tar.gz"
-url_api = "https://api.github.com/repos/owayo/depup/releases/assets/694346548"
+checksum = "sha256:77a3d5621a34a1b7fd63a900faa4839fe13c341ddae7b5d8e83a82f4d975cb86"
+url = "https://github.com/owayo/depup/releases/download/v26.11.105/depup-aarch64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/owayo/depup/releases/assets/782455770"
 
 [tools."github:owayo/depup"."platforms.macos-x64"]
-checksum = "sha256:6a9f21b59550a11c91fa108eef174ee199705823914edce9581eb75d6969f8a7"
-url = "https://github.com/owayo/depup/releases/download/v26.10.121/depup-x86_64-apple-darwin.tar.gz"
-url_api = "https://api.github.com/repos/owayo/depup/releases/assets/694346547"
+checksum = "sha256:fb8674d91bacfb08821ded99d8e6ea462ae05836977fda79f37ff07e793b3799"
+url = "https://github.com/owayo/depup/releases/download/v26.11.105/depup-x86_64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/owayo/depup/releases/assets/782455768"
 
 [tools."github:owayo/depup"."platforms.windows-x64"]
-checksum = "sha256:c9b91585da7a8c41c70868c3af50b721ba913858f6a3494dfefabb7d77225686"
-url = "https://github.com/owayo/depup/releases/download/v26.10.121/depup-x86_64-pc-windows-msvc.zip"
-url_api = "https://api.github.com/repos/owayo/depup/releases/assets/694346541"
+checksum = "sha256:930ace228717e8a9438271dd6b4b5a47909109ea8e62c8c3914ff1e80d04a063"
+url = "https://github.com/owayo/depup/releases/download/v26.11.105/depup-x86_64-pc-windows-msvc.zip"
+url_api = "https://api.github.com/repos/owayo/depup/releases/assets/782455771"
+
+[[tools.make]]
+version = "4.4.1"
+backend = "conda:make"
+specifiers = ["4.4.1"]
+
+[tools.make.options]
+channel = "conda-forge"
+
+[tools.make."platforms.linux-x64"]
+checksum = "sha256:d6a81e5c142d7be6a992f618097351e7996f81a6295045df3f9b4f498e1066a8"
+url = "https://conda.anaconda.org/conda-forge/linux-64/make-4.4.1-h1114479_4.conda"
+conda_deps = [
+    "libgcc-16.2.0-ha9f2e26_8",
+    "_openmp_mutex-4.5-20_gnu",
+    "libgomp-16.2.0-he0feb66_8",
+]
+
+[tools.make."platforms.macos-arm64"]
+checksum = "sha256:9a913075a5c373ed7e12daa4f60d15fe5b0638eb806d79975bd6c498c8728ed6"
+url = "https://conda.anaconda.org/conda-forge/osx-arm64/make-4.4.1-h63fc045_4.conda"
+conda_deps = []
+
+[tools.make."platforms.macos-x64"]
+checksum = "sha256:01eb5a54d986b550da0698a95687228bd4bd241633ae5dfc4310d3153a150867"
+url = "https://conda.anaconda.org/conda-forge/osx-64/make-4.4.1-hd77389f_4.conda"
+conda_deps = []
+
+[tools.make."platforms.windows-x64"]
+checksum = "sha256:81086f78db91dc8a740ff144857facf859b9cb46bf8169fb268db87257937501"
+url = "https://conda.anaconda.org/conda-forge/win-64/make-4.4.1-h29ce079_4.conda"
+conda_deps = [
+    "libwinpthread-12.0.0.r688.g6b2176247.1-h57928b3_0",
+    "libgcc-16.2.0-h110b43a_8",
+    "ucrt-10.0.28000.0-h57928b3_0",
+    "_openmp_mutex-4.5-20_gnu",
+    "libgomp-16.2.0-h8ee18e1_8",
+]
+
+[[tools.ninja]]
+version = "1.13.2"
+backend = "aqua:ninja-build/ninja"
+specifiers = ["1.13.2"]
+
+[tools.ninja."platforms.linux-x64"]
+checksum = "sha256:5749cbc4e668273514150a80e387a957f933c6ed3f5f11e03fb30955e2bbead6"
+url = "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-linux.zip"
+url_api = "https://api.github.com/repos/ninja-build/ninja/releases/assets/318865358"
+
+[tools.ninja."platforms.macos-arm64"]
+checksum = "sha256:c99048673aa765960a99cf10c6ddb9f1fad506099ff0a0e137ad8960a88f321b"
+url = "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-mac.zip"
+url_api = "https://api.github.com/repos/ninja-build/ninja/releases/assets/318863524"
+
+[tools.ninja."platforms.macos-x64"]
+checksum = "sha256:c99048673aa765960a99cf10c6ddb9f1fad506099ff0a0e137ad8960a88f321b"
+url = "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-mac.zip"
+url_api = "https://api.github.com/repos/ninja-build/ninja/releases/assets/318863524"
+
+[tools.ninja."platforms.windows-arm64"]
+checksum = "sha256:e52f0bdef9dfb1003229dbd6508a508c4073fd017247002adc66e5e806cb0391"
+url = "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-winarm64.zip"
+url_api = "https://api.github.com/repos/ninja-build/ninja/releases/assets/318863570"
+
+[tools.ninja."platforms.windows-x64"]
+checksum = "sha256:07fc8261b42b20e71d1720b39068c2e14ffcee6396b76fb7a795fb460b78dc65"
+url = "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip"
+url_api = "https://api.github.com/repos/ninja-build/ninja/releases/assets/318863577"
 
 [[tools.python]]
 version = "3.15.2"

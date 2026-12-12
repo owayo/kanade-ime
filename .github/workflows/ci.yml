@@ -93,8 +93,8 @@ jobs:
         with:
           minimum_release_age: 14d
           cache: false
-          install_args: rust bazelisk
-      - run: make setup SETUP_TOOLS="rust bazelisk python"
+          install_args: rust bazelisk make
+      - run: make setup SETUP_TOOLS="rust bazelisk python make cmake ninja"
       - run: make ci
   build:
     needs: [windows-authoring, windows-bazel-paths, windows-registration]
@@ -218,7 +218,7 @@ jobs:
         with:
           minimum_release_age: 14d
           cache: false
-          install_args: rust bazelisk cargo:owayo/astro-sight
+          install_args: rust bazelisk make cargo:owayo/astro-sight
       - run: mise run project-contract
   real-worker:
     runs-on: macos-latest

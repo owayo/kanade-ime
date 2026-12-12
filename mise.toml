@@ -2,8 +2,12 @@
 rust = { version = "1.100.1", profile = "minimal", components = ["rustfmt", "clippy"] }
 bazelisk = "1.31.0"
 python = "3.15.2"
-# The project dictionary APIs are newer than the tagged binary release.
+make = "4.4.1"
+cmake = "4.5.1"
+ninja = "1.13.2"
+# プロジェクト辞書で使う API はタグ付き配布版より新しい。
 "cargo:owayo/astro-sight" = { version = "rev:429f894188842b0ba183db766793d4aafca19e12", crate = "astro-sight", bin = "astro-sight", locked = true }
+"github:owayo/depup" = "26.11.105"
 
 [env]
 USE_BAZEL_VERSION = "9.0.2"
@@ -70,5 +74,4 @@ run = "cargo xtask bundle-macos"
 run = "cargo xtask install-macos"
 
 [tasks.depup]
-tools."github:owayo/depup" = "26.10.121"
 run = "depup --rust --mise --swift --exclude hasami --exclude noslop --exclude gpui --exclude gpui_platform --exclude windows --exclude windows-core --exclude llama-cpp-sys-2 --install"
