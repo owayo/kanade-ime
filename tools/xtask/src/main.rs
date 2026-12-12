@@ -10,6 +10,7 @@ mod analyzer;
 mod dictionary;
 mod emoji;
 mod install;
+mod mozc;
 mod notices;
 mod package;
 mod protocol;
@@ -107,30 +108,29 @@ fn hash(path: &Path) -> Result<String> {
         .map(|b| format!("{b:02x}"))
         .collect())
 }
-fn generate(root: &Path) -> Result<()> {
+fn generate_mozc(src: &Path, target: &Path) -> Result<()> {
     let compiler = protoc_bin_vendored::protoc_bin_path()?;
-    let src = root.join("third_party/mozc/src");
-    let target = root.join("crates/kanade-mozc/src/generated");
-    fs::create_dir_all(&target)?;
-    let protos: Vec<_> = [
-        "commands",
-        "candidate_window",
-        "config",
-        "engine_builder",
-        "user_dictionary_storage",
-    ]
-    .iter()
-    .map(|p| src.join(format!("protocol/{p}.proto")))
-    .collect();
+    fs::create_dir_all(target)?;
+    let protos: Vec<_> = mozc::PROTOS
+        .iter()
+        .map(|p| src.join(format!("protocol/{p}.proto")))
+        .collect();
     prost_build::Config::new()
-        .protoc_executable(&compiler)
-        .out_dir(&target)
+        .protoc_executable(compiler)
+        .out_dir(target)
         .file_descriptor_set_path(target.join("mozc-descriptor.bin"))
-        .compile_protos(&protos, &[&src])?;
+        .compile_protos(&protos, &[src])?;
+    Ok(())
+}
+fn generate(root: &Path) -> Result<()> {
+    generate_mozc(
+        &root.join("third_party/mozc/src"),
+        &root.join(mozc::GENERATED),
+    )?;
     let target = root.join("crates/kanade-ipc/src/generated");
     fs::create_dir_all(&target)?;
     prost_build::Config::new()
-        .protoc_executable(compiler)
+        .protoc_executable(protoc_bin_vendored::protoc_bin_path()?)
         .out_dir(target)
         .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
         .field_attribute("kanade.Hello.management_only", "#[serde(default)]")
@@ -156,8 +156,7 @@ fn generate(root: &Path) -> Result<()> {
     Ok(())
 }
 fn verify(root: &Path) -> Result<()> {
-    let lock: toml::Value =
-        toml::from_str(&fs::read_to_string(root.join("locks/mozc.lock.toml"))?)?;
+    let lock: toml::Value = toml::from_str(&fs::read_to_string(root.join(mozc::LOCK))?)?;
     let src = root.join("third_party/mozc");
     let commit = output(
         Command::new("git")
@@ -261,8 +260,7 @@ fn clear_readonly(path: &Path) -> Result<()> {
 
 // Explicit build-tool rehearsal; ordinary Cargo builds and tests never run it.
 fn check_bazel_paths(root: &Path) -> Result<()> {
-    let lock: toml::Value =
-        toml::from_str(&fs::read_to_string(root.join("locks/mozc.lock.toml"))?)?;
+    let lock: toml::Value = toml::from_str(&fs::read_to_string(root.join(mozc::LOCK))?)?;
     let version = lock["mozc"]["bazel"]
         .as_str()
         .context("Bazel lock missing")?;
@@ -341,8 +339,7 @@ fn check_bazel_paths(root: &Path) -> Result<()> {
 
 fn build_worker(root: &Path) -> Result<()> {
     verify(root)?;
-    let lock: toml::Value =
-        toml::from_str(&fs::read_to_string(root.join("locks/mozc.lock.toml"))?)?;
+    let lock: toml::Value = toml::from_str(&fs::read_to_string(root.join(mozc::LOCK))?)?;
     let bazel = lock["mozc"]["bazel"]
         .as_str()
         .context("Bazel lock missing")?;
@@ -411,11 +408,26 @@ fn build_worker(root: &Path) -> Result<()> {
 
 fn lock(root: &Path) -> Result<()> {
     let src = root.join("third_party/mozc");
+    let bazel = output(
+        Command::new("bazelisk")
+            .arg("--version")
+            .current_dir(src.join("src")),
+    )?;
+    let bazel = bazel_value_line(&bazel)?
+        .strip_prefix("bazel ")
+        .context("Bazel version missing")?;
+    let value = mozc_lock(&src, bazel)?;
+    fs::create_dir_all(root.join("locks"))?;
+    fs::write(root.join(mozc::LOCK), toml::to_string_pretty(&value)?)?;
+    Ok(())
+}
+
+fn mozc_lock(src: &Path, bazel: &str) -> Result<serde_json::Value> {
     ensure!(
         output(
             Command::new("git")
                 .args(["status", "--porcelain", "--untracked-files=all"])
-                .current_dir(&src)
+                .current_dir(src)
         )?
         .is_empty(),
         "cannot lock a modified Mozc working tree"
@@ -423,7 +435,7 @@ fn lock(root: &Path) -> Result<()> {
     let commit = output(
         Command::new("git")
             .args(["rev-parse", "HEAD"])
-            .current_dir(&src),
+            .current_dir(src),
     )?;
     let mut hashes = BTreeMap::new();
     for entry in fs::read_dir(src.join("src/protocol"))? {
@@ -459,21 +471,16 @@ fn lock(root: &Path) -> Result<()> {
         number("MINOR")?,
         number("BUILD_OSS")?
     );
-    let bazel = output(
-        Command::new("bazelisk")
-            .arg("--version")
-            .current_dir(src.join("src")),
-    )?;
-    let bazel = bazel_value_line(&bazel)?
-        .strip_prefix("bazel ")
-        .context("Bazel version missing")?;
-    let value = serde_json::json!({"mozc":{"tag":tag,"commit":commit,"bazel":bazel,"engine_version":number("ENGINE_VERSION")?,"data_version":number("DATA_VERSION")?},"proto":hashes});
-    fs::create_dir_all(root.join("locks"))?;
-    fs::write(
-        root.join("locks/mozc.lock.toml"),
-        toml::to_string_pretty(&value)?,
-    )?;
-    Ok(())
+    Ok(serde_json::json!({
+        "mozc": {
+            "tag": tag,
+            "commit": commit,
+            "bazel": bazel,
+            "engine_version": number("ENGINE_VERSION")?,
+            "data_version": number("DATA_VERSION")?
+        },
+        "proto": hashes
+    }))
 }
 fn main() -> std::process::ExitCode {
     install::exit(task())
@@ -512,6 +519,18 @@ fn task() -> Result<()> {
         Some("stage-windows") => windows_package::stage(&root),
         Some("generate") => generate(&root),
         Some("lock") => lock(&root),
+        Some("mozc-latest") => {
+            println!("{}", mozc::latest(&root, mozc::UPSTREAM)?.commit);
+            Ok(())
+        }
+        Some("update-mozc") => {
+            let arguments: Vec<_> = std::env::args().skip(2).collect();
+            ensure!(
+                arguments.is_empty() || arguments == ["--dry-run"],
+                "usage: cargo xtask update-mozc [--dry-run]"
+            );
+            mozc::update(&root, mozc::UPSTREAM, !arguments.is_empty())
+        }
         Some("verify") => {
             version::check(&root)?;
             emoji::verify(&root)?;
@@ -543,7 +562,7 @@ fn task() -> Result<()> {
             verify(&root)
         }
         _ => bail!(
-            "usage: cargo xtask <prepare|generate|lock|verify|build-worker|check-bazel-paths|bundle-macos|version|bump-version [--dry-run]|check>"
+            "usage: cargo xtask <prepare|generate|lock|mozc-latest|update-mozc [--dry-run]|verify|build-worker|check-bazel-paths|bundle-macos|version|bump-version [--dry-run]|check>"
         ),
     }
 }

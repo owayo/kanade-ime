@@ -54,8 +54,13 @@ setup: ## ツールチェーン (mise) と依存を取得する
 	$(MAKE) prepare
 	$(RUN) cargo fetch $(CARGO_FLAGS)
 
+# depup 直後はコミット前のロックに一致する Mozc を検証し、古い版に戻さない。
 prepare: ## 固定したサブモジュールを取得し、未変更であることを検証する
-	git submodule update --init --recursive
+	@if git diff --quiet HEAD -- locks/mozc.lock.toml; then \
+		git submodule update --init --recursive; \
+	else \
+		$(XTASK) verify; \
+	fi
 	$(XTASK) prepare
 
 build: prepare ## デバッグ版をビルドする
@@ -187,9 +192,11 @@ bench: worker ## 起動済みワーカーへの通信遅延を測定する
 dictionary: prepare ## 固定した学習辞書とライセンス表示を取得・検証する
 	$(XTASK) fetch-dictionary
 
-depup: ## 固定したdepupのタスクで依存を更新する
+depup: ## 依存と Mozc の番号付きタグを更新する
 ifeq ($(SYSTEM_TOOLS),1)
-	depup --rust --mise --swift --exclude hasami --exclude noslop --exclude gpui --exclude gpui_platform --exclude windows --exclude windows-core --exclude llama-cpp-sys-2 --install
+	depup --rust --swift --exclude hasami --exclude noslop --exclude gpui --exclude gpui_platform --exclude windows --exclude windows-core --exclude llama-cpp-sys-2 --install
+	depup --mise --age 14d --install
+	$(XTASK) update-mozc
 else
 	"$(MISE)" run depup
 endif

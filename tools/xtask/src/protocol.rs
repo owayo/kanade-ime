@@ -60,18 +60,16 @@ pub fn check(root: &Path, candidate: &Path) -> Result<()> {
         .arg(format!("--proto_path={}", src.display()))
         .arg(format!("--descriptor_set_out={}", descriptor.display()))
         .arg("--include_imports");
-    for name in [
-        "commands",
-        "candidate_window",
-        "config",
-        "engine_builder",
-        "user_dictionary_storage",
-    ] {
+    for name in mozc::PROTOS {
         command.arg(src.join(format!("protocol/{name}.proto")));
     }
     run(&mut command)?;
+    compare(root, &descriptor)
+}
+
+pub fn compare(root: &Path, descriptor: &Path) -> Result<()> {
     let old = FileDescriptorSet::decode(
-        include_bytes!("../../../crates/kanade-mozc/src/generated/mozc-descriptor.bin").as_slice(),
+        fs::read(root.join(mozc::GENERATED).join("mozc-descriptor.bin"))?.as_slice(),
     )?;
     let new = FileDescriptorSet::decode(fs::read(descriptor)?.as_slice())?;
     let current = signatures(&new);

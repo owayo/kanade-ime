@@ -33,13 +33,14 @@ jobs:
         env:
           UPSTREAM: ${{ matrix.upstream }}
         run: |
-          git -C third_party/mozc fetch origin master --tags
-          candidate=FETCH_HEAD
           if [ "$UPSTREAM" = latest ]; then
-            candidate=$(git -C third_party/mozc tag --sort=-version:refname | head -n 1)
+            candidate=$(mise exec -- cargo xtask mozc-latest)
+          else
+            candidate=master
           fi
-          git -C third_party/mozc worktree add --detach "$RUNNER_TEMP/mozc-probe" "$candidate"
-          git -C third_party/mozc rev-parse "$candidate" > "$RUNNER_TEMP/mozc-probe-commit"
+          git -C third_party/mozc fetch --no-tags origin "$candidate"
+          git -C third_party/mozc worktree add --detach "$RUNNER_TEMP/mozc-probe" FETCH_HEAD
+          git -C third_party/mozc rev-parse 'FETCH_HEAD^{commit}' > "$RUNNER_TEMP/mozc-probe-commit"
       - name: Compare protocol descriptors
         shell: bash
         run: mise exec -- cargo xtask proto-check "$RUNNER_TEMP/mozc-probe"
