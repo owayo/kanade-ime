@@ -24,7 +24,9 @@ make evaluate
 
 `make` だけでターゲット一覧を表示します。各ツールは `mise exec --` 経由で実行するため、シェルで mise を有効にしていなくても固定した版を使います。`SYSTEM_TOOLS=1` を指定すると PATH 上のツールを使います。
 
-`make prepare` はサブモジュールと Cargo の依存を取得します。`make check` は整形、Clippy、版番号、Mozc のコミットと proto のハッシュを検査します。`make ci` はワークスペースのテストと配布物の検査も実行します。Windows ではワーカーのビルドと配布物のテストにシンボリックリンクを作成できる環境が必要です。
+`make prepare` はサブモジュールと Cargo の依存を取得します。`make check` は整形、Clippy、版番号、Mozc のコミットと proto のハッシュを検査します。`make ci` はワークスペースのテストと配布物の検査も実行します。
+
+Windows で Mozc ワーカーをビルドするには、Visual Studio の C++ ビルドツールと ATL、Windows SDK、LLVM が必要です。`cargo xtask build-worker` は Windows の開発者モードをオフにしたまま実行できます。LLVM の場所を指定する場合は、`LIBCLANG_PATH` を `clang-cl.exe` と `libclang.dll` のある `bin` フォルダーに設定します。Bazel は `BAZEL_LLVM` が設定済みならその指定を優先します。
 
 ## 依存と Mozc の更新
 

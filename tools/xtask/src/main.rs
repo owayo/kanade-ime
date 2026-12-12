@@ -218,25 +218,53 @@ fn bazel_value_line(stdout: &str) -> Result<&str> {
     Ok(path)
 }
 
-fn bazel_output_path(
+fn bazel_command(workspace: &Path, version: &str) -> Command {
+    let mut command = Command::new("bazelisk");
+    command
+        .env("USE_BAZEL_VERSION", version)
+        .current_dir(workspace);
+    if cfg!(windows) {
+        // Override Mozc's startup flag before the subcommand, including for
+        // info and shutdown, so every invocation uses the same Bazel server.
+        command.arg("--nowindows_enable_symlinks");
+        if std::env::var_os("BAZEL_LLVM").is_none()
+            && let Some(bin) = std::env::var_os("LIBCLANG_PATH").map(PathBuf::from)
+            && let Some(llvm) = bin.parent()
+            && llvm.join("bin/clang-cl.exe").is_file()
+        {
+            command.env("BAZEL_LLVM", llvm);
+        }
+    }
+    command
+}
+
+fn build_bazel_target(
     workspace: &Path,
     version: &str,
     target: &str,
     options: &[&str],
 ) -> Result<PathBuf> {
+    let mut options = options.to_vec();
+    if cfg!(windows) {
+        // Use manifests for runfiles. The pinned rules_cc also takes the last
+        // word of clang-cl -v as its version, which can be a Git hash. In that
+        // case /showIncludes rejects Clang's own headers as undeclared inputs.
+        options.extend([
+            "--noenable_runfiles",
+            "--features=-parse_showincludes",
+            "--host_features=-parse_showincludes",
+        ]);
+    }
+    run(bazel_command(workspace, version)
+        .args(["build", target])
+        .args(&options))?;
     let files = output(
-        Command::new("bazelisk")
-            .env("USE_BAZEL_VERSION", version)
-            .current_dir(workspace)
+        bazel_command(workspace, version)
             .args(["cquery", target, "--output=files"])
-            .args(options),
+            .args(&options),
     )?;
-    let execution_root = output(
-        Command::new("bazelisk")
-            .env("USE_BAZEL_VERSION", version)
-            .current_dir(workspace)
-            .args(["info", "execution_root"]),
-    )?;
+    let execution_root =
+        output(bazel_command(workspace, version).args(["info", "execution_root"]))?;
     let file = bazel_value_line(&files).context("cannot read Bazel target output")?;
     let execution_root =
         bazel_value_line(&execution_root).context("cannot read Bazel execution root")?;
@@ -280,6 +308,13 @@ fn check_bazel_paths(root: &Path) -> Result<()> {
         fixture.join("MODULE.bazel"),
         "module(name = \"path_fixture\")\n",
     )?;
+    if cfg!(windows) {
+        // Reproduce the upstream settings even on machines without Developer Mode.
+        fs::write(
+            fixture.join(".bazelrc"),
+            "startup --windows_enable_symlinks\ncommon --enable_runfiles\n",
+        )?;
+    }
     fs::write(fixture.join("input.txt"), b"build fixture\n")?;
     fs::write(
         fixture.join("BUILD.bazel"),
@@ -308,11 +343,12 @@ fn check_bazel_paths(root: &Path) -> Result<()> {
             "Git clone fixture is missing"
         );
         println!("Git clone accepted external tool paths");
-        run(Command::new("bazelisk")
-            .env("USE_BAZEL_VERSION", version)
-            .current_dir(&fixture)
-            .args(["build", "//:worker", "--symlink_prefix=/", "--jobs=2"]))?;
-        let source = bazel_output_path(&fixture, version, "//:worker", &["--symlink_prefix=/"])?;
+        let source = build_bazel_target(
+            &fixture,
+            version,
+            "//:worker",
+            &["--symlink_prefix=/", "--jobs=2"],
+        )?;
         let stage = fixture.join("staged/artifacts/mozc");
         fs::create_dir_all(&stage)?;
         let staged = stage.join("kanade-mozc-worker.exe.next");
@@ -326,10 +362,7 @@ fn check_bazel_paths(root: &Path) -> Result<()> {
         clear_readonly(&staged)?;
         Ok(())
     })();
-    let shutdown = run(Command::new("bazelisk")
-        .env("USE_BAZEL_VERSION", version)
-        .current_dir(&fixture)
-        .arg("shutdown"));
+    let shutdown = run(bazel_command(&fixture, version).arg("shutdown"));
     result?;
     shutdown?;
     fs::remove_dir_all(fixture)?;
@@ -348,18 +381,7 @@ fn build_worker(root: &Path) -> Result<()> {
         external_tool_path(&root.join("mozc-worker"))?
     );
     let src = root.join("third_party/mozc/src");
-    run(Command::new("bazelisk")
-        .env("USE_BAZEL_VERSION", bazel)
-        .current_dir(&src)
-        .args([
-            "build",
-            "@kanade_worker//:kanade-mozc-worker",
-            &injected,
-            "--check_visibility=false",
-            "--compilation_mode=opt",
-            "--jobs=6",
-        ]))?;
-    let path = bazel_output_path(
+    let path = build_bazel_target(
         &src,
         bazel,
         "@kanade_worker//:kanade-mozc-worker",
@@ -367,6 +389,8 @@ fn build_worker(root: &Path) -> Result<()> {
             &injected,
             "--check_visibility=false",
             "--compilation_mode=opt",
+            "--jobs=6",
+            "--symlink_prefix=/",
         ],
     )?;
     let name = if cfg!(windows) {
