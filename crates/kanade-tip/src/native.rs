@@ -2398,12 +2398,13 @@ fn translate(w: WPARAM, l: LPARAM) -> Option<Key> {
         (VK_SHIFT, ipc::MOD_SHIFT),
         (VK_CONTROL, ipc::MOD_CONTROL),
         (VK_MENU, ipc::MOD_ALT),
-        (VK_LWIN, ipc::MOD_META),
-        (VK_RWIN, ipc::MOD_META),
     ] {
         if key_down(key) {
             modifiers |= mask;
         }
+    }
+    if input_mode::held_windows_keys().is_some() {
+        modifiers |= ipc::MOD_META;
     }
     if (0x75..=0x79).contains(&vk) {
         return ipc::frontend::function_key(vk - 0x6f, modifiers);

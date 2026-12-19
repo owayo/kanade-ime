@@ -14,7 +14,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{PWSTR, w},
+    core::{HSTRING, PWSTR},
 };
 
 #[implement(ITfEditSession)]
@@ -119,23 +119,27 @@ unsafe extern "system" fn tooltip_proc(
 
 pub(super) struct Hint {
     window: HWND,
+    // The tracking tool can read lpszText until its window is destroyed.
+    label: HSTRING,
     // The timer only hides the window. Replacing or dropping it ends the cooldown.
     pub(super) outage_shown_at: Option<Instant>,
 }
 impl Hint {
     pub(super) fn at_selection(context: &ITfContext, tid: u32, japanese: bool) -> Result<Self> {
-        let label = if japanese {
-            w!("あ  ひらがな")
-        } else {
-            w!("A  半角英数")
-        };
-        Self::with_label(context, tid, label, 2000)
+        if !japanese {
+            return Self::with_label(context, tid, "A  半角英数", 2000);
+        }
+        if let Some(keys) = input_mode::held_windows_keys() {
+            let label = format!("あ  ひらがな　{}", keys.advice());
+            return Self::with_label(context, tid, &label, 5000);
+        }
+        Self::with_label(context, tid, "あ  ひらがな", 2000)
     }
     pub(super) fn for_outage(context: &ITfContext, tid: u32) -> Result<Self> {
         let mut hint = Self::with_label(
             context,
             tid,
-            w!("変換エンジンに接続できません。少し待って入力し直してください"),
+            "変換エンジンに接続できません。少し待って入力し直してください",
             5000,
         )?;
         hint.outage_shown_at = Some(Instant::now());
@@ -145,16 +149,11 @@ impl Hint {
         Self::show_at(
             None,
             input,
-            w!("Kanade はこの入力を反映できず、破棄しました"),
+            "Kanade はこの入力を反映できず、破棄しました",
             5000,
         )
     }
-    fn with_label(
-        context: &ITfContext,
-        tid: u32,
-        label: windows::core::PCWSTR,
-        duration_ms: u32,
-    ) -> Result<Self> {
+    fn with_label(context: &ITfContext, tid: u32, label: &str, duration_ms: u32) -> Result<Self> {
         let result = Rc::new(Cell::new(None));
         let edit: ITfEditSession = SelectionRect {
             context: context.clone(),
@@ -175,7 +174,7 @@ impl Hint {
     fn show_at(
         focus_owner: Option<HWND>,
         anchor: RECT,
-        label: windows::core::PCWSTR,
+        label: &str,
         duration_ms: u32,
     ) -> Result<Self> {
         unsafe {
@@ -211,6 +210,7 @@ impl Hint {
             )?;
             let hint = Self {
                 window: hwnd,
+                label: label.into(),
                 outage_shown_at: None,
             };
             SetWindowSubclass(hwnd, Some(tooltip_proc), TIMER, 0).ok()?;
@@ -227,7 +227,7 @@ impl Hint {
                 uFlags: flags,
                 hwnd: owner,
                 uId: 1,
-                lpszText: PWSTR(label.as_ptr().cast_mut()),
+                lpszText: PWSTR(hint.label.as_ptr().cast_mut()),
                 ..Default::default()
             };
             let tool = LPARAM((&raw const info) as isize);

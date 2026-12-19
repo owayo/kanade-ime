@@ -871,7 +871,7 @@ impl KeySource {
     }
 }
 
-fn set_held(vk: usize, down: bool) -> Result<()> {
+pub(super) fn set_held(vk: usize, down: bool) -> Result<()> {
     let mut state = keyboard_state()?;
     *state.get_mut(vk).ok_or_else(failure)? = if down { 0x80 } else { 0 };
     if matches!(VIRTUAL_KEY(vk as u16), VK_LCONTROL | VK_RCONTROL) {
@@ -957,6 +957,32 @@ fn key_routing_ctrl_while_a_character_is_held() -> Result<()> {
                 assert!(!letter.down(host, true)?);
                 ctrl.check_up(host, false)?;
                 letter.check_up(host, false)?;
+                host.tip.shared.client.borrow_mut().take();
+                finish(server)
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn key_routing_resumes_after_windows_key_release_even_without_a_tip_key_up() -> Result<()> {
+    for source in [KeySource::Wpf, KeySource::Hook] {
+        for side in [VK_LWIN, VK_RWIN] {
+            with_host(|host| {
+                let server = serve(&[Reply::Pass, Reply::Commit])?;
+                let win = source.key(usize::from(side.0), true);
+                let letter = source.key(starter()?, false);
+                assert!(!win.down(host, false)?);
+                assert_eq!(stages(host, letter)?, [false; 3]);
+                letter.check_up(host, false)?;
+                assert!(typed_after_the_letters(host).is_empty());
+                // Windows can route the release elsewhere. The next letter must
+                // use the current modifier state, even with a stale press record.
+                set_held(win.vk, false)?;
+                assert_eq!(stages(host, letter)?, [true; 3]);
+                letter.check_up(host, true)?;
+                assert_eq!(typed_after_the_letters(host), "字");
                 host.tip.shared.client.borrow_mut().take();
                 finish(server)
             })?;
@@ -4338,6 +4364,36 @@ fn host_can_show_a_caret_hint() -> Result<()> {
     with_host(|host| {
         let _hint = mode_hint::Hint::at_selection(&host.context, host.tip.shared.tid.get(), true)?;
         assert_eq!(HINTS.get(), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn hiragana_hint_reports_only_windows_keys_still_down() -> Result<()> {
+    with_host(|host| {
+        let label = |japanese| -> Result<String> {
+            let _hint =
+                mode_hint::Hint::at_selection(&host.context, host.tip.shared.tid.get(), japanese)?;
+            let mut text = [0u16; 128];
+            let len = unsafe { GetWindowTextW(LAST_HINT.get(), &mut text) } as usize;
+            Ok(String::from_utf16_lossy(
+                text.get(..len).ok_or_else(failure)?,
+            ))
+        };
+        let (left, right) = (usize::from(VK_LWIN.0), usize::from(VK_RWIN.0));
+        set_held(right, true)?;
+        assert_eq!(label(false)?, "A  半角英数");
+        assert_eq!(
+            label(true)?,
+            "あ  ひらがな　右の Windows キーを一度押して離してください"
+        );
+        set_held(left, true)?;
+        assert!(label(true)?.contains("左右の Windows キー"));
+        set_held(right, false)?;
+        assert!(label(true)?.contains("左の Windows キー"));
+        set_held(left, false)?;
+        assert_eq!(label(true)?, "あ  ひらがな");
+        assert_eq!(OPENS.get(), 0);
         Ok(())
     })
 }

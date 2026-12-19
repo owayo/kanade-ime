@@ -4,6 +4,33 @@ use windows::Win32::System::Variant::{VARIANT, VT_I4};
 const JAPANESE: u32 =
     TF_CONVERSIONMODE_NATIVE | TF_CONVERSIONMODE_FULLSHAPE | TF_CONVERSIONMODE_ROMAN;
 
+pub(super) enum WindowsKeys {
+    Left,
+    Right,
+    Both,
+}
+
+impl WindowsKeys {
+    pub(super) fn advice(self) -> &'static str {
+        match self {
+            Self::Left => "左の Windows キーを一度押して離してください",
+            Self::Right => "右の Windows キーを一度押して離してください",
+            Self::Both => "左右の Windows キーを順に押して離してください",
+        }
+    }
+}
+
+/// Use the same state as key translation. A real shortcut and a missed
+/// release look alike, so report the state without synthesizing a key-up.
+pub(super) fn held_windows_keys() -> Option<WindowsKeys> {
+    match (key_down(VK_LWIN), key_down(VK_RWIN)) {
+        (true, false) => Some(WindowsKeys::Left),
+        (false, true) => Some(WindowsKeys::Right),
+        (true, true) => Some(WindowsKeys::Both),
+        (false, false) => None,
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Command {
     Toggle,

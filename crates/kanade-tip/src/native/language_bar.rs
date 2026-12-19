@@ -306,7 +306,8 @@ impl ModeButton {
     }
 
     fn entries(&self) -> Result<Vec<Entry>> {
-        let mut entries = self.commands()?.to_vec();
+        let japanese = self.japanese()?;
+        let mut entries = menu(japanese, (self.host.available)()).to_vec();
         entries.extend(
             (self.host.status)()
                 .menu_rows()
@@ -318,6 +319,15 @@ impl ModeButton {
                     running,
                 }),
         );
+        if japanese && let Some(keys) = input_mode::held_windows_keys() {
+            entries.push(Entry {
+                choice: None,
+                label: keys.advice(),
+                checked: false,
+                enabled: false,
+                running: false,
+            });
+        }
         Ok(entries)
     }
 
@@ -619,9 +629,11 @@ mod tests {
             let mode = input_mode::Mode::attach(&thread, tid, &tip.to_interface())?;
             let switch = mode.switch();
             *tip.mode.borrow_mut() = Some(mode);
+            let keyboard = host::HOST_KEYBOARD.replace(Some([0; 256]));
             let result = switch
                 .apply(tid, input_mode::Command::On)
                 .and_then(|()| check(&tip, &thread, tid, switch));
+            host::HOST_KEYBOARD.set(keyboard);
             drop(tip.button.borrow_mut().take());
             drop(tip.mode.borrow_mut().take());
             thread.Deactivate()?;
@@ -915,6 +927,32 @@ mod tests {
             }
             assert_eq!(looks().len(), 3);
             assert_eq!(looks().last().map(|look| look.1.glyph), Some([8, 0, 0]));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn windows_key_advice_is_a_read_only_menu_row_while_in_hiragana() -> Result<()> {
+        with_tip(|_, _, tid, switch| unsafe {
+            let host = settings(&Rc::new(Cell::new(true)), &Rc::new(Cell::new(0)));
+            let button = ComObject::new(ModeButton::new(switch, tid, host));
+            let item = button.to_interface::<ITfLangBarItemButton>();
+            let initial = button.entries()?;
+            host::set_held(usize::from(VK_RWIN.0), true)?;
+            let rows = button.entries()?;
+            let (notice, previous) = rows.split_last().ok_or_else(failure)?;
+            assert_eq!(previous, initial);
+            assert_eq!(notice.label, "右の Windows キーを一度押して離してください");
+            assert!(!notice.enabled && notice.choice.is_none());
+            assert_eq!(
+                code(item.OnMenuSelect(initial.len() as u32)),
+                Some(E_INVALIDARG)
+            );
+            item.OnMenuSelect(1)?;
+            assert_eq!(button.entries()?.len(), initial.len());
+            item.OnMenuSelect(0)?;
+            host::set_held(usize::from(VK_RWIN.0), false)?;
+            assert_eq!(button.entries()?, initial);
             Ok(())
         })
     }
