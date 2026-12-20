@@ -6,15 +6,15 @@
 
 ## ダウンロード後の確認
 
-インストーラーと同じリリースの `SHA256SUMS-<version>.txt` を取得し、SHA-256 を照合してから開いてください。ファイル名に版番号がない場合は、下表の `-<version>` を除いた名前のインストーラーと `SHA256SUMS` を使います。ファイル名の `<version>` はタグから先頭の `v` を除いた部分です。プレビュー版は `26.12.100-preview.7` のようにプレビュー番号も含めます。
+インストーラーと同じリリースの `SHA256SUMS-<バージョン>.txt` を取得し、SHA-256 を照合してから開いてください。ファイル名に版番号がない場合は、下表の `-<バージョン>` を除いた名前のインストーラーと `SHA256SUMS` を使います。ファイル名の `<バージョン>` はタグから先頭の `v` を除いた部分です。プレビュー版は `26.12.100-preview.7` のようにプレビュー番号も含めます。
 
 | 対象 | ファイル | 内容 |
 |---|---|---|
-| Apple Silicon Mac（正式版・プレビュー版） | `kanade-ime-<version>-aarch64-apple-darwin.pkg` | macOS標準インストーラーで導入するKanade本体、Tsumugi |
-| Apple Silicon Mac（公証済みの正式版） | `kanade-ime-<version>-aarch64-apple-darwin.dmg` | 日本語のGUIインストーラー、Kanade本体、Tsumugi |
-| Windows x64 | `kanade-ime-<version>-x86_64-pc-windows-msvc.exe` | 日本語のセットアップ画面、Tsumugi を含むMSI |
+| Apple Silicon Mac（正式版・プレビュー版） | `kanade-ime-<バージョン>-aarch64-apple-darwin.pkg` | macOS標準インストーラーで導入するKanade本体、Tsumugi |
+| Apple Silicon Mac（公証済みの正式版） | `kanade-ime-<バージョン>-aarch64-apple-darwin.dmg` | 日本語のGUIインストーラー、Kanade本体、Tsumugi |
+| Windows x64 | `kanade-ime-<バージョン>-x86_64-pc-windows-msvc.exe` | 日本語のセットアップ画面、Tsumugi を含むMSI |
 
-配布ページの `tsumugi-kanade-<version>.gguf` または `tsumugi.gguf` は同梱モデルの写しです。インストーラーのビルドに使うため、Kanade を使うだけならダウンロードは不要です。
+配布ページの `tsumugi-kanade-<バージョン>.gguf` または `tsumugi.gguf` は同梱モデルの写しです。インストーラーのビルドに使うため、Kanade を使うだけならダウンロードは不要です。
 
 Windows の開発用チェックアウトでは、`install.bat` を実行すると、現在の HEAD のインストーラーを作って起動します。同じ HEAD で再実行すると、`artifacts/windows/install-head/<コミットID>/` に保存した EXE の SHA-256 を照合して再利用します。未コミットの変更がある場合は、一時フォルダーに HEAD をチェックアウトしてビルドします。ビルドには [Mozc ワーカーの開発環境](usage.md#ビルドと検証) に加えて、WiX を実行するための .NET SDK が必要です。[Windows のパッケージ作成](../packaging/windows/README.md)
 
@@ -80,9 +80,11 @@ EXEはWiX Burnのセットアップです。MSIはProgram Files配下にエン�
 
 ## メンテナー向けの流れ
 
+macOS での [DMG の検証と再試行の条件](adr/0001-dmg-verification.md) も確認してください。
+
 インストーラーはKanade本体を内部に持ち、macOSによるアプリの一時移動にも対応します。入力ソースの切り替えとアプリの置き換えは、既存の共通ヘルパーへ委譲します。ペイロードは実行前に署名を検証する構成です。
 
-`Release` の手動実行で `channel=stable` を選ぶと、次の版を採番し、そのタグから両OSのインストーラーをビルドして「Latest」として公開します。版更新コミットは `chore(release): v<version>` の1行です。タグ名とタグの注釈、Release のタイトルには `v<version>` だけを使います。`dry_run` では採番のテストと次の版の確認まで実行します。タグの作成、ビルド、公開は行いません。
+`Release` の手動実行で `channel=stable` を選ぶと、次の版を採番し、そのタグから両OSのインストーラーをビルドして「Latest」として公開します。版更新コミットは `chore(release): v<バージョン>` の1行です。タグ名とタグの注釈、Release のタイトルには `v<バージョン>` だけを使います。`dry_run` では採番のテストと次の版の確認まで実行します。タグの作成、ビルド、公開は行いません。
 
 正式版の `macos_package` は `pkg` が既定です。macOSの配布用証明書と公証情報は不要です。Windowsの署名用証明書とパスワードを両方設定するとEXEに署名し、両方とも未設定なら未署名のEXEを公開します。`macos_package=dmg` を選ぶ場合は、macOSのDeveloper IDと公証情報に加えてWindowsの署名情報も必要です。必要な情報の不足やWindowsの設定漏れは、採番とタグ作成の前に検出します。
 
@@ -90,7 +92,7 @@ EXEはWiX Burnのセットアップです。MSIはProgram Files配下にエン�
 
 Release 本文には、モデルの版、バイト数、SHA-256と、更新時にモデルを取り込み直す手順が載ります。直前の同じチャネルの版からモデルが替わった場合は、その版のタグも記載します。プレビューの本文はインストーラーを検査したCIにリンクします。本文は `.github/scripts/release_notes.py` が組み立てます。
 
-Tsumugi はインストーラーに同梱する形で配布します。モデルだけの Release は作りません。各 Release には、インストーラーが同梱しているモデルの写しを `tsumugi-kanade-<version>.gguf` として添付します。`locks/llm.lock.toml` が記録するのはモデルの版・バイト数・SHA-256 で、URL は持ちません。インストーラーを作るときは、`.github/scripts/bundled_model.py` が Release の添付ファイルから SHA-256 の一致するものを探して取得し、ロックと照合してから同梱します。
+Tsumugi はインストーラーに同梱する形で配布します。モデルだけの Release は作りません。各 Release には、インストーラーが同梱しているモデルの写しを `tsumugi-kanade-<バージョン>.gguf` として添付します。`locks/llm.lock.toml` が記録するのはモデルの版・バイト数・SHA-256 で、URL は持ちません。インストーラーを作るときは、`.github/scripts/bundled_model.py` が Release の添付ファイルから SHA-256 の一致するものを探して取得し、ロックと照合してから同梱します。
 
 モデルを更新するときは、`crates/kanade-llm/src/profile.rs` の登録と `locks/llm.lock.toml` を同じコミットで書き換えます。そのモデルを同梱した Release はまだないので、次のコマンドで GGUF を最新の Release に添付します。添付できるのはロックと一致するファイルだけで、ファイル名は `tsumugi-<モデルの版>.gguf` になります。
 
@@ -98,7 +100,7 @@ Tsumugi はインストーラーに同梱する形で配布します。モデル
 python3 .github/scripts/bundled_model.py --attach <GGUF>
 ```
 
-モデルを添付すると、重みが公開されます。取り消せないので、添付するのは同梱すると決めたモデルだけにします。Release のページでは、この添付は「次の版に同梱するモデル」と表示されます。添付した直後は、API の一覧に出るまで数秒かかることがあります。次の Release を公開すると、モデルは `tsumugi-kanade-<version>.gguf` として新しい Release に付きます。その本文には、直前の版と比べて同梱モデルが替わったことが入ります。前の Release に添付した写しは、公開のジョブが削除します。手で削除するときは次のコマンドを使います。
+モデルを添付すると、重みが公開されます。取り消せないので、添付するのは同梱すると決めたモデルだけにします。Release のページでは、この添付は「次の版に同梱するモデル」と表示されます。添付した直後は、API の一覧に出るまで数秒かかることがあります。次の Release を公開すると、モデルは `tsumugi-kanade-<バージョン>.gguf` として新しい Release に付きます。その本文には、直前の版と比べて同梱モデルが替わったことが入ります。前の Release に添付した写しは、公開のジョブが削除します。手で削除するときは次のコマンドを使います。
 
 ```bash
 gh release delete-asset <前の Release のタグ> tsumugi-<モデルの版>.gguf
@@ -112,6 +114,6 @@ gh release delete-asset <前の Release のタグ> tsumugi-<モデルの版>.ggu
 
 WindowsはMSIの登録失敗の取り消しと、EXE経由の新規インストール・削除を使い捨てのCIランナーで確認します。署名付きで配布するときは、Burnの内部エンジン、MSIと各実行ファイルを署名した後、EXE全体を署名します。実際のアプリでのキー入力とAppContainer対応には、別途ネイティブ検証が必要です。
 
-インストーラーは変形せずジョブ間で受け渡します。公開前に、インストーラーと同梱モデルの対象名・件数・通常ファイルであることを確認し、`SHA256SUMS-<version>.txt`を作成します。公開後の照合対象は、名前、サイズ、状態とGitHubが返すSHA-256です。公開したインストーラーと`SHA256SUMS-<version>.txt`は差し替えません。Release に後から足すのは、次の版で同梱するモデルの写しだけです。
+インストーラーは変形せずジョブ間で受け渡します。公開前に、インストーラーと同梱モデルの対象名・件数・通常ファイルであることを確認し、`SHA256SUMS-<バージョン>.txt`を作成します。公開後の照合対象は、名前、サイズ、状態とGitHubが返すSHA-256です。公開したインストーラーと`SHA256SUMS-<バージョン>.txt`は差し替えません。Release に後から足すのは、次の版で同梱するモデルの写しだけです。
 
 Homebrewとwingetの更新ジョブはありません。

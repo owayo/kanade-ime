@@ -1,5 +1,7 @@
 # Kanade IME の開発
 
+[設計判断の記録](adr/README.md)
+
 ## 開発環境
 
 Git と mise を用意します。Rust、Bazelisk、Python、Make、CMake、Ninja、プロジェクト解析器の版は [mise.toml](../mise.toml) で固定しています。

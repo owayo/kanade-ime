@@ -60,16 +60,16 @@ Linux、Intel Mac、Windows ARM64 向けの配布物はありません。配布�
 ## インストール
 
 <!-- standard:install:start -->
-[GitHub Releases](https://github.com/owayo/kanade-ime/releases/latest) の **Assets** からお使いの環境に合うファイルをダウンロードします。インストーラーを実行するか、アーカイブを展開してアプリを起動します。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<版>.txt` も添付しています。
+[GitHub Releases](https://github.com/owayo/kanade-ime/releases/latest) の **Assets** からお使いの環境に合うファイルをダウンロードします。インストーラーを実行するか、アーカイブを展開してアプリを起動します。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<バージョン>.txt` も添付しています。
 
 | プラットフォーム | ファイル |
 |---|---|
-| macOS (Apple Silicon) | `kanade-ime-<版>-aarch64-apple-darwin.dmg` |
-| macOS (Apple Silicon) | `kanade-ime-<版>-aarch64-apple-darwin.pkg` |
-| Windows (x86_64) | `kanade-ime-<版>-x86_64-pc-windows-msvc.exe` |
+| macOS (Apple Silicon) | `kanade-ime-<バージョン>-aarch64-apple-darwin.dmg` |
+| macOS (Apple Silicon) | `kanade-ime-<バージョン>-aarch64-apple-darwin.pkg` |
+| Windows (x86_64) | `kanade-ime-<バージョン>-x86_64-pc-windows-msvc.exe` |
 <!-- standard:install:end -->
 
-ファイル名に版番号がない場合は、Windows なら `.exe`、Mac なら `.pkg` または `.dmg` を選びます。開く前に、同じリリースの `SHA256SUMS-<版>.txt` または `SHA256SUMS` でファイルの SHA-256 を照合してください。
+ファイル名に版番号がない場合は、Windows なら `.exe`、Mac なら `.pkg` または `.dmg` を選びます。開く前に、同じリリースの `SHA256SUMS-<バージョン>.txt` または `SHA256SUMS` でファイルの SHA-256 を照合してください。
 
 ### Windows での導入
 

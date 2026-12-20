@@ -18,3 +18,4 @@ Reply in Japanese. Read `docs/architecture.md` and `docs/status.md` before chang
 - For candidate ordering changes, run `mise exec -- cargo test --locked -p kanade-engine --lib candidates::tests`. The release benchmark in [the development guide](docs/development.md#候補の生成時間を測る) measures candidate construction with a synthetic snapshot. Use `make bench` for worker round trips.
 - `make setup` and `make ci` are the shared local/CI entry points. Release installers target Windows x64 and Apple Silicon macOS only; see `docs/distribution.md`.
 - Never qualify native installation or signing from compilation alone. The Windows MSI rehearsal runs only on disposable CI runners; macOS archive installers reuse the input-source handoff and preserve personal data.
+- Record design decisions in `docs/adr/`. Add the next numbered file and update `docs/adr/README.md` with its title, status and link.
