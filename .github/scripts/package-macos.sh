@@ -67,7 +67,18 @@ dmg=artifacts/release/kanade-ime-aarch64-apple-darwin.dmg
 hdiutil create -quiet -volname 'Kanade IME' -srcfolder "$stage" -format UDZO -ov "$dmg"
 codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "$dmg"
 codesign --verify --strict "$dmg"
-hdiutil verify "$dmg"
+# A freshly signed image may still be locked by diskimages-helper.
+for delay in 1 2 4 8 0; do
+  if result=$(LC_ALL=C hdiutil verify "$dmg" 2>&1); then
+    printf '%s\n' "$result"
+    break
+  fi
+  printf '%s\n' "$result" >&2
+  if [[ $delay == 0 || $result != *"Resource temporarily unavailable"* ]]; then
+    exit 1
+  fi
+  sleep "$delay"
+done
 if [ "${KANADE_NOTARIZE:-0}" = 1 ]; then
   xcrun notarytool submit "$dmg" --key "$NOTARY_KEY_FILE" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --wait --timeout 30m
   xcrun stapler staple "$dmg"
