@@ -1,2 +1,14 @@
-# Cargo workspace members (crates/* and tools/xtask) are detected automatically.
 packaging/macos/installer
+crates/kanade-emoji
+crates/kanade-engine
+crates/kanade-eval
+crates/kanade-imk
+crates/kanade-indexer
+crates/kanade-ipc
+crates/kanade-learn
+crates/kanade-llm
+crates/kanade-mozc
+crates/kanade-tip
+crates/kanade-ui
+crates/kanade-winres
+tools/xtask
