@@ -6,19 +6,19 @@
 
 ## ダウンロード後の確認
 
-インストーラーと同じReleaseの`SHA256SUMS`を取得し、SHA-256を照合してから開いてください。ファイル名は版を含みません。ダウンロードするReleaseのタグで版を選びます。
+インストーラーと同じReleaseの`SHA256SUMS-<version>.txt`を取得し、SHA-256を照合してから開いてください。ファイル名の `<version>` はタグから先頭の `v` を除いた部分です。プレビュー版は `26.12.100-preview.7` のようにプレビュー番号も含めます。
 
 | 対象 | ファイル | 内容 |
 |---|---|---|
-| Apple Silicon Mac（正式版・プレビュー版） | `kanade-ime-aarch64-apple-darwin.pkg` | macOS標準インストーラーで導入するKanade本体、Tsumugi |
-| Apple Silicon Mac（公証済みの正式版） | `kanade-ime-aarch64-apple-darwin.dmg` | 日本語のGUIインストーラー、Kanade本体、Tsumugi |
-| Windows x64 | `kanade-ime-x86_64-pc-windows-msvc.exe` | 日本語のセットアップ画面、Tsumugi を含むMSI |
+| Apple Silicon Mac（正式版・プレビュー版） | `kanade-ime-<version>-aarch64-apple-darwin.pkg` | macOS標準インストーラーで導入するKanade本体、Tsumugi |
+| Apple Silicon Mac（公証済みの正式版） | `kanade-ime-<version>-aarch64-apple-darwin.dmg` | 日本語のGUIインストーラー、Kanade本体、Tsumugi |
+| Windows x64 | `kanade-ime-<version>-x86_64-pc-windows-msvc.exe` | 日本語のセットアップ画面、Tsumugi を含むMSI |
 
-同じ Release にある `tsumugi.gguf` は、インストーラーが同梱しているモデルの写しです。インストーラーのビルドが取得するために添付しています。利用するときにダウンロードする必要はありません。
+同じ Release にある `tsumugi-kanade-<version>.gguf` は、インストーラーが同梱しているモデルの写しです。インストーラーのビルドが取得するために添付しています。利用するときにダウンロードする必要はありません。
 
 Windows の開発用チェックアウトでは、`install.bat` を実行すると、現在の HEAD のインストーラーを作って起動します。同じ HEAD で再実行すると、`artifacts/windows/install-head/<コミットID>/` に保存した EXE の SHA-256 を照合して再利用します。未コミットの変更がある場合は、一時フォルダーに HEAD をチェックアウトしてビルドします。ビルドには [Mozc ワーカーの開発環境](usage.md#ビルドと検証) に加えて、WiX を実行するための .NET SDK が必要です。[Windows のパッケージ作成](../packaging/windows/README.md)
 
-配布 EXE を使う場合は、チェックアウトの外で `install.bat` と EXE を同じフォルダーに置いて実行できます。Windows では Tsumugi をインストール先の `models/` に、macOS では Kanade 内の設定アプリに配置します。インストール中にモデルのライセンスと端末内処理に同意すると、現在のユーザー用にモデルを検証し、AI 変換を有効にします。スキップした場合も[設定画面から有効にできます](usage.md#ローカルaiによる候補の並べ替え)。同梱モデルが替わらない版に更新したときは、並べ替えを有効にしていれば、Kanade がモデルを検証し直します。`install.bat` はその検証が終わるのを待ちます。同梱モデルが替わった版に更新したときは、モデルを取り込み直すまで候補の並べ替えが働きません。その手順も同じページにあります。
+配布 EXE を使う場合は、チェックアウトの外で `install.bat` と目的の EXE 1つだけを同じフォルダーに置いて実行できます。Windows では Tsumugi をインストール先の `models/` に、macOS では Kanade 内の設定アプリに配置します。インストール中にモデルのライセンスと端末内処理に同意すると、現在のユーザー用にモデルを検証し、AI 変換を有効にします。スキップした場合も[設定画面から有効にできます](usage.md#ローカルaiによる候補の並べ替え)。同梱モデルが替わらない版に更新したときは、並べ替えを有効にしていれば、Kanade がモデルを検証し直します。`install.bat` はその検証が終わるのを待ちます。同梱モデルが替わった版に更新したときは、モデルを取り込み直すまで候補の並べ替えが働きません。その手順も同じページにあります。
 
 ## macOS
 
@@ -28,7 +28,7 @@ Windows の開発用チェックアウトでは、`install.bat` を実行する�
 
 正式版・プレビュー版ともにPKGは未署名・未公証です。中のKanadeアプリには、アプリと変換エンジンが接続相手を確認できるよう、ビルド時に作成した証明書でコード署名しています。Apple SiliconのmacOS 14以降で、現在のユーザーにインストールします。
 
-1. ダウンロード先で `shasum -a 256 kanade-ime-aarch64-apple-darwin.pkg` を実行し、同じリリースの `SHA256SUMS` にあるPKGの行と照合します。一致したら入力中の文章を確定し、PKGを開きます。
+1. ダウンロード先で `shasum -a 256 kanade-ime-26.12.100-preview.7-aarch64-apple-darwin.pkg`（版は実際のものに置き換えます） を実行し、同じリリースの `SHA256SUMS-<version>.txt` にあるPKGの行と照合します。一致したら入力中の文章を確定し、PKGを開きます。
 2. macOSがPKGを止めた場合は、システム設定の「プライバシーとセキュリティ」で、そのPKGの「このまま開く」を選びます。[Appleの案内](https://support.apple.com/ja-jp/102445)
 3. macOS 標準のインストーラーでモデルの利用条件を確認します。AI 変換を使う場合は「モデルのライセンスと端末内処理に同意して AI 変換を使う」にチェックを入れ、「インストール」を選びます。入力ソースにKanadeが表示されないときは、ログアウト・再ログインしてから「キーボード」の設定で追加します。
 
@@ -36,7 +36,7 @@ Kanadeを選んだままPKGで更新し、ASCII入力ソースへの切り替え
 
 削除するには、入力中の文章を確定してから、ターミナルで次を実行します。個人設定と学習データは保持します。切り替えを確認できなかった場合は、理由と手順を表示して終了コード75で終わります。入力メニューでABCを選んでから、もう一度実行してください。
 
-```sh
+```bash
 "$HOME/Library/Input Methods/Kanade.app/Contents/MacOS/kanade-installer" install-macos --uninstall
 ```
 
@@ -90,17 +90,17 @@ EXEはWiX Burnのセットアップです。MSIはProgram Files配下にエン�
 
 Release 本文には、モデルの版、バイト数、SHA-256と、更新時にモデルを取り込み直す手順が載ります。直前の同じチャネルの版からモデルが替わった場合は、その版のタグも記載します。プレビューの本文はインストーラーを検査したCIにリンクします。本文は `.github/scripts/release_notes.py` が組み立てます。
 
-Tsumugi はインストーラーに同梱する形で配布します。モデルだけの Release は作りません。各 Release には、インストーラーが同梱しているモデルの写しを `tsumugi.gguf` として添付します。`locks/llm.lock.toml` が記録するのはモデルの版・バイト数・SHA-256 で、URL は持ちません。インストーラーを作るときは、`.github/scripts/bundled_model.py` が Release の添付ファイルから SHA-256 の一致するものを探して取得し、ロックと照合してから同梱します。
+Tsumugi はインストーラーに同梱する形で配布します。モデルだけの Release は作りません。各 Release には、インストーラーが同梱しているモデルの写しを `tsumugi-kanade-<version>.gguf` として添付します。`locks/llm.lock.toml` が記録するのはモデルの版・バイト数・SHA-256 で、URL は持ちません。インストーラーを作るときは、`.github/scripts/bundled_model.py` が Release の添付ファイルから SHA-256 の一致するものを探して取得し、ロックと照合してから同梱します。
 
 モデルを更新するときは、`crates/kanade-llm/src/profile.rs` の登録と `locks/llm.lock.toml` を同じコミットで書き換えます。そのモデルを同梱した Release はまだないので、次のコマンドで GGUF を最新の Release に添付します。添付できるのはロックと一致するファイルだけで、ファイル名は `tsumugi-<モデルの版>.gguf` になります。
 
-```sh
+```bash
 python3 .github/scripts/bundled_model.py --attach <GGUF>
 ```
 
-モデルを添付すると、重みが公開されます。取り消せないので、添付するのは同梱すると決めたモデルだけにします。Release のページでは、この添付は「次の版に同梱するモデル」と表示されます。添付した直後は、API の一覧に出るまで数秒かかることがあります。次の Release を公開すると、モデルは `tsumugi.gguf` として新しい Release に付きます。その本文には、直前の版と比べて同梱モデルが替わったことが入ります。前の Release に添付した写しは、公開のジョブが削除します。手で削除するときは次のコマンドを使います。
+モデルを添付すると、重みが公開されます。取り消せないので、添付するのは同梱すると決めたモデルだけにします。Release のページでは、この添付は「次の版に同梱するモデル」と表示されます。添付した直後は、API の一覧に出るまで数秒かかることがあります。次の Release を公開すると、モデルは `tsumugi-kanade-<version>.gguf` として新しい Release に付きます。その本文には、直前の版と比べて同梱モデルが替わったことが入ります。前の Release に添付した写しは、公開のジョブが削除します。手で削除するときは次のコマンドを使います。
 
-```sh
+```bash
 gh release delete-asset <前の Release のタグ> tsumugi-<モデルの版>.gguf
 ```
 
@@ -112,6 +112,6 @@ gh release delete-asset <前の Release のタグ> tsumugi-<モデルの版>.ggu
 
 WindowsはMSIの登録失敗の取り消しと、EXE経由の新規インストール・削除を使い捨てのCIランナーで確認します。署名付きで配布するときは、Burnの内部エンジン、MSIと各実行ファイルを署名した後、EXE全体を署名します。実際のアプリでのキー入力とAppContainer対応には、別途ネイティブ検証が必要です。
 
-インストーラーは変形せずジョブ間で受け渡します。公開前に、インストーラーと同梱モデルの対象名・件数・通常ファイルであることを確認し、`SHA256SUMS`を作成します。公開後の照合対象は、名前、サイズ、状態とGitHubが返すSHA-256です。公開したインストーラーと`SHA256SUMS`は差し替えません。Release に後から足すのは、次の版で同梱するモデルの写しだけです。
+インストーラーは変形せずジョブ間で受け渡します。公開前に、インストーラーと同梱モデルの対象名・件数・通常ファイルであることを確認し、`SHA256SUMS-<version>.txt`を作成します。公開後の照合対象は、名前、サイズ、状態とGitHubが返すSHA-256です。公開したインストーラーと`SHA256SUMS-<version>.txt`は差し替えません。Release に後から足すのは、次の版で同梱するモデルの写しだけです。
 
 Homebrewとwingetの更新ジョブはありません。

@@ -8,7 +8,15 @@ if /i "%~1"=="--accept-tsumugi-terms" (
     set "headOption=-Passive"
 )
 if exist "%~dp0.git" goto checkout
-set "setup=%~dp0kanade-ime-x86_64-pc-windows-msvc.exe"
+set "setup="
+set "KANADE_DIR=%~dp0"
+for /f "delims=" %%F in ('powershell.exe -NoProfile -NonInteractive -Command "Get-ChildItem -LiteralPath $env:KANADE_DIR -File -Filter 'kanade-ime-*.exe' | Where-Object Name -Match '^kanade-ime-([0-9]+\.[0-9]+\.[0-9]+(-preview\.[0-9]+)?-)?x86_64-pc-windows-msvc\.exe$' | Select-Object -ExpandProperty Name"') do (
+    if defined setup (
+        echo Multiple installers found. Keep only the intended EXE beside install.bat.
+        exit /b 2
+    )
+    set "setup=%~dp0%%F"
+)
 if not exist "%setup%" set "setup=%~dp0artifacts\release\kanade-ime-x86_64-pc-windows-msvc.exe"
 if not exist "%setup%" (
     echo Kanade Setup was not found. Place the Windows release EXE beside install.bat

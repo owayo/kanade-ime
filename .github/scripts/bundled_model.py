@@ -23,6 +23,22 @@ INSTALLERS = (
 )
 
 
+def asset_name(name: str, tag: str) -> str:
+    """Map a staging file to the name published for this release.
+
+    Returns:
+        The full asset name, including a preview number when present.
+
+    """
+    version = tag.removeprefix("v")
+    if name == "SHA256SUMS":
+        return f"SHA256SUMS-{version}.txt"
+    if name.startswith("kanade-ime-"):
+        return name.replace("kanade-ime-", f"kanade-ime-{version}-", 1)
+    # Keep the published model distinct from temporary tsumugi-<model-version>.gguf.
+    return f"{Path(name).stem}-kanade-{version}{Path(name).suffix}"
+
+
 def locked_model():
     """Read the identity of the single model shared by the two installers.
 

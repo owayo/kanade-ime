@@ -8,12 +8,14 @@ on:
         type: string
 permissions:
   contents: read
-  actions: read
 env:
   MISE_LOCKED: "1"
   MISE_DISABLE_TOOLS: cargo:owayo/astro-sight
 jobs:
   install:
+    permissions:
+      contents: read
+      actions: read
     runs-on: macos-latest
     timeout-minutes: 15
     steps:

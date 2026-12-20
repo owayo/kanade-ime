@@ -7,6 +7,7 @@ from bundled_model import (
     INSTALLERS,
     PREVIEW_INSTALLERS,
     WINDOWS_INSTALLER,
+    asset_name,
     locked_model,
     releases,
 )
@@ -36,8 +37,12 @@ def compared(listing: list, tag: str, prerelease: bool) -> dict | None:
         if release["tag_name"] != tag
         and release["prerelease"] == prerelease
         and any(
-            set(installers) <= {asset["name"] for asset in release["assets"]}
+            set(names) <= {asset["name"] for asset in release["assets"]}
             for installers in formats
+            for names in (
+                installers,
+                tuple(asset_name(name, release["tag_name"]) for name in installers),
+            )
         )
     ]
     return max(earlier, key=lambda release: release["published_at"], default=None)
@@ -53,7 +58,9 @@ def replaced(model: dict, release: dict | None) -> bool:
     if release is None:
         return False
     digests = {asset["name"]: asset.get("digest") for asset in release["assets"]}
-    known = digests.get(model["file"])
+    known = digests.get(
+        asset_name(model["file"], release["tag_name"]), digests.get(model["file"])
+    )
     return known is not None and known != "sha256:" + model["sha256"]
 
 
@@ -83,7 +90,7 @@ def bundled(model: dict) -> str:
     return f"Tsumugi {model['version']}（{size} バイト）を同梱しています。"
 
 
-def preview(version: str, model: dict, previous: dict | None, ci: str) -> str:
+def preview(tag: str, version: str, model: dict, previous: dict | None, ci: str) -> str:
     """Compose the text of a preview release.
 
     Returns:
@@ -93,17 +100,17 @@ def preview(version: str, model: dict, previous: dict | None, ci: str) -> str:
     opening = (
         f"Kanade {version} のプレビュー版です。Windows x64 の EXE は未署名、"
         "Apple Silicon Mac の PKG は未署名・未公証です。"
-        "Macでは同じリリースの SHA256SUMS で照合してから PKG を開いてください。"
+        f"Macでは同じリリースの `{asset_name('SHA256SUMS', tag)}` で照合してから PKG を開いてください。"
         "[macOS プレビュー版のインストール手順]"
         "(https://github.com/owayo/kanade-ime/blob/main/docs/distribution.md#macos-プレビュー版のpkg)"
     )
     notice = update_notice(model, previous)
     checksum = (
         f"モデルの SHA-256 は `{model['sha256']}` です。"
-        "インストーラーは添付の SHA256SUMS で照合できます。"
+        f"インストーラーは添付の `{asset_name('SHA256SUMS', tag)}` で照合できます。"
     )
     attached = (
-        f"`{model['file']}` は同梱しているモデルの写しで、"
+        f"`{asset_name(model['file'], tag)}` は同梱しているモデルの写しで、"
         "インストーラーのビルドが取得するために添付しています。"
         "利用するときにダウンロードする必要はありません。"
     )
@@ -116,6 +123,7 @@ def stable(
     model: dict,
     previous: dict | None,
     *,
+    tag: str,
     macos_package: str = "dmg",
     unsigned_windows: bool = False,
 ) -> str:
@@ -137,12 +145,12 @@ def stable(
     )
     guidance = (
         "Windows x64とApple Silicon Mac向けの日本語入力IMEです。\n"
-        "SHA256SUMSで照合してから、インストーラーを開いてください。\n"
+        f"`{asset_name('SHA256SUMS', tag)}`で照合してから、インストーラーを開いてください。\n"
         f"{mac}{windows}\n"
         "[配布とインストール](https://github.com/owayo/kanade-ime/blob/main/docs/distribution.md)"
     )
     attached = (
-        f"`{model['file']}` は同梱しているモデルの写しです。"
+        f"`{asset_name(model['file'], tag)}` は同梱しているモデルの写しです。"
         "インストーラーのビルドが取得するために添付しています。"
     )
     paragraphs = [guidance, bundled(model), update_notice(model, previous), attached]
@@ -180,6 +188,7 @@ if __name__ == "__main__":
         text = stable(
             model,
             previous_release(args.repo, args.tag, False),
+            tag=args.tag,
             macos_package=args.macos_package,
             unsigned_windows=args.unsigned_windows,
         )
@@ -187,5 +196,5 @@ if __name__ == "__main__":
         parser.error("preview requires --version and --ci")
     else:
         previous = previous_release(args.repo, args.tag, True)
-        text = preview(args.version, model, previous, args.ci)
+        text = preview(args.tag, args.version, model, previous, args.ci)
     args.output.write_text(text, encoding="utf-8")

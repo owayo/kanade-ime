@@ -74,10 +74,10 @@ jobs:
           CI_RUN: ${{ steps.ci.outputs.run }}
         run: |
           set -euo pipefail
-          python3 .github/scripts/release-assets.py checksums release --preview
-          (cd release && sha256sum --check SHA256SUMS)
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           tag="v$version-preview.$GITHUB_RUN_NUMBER"
+          python3 .github/scripts/release-assets.py checksums release --preview --tag "$tag"
+          (cd release && sha256sum --check "SHA256SUMS-${tag#v}.txt")
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           # The text tells people who update what the bundled model needs from them.
           python3 .github/scripts/release_notes.py preview \
@@ -189,7 +189,7 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add Cargo.toml Cargo.lock packaging/macos/Info.plist packaging/macos/Settings.plist
-          git commit -m "chore(release): ${TAG}へ更新" -m "ワークスペースとmacOSのアプリ情報を同じ版に揃え、WindowsとmacOSのインストーラーのビルド元を固定する。"
+          git commit -m "chore(release): ${TAG}"
           git tag -a "$TAG" -m "リリース $TAG"
           git push --atomic origin "HEAD:refs/heads/$DEFAULT_BRANCH" "refs/tags/$TAG"
   build:
@@ -324,6 +324,7 @@ jobs:
     env:
       MISE_DISABLE_TOOLS: rust,bazelisk,cargo:owayo/astro-sight
       MACOS_PACKAGE: ${{ inputs.macos_package }}
+      TAG: ${{ needs.prepare-release.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -348,14 +349,13 @@ jobs:
       - name: Validate the release files and write SHA256SUMS
         env:
           EXPECTED: ${{ needs.build.outputs.assets }}
-        run: python3 .github/scripts/release-assets.py checksums release --expected "$EXPECTED" --macos-package "$MACOS_PACKAGE"
+        run: python3 .github/scripts/release-assets.py checksums release --tag "$TAG" --expected "$EXPECTED" --macos-package "$MACOS_PACKAGE"
       - name: Check the checksum manifest with the system hasher
-        run: cd release && sha256sum --check SHA256SUMS
+        run: cd release && sha256sum --check "SHA256SUMS-${TAG#v}.txt"
       # The text tells people who update what the bundled model needs from them.
       - name: Write the release text
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.prepare-release.outputs.tag }}
           SIGN_WINDOWS: ${{ needs.prepare-release.outputs.sign_windows }}
         run: |
           set -euo pipefail
@@ -372,22 +372,16 @@ jobs:
           make_latest: "true"
           fail_on_unmatched_files: true
           overwrite_files: false
-          files: |
-            release/kanade-ime-aarch64-apple-darwin.${{ inputs.macos_package }}
-            release/kanade-ime-x86_64-pc-windows-msvc.exe
-            release/tsumugi.gguf
-            release/SHA256SUMS
+          files: release/*
           body_path: release-notes.md
       - name: Verify published assets
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.prepare-release.outputs.tag }}
         run: python3 .github/scripts/release-assets.py verify release --tag "$TAG" --repo "$GITHUB_REPOSITORY" --macos-package "$MACOS_PACKAGE"
       # A copy attached to an earlier release for builds is no longer needed.
       - name: Remove copies of the model from earlier releases
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.prepare-release.outputs.tag }}
         run: python3 .github/scripts/release-assets.py prune --tag "$TAG" --repo "$GITHUB_REPOSITORY"
   release-summary:
     if: ${{ !cancelled() }}

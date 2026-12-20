@@ -47,13 +47,17 @@ class InstallerIntegrityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
             self.populate(folder)
-            assets.checksums(folder, 2)
-            listed = (folder / "SHA256SUMS").read_text().splitlines()
+            assets.checksums(folder, 2, tag="v26.11.101")
+            listed = (folder / "SHA256SUMS-26.11.101.txt").read_text().splitlines()
             self.assertEqual(
                 [line.split("  ")[1] for line in listed],
-                sorted([*assets.INSTALLERS, MODEL["file"]]),
+                [
+                    "kanade-ime-26.11.101-aarch64-apple-darwin.dmg",
+                    "kanade-ime-26.11.101-x86_64-pc-windows-msvc.exe",
+                    "tsumugi-kanade-26.11.101.gguf",
+                ],
             )
-            self.assertIn(f"{MODEL['sha256']}  {MODEL['file']}", listed)
+            self.assertIn(f"{MODEL['sha256']}  tsumugi-kanade-26.11.101.gguf", listed)
             metadata = {
                 "name": "v26.11.101",
                 "tag_name": "v26.11.101",
@@ -81,7 +85,9 @@ class InstallerIntegrityTests(unittest.TestCase):
                     assets.verify(folder, "v26.11.101", "example/ime")
                 # A release without the model its installers bundle is refused.
                 metadata["assets"] = [
-                    a for a in metadata["assets"] if a["name"] != MODEL["file"]
+                    a
+                    for a in metadata["assets"]
+                    if a["name"] != "tsumugi-kanade-26.11.101.gguf"
                 ]
                 with self.assertRaises(ValueError):
                     assets.verify(folder, "v26.11.101", "example/ime")
@@ -94,9 +100,15 @@ class InstallerIntegrityTests(unittest.TestCase):
             dmg = folder / assets.INSTALLERS[0]
             (folder / assets.PREVIEW_INSTALLERS[0]).write_bytes(b"test preview pkg")
             with self.assertRaises(ValueError):
-                assets.checksums(folder, 2, preview=True)
+                assets.checksums(folder, 2, tag="v26.11.101-preview.1", preview=True)
             dmg.unlink()
-            assets.checksums(folder, 2, preview=True)
+            assets.checksums(folder, 2, tag="v26.11.101-preview.1", preview=True)
+            self.assertTrue(
+                (
+                    folder / "kanade-ime-26.11.101-preview.1-aarch64-apple-darwin.pkg"
+                ).is_file()
+            )
+            self.assertTrue((folder / "SHA256SUMS-26.11.101-preview.1.txt").is_file())
             tag = "v26.11.101-preview.1"
             metadata = {
                 "name": tag,
@@ -123,11 +135,11 @@ class InstallerIntegrityTests(unittest.TestCase):
             folder = Path(directory)
             self.populate(folder)
             with self.assertRaises(ValueError):
-                assets.checksums(folder, 2, macos_package="pkg")
+                assets.checksums(folder, 2, tag="v26.12.100", macos_package="pkg")
             (folder / assets.INSTALLERS[0]).rename(
                 folder / assets.PREVIEW_INSTALLERS[0]
             )
-            assets.checksums(folder, 2, macos_package="pkg")
+            assets.checksums(folder, 2, tag="v26.12.100", macos_package="pkg")
             tag = "v26.12.100"
             metadata = {
                 "name": tag,
@@ -165,13 +177,13 @@ class InstallerIntegrityTests(unittest.TestCase):
                 self.populate(folder)
                 (folder / name).write_bytes(b"unexpected")
                 with self.assertRaises(ValueError):
-                    assets.checksums(folder, 2)
+                    assets.checksums(folder, 2, tag="v26.11.101")
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
             self.populate(folder)
             (folder / assets.INSTALLERS[0]).unlink()
             with self.assertRaises(ValueError):
-                assets.checksums(folder, 2)
+                assets.checksums(folder, 2, tag="v26.11.101")
 
     def test_a_missing_model_and_another_model_are_refused(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -179,12 +191,12 @@ class InstallerIntegrityTests(unittest.TestCase):
             self.populate(folder)
             (folder / MODEL["file"]).unlink()
             with self.assertRaises(ValueError):
-                assets.checksums(folder, 2)
+                assets.checksums(folder, 2, tag="v26.11.101")
             # Same length, other bytes: only the digest tells them apart.
             (folder / MODEL["file"]).write_bytes(WEIGHTS[::-1])
             with self.assertRaises(ValueError):
-                assets.checksums(folder, 2)
-            self.assertFalse((folder / "SHA256SUMS").exists())
+                assets.checksums(folder, 2, tag="v26.11.101")
+            self.assertFalse((folder / "SHA256SUMS-26.11.101.txt").exists())
 
     def test_empty_file_directory_and_symlink_are_refused(self):
         for kind in ["empty", "directory", "symlink"]:
@@ -200,7 +212,7 @@ class InstallerIntegrityTests(unittest.TestCase):
                 else:
                     path.symlink_to(folder / assets.INSTALLERS[1])
                 with self.assertRaises(ValueError):
-                    assets.checksums(folder, 2)
+                    assets.checksums(folder, 2, tag="v26.11.101")
 
 
 class StagedCopyTests(unittest.TestCase):
@@ -209,7 +221,7 @@ class StagedCopyTests(unittest.TestCase):
         locked.start()
         self.addCleanup(locked.stop)
         self.listing = [
-            {"tag_name": "v2", "assets": [asset(1, MODEL["file"])]},
+            {"tag_name": "v2", "assets": [asset(1, "tsumugi-kanade-2.gguf")]},
             {
                 "tag_name": "v1",
                 "assets": [asset(2, STAGED), asset(3, MODEL["file"], b"older model")],

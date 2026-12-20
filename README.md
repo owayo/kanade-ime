@@ -5,7 +5,7 @@
 <h1 align="center">Kanade IME</h1>
 
 <p align="center">
-  選んだ言葉を覚える日本語入力IME。ローカルAI「Tsumugi」が文脈に合う変換候補を選びます。
+  選んだ言葉を覚える日本語入力IME。ローカルAI「Tsumugi」が文脈に合う変換候補を選びます
 </p>
 
 <!-- standard:badges:start -->
@@ -117,15 +117,13 @@ Windows 開発版 `7280e30` と Tsumugi 26.11.105 で、「載ります」を一
 <!-- standard:install:start -->
 ### GitHub Releases から
 
-正式版は GitHub Releases の「Latest」から取得できます。Mac 向けは通常、未署名・未公証の PKG です。DMG で配布する場合は Developer ID で署名し、Apple の公証を受けます。Windows 向け EXE の署名の有無は各リリースの本文に記載します。ダウンロードしたファイルは、開く前に同じリリースの `SHA256SUMS` で照合してください。[最新の正式版](https://github.com/owayo/kanade-ime/releases/latest)
-
-プレビュー版には `-preview.` を含むタグが付きます。Mac 向けの PKG は未署名・未公証、Windows 向けの EXE は未署名です。[すべてのリリース](https://github.com/owayo/kanade-ime/releases)
+[Releases](https://github.com/owayo/kanade-ime/releases/latest)から自分の環境の配布ファイルを取得し、同梱の案内に従ってインストールします。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<版>.txt` も添付しています。
 
 | プラットフォーム | ファイル |
 |---|---|
-| macOS (Apple Silicon、正式版・プレビュー版) | `kanade-ime-aarch64-apple-darwin.pkg` |
-| macOS (Apple Silicon、公証済みの正式版) | `kanade-ime-aarch64-apple-darwin.dmg` |
-| Windows (x86_64) | `kanade-ime-x86_64-pc-windows-msvc.exe` |
+| macOS (Apple Silicon) | `kanade-ime-<版>-aarch64-apple-darwin.dmg` |
+| macOS (Apple Silicon) | `kanade-ime-<版>-aarch64-apple-darwin.pkg` |
+| Windows (x86_64) | `kanade-ime-<版>-x86_64-pc-windows-msvc.exe` |
 
 ### ソースから
 
@@ -139,6 +137,12 @@ make install
 
 `make install` は `INSTALL_DIR` にアプリを入れます (既定の場所は `Makefile` にあります)。場所を変えるときは `INSTALL_DIR` を指定します。
 <!-- standard:install:end -->
+
+### 署名とプレビュー版
+
+正式版は GitHub Releases の「Latest」から取得できます。Mac 向けは通常、未署名・未公証の PKG です。DMG で配布する場合は Developer ID で署名し、Apple の公証を受けます。Windows 向け EXE の署名の有無は各リリースの本文に記載します。ダウンロードしたファイルは、開く前に同じリリースの `SHA256SUMS-<版>.txt` で照合してください。[最新の正式版](https://github.com/owayo/kanade-ime/releases/latest)
+
+プレビュー版には `-preview.` を含むタグが付きます。Mac 向けの PKG は未署名・未公証、Windows 向けの EXE は未署名です。[すべてのリリース](https://github.com/owayo/kanade-ime/releases)
 
 Windows と macOS のインストーラーは Tsumugi を同梱しています。Windows では「半角／全角」でかな入力と半角英数を切り替えられます。チェックアウトで `install.bat` を実行すると、現在の HEAD からインストーラーを作って起動します。同じコミットで作成済みの EXE は SHA-256 を照合して再利用します。配布 EXE を使う場合は、チェックアウトの外でバッチと EXE を同じフォルダーに置いてください。
 
@@ -197,11 +201,10 @@ Macのデータは`~/Library/Application Support/kanade-ime`、Windowsのデー�
 ## 開発
 
 <!-- standard:dev:start -->
-[mise](https://mise.jdx.dev/) が必要です。最初に `mise install` で `mise.toml` に固定したツールをそろえます。シェルで mise を有効にしていない場合は、`mise exec -- make setup` のように実行してください。
+[mise](https://mise.jdx.dev/) が必要です。ツールの版は `mise.toml` で固定しています。
 
 ```bash
-mise install # Make、CMake、Ninja などを導入する
-make setup   # サブモジュールと Cargo の依存を取得する
+make setup   # ツールチェーン (mise) と依存を取得する
 make ci      # CI と同じ検査 (書き換えない)
 ```
 
@@ -218,7 +221,6 @@ make ci      # CI と同じ検査 (書き換えない)
 | `make fmt` | コードを整形する (書き換える) |
 | `make fmt-check` | 整形済みかを確かめる (書き換えない) |
 | `make check` | 整形と静的検査 (書き換えない) |
-| `make depup` | Rust、Swift、mise の依存と [Mozc の番号付きタグ](docs/usage.md#依存と-mozc-の更新) を更新する |
 | `make ci` | CI と同じ検査 (書き換えない) |
 | `make install` | リリース版のアプリを INSTALL_DIR に入れる |
 | `make uninstall` | INSTALL_DIR からアプリを取り除く |

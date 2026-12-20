@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -10,6 +11,7 @@ from pathlib import Path
 from bundled_model import (
     INSTALLERS,
     PREVIEW_INSTALLERS,
+    asset_name,
     carriers,
     locked_model,
     releases,
@@ -19,7 +21,12 @@ from bundled_model import (
 
 
 def checksums(
-    folder: Path, expected: int, *, preview: bool = False, macos_package: str = "dmg"
+    folder: Path,
+    expected: int,
+    *,
+    tag: str,
+    preview: bool = False,
+    macos_package: str = "dmg",
 ) -> None:
     """Reject unexpected files and hash the installers and the model they bundle.
 
@@ -28,6 +35,8 @@ def checksums(
 
     """
     model = locked_model()
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-preview\.[0-9]+)?", tag):
+        raise ValueError("invalid release tag")
     entries = sorted(folder.iterdir())
     installers = PREVIEW_INSTALLERS if preview or macos_package == "pkg" else INSTALLERS
     names = {*installers, model["file"]}
@@ -42,11 +51,12 @@ def checksums(
     verify_model(folder / model["file"], model)
     lines = []
     for p in entries:
+        p = p.rename(folder / asset_name(p.name, tag))
         with p.open("rb") as stream:
             lines.append(
                 f"{hashlib.file_digest(stream, 'sha256').hexdigest()}  {p.name}\n"
             )
-    (folder / "SHA256SUMS").write_text("".join(lines))
+    (folder / asset_name("SHA256SUMS", tag)).write_text("".join(lines))
 
 
 def verify(
@@ -78,7 +88,10 @@ def verify(
         raise ValueError("published release channel differs")
     assets = {p["name"]: p for p in release["assets"]}
     installers = PREVIEW_INSTALLERS if preview or macos_package == "pkg" else INSTALLERS
-    expected = {*installers, locked_model()["file"], "SHA256SUMS"}
+    expected = {
+        asset_name(name, tag)
+        for name in (*installers, locked_model()["file"], "SHA256SUMS")
+    }
     if set(assets) != expected:
         raise ValueError("published release asset names differ")
     for name in expected:
@@ -105,7 +118,7 @@ def staged_copies(listing: list, tag: str, model: dict) -> list:
 
     """
     found = list(carriers(model, listing))
-    own = (model["file"], staging_name(model))
+    own = (asset_name(model["file"], tag), staging_name(model))
     if not any(r["tag_name"] == tag and a["name"] == own[0] for r, a in found):
         raise ValueError("the release does not carry the model it bundles")
     return [a for r, a in found if r["tag_name"] != tag and a["name"] == own[1]]
@@ -141,7 +154,7 @@ if __name__ == "__main__":
     parser.add_argument("--expected", type=int, default=2)
     parser.add_argument("--preview", action="store_true")
     parser.add_argument("--macos-package", choices=["dmg", "pkg"], default="dmg")
-    parser.add_argument("--tag")
+    parser.add_argument("--tag", required=True)
     parser.add_argument("--repo")
     args = parser.parse_args()
     if args.mode != "prune" and args.folder is None:
@@ -150,10 +163,11 @@ if __name__ == "__main__":
         checksums(
             args.folder,
             args.expected,
+            tag=args.tag,
             preview=args.preview,
             macos_package=args.macos_package,
         )
-    elif not args.tag or not args.repo:
+    elif not args.repo:
         parser.error(f"{args.mode} requires --tag and --repo")
     elif args.mode == "verify":
         verify(

@@ -30,6 +30,21 @@ def release(tag, published, files, prerelease=True):
 
 
 class ComparedReleaseTests(unittest.TestCase):
+    def test_versioned_attachments_are_compared(self):
+        old = release(
+            "v26.11.100",
+            "2026-11-01T00:00:00Z",
+            {
+                "kanade-ime-26.11.100-aarch64-apple-darwin.pkg": b"installer",
+                "kanade-ime-26.11.100-x86_64-pc-windows-msvc.exe": b"installer",
+                "tsumugi-kanade-26.11.100.gguf": OTHER,
+            },
+            prerelease=False,
+        )
+        previous = release_notes.compared([old], "v26.11.101", False)
+        self.assertEqual(previous, old)
+        self.assertTrue(release_notes.replaced(MODEL, previous))
+
     def test_a_stable_pkg_is_a_previous_stable_release(self):
         earlier = release(
             "v1",
@@ -85,7 +100,11 @@ class TextTests(unittest.TestCase):
     def test_unnotarized_stable_notes_describe_each_platform(self):
         for unsigned, expected in ((True, "未署名"), (False, "署名済み")):
             text = release_notes.stable(
-                MODEL, None, macos_package="pkg", unsigned_windows=unsigned
+                MODEL,
+                None,
+                tag="v26.11.901",
+                macos_package="pkg",
+                unsigned_windows=unsigned,
             )
             self.assertIn("未署名・未公証のPKG", text)
             self.assertIn(f"WindowsのEXEは{expected}", text)
@@ -96,7 +115,7 @@ class TextTests(unittest.TestCase):
             "v1-preview.4", "2026-11-01T00:00:00Z", {"tsumugi.gguf": OTHER}
         )
         text = release_notes.preview(
-            "26.11.901", MODEL, previous, "https://ci.invalid/1"
+            "v26.11.901-preview.5", "26.11.901", MODEL, previous, "https://ci.invalid/1"
         )
         paragraphs = text.removesuffix("\n").split("\n\n")
         self.assertEqual(len(paragraphs), 6)
@@ -110,21 +129,22 @@ class TextTests(unittest.TestCase):
         self.assertTrue(paragraphs[2].startswith("`v1-preview.4` と比べて、"))
         self.assertIn(MODEL["sha256"], paragraphs[3])
         self.assertIn(
-            "インストーラーは添付の SHA256SUMS で照合できます。", paragraphs[3]
+            "インストーラーは添付の `SHA256SUMS-26.11.901-preview.5.txt` で照合できます。",
+            paragraphs[3],
         )
-        self.assertIn("`tsumugi.gguf`", paragraphs[4])
+        self.assertIn("`tsumugi-kanade-26.11.901-preview.5.gguf`", paragraphs[4])
         self.assertEqual(paragraphs[5], "[インストーラーの検査](https://ci.invalid/1)")
         self.assertTrue(text.endswith("検査](https://ci.invalid/1)\n"))
 
     def test_a_stable_release_keeps_its_guidance_and_adds_the_notice(self):
-        text = release_notes.stable(MODEL, None)
+        text = release_notes.stable(MODEL, None, tag="v26.11.901")
         paragraphs = text.removesuffix("\n").split("\n\n")
         self.assertEqual(len(paragraphs), 4)
-        self.assertIn("SHA256SUMSで照合してから", paragraphs[0])
+        self.assertIn("`SHA256SUMS-26.11.901.txt`で照合してから", paragraphs[0])
         self.assertIn("macOSはDMG内の「Kanade インストーラー.app」", paragraphs[0])
         self.assertIn("Tsumugi 26.11.900", paragraphs[1])
         self.assertEqual(paragraphs[2], release_notes.STEPS)
-        self.assertIn("`tsumugi.gguf`", paragraphs[3])
+        self.assertIn("`tsumugi-kanade-26.11.901.gguf`", paragraphs[3])
 
 
 class ListingTests(unittest.TestCase):

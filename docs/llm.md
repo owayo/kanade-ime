@@ -150,14 +150,14 @@ Import the supplied Tsumugi GGUF after reviewing the displayed model and local-p
 
 The installer reads `kanade-ui models bundled-terms` from its own payload when the package is built. After the user accepts those terms, setup runs `kanade-ui models activate FILE --accept-terms SHA256` in that user's session. The command checks the accepted digest against the running engine and returns success once the approved model is qualified and enabled.
 
-```sh
+```bash
 kanade-ui models import /path/to/tsumugi.gguf --accept-license --accept-local-processing
 kanade-ui models status
 ```
 
 Each Kanade release carries the model its installers bundle. The command below finds that file among the release assets by its SHA-256, checks it against `locks/llm.lock.toml`, keeps the copy in `artifacts/models/` and prints its path. Packaging runs the same step when no copy is there.
 
-```sh
+```bash
 python3 .github/scripts/bundled_model.py --fetch
 ```
 
@@ -165,7 +165,7 @@ python3 .github/scripts/bundled_model.py --fetch
 
 The worker must reproduce 373 independent tokenizer examples. On the 85 context-dependent ranking fixtures it must score every candidate, produce deterministic results, respect request bounds, choose at least 77 expected spellings and finish 95 percent of requests within 300 ms.
 
-```sh
+```bash
 KANADE_LLM_MODEL=/path/to/tsumugi.gguf cargo test --release -p kanade-llm --features llama --test real_model -- --ignored --test-threads 1
 ```
 
