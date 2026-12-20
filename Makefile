@@ -1,6 +1,11 @@
 # macOS付属のGNU Make 3.81でも動作する。
 .DEFAULT_GOAL := help
 
+#? Kanade IME の開発タスク
+#?
+#? make <ターゲット> で実行します。
+#?
+
 CARGO_FLAGS ?= --locked
 INSTALL_DIR ?= $(HOME)/Library/Input Methods
 ifneq ($(origin INSTALL_PATH),undefined)
@@ -43,10 +48,7 @@ export KANADE_INSTALL_DIR = $(INSTALL_DIR)
 
 .PHONY: emoji-data
 EMOJI_FLAGS ?=
-ifeq ($(filter --offline,$(EMOJI_FLAGS)),)
-emoji-data: dictionary ## 固定したソースと辞書から絵文字の読みを生成する
-endif
-emoji-data: prepare ## 固定したソースと辞書から絵文字の読みを生成する
+emoji-data: $(if $(filter --offline,$(EMOJI_FLAGS)),,dictionary) prepare ## 固定したソースと辞書から絵文字の読みを生成する
 	$(XTASK) emoji-data --dictionary "$(KANADE_DATA_DIR)/dict/ipadic.hsd" $(EMOJI_FLAGS)
 
 setup: ## ツールチェーン (mise) と依存を取得する
@@ -204,9 +206,12 @@ endif
 clean: ## ビルド成果物を消す
 	$(RUN) cargo clean
 
+# Windows のコードページに依存しないよう、案内文も awk が直接読み取る。
 help: ## このヘルプを表示する
-	@printf 'Kanade IMEの開発タスク\n\n使い方: make <ターゲット>\n\n'
-	@awk 'BEGIN {FS = ":.*?## "} /^[a-zA-Z0-9_-]+:.*?## / {printf "  %-20s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
-	@printf '\nmake installはmiseを使い、既定では~/Library/Input Methodsへ導入します。\n'
-	@printf '上書き指定: INSTALL_DIR, INSTALL_PATH, CODESIGN_IDENTITY, INSTALL_DICTIONARY=0, ENABLE_INPUT_SOURCE=1, SYSTEM_TOOLS=1\n'
-	@printf 'ツールの版は mise.toml で固定しています。\nGitHub Actions > Release > Run workflow で配布物を作成します。\n'
+	@awk 'BEGIN {FS = ":.*?## "} /^#[?]/ {print substr($$0, 4)} /^[a-zA-Z0-9_-]+:.*?## / {printf "  %-20s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+
+#?
+#? macOS の make install は mise を使い、既定では ~/Library/Input Methods へ導入します。
+#? 上書きできる設定は INSTALL_DIR, INSTALL_PATH, CODESIGN_IDENTITY, INSTALL_DICTIONARY=0, ENABLE_INPUT_SOURCE=1, SYSTEM_TOOLS=1 です。
+#? ツールの版は mise.toml で固定しています。
+#? GitHub Actions > Release > Run workflow で配布物を作成します。

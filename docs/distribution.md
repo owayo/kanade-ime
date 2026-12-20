@@ -6,7 +6,7 @@
 
 ## ダウンロード後の確認
 
-インストーラーと同じReleaseの`SHA256SUMS-<version>.txt`を取得し、SHA-256を照合してから開いてください。ファイル名の `<version>` はタグから先頭の `v` を除いた部分です。プレビュー版は `26.12.100-preview.7` のようにプレビュー番号も含めます。
+インストーラーと同じリリースの `SHA256SUMS-<version>.txt` を取得し、SHA-256 を照合してから開いてください。ファイル名に版番号がない場合は、下表の `-<version>` を除いた名前のインストーラーと `SHA256SUMS` を使います。ファイル名の `<version>` はタグから先頭の `v` を除いた部分です。プレビュー版は `26.12.100-preview.7` のようにプレビュー番号も含めます。
 
 | 対象 | ファイル | 内容 |
 |---|---|---|
@@ -14,7 +14,7 @@
 | Apple Silicon Mac（公証済みの正式版） | `kanade-ime-<version>-aarch64-apple-darwin.dmg` | 日本語のGUIインストーラー、Kanade本体、Tsumugi |
 | Windows x64 | `kanade-ime-<version>-x86_64-pc-windows-msvc.exe` | 日本語のセットアップ画面、Tsumugi を含むMSI |
 
-同じ Release にある `tsumugi-kanade-<version>.gguf` は、インストーラーが同梱しているモデルの写しです。インストーラーのビルドが取得するために添付しています。利用するときにダウンロードする必要はありません。
+配布ページの `tsumugi-kanade-<version>.gguf` または `tsumugi.gguf` は同梱モデルの写しです。インストーラーのビルドに使うため、Kanade を使うだけならダウンロードは不要です。
 
 Windows の開発用チェックアウトでは、`install.bat` を実行すると、現在の HEAD のインストーラーを作って起動します。同じ HEAD で再実行すると、`artifacts/windows/install-head/<コミットID>/` に保存した EXE の SHA-256 を照合して再利用します。未コミットの変更がある場合は、一時フォルダーに HEAD をチェックアウトしてビルドします。ビルドには [Mozc ワーカーの開発環境](usage.md#ビルドと検証) に加えて、WiX を実行するための .NET SDK が必要です。[Windows のパッケージ作成](../packaging/windows/README.md)
 
@@ -28,7 +28,7 @@ Windows の開発用チェックアウトでは、`install.bat` を実行する�
 
 正式版・プレビュー版ともにPKGは未署名・未公証です。中のKanadeアプリには、アプリと変換エンジンが接続相手を確認できるよう、ビルド時に作成した証明書でコード署名しています。Apple SiliconのmacOS 14以降で、現在のユーザーにインストールします。
 
-1. ダウンロード先で `shasum -a 256 kanade-ime-26.12.100-preview.7-aarch64-apple-darwin.pkg`（版は実際のものに置き換えます） を実行し、同じリリースの `SHA256SUMS-<version>.txt` にあるPKGの行と照合します。一致したら入力中の文章を確定し、PKGを開きます。
+1. ダウンロード先で `shasum -a 256 kanade-ime-26.12.100-preview.7-aarch64-apple-darwin.pkg`（版は実際のものに置き換えます） を実行し、同じリリースのチェックサム一覧にある PKG の行と照合します。一致したら入力中の文章を確定し、PKGを開きます。
 2. macOSがPKGを止めた場合は、システム設定の「プライバシーとセキュリティ」で、そのPKGの「このまま開く」を選びます。[Appleの案内](https://support.apple.com/ja-jp/102445)
 3. macOS 標準のインストーラーでモデルの利用条件を確認します。AI 変換を使う場合は「モデルのライセンスと端末内処理に同意して AI 変換を使う」にチェックを入れ、「インストール」を選びます。入力ソースにKanadeが表示されないときは、ログアウト・再ログインしてから「キーボード」の設定で追加します。
 
@@ -82,7 +82,7 @@ EXEはWiX Burnのセットアップです。MSIはProgram Files配下にエン�
 
 インストーラーはKanade本体を内部に持ち、macOSによるアプリの一時移動にも対応します。入力ソースの切り替えとアプリの置き換えは、既存の共通ヘルパーへ委譲します。ペイロードは実行前に署名を検証する構成です。
 
-`Release` の手動実行で `channel=stable` を選ぶと、次の版を採番し、そのタグから両OSのインストーラーをビルドして「Latest」として公開します。`dry_run` では次の版を確認できます。
+`Release` の手動実行で `channel=stable` を選ぶと、次の版を採番し、そのタグから両OSのインストーラーをビルドして「Latest」として公開します。版更新コミットは `chore(release): v<version>` の1行です。タグ名とタグの注釈、Release のタイトルには `v<version>` だけを使います。`dry_run` では採番のテストと次の版の確認まで実行します。タグの作成、ビルド、公開は行いません。
 
 正式版の `macos_package` は `pkg` が既定です。macOSの配布用証明書と公証情報は不要です。Windowsの署名用証明書とパスワードを両方設定するとEXEに署名し、両方とも未設定なら未署名のEXEを公開します。`macos_package=dmg` を選ぶ場合は、macOSのDeveloper IDと公証情報に加えてWindowsの署名情報も必要です。必要な情報の不足やWindowsの設定漏れは、採番とタグ作成の前に検出します。
 

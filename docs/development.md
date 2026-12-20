@@ -1,0 +1,107 @@
+# Kanade IME の開発
+
+## 開発環境
+
+Git と mise を用意します。Rust、Bazelisk、Python、Make、CMake、Ninja、プロジェクト解析器の版は [mise.toml](../mise.toml) で固定しています。
+
+- macOS では Xcode が必要です。
+- Windows では Visual Studio の C++ ビルドツールと ATL、Windows SDK、LLVM を用意します。推論ワーカーの llama.cpp は Visual Studio の版にかかわらず clang-cl でビルドします。[ビルド方法と測定結果](llm.md#building-the-worker-on-windows)
+
+```bash
+git clone --recurse-submodules https://github.com/owayo/kanade-ime.git
+cd kanade-ime
+```
+
+## 開発コマンド
+
+<!-- standard:dev:start -->
+[mise](https://mise.jdx.dev/) が必要です。ツールの版は `mise.toml` で固定しています。
+
+```bash
+make setup   # ツールチェーン (mise) と依存を取得する
+make ci      # CI と同じ検査 (書き換えない)
+```
+
+| コマンド | 説明 |
+|---|---|
+| `make setup` | ツールチェーン (mise) と依存を取得する |
+| `make build` | デバッグ版をビルドする |
+| `make release` | リリース版をビルドする |
+| `make bundle` | リリース版をアプリにまとめる |
+| `make dev` | デバッグ版のアプリを起動する |
+| `make run` | リリース版のアプリをインストールして起動する |
+| `make test` | テストを実行する |
+| `make lint` | clippy を警告ゼロで通す |
+| `make fmt` | コードを整形する (書き換える) |
+| `make fmt-check` | 整形済みかを確かめる (書き換えない) |
+| `make check` | 整形と静的検査 (書き換えない) |
+| `make ci` | CI と同じ検査 (書き換えない) |
+| `make install` | リリース版のアプリを INSTALL_DIR に入れる |
+| `make uninstall` | INSTALL_DIR からアプリを取り除く |
+| `make clean` | ビルド成果物を消す |
+
+`make` でターゲットの一覧を表示します。リリースは GitHub Actions で行います (**Actions → Release → Run workflow**)。
+<!-- standard:dev:end -->
+
+アプリのバンドル、署名、`make install` と `make run` は macOS 用です。Windows では [セットアップ EXE を作成](#windows)します。
+
+## ビルドとテスト
+
+入力と候補表示は macOS の InputMethodKit と Windows の TSF で処理します。変換には別プロセスで動く無改造の Mozc、設定画面には GPUI を使います。
+
+`mise exec -- cargo xtask check` は整形、Clippy、ワークスペースのテストと生成物の整合性を確認します。通常の Cargo ビルドでは Bazel は起動しません。
+
+実際の Mozc ワーカーで変換・確定・復旧を試すには、次のコマンドを実行します。
+
+```bash
+mise exec -- cargo xtask build-worker
+mise exec -- cargo run -p kanade-eval -- contract
+```
+
+`make worker` でもワーカーをビルドできます。`make contract` はワーカーをビルドし、上の検証に加えて各クレートの結合テストを実行します。`make project-contract` はプロジェクト辞書の索引と通知を検証します。
+
+## ソースからのインストール
+
+### macOS
+
+Apple Silicon Mac で開発版を試す場合は、手元のコード署名用証明書を使ってソースからインストールできます。Kanadeを選んだまま更新して、入力ソースの切り替えを確認できずに止まったときは、入力メニューでABCを選んでからやり直します。[macOS の開発用インストール](usage.md#macos-の開発用バンドル)
+
+```bash
+make install
+```
+
+`make install` は `INSTALL_DIR` にアプリを入れます。既定の配置先は `~/Library/Input Methods/Kanade.app` です。場所を変えるときは `INSTALL_DIR` を指定します。
+
+### Windows
+
+WiX の実行には .NET SDK が必要です。チェックアウトで `install.bat` を実行すると、現在の HEAD からインストーラーを作って起動します。同じコミットで作成済みの EXE は SHA-256 を照合して再利用します。配布 EXE を使う場合は、チェックアウトの外でバッチと EXE を同じフォルダーに置いてください。 [Windows のパッケージ作成](../packaging/windows/README.md)
+
+### 検証用のデータ
+
+開発や検証では `KANADE_DATA_DIR` でデータディレクトリを指定できます。既存の個人データを使わない検証には、別のディレクトリを指定してください。
+
+署名済みアプリの管理には、同じアプリに同梱した CLI を使います。開発用に別途ビルドした CLI からの管理要求は、接続先の認証で拒否される場合があります。
+
+## 候補の生成時間を測る
+
+候補の生成時間は、次のコマンドで Mozc ワーカーを起動せずに測れます。通常候補の重複を除き、絵文字辞書を引いて候補をまとめるまでの時間を、1 回あたりのナノ秒で表示します。ワーカーとの通信時間は `make bench` で別に測れます。
+
+```bash
+mise exec -- cargo test --locked --release -p kanade-engine --lib benchmark_emoji_choices -- --ignored --nocapture --test-threads 1
+```
+
+## バージョンの管理
+
+`make version` で版の整合性を確認し、`make bump-version` で日本時間の年月とカウンターに基づいて一括更新します。通常のビルドでは版を変更しません。
+
+## 関連文書
+
+| 文書 | 内容 |
+|---|---|
+| [アーキテクチャ](architecture.md) | 入力処理、文書への反映、学習、別プロセスとの境界 |
+| [ワーカープロトコル](worker-protocol.md) | Mozcアダプターの契約 |
+| [実装状況](status.md) | 測定結果と未検証の項目 |
+| [操作ガイド](usage.md) | 個別の操作例と開発用コマンド |
+| [ローカル AI](llm.md) | モデルのビルドと検証 |
+| [変換精度と応答時間](accuracy.md) | Windows での採点結果と測定条件 |
+| [配布とインストール](distribution.md) | 対象OS、署名、インストーラーの検証 |
