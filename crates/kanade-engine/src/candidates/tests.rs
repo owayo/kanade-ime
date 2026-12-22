@@ -143,6 +143,82 @@ fn full_catalog_page_follows_six_ordinary_choices() {
 }
 
 #[test]
+fn frozen_order_follows_surfaces_and_keeps_current_annotations() {
+    let snapshot = conversion(&[("こうせい", "構成")], &["構成", "校正", "更生", "厚生"]);
+    let mut choices = mozc_choices(&snapshot, usize::MAX);
+    let mut frozen = refine::Frozen::capture(&snapshot, &choices).unwrap();
+    frozen.hint = Some("更生".into());
+    choices.rotate_left(1);
+    choices[0].annotation = "辞書".into();
+    assert!(frozen.restore(&snapshot, &mut choices));
+    assert!(
+        choices
+            .iter()
+            .map(|c| c.value.as_str())
+            .eq(["構成", "校正", "更生", "厚生"])
+    );
+    assert_eq!(choices[1].annotation, "辞書");
+    assert_eq!(choices[2].annotation, "文脈");
+    choices[2].annotation = "既存".into();
+    assert!(frozen.restore(&snapshot, &mut choices));
+    assert_eq!(choices[2].annotation, "既存");
+}
+
+#[test]
+fn changed_list_or_reading_does_not_restore_even_part_of_the_order() {
+    let mut snapshot = conversion(&[("こうせい", "構成")], &["構成", "校正", "更生"]);
+    let mut choices = mozc_choices(&snapshot, usize::MAX);
+    let frozen = refine::Frozen::capture(&snapshot, &choices).unwrap();
+    choices.reverse();
+    choices[2].value = "厚生".into();
+    assert!(!frozen.restore(&snapshot, &mut choices));
+    assert!(
+        choices
+            .iter()
+            .map(|c| c.value.as_str())
+            .eq(["更生", "校正", "厚生"])
+    );
+    choices[2].value = "構成".into();
+    snapshot.preedit.segments[0].reading = "こうせいし".into();
+    assert!(!frozen.restore(&snapshot, &mut choices));
+    assert_eq!(choices[0].value, "更生");
+}
+
+#[test]
+#[ignore = "表示済みの候補順の復元を release で計測する"]
+fn benchmark_frozen_order() {
+    use std::{hint::black_box, time::Instant};
+    const RUNS: u32 = 2000;
+    for count in [9, 128] {
+        let values: Vec<_> = (0..count).map(|i| format!("候補{i}")).collect();
+        let snapshot = conversion(
+            &[("こうほ", "候補0")],
+            &values.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let mut choices = mozc_choices(&snapshot, usize::MAX);
+        let frozen = refine::Frozen::capture(&snapshot, &choices).unwrap();
+        for case in ["same", "rotated"] {
+            let mut run = || {
+                if case == "rotated" {
+                    choices.rotate_left(1);
+                }
+                assert!(frozen.restore(black_box(&snapshot), black_box(&mut choices)));
+            };
+            for _ in 0..500 {
+                run();
+            }
+            for _ in 0..7 {
+                let start = Instant::now();
+                for _ in 0..RUNS {
+                    run();
+                }
+                println!("{case} {count} {} ns", (start.elapsed() / RUNS).as_nanos());
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "候補生成の手動計測用。release で実行する"]
 fn benchmark_emoji_choices() {
     use std::{hint::black_box, time::Instant};

@@ -1,33 +1,33 @@
 // SPDX-License-Identifier: MIT
-//! Background reordering of displayed Mozc candidates.
+//! 表示中の Mozc 候補をバックグラウンドで並べ替える。
 //!
-//! The key path only queues a bounded job and later looks its result up. A
-//! document-context result reorders unselected choices. Sentence previews
-//! are handled in the sentence module.
+//! キー処理では上限のあるキューへの投入と結果の照会だけを行う。
+//! 文書の文脈による並べ替えは未選択の候補だけを対象とし、文全体のプレビューは
+//! sentence モジュールで扱う。
 use super::*;
 use kanade_llm::{Job, Poll, Rerank, limits};
+use std::collections::HashMap;
 use std::time::Duration;
 
-/// Shown next to a candidate the model prefers over the displayed one.
+/// 表示中の候補よりモデルの評価が高い候補に添える注釈。
 const HINT: &str = "文脈";
 
 pub(super) struct Refinement {
     job: u64,
     revision: Revision,
     candidate_revision: u64,
-    /// Scored choices: their slots and exact surfaces at submission.
+    /// 採点を依頼した時点の候補の位置と表記。
     slots: Vec<usize>,
     values: Vec<String>,
     submitted: Instant,
 }
-/// The last delivered update, so a repeated poll gets the same answer.
+/// 照会を繰り返しても同じ応答を返せるように直前の更新を保持する。
 pub(super) struct Applied {
     revision: Revision,
     previous: u64,
     page: CandidatePage,
 }
-/// An applied order. It is kept while the same candidates stay on screen, so
-/// navigating the list does not shuffle it back.
+/// 同じ候補を表示している間は、選択を移動しても適用済みの順序を保つ。
 pub(super) struct Frozen {
     segment: usize,
     reading: String,
@@ -50,23 +50,54 @@ impl Frozen {
             evaluated: false,
         })
     }
-    /// Restores the applied order, or reports that the list is a different one.
+    /// 表示中と同じ文節・読み・候補の組み合わせにだけ順序と注釈を復元する。
     pub(super) fn restore(&self, snapshot: &Snapshot, choices: &mut [candidates::Choice]) -> bool {
-        let same = snapshot.focused_segment == self.segment
-            && snapshot
+        if snapshot.focused_segment != self.segment
+            || snapshot
                 .preedit
                 .segments
                 .get(self.segment)
-                .is_some_and(|segment| segment.reading == self.reading)
-            && choices.len() == self.values.len()
-            && choices.iter().all(|c| self.values.contains(&c.value));
-        if !same {
+                .is_none_or(|s| s.reading != self.reading)
+            || choices.len() != self.values.len()
+        {
             return false;
         }
-        choices.sort_by_key(|c| self.values.iter().position(|v| *v == c.value));
-        for choice in choices {
-            if self.hint.as_ref() == Some(&choice.value) && choice.annotation.is_empty() {
-                choice.annotation = HINT.into();
+        if !self.values.iter().eq(choices.iter().map(|c| &c.value))
+            && !self.reorder_choices(choices)
+        {
+            return false;
+        }
+        if let Some(hint) = &self.hint
+            && let Some(choice) = choices.iter_mut().find(|c| c.value == *hint)
+            && choice.annotation.is_empty()
+        {
+            choice.annotation = HINT.into();
+        }
+        true
+    }
+
+    fn reorder_choices(&self, choices: &mut [candidates::Choice]) -> bool {
+        // 表記は候補生成時に重複を除いている。全件の移動先が一意に決まるまでは
+        // 元の一覧に触れず、候補が入れ替わっていたら新しい一覧をそのまま返す。
+        let mut positions: HashMap<_, _> = self
+            .values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| (value, i))
+            .collect();
+        let mut targets = Vec::with_capacity(choices.len());
+        for choice in choices.iter() {
+            let Some(index) = positions.remove(&choice.value) else {
+                return false;
+            };
+            targets.push(index);
+        }
+        // 候補と移動先を対にして交換すると、毎回少なくとも一つの位置が確定する。
+        for i in 0..targets.len() {
+            while targets[i] != i {
+                let next = targets[i];
+                choices.swap(i, next);
+                targets.swap(i, next);
             }
         }
         true

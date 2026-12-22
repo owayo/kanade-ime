@@ -92,6 +92,12 @@ WiX の実行には .NET SDK が必要です。チェックアウトで `install
 mise exec -- cargo test --locked --release -p kanade-engine --lib benchmark_emoji_choices -- --ignored --nocapture --test-threads 1
 ```
 
+表示済みの候補順を復元する処理は、次のコマンドで測れます。候補が9件と128件の場合について、表示順と一致する場合（`same`）と、先頭の1件を末尾に移してから復元する場合（`rotated`）を比べます。`rotated` には移動の時間も含みます。各条件で500回の予備実行後、2,000回の平均を7回出力します。
+
+```bash
+mise exec -- cargo test --locked --release -p kanade-engine --lib benchmark_frozen_order -- --ignored --nocapture --test-threads 1
+```
+
 ## バージョンの管理
 
 `make version` で版の整合性を確認し、`make bump-version` で日本時間の年月とカウンターに基づいて一括更新します。通常のビルドでは版を変更しません。
