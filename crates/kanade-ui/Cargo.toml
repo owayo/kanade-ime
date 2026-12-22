@@ -25,7 +25,7 @@ native = ["dep:gpui", "dep:gpui_platform", "dep:image", "dep:objc2", "dep:objc2-
 gpui = { package = "gpui-pre", version = "=0.3.12", optional = true }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["runtime_shaders", "font-kit"], optional = true }
 image = { version = "0.25.10", default-features = false, features = ["png"], optional = true }
-unicode-segmentation = { version = "=1.13.3", optional = true }
+unicode-segmentation = { version = "=1.14.0", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6.5", optional = true }
