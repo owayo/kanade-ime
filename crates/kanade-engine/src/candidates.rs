@@ -213,18 +213,17 @@ impl<C: ConversionEngine> Engine<C> {
         let preferred = self.refresh_choices(session, snapshot);
         if prefer_initial
             && let Some(value) = preferred
-            && snapshot
-                .preedit
-                .segments
-                .get(snapshot.focused_segment)
-                .is_some_and(|s| s.value != value)
+            && let Some(focused) = snapshot.preedit.segments.get(snapshot.focused_segment)
         {
-            *snapshot = self
-                .backend
-                .select(session.id, &value)
-                .map_err(|_| Code::Unavailable)?;
+            if focused.value != value {
+                *snapshot = self
+                    .backend
+                    .select(session.id, &value)
+                    .map_err(|_| Code::Unavailable)?;
+                let _ = self.refresh_choices(session, snapshot);
+            }
+            // Mozc の初期表示と一致しても、学習で優先した表記は再採点で置き換えない。
             session.automatic = true;
-            let _ = self.refresh_choices(session, snapshot);
         }
         Ok(())
     }

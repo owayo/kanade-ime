@@ -3,6 +3,7 @@
 //! conversion backend and a scripted reranker. No worker or model is involved.
 use kanade_engine::{Engine, config::Config, dates::Date};
 use kanade_ipc::*;
+use kanade_learn::service::LearningService;
 use kanade_llm::{Job, Lattice, Path, Poll, Rerank, SPAN_STEP};
 use kanade_mozc::{ConversionEngine, FocusCandidate, Result, SessionId, Snapshot};
 use std::sync::{Arc, Mutex};
@@ -429,8 +430,7 @@ struct Fixture {
 fn settings(llm: bool) -> Config {
     Config {
         llm,
-        // No learning store is attached; this switch keeps normal contexts
-        // eligible for the optional, separately consented reranker.
+        // Keep normal contexts eligible for the separately consented reranker.
         learning: true,
         emoji_dictionary: false,
         calculated_dates: false,
@@ -458,11 +458,15 @@ const POLICY: kanade_llm::profile::Preview = kanade_llm::profile::Preview {
     dot: -1.0,
 };
 fn fixture(config: Config) -> Fixture {
-    fixture_with_backend(config, Backend::default())
+    fixture_with_backend(config, Backend::default(), None)
 }
-fn fixture_with_backend(config: Config, backend: Backend) -> Fixture {
+fn fixture_with_backend(
+    config: Config,
+    backend: Backend,
+    learning: Option<LearningService>,
+) -> Fixture {
     let calls = backend.calls.clone();
-    let mut engine = Engine::new(backend, None);
+    let mut engine = Engine::new(backend, learning);
     engine.set_preview(POLICY);
     engine.configure(config);
     let llm = Reranker::default();
@@ -1573,7 +1577,7 @@ fn unavailable_search_leaves_the_displayed_conversion_committable() {
         probe_binary: Some(temp.path().join("absent-worker")),
         ..Default::default()
     };
-    let mut f = fixture_with_backend(settings(true), backend);
+    let mut f = fixture_with_backend(settings(true), backend, None);
     f.context.preceding_text.clear();
     let initial = f.convert("かめらでとります");
     let initial_surface = surface(initial.preedit.as_ref().unwrap());
@@ -1654,13 +1658,64 @@ fn sentence_preview_is_acknowledged_once_and_plain_enter_commits_it() {
     assert!(commit.transient);
 }
 
+fn learning_store(temp: &tempfile::TempDir) -> LearningService {
+    LearningService::start(
+        temp.path().join("learning.json"),
+        temp.path().join("absent.hsd"),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_learned_spelling_survives_scoring_even_when_mozc_already_put_it_first() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = learning_store(&temp);
+    assert!(learning.learned(
+        1,
+        vec![],
+        vec![Word {
+            reading: "こうえん".into(),
+            value: "後援".into(),
+        }],
+        0,
+    ));
+    learning.flush().unwrap();
+
+    for history_first in [Some("後援"), None] {
+        let backend = Backend {
+            history_first,
+            ..Default::default()
+        };
+        let mut f = fixture_with_backend(settings(true), backend, Some(learning.clone()));
+        let initial = f.convert("こうえん");
+        assert_eq!(surface(initial.preedit.as_ref().unwrap()), "後援");
+        assert_eq!(page(&initial).items[0].value, "後援");
+        assert_eq!(
+            f.calls.lock().unwrap().selects.len(),
+            usize::from(history_first.is_none())
+        );
+
+        f.llm.want(&["公演"]);
+        let response::Body::Candidates(update) = preview_poll(&mut f, &initial) else {
+            panic!("scoring must preserve the learned spelling");
+        };
+        let updated = update.candidates.unwrap();
+        assert_eq!(updated.selected, 0);
+        assert_eq!(updated.items[0].value, "後援");
+        assert_eq!(updated.items[1].value, "公演");
+        assert_eq!(f.special(SpecialKey::Enter).commit.unwrap().value, "後援");
+    }
+}
+
 #[test]
 fn a_history_first_spelling_is_compared_with_context_before_enter() {
+    // The same Mozc history without a matching Kanade preference.
+    let temp = tempfile::tempdir().unwrap();
     let backend = Backend {
         history_first: Some("後援"),
         ..Default::default()
     };
-    let mut f = fixture_with_backend(settings(true), backend);
+    let mut f = fixture_with_backend(settings(true), backend, Some(learning_store(&temp)));
     let initial = f.convert("こうえん");
     assert_eq!(page(&initial).items[0].value, "後援");
     assert!(page(&initial).items.iter().all(|c| !c.ai_recommended));
