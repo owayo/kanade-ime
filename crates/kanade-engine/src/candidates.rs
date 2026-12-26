@@ -509,18 +509,27 @@ impl<C: ConversionEngine> Engine<C> {
             };
         }
         let count = session.choices.len();
-        let page_size = self.settings.page_size as usize;
         let digit = key
             .text
             .parse::<usize>()
             .ok()
             .filter(|_| !self.configured_keypad(key))
-            .filter(|n| (1..=page_size).contains(n));
-        let (slot, submit) = if let Some(digit) = digit {
-            (
-                (session.selected_choice / page_size) * page_size + digit - 1,
-                true,
-            )
+            .filter(|n| (1..=PAGE_SIZE).contains(n));
+        // 設定変更後も、次の描画までは最後に返したページの番号で選ぶ。
+        let (slot, submit) = if let Some(digit) = digit
+            && let Some(page) = session
+                .last_reply
+                .as_ref()
+                .and_then(|reply| reply.candidates.as_ref())
+            && page.candidate_revision == session.candidate_revision
+            && digit <= page.items.len()
+        {
+            (page.start as usize + digit - 1, true)
+        } else if digit.is_some_and(|n| n <= self.settings.page_size as usize) {
+            // 最終ページの空き番号や、件数を増やしてもまだ表示していない番号。
+            let mut unchanged = session.snapshot.clone();
+            unchanged.consumed = true;
+            return Ok(Some(unchanged));
         } else {
             match SpecialKey::try_from(key.special).map_err(|_| Code::Invalid)? {
                 SpecialKey::Enter => (session.selected_choice, true),
@@ -534,11 +543,7 @@ impl<C: ConversionEngine> Engine<C> {
                 _ => return Ok(None),
             }
         };
-        let Some(choice) = session.choices.get(slot).cloned() else {
-            let mut unchanged = session.snapshot.clone();
-            unchanged.consumed = true;
-            return Ok(Some(unchanged));
-        };
+        let choice = session.choices.get(slot).cloned().ok_or(Code::Stale)?;
         let result = self.choose(session, &choice, submit)?;
         // Enter は表示中の候補を確定するだけ。移動と数字で選んだ語は文書の反映通知まで保持する。
         if key.special != SpecialKey::Enter as i32 {

@@ -1281,6 +1281,93 @@ fn navigation_after_an_update_keeps_the_order_and_selects_real_candidates() {
     assert_eq!(clicked.commit.unwrap().value, "講演");
 }
 
+fn second_page(new_size: Option<u32>) -> (Fixture, KeyReply) {
+    let mut config = settings(false);
+    config.page_size = 2;
+    let mut f = fixture(config.clone());
+    f.convert("こうえん");
+    let next = f.special(SpecialKey::Down);
+    f.ack(&next);
+    let displayed = f.special(SpecialKey::Down);
+    f.ack(&displayed);
+    let shown = page(&displayed);
+    assert_eq!((shown.start, shown.selected), (2, 2));
+    assert_eq!(values(shown), ["公演", "後援"]);
+    assert_eq!((shown.items[0].number, shown.items[1].number), (1, 2));
+    if let Some(size) = new_size {
+        config.page_size = size;
+        f.engine.configure(config);
+    }
+    (f, displayed)
+}
+
+#[test]
+fn digits_follow_the_displayed_page_after_a_page_size_change() {
+    for (size, digit, expected) in [
+        (None, "1", "公演"),
+        (Some(3), "1", "公演"),
+        (Some(1), "2", "後援"),
+    ] {
+        let (mut f, _) = second_page(size);
+        let reply = f.text(digit);
+        assert_eq!(reply.commit.as_ref().unwrap().value, expected);
+        f.ack(&reply);
+    }
+
+    for click in [false, true] {
+        let (mut f, displayed) = second_page(Some(3));
+        let reply = if click {
+            f.send(Request {
+                body: Some(request::Body::Select(SelectRequest {
+                    revision: Some(f.revision),
+                    event_seq: f.seq + 1,
+                    handle: page(&displayed).items[0].handle,
+                    submit: true,
+                })),
+            })
+            .unwrap()
+        } else {
+            f.special(SpecialKey::Enter)
+        };
+        assert_eq!(reply.commit.as_ref().unwrap().value, "公演");
+        f.ack(&reply);
+    }
+}
+
+#[test]
+fn navigation_redraws_the_page_with_the_new_page_size() {
+    let (mut f, _) = second_page(Some(3));
+    let down = f.special(SpecialKey::Down);
+    assert_eq!(values(page(&down)), ["後援"]);
+    assert_eq!((page(&down).start, page(&down).selected), (3, 3));
+    f.ack(&down);
+
+    let up = f.special(SpecialKey::Up);
+    assert_eq!(values(page(&up)), ["公園", "講演", "公演"]);
+    assert_eq!((page(&up).start, page(&up).selected), (0, 2));
+    f.ack(&up);
+    assert_eq!(f.text("1").commit.unwrap().value, "公園");
+}
+
+#[test]
+fn a_larger_page_size_does_not_make_a_hidden_number_selectable() {
+    let mut config = settings(false);
+    config.page_size = 2;
+    let mut f = fixture(config.clone());
+    let displayed = f.convert("こうえん");
+    assert_eq!(values(page(&displayed)), ["公園", "講演"]);
+    config.page_size = 3;
+    f.engine.configure(config);
+
+    let keys = f.calls.lock().unwrap().keys;
+    let reply = f.text("3");
+    assert!(reply.consumed);
+    assert!(reply.commit.is_none());
+    assert_eq!(reply.preedit, displayed.preedit);
+    assert_eq!(f.calls.lock().unwrap().keys, keys);
+    f.ack(&reply);
+}
+
 #[test]
 fn choices_from_other_sources_keep_their_slots() {
     let mut config = settings(true);
