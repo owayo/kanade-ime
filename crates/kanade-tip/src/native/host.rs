@@ -2915,6 +2915,61 @@ fn candidate_poll_keeps_the_mark_after_a_refused_read() -> Result<()> {
 }
 
 #[test]
+fn candidate_polling_times_out_with_or_without_a_refused_click() -> Result<()> {
+    for refuse_click in [false, true] {
+        with_host(|host| unsafe {
+            let manager: ITfThreadMgr =
+                CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+            manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+            let shared = &host.tip.shared;
+            shared.manager.replace(Some(manager));
+            let mut listener = listener()?;
+            let server = std::thread::spawn(move || {
+                let pipe = accept_session(&mut listener)?;
+                // Keep scoring pending for twelve ticks and the final expiry poll.
+                let steps = [Reply::Candidates]
+                    .into_iter()
+                    .chain(std::iter::repeat_n(Reply::Poll, 13))
+                    .chain([Reply::Select]);
+                reply_to_session(pipe, steps, None, &[])
+            });
+            press(&host.tip, &host.context, starter()?)?;
+            if refuse_click {
+                host.store.reject_lock_after.set(Some(0));
+                shared.choose(test_candidate());
+                assert_eq!(host.store.reject_lock_after.get(), None);
+                assert_eq!(HINTS.get(), 1);
+            }
+            assert!(shared.page.borrow().refinement_pending);
+            let start = std::time::Instant::now();
+            while shared.page.borrow().refinement_pending
+                && start.elapsed() < Duration::from_secs(2)
+            {
+                let mut message = MSG::default();
+                if PeekMessageW(&mut message, None, WM_TIMER, WM_TIMER, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            assert!(!shared.page.borrow().refinement_pending);
+            assert_eq!(
+                shared.page.borrow().refinement_outcome(),
+                ipc::RefinementOutcome::TimedOut
+            );
+            assert_eq!(host.store.ends.get(), 0);
+            shared.choose(test_candidate());
+            assert_eq!(host.store.ends.get(), 1);
+            assert_eq!(String::from_utf16_lossy(&host.store.text.borrow()), "AB字");
+            assert_eq!(HELLOS.get(), 1);
+            shared.client.borrow_mut().take();
+            finish(server)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn reentry_stale_candidate_click_reports_discard() -> Result<()> {
     with_host(|host| {
         let server = serve(&[Reply::Candidates, Reply::Commit])?;

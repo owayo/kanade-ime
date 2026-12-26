@@ -1035,7 +1035,6 @@ impl Shared {
     }
 
     fn choose_now(self: &Rc<Self>, handle: ipc::CandidateHandle) -> bool {
-        self.stop_refinement();
         let context = self.context.try_borrow().ok().and_then(|c| c.clone());
         let Some(context) = context else {
             self.suspend_secure();
@@ -1069,6 +1068,8 @@ impl Shared {
             self.hide();
             return false;
         }
+        // A refused scope read keeps the page and its original scoring deadline.
+        self.stop_refinement();
         self.with_client(&context, |client, doc| {
             client.is_connected()
                 && !client.is_held()
