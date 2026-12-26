@@ -1,7 +1,9 @@
 mod candidates;
+mod input;
 mod refinement;
 
 use anyhow::{Context as _, Result, ensure};
+use input::{CandidateDocument, Input};
 use kanade_ipc::settings_log::{
     Component as LogComponent, Event as LogEvent, record as settings_log,
 };
@@ -222,9 +224,8 @@ define_class!(
                 let Some(mut client) = client else { return false; };
                 let context = self.context(sender, &client);
                 self.stop_refinement();
-                let consumed = client.deliver(key, context, &mut NativeDocument { controller:self, sender });
-                // Candidates of a lost session cannot be chosen any more.
-                if client.is_held() { self.hide(); }
+                let mut document = NativeDocument { controller:self, sender };
+                let consumed = document.dispatch(&mut client, Input::Key(key, context));
                 if let Ok(mut stored) = self.ivars().engine.try_borrow_mut() { *stored = Some(client); }
                 consumed
             })
@@ -248,7 +249,8 @@ define_class!(
                     if suggestion && client.privacy_for_app(&Self::app_id(&sender)) != Privacy::Normal {
                         self.hide();
                     } else {
-                        client.select(handle, &mut NativeDocument { controller:self, sender:&sender });
+                        let mut document = NativeDocument { controller:self, sender:&sender };
+                        document.dispatch(&mut client, Input::Select(handle));
                     }
                     if let Ok(mut stored) = self.ivars().engine.try_borrow_mut() { *stored = Some(client); }
                 }
@@ -571,6 +573,11 @@ impl Controller {
 struct NativeDocument<'a> {
     controller: &'a Controller,
     sender: &'a AnyObject,
+}
+impl CandidateDocument for NativeDocument<'_> {
+    fn hide_candidates(&mut self) {
+        self.controller.hide();
+    }
 }
 impl Document for NativeDocument<'_> {
     fn apply(&mut self, reply: &KeyReply) -> bool {

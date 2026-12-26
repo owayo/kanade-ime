@@ -90,6 +90,11 @@ def bundled(model: dict) -> str:
     return f"Tsumugi {model['version']}（{size} バイト）を同梱しています。"
 
 
+def model_checksum(model: dict) -> str:
+    """Return the SHA-256 sentence shared by both release channels."""
+    return f"モデルの SHA-256 は `{model['sha256']}` です。"
+
+
 def preview(tag: str, version: str, model: dict, previous: dict | None, ci: str) -> str:
     """Compose the text of a preview release.
 
@@ -106,7 +111,7 @@ def preview(tag: str, version: str, model: dict, previous: dict | None, ci: str)
     )
     notice = update_notice(model, previous)
     checksum = (
-        f"モデルの SHA-256 は `{model['sha256']}` です。"
+        f"{model_checksum(model)}"
         f"インストーラーは添付の `{asset_name('SHA256SUMS', tag)}` で照合できます。"
     )
     attached = (
@@ -153,7 +158,8 @@ def stable(
         f"`{asset_name(model['file'], tag)}` は同梱しているモデルの写しです。"
         "インストーラーのビルドが取得するために添付しています。"
     )
-    paragraphs = [guidance, bundled(model), update_notice(model, previous), attached]
+    model_info = bundled(model) + model_checksum(model)
+    paragraphs = [guidance, model_info, update_notice(model, previous), attached]
     return "\n\n".join(paragraphs) + "\n"
 
 

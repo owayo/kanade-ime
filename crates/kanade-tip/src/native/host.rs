@@ -2915,6 +2915,61 @@ fn candidate_poll_keeps_the_mark_after_a_refused_read() -> Result<()> {
 }
 
 #[test]
+fn candidate_polling_times_out_with_or_without_a_refused_click() -> Result<()> {
+    for refuse_click in [false, true] {
+        with_host(|host| unsafe {
+            let manager: ITfThreadMgr =
+                CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+            manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+            let shared = &host.tip.shared;
+            shared.manager.replace(Some(manager));
+            let mut listener = listener()?;
+            let server = std::thread::spawn(move || {
+                let pipe = accept_session(&mut listener)?;
+                // Keep scoring pending for twelve ticks and the final expiry poll.
+                let steps = [Reply::Candidates]
+                    .into_iter()
+                    .chain(std::iter::repeat_n(Reply::Poll, 13))
+                    .chain([Reply::Select]);
+                reply_to_session(pipe, steps, None, &[])
+            });
+            press(&host.tip, &host.context, starter()?)?;
+            if refuse_click {
+                host.store.reject_lock_after.set(Some(0));
+                shared.choose(test_candidate());
+                assert_eq!(host.store.reject_lock_after.get(), None);
+                assert_eq!(HINTS.get(), 1);
+            }
+            assert!(shared.page.borrow().refinement_pending);
+            let start = std::time::Instant::now();
+            while shared.page.borrow().refinement_pending
+                && start.elapsed() < Duration::from_secs(2)
+            {
+                let mut message = MSG::default();
+                if PeekMessageW(&mut message, None, WM_TIMER, WM_TIMER, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            assert!(!shared.page.borrow().refinement_pending);
+            assert_eq!(
+                shared.page.borrow().refinement_outcome(),
+                ipc::RefinementOutcome::TimedOut
+            );
+            assert_eq!(host.store.ends.get(), 0);
+            shared.choose(test_candidate());
+            assert_eq!(host.store.ends.get(), 1);
+            assert_eq!(String::from_utf16_lossy(&host.store.text.borrow()), "AB字");
+            assert_eq!(HELLOS.get(), 1);
+            shared.client.borrow_mut().take();
+            finish(server)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn reentry_stale_candidate_click_reports_discard() -> Result<()> {
     with_host(|host| {
         let server = serve(&[Reply::Candidates, Reply::Commit])?;
@@ -3014,6 +3069,80 @@ fn suggestion_uiless_abort_keeps_the_reading() -> Result<()> {
     })
 }
 
+fn dispatch_live_timer(host: &Host) {
+    let shared = &host.tip.shared;
+    assert_eq!(shared.page.borrow().live_delay_ms, 100);
+    let reads = host.store.preceding_reads.get();
+    let start = std::time::Instant::now();
+    while shared.page.borrow().live_delay_ms != 0
+        && start.elapsed() < std::time::Duration::from_secs(1)
+    {
+        let mut message = MSG::default();
+        if unsafe { PeekMessageW(&mut message, None, WM_TIMER, WM_TIMER, PM_REMOVE) }.as_bool() {
+            unsafe { DispatchMessageW(&message) };
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    assert_eq!(shared.page.borrow().live_delay_ms, 0);
+    assert_eq!(host.store.preceding_reads.get(), reads);
+}
+
+#[test]
+fn live_timer_preserves_the_hosts_replacement() -> Result<()> {
+    with_host(|host| unsafe {
+        let manager: ITfThreadMgr =
+            CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+        manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+        let shared = &host.tip.shared;
+        shared.manager.replace(Some(manager));
+        let server = serve_edits(&[Reply::LiveTimer, Reply::LivePreview], Some(2))?;
+        press(&host.tip, &host.context, starter()?)?;
+        assert!(
+            host.store
+                .text
+                .borrow()
+                .iter()
+                .copied()
+                .eq("ABかんじ".encode_utf16())
+        );
+        let mark = shared.composition.borrow().clone().ok_or_else(failure)?;
+
+        // The host replaces one UTF-16 unit without ending the composition.
+        *host
+            .store
+            .text
+            .borrow_mut()
+            .get_mut(4)
+            .ok_or_else(failure)? = 'C' as u16;
+        let sink = host.store.sink.borrow().clone().ok_or_else(failure)?;
+        sink.OnTextChange(
+            TEXT_STORE_TEXT_CHANGE_FLAGS(0),
+            &TS_TEXTCHANGE {
+                acpStart: 4,
+                acpOldEnd: 5,
+                acpNewEnd: 5,
+            },
+        )?;
+        assert!(shared.composition.borrow().as_ref() == Some(&mark));
+        assert_eq!(host.store.compositions.get(), 1);
+        dispatch_live_timer(host);
+        assert!(
+            host.store
+                .text
+                .borrow()
+                .iter()
+                .copied()
+                .eq("ABかんC".encode_utf16())
+        );
+        assert_eq!(host.store.ends.get(), 1);
+        assert_eq!(host.store.compositions.get(), 0);
+        assert!(shared.composition.borrow().is_none());
+        assert!(shared.client.borrow().is_none());
+        finish(server)
+    })
+}
+
 #[test]
 fn live_timer_rechecks_scope_and_replaces_only_the_owned_mark() -> Result<()> {
     for private in [false, true] {
@@ -3034,25 +3163,11 @@ fn live_timer_rechecks_scope_and_replaces_only_the_owned_mark() -> Result<()> {
                 String::from_utf16_lossy(&host.store.text.borrow()),
                 "ABかんじ"
             );
-            assert_eq!(shared.page.borrow().live_delay_ms, 100);
             assert!(shared.ui_element.borrow().is_none());
             if private {
                 host.store.set_scope(IS_PRIVATE);
             }
-            let reads = host.store.preceding_reads.get();
-            let start = std::time::Instant::now();
-            while shared.page.borrow().live_delay_ms != 0
-                && start.elapsed() < std::time::Duration::from_secs(1)
-            {
-                let mut message = MSG::default();
-                if PeekMessageW(&mut message, None, WM_TIMER, WM_TIMER, PM_REMOVE).as_bool() {
-                    DispatchMessageW(&message);
-                } else {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-            }
-            assert_eq!(shared.page.borrow().live_delay_ms, 0);
-            assert_eq!(host.store.preceding_reads.get(), reads);
+            dispatch_live_timer(host);
             assert!(shared.composition.borrow().as_ref() == Some(&mark));
             assert_eq!(host.store.ends.get(), 0);
             assert_eq!(
@@ -4717,6 +4832,77 @@ fn field_with_disabled_keyboard_bypasses_conversion() -> Result<()> {
                 .SetValue(host.owner_id, &VARIANT::from(1i32))
         }
     })
+}
+
+#[test]
+fn application_paths_are_bounded_in_utf8_before_reading_context() {
+    for (suffix, bytes) in [("", 256), ("2", 257)] {
+        let path = format!(r"C:\{}\input{suffix}.exe", "あ".repeat(81));
+        assert_eq!(path.len(), bytes);
+        let buffer: Vec<_> = path.encode_utf16().chain([0]).collect();
+        let len = buffer.len() - 1;
+        assert!(len < ipc::MAX_APP_BYTES);
+        let observed = application_context(&buffer, len, FieldScope::Ordinary, |_| Privacy::Normal);
+        if bytes == 256 {
+            assert_eq!(observed.app, path);
+            assert_eq!(observed.privacy(), Privacy::Normal);
+        } else {
+            assert_eq!(observed, ipc::Context::default());
+        }
+    }
+    // GetModuleFileNameW returns the buffer size if it had to cut the path.
+    let full = [b'x' as u16; 256];
+    let truncated =
+        application_context(&full, full.len(), FieldScope::Ordinary, |_| Privacy::Normal);
+    assert_eq!(truncated, ipc::Context::default());
+}
+
+fn check_preceding_text(text: Vec<u16>, expected: Option<&str>) -> Result<()> {
+    with_host(|host| {
+        host.store.text.replace(text);
+        let end = host.store.end();
+        host.store.selection.set((end, end));
+        let server = serve(&[])?;
+        let shared = &host.tip.shared;
+        assert!(shared.connect(false) == Connection::Attached);
+        assert!(
+            refresh_scope(shared, &host.context, FieldScope::Ordinary, true)
+                == FieldScope::Ordinary
+        );
+        let observed = shared.observed.borrow();
+        assert_eq!(observed.privacy, Privacy::Normal as i32);
+        assert!(host.store.preceding_reads.get() > 0);
+        assert_eq!(observed.surrounding_available, expected.is_some());
+        assert!(observed.preceding_text == expected.unwrap_or_default());
+        shared.client.borrow_mut().take();
+        finish(server)
+    })
+}
+
+#[test]
+fn preceding_text_preserves_complete_characters_at_the_utf16_limit() -> Result<()> {
+    for count in [510, 511, 512] {
+        let suffix = "あ".repeat(count);
+        let text = format!("😀{suffix}");
+        let expected = if count == 510 { &text } else { &suffix };
+        check_preceding_text(text.encode_utf16().collect(), Some(expected))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn preceding_text_rejects_unpaired_surrogates() -> Result<()> {
+    let mut text = vec!['あ' as u16; 512];
+    *text.first_mut().ok_or_else(failure)? = 0xdc00;
+    check_preceding_text(text.clone(), None)?;
+    text.insert(0, 'あ' as u16);
+    check_preceding_text(text, None)?;
+    for invalid in [0xdc00, 0xd800] {
+        let mut text: Vec<_> = format!("😀{}", "あ".repeat(511)).encode_utf16().collect();
+        *text.get_mut(2).ok_or_else(failure)? = invalid;
+        check_preceding_text(text, None)?;
+    }
+    Ok(())
 }
 
 #[test]

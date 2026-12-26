@@ -3,6 +3,7 @@
 //! conversion backend and a scripted reranker. No worker or model is involved.
 use kanade_engine::{Engine, config::Config, dates::Date};
 use kanade_ipc::*;
+use kanade_learn::service::LearningService;
 use kanade_llm::{Job, Lattice, Path, Poll, Rerank, SPAN_STEP};
 use kanade_mozc::{ConversionEngine, FocusCandidate, Result, SessionId, Snapshot};
 use std::sync::{Arc, Mutex};
@@ -429,8 +430,7 @@ struct Fixture {
 fn settings(llm: bool) -> Config {
     Config {
         llm,
-        // No learning store is attached; this switch keeps normal contexts
-        // eligible for the optional, separately consented reranker.
+        // Keep normal contexts eligible for the separately consented reranker.
         learning: true,
         emoji_dictionary: false,
         calculated_dates: false,
@@ -458,11 +458,15 @@ const POLICY: kanade_llm::profile::Preview = kanade_llm::profile::Preview {
     dot: -1.0,
 };
 fn fixture(config: Config) -> Fixture {
-    fixture_with_backend(config, Backend::default())
+    fixture_with_backend(config, Backend::default(), None)
 }
-fn fixture_with_backend(config: Config, backend: Backend) -> Fixture {
+fn fixture_with_backend(
+    config: Config,
+    backend: Backend,
+    learning: Option<LearningService>,
+) -> Fixture {
     let calls = backend.calls.clone();
-    let mut engine = Engine::new(backend, None);
+    let mut engine = Engine::new(backend, learning);
     engine.set_preview(POLICY);
     engine.configure(config);
     let llm = Reranker::default();
@@ -882,6 +886,72 @@ fn a_job_carries_only_the_bounded_window_reading_and_displayed_choices() {
 }
 
 #[test]
+fn a_refinement_only_scores_candidates_on_the_displayed_page() {
+    for page_size in [2, 3] {
+        let mut f = fixture(Config {
+            page_size,
+            ..settings(true)
+        });
+        let reply = f.convert("こうえん");
+        let before = page(&reply);
+        assert!(before.refinement_pending);
+        assert_eq!(before.items.len(), page_size as usize);
+        assert_eq!(before.total, 4);
+
+        // 公演 can overtake 講演 only when both are already visible.
+        f.llm.want(&["公演"]);
+        let update = f.poll(before);
+        assert!(!update.pending);
+        assert_eq!(update.refinement_outcome(), RefinementOutcome::Evaluated);
+        if page_size == 2 {
+            assert_eq!(values(before), ["公園", "講演"]);
+            assert!(update.candidates.is_none());
+        } else {
+            assert_eq!(values(before), ["公園", "講演", "公演"]);
+            let after = update.candidates.unwrap();
+            assert_eq!(values(&after), ["公園", "公演", "講演"]);
+            assert_eq!(after.selected, before.selected);
+        }
+        assert_eq!(f.llm.0.lock().unwrap().jobs[0].candidates, values(before));
+        assert_eq!(f.special(SpecialKey::Enter).commit.unwrap().value, "公園");
+    }
+}
+
+#[test]
+fn a_refinement_keeps_the_display_settings_until_the_next_key() {
+    for (page_size, font_size) in [(3, 24.0), (2, 17.0), (4, 24.0)] {
+        let mut f = fixture(Config {
+            page_size: 3,
+            font_size: 17.0,
+            ..settings(true)
+        });
+        let reply = f.convert("こうえん");
+        let before = page(&reply);
+        assert!(before.refinement_pending);
+        f.engine.configure(Config {
+            page_size,
+            font_size,
+            ..settings(true)
+        });
+        f.llm.want(&["公演"]);
+        let after = f.poll(before).candidates.unwrap();
+        assert_eq!(values(&after), ["公園", "公演", "講演"]);
+        assert_eq!(after.font_size, before.font_size);
+        assert_eq!(after.start, before.start);
+        assert_eq!(after.total, before.total);
+        assert_eq!(after.selected, before.selected);
+        assert_eq!(after.footer, before.footer);
+
+        let next = f.special(SpecialKey::Space);
+        assert_eq!(page(&next).font_size, font_size);
+        assert_eq!(page(&next).items.len(), page_size as usize);
+        assert_eq!(page(&next).items[1].value, "公演");
+        f.ack(&next);
+        assert_eq!(f.special(SpecialKey::Enter).commit.unwrap().value, "公演");
+    }
+}
+
+#[test]
 fn an_update_reorders_unselected_mozc_choices_and_keeps_the_displayed_surface() {
     let mut f = fixture(settings(true));
     let reply = f.convert("こうえん");
@@ -1215,6 +1285,93 @@ fn navigation_after_an_update_keeps_the_order_and_selects_real_candidates() {
     assert_eq!(clicked.commit.unwrap().value, "講演");
 }
 
+fn second_page(new_size: Option<u32>) -> (Fixture, KeyReply) {
+    let mut config = settings(false);
+    config.page_size = 2;
+    let mut f = fixture(config.clone());
+    f.convert("こうえん");
+    let next = f.special(SpecialKey::Down);
+    f.ack(&next);
+    let displayed = f.special(SpecialKey::Down);
+    f.ack(&displayed);
+    let shown = page(&displayed);
+    assert_eq!((shown.start, shown.selected), (2, 2));
+    assert_eq!(values(shown), ["公演", "後援"]);
+    assert_eq!((shown.items[0].number, shown.items[1].number), (1, 2));
+    if let Some(size) = new_size {
+        config.page_size = size;
+        f.engine.configure(config);
+    }
+    (f, displayed)
+}
+
+#[test]
+fn digits_follow_the_displayed_page_after_a_page_size_change() {
+    for (size, digit, expected) in [
+        (None, "1", "公演"),
+        (Some(3), "1", "公演"),
+        (Some(1), "2", "後援"),
+    ] {
+        let (mut f, _) = second_page(size);
+        let reply = f.text(digit);
+        assert_eq!(reply.commit.as_ref().unwrap().value, expected);
+        f.ack(&reply);
+    }
+
+    for click in [false, true] {
+        let (mut f, displayed) = second_page(Some(3));
+        let reply = if click {
+            f.send(Request {
+                body: Some(request::Body::Select(SelectRequest {
+                    revision: Some(f.revision),
+                    event_seq: f.seq + 1,
+                    handle: page(&displayed).items[0].handle,
+                    submit: true,
+                })),
+            })
+            .unwrap()
+        } else {
+            f.special(SpecialKey::Enter)
+        };
+        assert_eq!(reply.commit.as_ref().unwrap().value, "公演");
+        f.ack(&reply);
+    }
+}
+
+#[test]
+fn navigation_redraws_the_page_with_the_new_page_size() {
+    let (mut f, _) = second_page(Some(3));
+    let down = f.special(SpecialKey::Down);
+    assert_eq!(values(page(&down)), ["後援"]);
+    assert_eq!((page(&down).start, page(&down).selected), (3, 3));
+    f.ack(&down);
+
+    let up = f.special(SpecialKey::Up);
+    assert_eq!(values(page(&up)), ["公園", "講演", "公演"]);
+    assert_eq!((page(&up).start, page(&up).selected), (0, 2));
+    f.ack(&up);
+    assert_eq!(f.text("1").commit.unwrap().value, "公園");
+}
+
+#[test]
+fn a_larger_page_size_does_not_make_a_hidden_number_selectable() {
+    let mut config = settings(false);
+    config.page_size = 2;
+    let mut f = fixture(config.clone());
+    let displayed = f.convert("こうえん");
+    assert_eq!(values(page(&displayed)), ["公園", "講演"]);
+    config.page_size = 3;
+    f.engine.configure(config);
+
+    let keys = f.calls.lock().unwrap().keys;
+    let reply = f.text("3");
+    assert!(reply.consumed);
+    assert!(reply.commit.is_none());
+    assert_eq!(reply.preedit, displayed.preedit);
+    assert_eq!(f.calls.lock().unwrap().keys, keys);
+    f.ack(&reply);
+}
+
 #[test]
 fn choices_from_other_sources_keep_their_slots() {
     let mut config = settings(true);
@@ -1420,7 +1577,7 @@ fn unavailable_search_leaves_the_displayed_conversion_committable() {
         probe_binary: Some(temp.path().join("absent-worker")),
         ..Default::default()
     };
-    let mut f = fixture_with_backend(settings(true), backend);
+    let mut f = fixture_with_backend(settings(true), backend, None);
     f.context.preceding_text.clear();
     let initial = f.convert("かめらでとります");
     let initial_surface = surface(initial.preedit.as_ref().unwrap());
@@ -1501,13 +1658,64 @@ fn sentence_preview_is_acknowledged_once_and_plain_enter_commits_it() {
     assert!(commit.transient);
 }
 
+fn learning_store(temp: &tempfile::TempDir) -> LearningService {
+    LearningService::start(
+        temp.path().join("learning.json"),
+        temp.path().join("absent.hsd"),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_learned_spelling_survives_scoring_even_when_mozc_already_put_it_first() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = learning_store(&temp);
+    assert!(learning.learned(
+        1,
+        vec![],
+        vec![Word {
+            reading: "こうえん".into(),
+            value: "後援".into(),
+        }],
+        0,
+    ));
+    learning.flush().unwrap();
+
+    for history_first in [Some("後援"), None] {
+        let backend = Backend {
+            history_first,
+            ..Default::default()
+        };
+        let mut f = fixture_with_backend(settings(true), backend, Some(learning.clone()));
+        let initial = f.convert("こうえん");
+        assert_eq!(surface(initial.preedit.as_ref().unwrap()), "後援");
+        assert_eq!(page(&initial).items[0].value, "後援");
+        assert_eq!(
+            f.calls.lock().unwrap().selects.len(),
+            usize::from(history_first.is_none())
+        );
+
+        f.llm.want(&["公演"]);
+        let response::Body::Candidates(update) = preview_poll(&mut f, &initial) else {
+            panic!("scoring must preserve the learned spelling");
+        };
+        let updated = update.candidates.unwrap();
+        assert_eq!(updated.selected, 0);
+        assert_eq!(updated.items[0].value, "後援");
+        assert_eq!(updated.items[1].value, "公演");
+        assert_eq!(f.special(SpecialKey::Enter).commit.unwrap().value, "後援");
+    }
+}
+
 #[test]
 fn a_history_first_spelling_is_compared_with_context_before_enter() {
+    // The same Mozc history without a matching Kanade preference.
+    let temp = tempfile::tempdir().unwrap();
     let backend = Backend {
         history_first: Some("後援"),
         ..Default::default()
     };
-    let mut f = fixture_with_backend(settings(true), backend);
+    let mut f = fixture_with_backend(settings(true), backend, Some(learning_store(&temp)));
     let initial = f.convert("こうえん");
     assert_eq!(page(&initial).items[0].value, "後援");
     assert!(page(&initial).items.iter().all(|c| !c.ai_recommended));

@@ -15,6 +15,47 @@ fn run(data: &Path, analyzer: &Path, args: &[&str]) {
     );
 }
 
+#[cfg(windows)]
+#[test]
+#[ignore = "requires extended astro-sight; set KANADE_ASTRO_SIGHT"]
+fn distinct_windows_project_ids_index_and_revoke_independently() {
+    let analyzer = std::env::var_os("KANADE_ASTRO_SIGHT").expect("set KANADE_ASTRO_SIGHT");
+    let analyzer = Path::new(&analyzer);
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let projects = data.join("kanade/projects");
+    for (id, app, source) in [
+        ("Alpha", "editor", "pub struct CacheRequest;"),
+        ("Beta", "terminal", "pub struct JsonParser;"),
+    ] {
+        let root = temp.path().join(app);
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("sample.rs"), source).unwrap();
+        run(
+            &data,
+            analyzer,
+            &["approve", id, root.to_str().unwrap(), app],
+        );
+        run(&data, analyzer, &["index", id]);
+    }
+    let catalog = Catalog::load(&projects).unwrap();
+    assert_eq!(
+        catalog.lookup("editor", "キャッシュリクエスト"),
+        ["CacheRequest"]
+    );
+    assert_eq!(
+        catalog.lookup("terminal", "ジェイソンパーサー"),
+        ["JsonParser"]
+    );
+    run(&data, analyzer, &["remove", "Alpha"]);
+    let catalog = Catalog::load(&projects).unwrap();
+    assert!(catalog.lookup("editor", "キャッシュリクエスト").is_empty());
+    assert_eq!(
+        catalog.lookup("terminal", "ジェイソンパーサー"),
+        ["JsonParser"]
+    );
+}
+
 #[test]
 #[ignore = "requires extended astro-sight; set KANADE_ASTRO_SIGHT"]
 fn approved_external_project_uses_word_readings_and_override_precedence() {

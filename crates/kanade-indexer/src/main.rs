@@ -24,7 +24,7 @@ fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         Some("approve") => {
             ensure!(
-                !registry.projects.iter().any(|p| &p.id == id) && registry.projects.len() < 32,
+                registry.can_approve(id),
                 "project already exists or limit reached"
             );
             let root =

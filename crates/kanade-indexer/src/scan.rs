@@ -127,6 +127,7 @@ fn index_inner(
     ensure!(valid_id(id), "invalid project ID");
     let _index_lock = storage_lock(data, &format!("index-{id}"))?;
     let registry = Registry::load(data)?;
+    registry.ensure_exclusive_storage(id)?;
     let project = registry
         .projects
         .iter()
@@ -254,6 +255,7 @@ fn publish_controlled(
 ) -> Result<usize> {
     let _registry_lock = storage_lock(data, "registry")?;
     let approved = Registry::load(data)?;
+    approved.ensure_exclusive_storage(&project.id)?;
     ensure!(
         approved.projects.iter().any(|p| p == project) && identity.matches(&project.root),
         "project approval changed during analysis; generation not published"
@@ -358,6 +360,91 @@ fn pronounce(word: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn legacy_case_variants_retain_their_own_generations_until_revoked() {
+        use crate::management::{Edit, Operation, apply};
+        for revoke_newer in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let data = temp.path().join("data");
+            let project = |id: &str, approval: u64, app: &str| {
+                let root = temp.path().join(app);
+                std::fs::create_dir(&root).unwrap();
+                Project {
+                    id: id.into(),
+                    approval,
+                    root: root.canonicalize().unwrap(),
+                    apps: vec![app.into()],
+                    enabled: true,
+                    monitoring: false,
+                    directory_binding: None,
+                    readings: Default::default(),
+                }
+            };
+            let first = project("Alpha", 1, "editor");
+            let second = project("alpha", 2, "terminal");
+            let mut registry = Registry {
+                revision: 0,
+                projects: vec![first.clone()],
+            };
+            registry.save(&data).unwrap();
+            let identity = RootIdentity::capture(&first.root).unwrap();
+            let generation = |p: &Project| Generation {
+                generation: p.approval,
+                approval: p.approval,
+                files: BTreeMap::from([(
+                    "sample.rs".into(),
+                    vec![Term {
+                        reading: "サンプル".into(),
+                        value: p.id.clone(),
+                    }],
+                )]),
+            };
+            publish(&data, &first, &identity, 0, generation(&first)).unwrap();
+            registry.projects.push(second.clone());
+            assert!(registry.save(&data).is_err());
+            // Reproduce the on-disk layout written by the old indexer.
+            registry.projects[1].approval = first.approval;
+            write_json(&data.join("registry.json"), &registry).unwrap();
+            assert!(Registry::load(&data).is_err());
+            registry.projects[1].approval = second.approval;
+            write_json(&data.join("registry.json"), &registry).unwrap();
+            let folder = data.join("Alpha");
+            write_json(&folder.join("generation-2.json"), &generation(&second)).unwrap();
+            write_json(&folder.join("current.json"), &2u64).unwrap();
+            let catalog = Catalog::load(&data).unwrap();
+            assert_eq!(catalog.lookup("editor", "サンプル"), ["Alpha"]);
+            assert_eq!(catalog.lookup("terminal", "サンプル"), ["alpha"]);
+            // Even a scan admitted before the collision must not publish or prune.
+            assert!(publish(&data, &first, &identity, 2, generation(&first)).is_err());
+            assert_eq!(read_json::<u64>(&folder.join("current.json")).unwrap(), 2);
+            let (removed, kept) = if revoke_newer {
+                let result = apply(
+                    &data,
+                    Edit {
+                        revision: registry.revision,
+                        id: second.id.clone(),
+                        approval: second.approval,
+                        operation: Operation::Revoke,
+                    },
+                )
+                .unwrap();
+                assert!(!result.cleanup_complete);
+                (&second, &first)
+            } else {
+                remove_project(&data, &first.id).unwrap();
+                (&first, &second)
+            };
+            let catalog = Catalog::load(&data).unwrap();
+            assert!(catalog.lookup(&removed.apps[0], "サンプル").is_empty());
+            assert_eq!(
+                catalog.lookup(&kept.apps[0], "サンプル"),
+                [kept.id.as_str()]
+            );
+            remove_project(&data, &kept.id).unwrap();
+            assert!(!folder.exists());
+        }
+    }
     #[test]
     #[cfg(unix)]
     fn cancellation_interrupts_an_analyzer_that_does_not_read_its_input() {

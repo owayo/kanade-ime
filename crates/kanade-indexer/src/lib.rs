@@ -123,7 +123,28 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     }
     result
 }
+// Project IDs are ASCII. Only compare them this way for storage ownership,
+// never when selecting a particular approval for an edit or a revocation.
+fn same_storage(left: &str, right: &str) -> bool {
+    left == right || (cfg!(windows) && left.eq_ignore_ascii_case(right))
+}
 impl Registry {
+    pub fn can_approve(&self, id: &str) -> bool {
+        valid_id(id) && self.projects.len() < 32 && !self.storage_in_use(id)
+    }
+    fn storage_in_use(&self, id: &str) -> bool {
+        self.projects.iter().any(|p| same_storage(&p.id, id))
+    }
+    fn ensure_exclusive_storage(&self, id: &str) -> Result<()> {
+        ensure!(
+            !self
+                .projects
+                .iter()
+                .any(|p| p.id != id && same_storage(&p.id, id)),
+            "project dictionary shared by multiple approvals"
+        );
+        Ok(())
+    }
     pub fn load(data: &Path) -> Result<Self> {
         let path = data.join("registry.json");
         if !path.try_exists()? {
@@ -131,7 +152,7 @@ impl Registry {
         }
         let registry: Self = read_json(&path)?;
         ensure!(registry.projects.len() <= 32, "too many projects");
-        for p in &registry.projects {
+        for (i, p) in registry.projects.iter().enumerate() {
             ensure!(
                 valid_id(&p.id)
                     && !p.apps.is_empty()
@@ -139,13 +160,36 @@ impl Registry {
                     && p.apps.iter().all(|a| !a.is_empty() && a.len() <= 512),
                 "invalid project approval"
             );
+            // Legacy case variants can still be read and revoked individually
+            // only if their generations are distinguishable by approval.
+            ensure!(
+                registry.projects[..i]
+                    .iter()
+                    .all(|q| !same_storage(&p.id, &q.id)
+                        || (p.id != q.id && p.approval != q.approval)),
+                "ambiguous project approvals"
+            );
         }
         Ok(registry)
     }
     pub fn save(&mut self, data: &Path) -> Result<()> {
         let _lock = storage_lock(data, "registry")?;
-        if Self::load(data)?.revision != self.revision {
+        let stored = Self::load(data)?;
+        if stored.revision != self.revision {
             return Err(RegistryChanged.into());
+        }
+        for (i, p) in self.projects.iter().enumerate() {
+            ensure!(
+                !self.projects[..i].iter().any(|q| p.id == q.id),
+                "duplicate project ID"
+            );
+            if !stored
+                .projects
+                .iter()
+                .any(|q| p.id == q.id && p.approval == q.approval)
+            {
+                self.ensure_exclusive_storage(&p.id)?;
+            }
         }
         let next = Self {
             revision: self.revision.checked_add(1).context("registry exhausted")?,
@@ -354,11 +398,25 @@ impl Catalog {
 fn project_terms(data: &Path, project: &Project) -> Result<BTreeMap<String, Vec<String>>> {
     let folder = data.join(&project.id);
     let current: u64 = read_json(&folder.join("current.json"))?;
-    let generation: Generation = read_json(&folder.join(format!("generation-{current}.json")))?;
+    let mut generation: Generation = read_json(&folder.join(format!("generation-{current}.json")))?;
     ensure!(
         generation.generation == current,
         "project generation mismatch"
     );
+    // A legacy Windows collision may have left this approval's last published
+    // generation immediately behind the other project's current pointer.
+    // This also covers revoking the owner of the newer generation first.
+    if cfg!(windows)
+        && generation.approval != project.approval
+        && project.approval != 0
+        && current > 1
+        && let Ok(previous) =
+            read_json::<Generation>(&folder.join(format!("generation-{}.json", current - 1)))
+        && previous.generation == current - 1
+        && previous.approval == project.approval
+    {
+        generation = previous;
+    }
     let mut terms = BTreeMap::<String, Vec<String>>::new();
     if generation.approval == project.approval {
         for term in generation.files.into_values().flatten().take(50_000) {

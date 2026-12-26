@@ -97,6 +97,16 @@ class UpdateNoticeTests(unittest.TestCase):
 
 
 class TextTests(unittest.TestCase):
+    def test_stable_notes_include_the_model_digest_and_installer_checksums(self):
+        for package in ("pkg", "dmg"):
+            with self.subTest(package=package):
+                text = release_notes.stable(
+                    MODEL, None, tag="v26.11.901", macos_package=package
+                )
+                guidance, model, _ = text.split("\n\n", 2)
+                self.assertIn(f"モデルの SHA-256 は `{MODEL['sha256']}`", model)
+                self.assertIn("`SHA256SUMS-26.11.901.txt`で照合してから", guidance)
+
     def test_unnotarized_stable_notes_describe_each_platform(self):
         for unsigned, expected in ((True, "未署名"), (False, "署名済み")):
             text = release_notes.stable(
@@ -140,7 +150,6 @@ class TextTests(unittest.TestCase):
         text = release_notes.stable(MODEL, None, tag="v26.11.901")
         paragraphs = text.removesuffix("\n").split("\n\n")
         self.assertEqual(len(paragraphs), 4)
-        self.assertIn("`SHA256SUMS-26.11.901.txt`で照合してから", paragraphs[0])
         self.assertIn("macOSはDMG内の「Kanade インストーラー.app」", paragraphs[0])
         self.assertIn("Tsumugi 26.11.900", paragraphs[1])
         self.assertEqual(paragraphs[2], release_notes.STEPS)

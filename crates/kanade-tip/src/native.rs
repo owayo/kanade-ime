@@ -416,6 +416,7 @@ impl Shared {
         editing.manager.replace(manager);
         let mut doc = NativeDocument {
             accept_displayed: false,
+            live_preview: false,
             editing: &editing,
             shared: self.clone(),
         };
@@ -449,6 +450,7 @@ impl Shared {
         {
             let mut doc = NativeDocument {
                 accept_displayed: false,
+                live_preview: false,
                 editing,
                 shared: self.clone(),
             };
@@ -1001,6 +1003,7 @@ impl Shared {
         };
         if self
             .with_client(&context, |client, doc| {
+                doc.live_preview = page.live_delay_ms != 0;
                 match client.poll_with_preview(&page, doc) {
                     Ok(Some(page)) => self.show(&page),
                     Ok(None) if expired => {
@@ -1032,7 +1035,6 @@ impl Shared {
     }
 
     fn choose_now(self: &Rc<Self>, handle: ipc::CandidateHandle) -> bool {
-        self.stop_refinement();
         let context = self.context.try_borrow().ok().and_then(|c| c.clone());
         let Some(context) = context else {
             self.suspend_secure();
@@ -1066,6 +1068,8 @@ impl Shared {
             self.hide();
             return false;
         }
+        // A refused scope read keeps the page and its original scoring deadline.
+        self.stop_refinement();
         self.with_client(&context, |client, doc| {
             client.is_connected()
                 && !client.is_held()
@@ -1797,6 +1801,7 @@ fn is_enter(key: &Key) -> bool {
 
 struct NativeDocument<'a> {
     accept_displayed: bool,
+    live_preview: bool,
     editing: &'a Editing,
     shared: Rc<Shared>,
 }
@@ -1875,6 +1880,7 @@ impl Document for NativeDocument<'_> {
         let edit: ITfEditSession = ApplyEdit {
             shared: self.shared.clone(),
             context: self.editing.context.clone(),
+            live_preview: self.live_preview,
             reply: reply.clone(),
             _guard: ModuleGuard::new(),
         }
@@ -1979,17 +1985,22 @@ fn range_matches(range: &ITfRange, cookie: u32, surface: &str) -> bool {
 struct ApplyEdit {
     shared: Rc<Shared>,
     context: ITfContext,
+    live_preview: bool,
     reply: KeyReply,
     _guard: ModuleGuard,
 }
 impl ITfEditSession_Impl for ApplyEdit_Impl {
     fn DoEditSession(&self, cookie: u32) -> Result<()> {
-        if self.shared.departing.borrow().is_some() {
+        // The host can edit a mark without ending it while the timer is pending.
+        // Check its acknowledged spelling under the same write lock as SetText.
+        if self.live_preview || self.shared.departing.borrow().is_some() {
             let mark = self.shared.composition.borrow().clone();
             let surface = ipc::surface(&self.shared.preedit.borrow());
-            if let Some(mark) = mark
-                && !range_matches(&unsafe { mark.GetRange()? }, cookie, &surface)
-            {
+            let matches = match mark {
+                Some(mark) => range_matches(&unsafe { mark.GetRange()? }, cookie, &surface),
+                None => !self.live_preview,
+            };
+            if !matches {
                 return Err(TF_E_COMPOSITION_REJECTED.into());
             }
         }
@@ -2180,30 +2191,22 @@ impl ITfEditSession_Impl for ScopeEdit_Impl {
         if field == FieldScope::Bypass {
             return Ok(());
         }
-        let mut app_buffer = [0u16; 32768];
+        // A fitting UTF-8 identity uses at most as many UTF-16 units. Leave
+        // room for the terminator so a full buffer always means truncation.
+        let mut app_buffer = [0u16; ipc::MAX_APP_BYTES + 1];
         let len = unsafe { GetModuleFileNameW(None, &mut app_buffer) } as usize;
-        let app = app_buffer
-            .get(..len)
-            .and_then(|b| String::from_utf16(b).ok())
-            .unwrap_or_default();
-        let privacy = if field == FieldScope::Private {
-            Privacy::Private
-        } else if let Some(editing) = shared.editing.borrow().as_ref() {
-            editing.app_privacy
-        } else {
+        let mut observed = application_context(&app_buffer, len, field, |app| {
+            if let Some(editing) = shared.editing.borrow().as_ref() {
+                return editing.app_privacy;
+            }
             shared
                 .client
                 .try_borrow()
                 .ok()
-                .and_then(|c| c.as_ref().map(|c| c.privacy_for_app(&app)))
+                .and_then(|c| c.as_ref().map(|c| c.privacy_for_app(app)))
                 .unwrap_or(Privacy::Unknown)
-        };
-        let mut observed = ipc::Context {
-            privacy: privacy as i32,
-            app,
-            ..Default::default()
-        };
-        if self.read_text && privacy == Privacy::Normal {
+        });
+        if self.read_text && observed.privacy() == Privacy::Normal {
             let before = if let Some(composition) =
                 shared.composition.try_borrow().ok().and_then(|c| c.clone())
             {
@@ -2214,17 +2217,13 @@ impl ITfEditSession_Impl for ScopeEdit_Impl {
             unsafe {
                 before.Collapse(cookie, TF_ANCHOR_START)?;
             }
+            let mut buffer = [0u16; 512];
             let mut moved = 0;
             unsafe {
-                before.ShiftStart(cookie, -512, &mut moved, std::ptr::null())?;
+                before.ShiftStart(cookie, -(buffer.len() as i32), &mut moved, std::ptr::null())?;
             }
-            let mut buffer = [0u16; 512];
-            let mut len = 0;
-            if unsafe { before.GetText(cookie, 0, &mut buffer, &mut len) }.is_ok()
-                && let Some(text) = buffer
-                    .get(..len as usize)
-                    .and_then(|b| String::from_utf16(b).ok())
-                    .filter(|s| s.len() <= ipc::MAX_CONTEXT)
+            if let Some(text) = read_preceding_text(&before, cookie, &mut buffer)
+                .filter(|s| s.len() <= ipc::MAX_CONTEXT)
             {
                 observed.preceding_text = text;
                 observed.surrounding_available = true;
@@ -2234,6 +2233,56 @@ impl ITfEditSession_Impl for ScopeEdit_Impl {
         Ok(())
     }
 }
+
+fn read_preceding_text(range: &ITfRange, cookie: u32, buffer: &mut [u16]) -> Option<String> {
+    let mut len = 0;
+    unsafe { range.GetText(cookie, 0, buffer, &mut len) }.ok()?;
+    let mut units = buffer.get(..len as usize)?;
+    if units.len() == buffer.len()
+        && let [0xdc00..=0xdfff, tail @ ..] = units
+    {
+        // Only skip a low surrogate if its high surrogate is just outside the window.
+        let mut moved = 0;
+        unsafe { range.ShiftStart(cookie, -1, &mut moved, std::ptr::null()) }.ok()?;
+        if moved != -1 {
+            return None;
+        }
+        let mut previous = [0u16; 1];
+        unsafe { range.GetText(cookie, 0, &mut previous, &mut len) }.ok()?;
+        if len != 1 || !matches!(previous[0], 0xd800..=0xdbff) {
+            return None;
+        }
+        units = tail;
+    }
+    String::from_utf16(units).ok()
+}
+
+fn application_context(
+    buffer: &[u16],
+    len: usize,
+    field: FieldScope,
+    privacy_for_app: impl FnOnce(&str) -> Privacy,
+) -> ipc::Context {
+    let app = buffer
+        .get(..len)
+        .filter(|_| len < buffer.len())
+        .and_then(|path| String::from_utf16(path).ok())
+        .filter(|app| app.len() <= ipc::MAX_APP_BYTES)
+        .unwrap_or_default();
+    let privacy = if field == FieldScope::Private {
+        Privacy::Private
+    } else if app.is_empty() {
+        Privacy::Unknown
+    } else {
+        privacy_for_app(&app)
+    };
+    ipc::Context {
+        privacy: privacy as i32,
+        app,
+        ..Default::default()
+    }
+}
+
 // A later check for the same key can only make its field policy stricter.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum FieldScope {

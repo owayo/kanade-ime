@@ -97,6 +97,40 @@ struct VisibleCommit {
     deleting: bool,
     history_reading: Option<String>,
 }
+impl VisibleCommit {
+    fn remaining_in(&self, preceding: &str) -> Option<u32> {
+        // TSF and IMK return the last 512 UTF-16 units before the marked text.
+        const WINDOW_UTF16: u32 = 512;
+        let units = utf16_len(preceding);
+        if !(WINDOW_UTF16 - 1..=WINDOW_UTF16).contains(&units) {
+            return preceding
+                .strip_prefix(&self.anchor)
+                .filter(|tail| self.value.starts_with(tail))
+                .map(utf16_len);
+        }
+
+        // The commit may have displaced the start of the anchor. At 511 units
+        // a shift is possible only if the window cut a surrogate pair and the
+        // client discarded its low surrogate. Require some anchor and exactly
+        // one possible split, including an unchanged commit in case of repeats.
+        let matches_anchor = |retained: &str| {
+            self.anchor.strip_suffix(retained).is_some_and(|omitted| {
+                omitted.is_empty()
+                    || units == WINDOW_UTF16
+                    || omitted.ends_with(|c: char| c.len_utf16() == 2)
+            })
+        };
+        let mut splits = preceding
+            .char_indices()
+            .map(|(index, _)| index)
+            .chain(std::iter::once(preceding.len()))
+            .filter(|&index| {
+                self.value.starts_with(&preceding[index..]) && matches_anchor(&preceding[..index])
+            });
+        let split = splits.next()?;
+        (split != 0 && splits.next().is_none()).then(|| utf16_len(&preceding[split..]))
+    }
+}
 struct Session {
     /// Protocol version negotiated for this connection.
     version: u32,
@@ -924,7 +958,7 @@ impl<C: ConversionEngine> Engine<C> {
                     || restore.reading.len() > MAX_PREEDIT
                     || restore.reading.chars().any(char::is_control)
                     || context.preceding_text.len() > MAX_CONTEXT
-                    || context.app.len() > 256
+                    || context.app.len() > MAX_APP_BYTES
                 {
                     return Err(Code::Invalid);
                 }
@@ -950,7 +984,7 @@ impl<C: ConversionEngine> Engine<C> {
                 };
                 session.preceding = preceding.to_owned();
                 session.literal_spelling = None;
-                let snapshot = match self.backend.restore(session.id, &restore.reading) {
+                let mut snapshot = match self.backend.restore(session.id, &restore.reading) {
                     Ok(snapshot) => snapshot,
                     // The session is empty again; only this request failed.
                     Err(kanade_mozc::Error::Unrestorable) => return Err(Code::Invalid),
@@ -965,6 +999,10 @@ impl<C: ConversionEngine> Engine<C> {
                         .map_err(|_| Code::Unavailable)?;
                     return Err(Code::Invalid);
                 }
+                // Restore only the acknowledged reading. Mozc may suggest words
+                // for the replayed kana, but the next key gets fresh suggestions.
+                snapshot.suggesting = false;
+                snapshot.candidates.clear();
                 let _ = self.refresh_choices(session, &snapshot);
                 let reply = self.reply(
                     session,
@@ -1043,31 +1081,32 @@ impl<C: ConversionEngine> Engine<C> {
         let Some(visible) = session.visible.as_mut() else {
             return;
         };
-        if visible.deleting {
-            let remainder = preceding
-                .strip_prefix(&visible.anchor)
-                .filter(|tail| visible.value.starts_with(tail));
-            if let Some(remainder) = remainder {
-                let remaining = utf16_len(remainder);
-                if remaining < visible.remaining {
-                    session.detector.deletion(
-                        session.revision.context,
-                        remaining,
-                        Evidence::Strong,
-                        self.started.elapsed().as_millis() as u64,
-                    );
-                    visible.remaining = remaining;
-                    if let Some(learning) = &self.learning {
-                        learning.undo(visible.receipt);
-                    }
-                }
-            } else {
+        let backspace = key.special == SpecialKey::Backspace as i32;
+        if visible.deleting || backspace {
+            // The first Backspace must still be at the acknowledged commit.
+            // Subsequent observations may keep or shorten it, never extend it.
+            let Some(remaining) = visible
+                .remaining_in(preceding)
+                .filter(|&n| n == visible.remaining || (visible.deleting && n < visible.remaining))
+            else {
                 session.detector.cancel();
                 session.visible = None;
                 return;
+            };
+            if remaining < visible.remaining {
+                session.detector.deletion(
+                    session.revision.context,
+                    remaining,
+                    Evidence::Strong,
+                    self.started.elapsed().as_millis() as u64,
+                );
+                visible.remaining = remaining;
+                if let Some(learning) = &self.learning {
+                    learning.undo(visible.receipt);
+                }
             }
         }
-        if key.special == SpecialKey::Backspace as i32 {
+        if backspace {
             visible.deleting = true;
         } else if (key.text.is_empty() && session.snapshot.preedit.segments.is_empty())
             || key.modifiers & (MOD_CONTROL | MOD_ALT | MOD_META) != 0
@@ -1160,7 +1199,12 @@ impl<C: ConversionEngine> Engine<C> {
         if !composing {
             session.literal_spelling = None;
         }
-        let page = self.page(session, &snapshot);
+        let page = self.page(
+            session,
+            &snapshot,
+            self.settings.page_size,
+            self.settings.font_size,
+        );
         let reply = KeyReply {
             revision: Some(session.revision),
             event_seq: seq,
@@ -1196,7 +1240,13 @@ impl<C: ConversionEngine> Engine<C> {
 }
 impl<C> Engine<C> {
     /// The displayed page for the session's current choices and selection.
-    fn page(&self, session: &Session, snapshot: &Snapshot) -> Option<CandidatePage> {
+    fn page(
+        &self,
+        session: &Session,
+        snapshot: &Snapshot,
+        page_size: u32,
+        font_size: f32,
+    ) -> Option<CandidatePage> {
         let suggestion = snapshot.suggesting && !snapshot.converting;
         if (!snapshot.converting && !suggestion) || session.choices.is_empty() {
             return None;
@@ -1204,7 +1254,7 @@ impl<C> Engine<C> {
         let page_size = if suggestion {
             session.choices.len()
         } else {
-            self.settings.page_size.clamp(1, 9) as usize
+            page_size.clamp(1, 9) as usize
         };
         let start = (session.selected_choice / page_size) * page_size;
         Some(CandidatePage {
@@ -1240,7 +1290,7 @@ impl<C> Engine<C> {
                 })
                 .collect(),
             footer: reading(&snapshot.preedit),
-            font_size: self.settings.font_size,
+            font_size,
             suggestion,
             suggestion_selected: suggestion && session.suggestion_selected,
             live_delay_ms: 0,
@@ -1285,7 +1335,7 @@ fn validate_key(request: &KeyRequest) -> Result<(), Code> {
     if key.text.len() > 32
         || key.text.contains('\0')
         || context.preceding_text.len() > MAX_CONTEXT
-        || context.app.len() > 256
+        || context.app.len() > MAX_APP_BYTES
         || key.modifiers > 15
         || SpecialKey::try_from(key.special).is_err()
         || (key.special != SpecialKey::None as i32 && !key.text.is_empty())

@@ -14,6 +14,8 @@ use std::{
 const FIRST_DELETE_MS: u64 = 10_000;
 const IDLE_MS: u64 = 15_000;
 const TOTAL_MS: u64 = 60_000;
+const MAX_STORE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BLOCKED_READINGS: usize = 4096;
 const MAX_RECORDS: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,10 +338,10 @@ impl Store {
     }
     pub fn load(path: &Path) -> io::Result<Self> {
         match fs::read(path) {
-            Ok(data) if data.len() <= 4 * 1024 * 1024 => {
+            Ok(data) if data.len() <= MAX_STORE_BYTES => {
                 let mut store: Self =
                     serde_json::from_slice(&data).map_err(|_| io::ErrorKind::InvalidData)?;
-                if store.records.len() > MAX_RECORDS || store.blocked.len() > 4096 {
+                if store.records.len() > MAX_RECORDS || store.blocked.len() > MAX_BLOCKED_READINGS {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
                 if store.records.values().any(|r| {
@@ -393,7 +395,7 @@ impl Store {
                 last_selected: 0,
             },
         );
-        if serde_json::to_vec(self).ok()?.len() > 4 * 1024 * 1024 {
+        if self.encode().is_err() {
             self.records.remove(&id);
             return None;
         }
@@ -444,7 +446,7 @@ impl Store {
             version,
             previous,
         };
-        if serde_json::to_vec(self).ok()?.len() > 4 * 1024 * 1024 {
+        if self.encode().is_err() {
             self.undo_selection(undo);
             return None;
         }
@@ -480,12 +482,16 @@ impl Store {
         self.records.retain(|_, r| r.correction.reading != key);
         self.rebuild_index();
     }
-    pub fn block_reading(&mut self, reading: &str) {
-        self.delete_reading(reading);
+    pub fn block_reading(&mut self, reading: &str) -> io::Result<()> {
         let key = reading_key(reading);
-        if self.blocked.len() < 4096 && !self.blocked.contains(&key) {
+        if !self.blocked.contains(&key) {
+            if self.blocked.len() >= MAX_BLOCKED_READINGS {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
             self.blocked.push(key);
         }
+        self.delete_reading(reading);
+        Ok(())
     }
     pub fn clear(&mut self) {
         self.records.clear();
@@ -519,8 +525,16 @@ impl Store {
             .map(|entry| entry.vocabulary.clone())
             .unwrap_or_default()
     }
+    fn encode(&self) -> io::Result<Vec<u8>> {
+        let data = serde_json::to_vec(self)?;
+        if data.len() > MAX_STORE_BYTES {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(data)
+    }
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let data = self.encode()?;
         fs::create_dir_all(parent)?;
         let temp = path.with_extension("next");
         let mut options = File::options();
@@ -532,7 +546,7 @@ impl Store {
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
         }
         let mut file = options.open(&temp)?;
-        file.write_all(&serde_json::to_vec(self)?)?;
+        file.write_all(&data)?;
         file.sync_all()?;
         fs::rename(temp, path)?;
         #[cfg(unix)]
@@ -634,9 +648,32 @@ mod tests {
                 )
                 .is_none()
         );
-        store.block_reading("こうせい");
+        store.block_reading("こうせい").unwrap();
         assert!(store.record_selection(selected("校正"), 0).is_none());
         assert_eq!(store.records().count(), 0);
+    }
+    #[test]
+    fn full_block_list_preserves_the_record_and_preference_for_a_new_reading() {
+        let mut store = Store {
+            blocked: (0..MAX_BLOCKED_READINGS)
+                .map(|i| format!("よみ{i}"))
+                .collect(),
+            ..Store::default()
+        };
+        let choice = store.record_selection(selected("校正"), 0).unwrap();
+        let error = store.block_reading("こうせい").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(store.records().next().unwrap().id, choice.id);
+        assert_eq!(store.preferences("こうせい"), ["校正"]);
+    }
+    #[test]
+    fn load_rejects_valid_json_one_byte_over_the_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("learning.json");
+        let mut data = serde_json::to_vec(&Store::default()).unwrap();
+        data.resize(MAX_STORE_BYTES + 1, b' ');
+        fs::write(&path, data).unwrap();
+        assert!(matches!(Store::load(&path), Err(e) if e.kind() == io::ErrorKind::InvalidData));
     }
     #[test]
     fn old_correction_files_and_new_selection_counts_survive_loading() {
