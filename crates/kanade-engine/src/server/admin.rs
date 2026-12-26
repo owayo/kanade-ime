@@ -171,7 +171,12 @@ impl Administration {
                 let edit = serde_json::from_str(&request.json).map_err(|_| io::ErrorKind::InvalidInput)?;
                 let data = self.data.join("kanade/projects");
                 let reply = match kanade_indexer::management::apply(&data, edit) {
-                    Ok(outcome) => Reply { result: EditState::Applied, listing: Some(outcome.listing), cleanup_complete: outcome.cleanup_complete, reloaded: self.reload_projects(tx).is_ok() },
+                    Ok(outcome) => Reply {
+                        result: EditState::Applied,
+                        listing: Some(outcome.listing),
+                        cleanup_complete: outcome.cleanup_complete,
+                        reloaded: self.reload_projects(tx).is_ok_and(|retry| !retry),
+                    },
                     Err(error) => Reply {
                         result: match error { EditError::Stale => EditState::Stale, EditError::NotFound => EditState::NotFound, EditError::Busy => EditState::Busy, EditError::Invalid => EditState::Invalid, EditError::Unavailable => EditState::Unavailable },
                         listing: kanade_indexer::Registry::load(&data).ok().map(|r| Listing::from(&r)),
@@ -181,8 +186,8 @@ impl Administration {
                 serde_json::to_value(reply)?
             }
             Action::ReloadProjects => {
-                self.reload_projects(tx)?;
-                serde_json::json!({"reloaded":true})
+                let retry = self.reload_projects(tx)?;
+                serde_json::json!({"reloaded": !retry})
             }
             Action::GetSettings => {
                 let query: Option<config::SettingsQuery> = if request.json.is_empty() {
@@ -413,6 +418,7 @@ impl Administration {
             Ok(())
         }))))
     }
+    /// Returns whether any dictionary still needs a retry after publication.
     pub(super) fn reload_projects(&self, tx: &SyncSender<Work>) -> io::Result<bool> {
         reload_catalog(&self.data, &self.project_reload, tx)
     }

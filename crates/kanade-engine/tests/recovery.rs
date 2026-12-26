@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Engine contracts for keeping sessions alive and for rebuilding a lost
-//! composition, with a scripted backend and one pinned-worker regression.
+//! composition, with a scripted backend and the pinned worker.
 use kanade_engine::Engine;
 use kanade_ipc::*;
 use kanade_mozc::{ConversionEngine, Error, FocusCandidate, Mozc, Result, SessionId, Snapshot};
@@ -108,6 +108,10 @@ impl ConversionEngine for Backend {
     fn sync(&mut self) -> Result<()> {
         Ok(())
     }
+    fn restore_at(&mut self, id: SessionId, reading: &str, _: u32) -> Result<Snapshot> {
+        // Simulate a backend that ignores an absolute move and stays at the end.
+        self.restore(id, reading)
+    }
     fn restore(&mut self, id: SessionId, reading: &str) -> Result<Snapshot> {
         self.log(format!("restore:{reading}"));
         if reading.contains('変') {
@@ -170,6 +174,7 @@ fn restore(revision: Revision, seq: u64, reading: &str, context: Context) -> Req
             event_seq: seq,
             reading: reading.into(),
             context: Some(context),
+            cursor_utf16: None,
         })),
     }
 }
@@ -276,6 +281,135 @@ fn restore_rebuilds_the_reading_without_a_commit_and_follows_event_rules() {
 
 #[test]
 #[ignore = "requires the locked Mozc artifact"]
+fn reconnect_edits_the_acknowledged_reading_at_the_same_cursor() {
+    use frontend::{Client, Document, Transport};
+    use std::{
+        cell::{Cell, RefCell},
+        io,
+    };
+
+    struct Link<'a> {
+        engine: &'a RefCell<Engine<Mozc>>,
+        connection: u64,
+        open: &'a Cell<bool>,
+    }
+    impl Transport for Link<'_> {
+        fn exchange(&mut self, request: &Request) -> io::Result<Response> {
+            let mut engine = self.engine.borrow_mut();
+            if let Some(request::Body::Hello(hello)) = &request.body {
+                let welcome = engine.open(hello).unwrap();
+                self.connection = welcome.connection;
+                return Ok(Response {
+                    body: Some(response::Body::Welcome(welcome)),
+                });
+            }
+            Ok(engine
+                .handle(self.connection, request.clone())
+                .unwrap()
+                .unwrap())
+        }
+        fn notify(&mut self, request: &Request) -> io::Result<()> {
+            assert_eq!(
+                self.engine
+                    .borrow_mut()
+                    .handle(self.connection, request.clone()),
+                Ok(None)
+            );
+            Ok(())
+        }
+        fn is_open(&mut self) -> bool {
+            self.open.get()
+        }
+    }
+    impl Drop for Link<'_> {
+        fn drop(&mut self) {
+            self.engine.borrow_mut().close(self.connection);
+        }
+    }
+    #[derive(Default)]
+    struct Edits(Vec<(String, u32)>);
+    impl Document for Edits {
+        fn apply(&mut self, reply: &KeyReply) -> bool {
+            assert!(reply.commit.is_none());
+            let preedit = reply.preedit.as_ref().unwrap();
+            assert_eq!(reading(preedit), surface(preedit));
+            self.0.push((reading(preedit), preedit.cursor_utf16));
+            true
+        }
+        fn finish_reading(&mut self, _: &str) -> bool {
+            panic!("editing must keep the reading marked")
+        }
+    }
+
+    let profile = tempfile::tempdir().unwrap();
+    let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
+    let engine = RefCell::new(Engine::new(worker, None));
+    let special = |key: SpecialKey| Key {
+        special: key as i32,
+        ..Default::default()
+    };
+    for (keys, initial, cursor, edit, expected, after) in [
+        ("kana", "かな", 1, special(SpecialKey::Backspace), "な", 0),
+        ("kana", "かな", 0, special(SpecialKey::Delete), "な", 0),
+        ("kana", "かな", 2, special(SpecialKey::Backspace), "か", 1),
+        ("kan", "かｎ", 2, typed("i"), "かに", 2),
+    ] {
+        for reconnect in [false, true] {
+            let open = Cell::new(true);
+            let link = || Link {
+                engine: &engine,
+                connection: 0,
+                open: &open,
+            };
+            let mut client = Client::connect(link()).unwrap();
+            let mut doc = Edits::default();
+            for ch in keys.chars() {
+                assert!(client.key(typed(&ch.to_string()), private(), false, &mut doc));
+            }
+            for _ in cursor..utf16_len(initial) {
+                assert!(client.key(special(SpecialKey::Left), private(), false, &mut doc));
+            }
+            let before = (initial.to_owned(), cursor);
+            assert_eq!(doc.0.last(), Some(&before));
+            doc.0.clear();
+            if reconnect {
+                open.set(false);
+                assert!(client.needs_transport());
+                open.set(true);
+                client.reattach(link()).unwrap();
+            }
+            assert!(client.key(edit.clone(), private(), false, &mut doc));
+            if reconnect {
+                assert_eq!(doc.0.first(), Some(&before));
+            }
+            assert_eq!(doc.0.len(), 1 + usize::from(reconnect));
+            assert_eq!(doc.0.last(), Some(&(expected.to_owned(), after)));
+            assert!(!client.is_held());
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the locked Mozc artifact"]
+fn restore_counts_a_surrogate_pair_as_one_mozc_cursor_step() {
+    let profile = tempfile::tempdir().unwrap();
+    let mut worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
+    worker.set_privacy(Privacy::Private).unwrap();
+    let id = worker.create_session().unwrap();
+    let restored = worker.restore_at(id, "あ😀い", 3).unwrap();
+    assert_eq!(restored.preedit.cursor_utf16, 3);
+    let backspace = Key {
+        special: SpecialKey::Backspace as i32,
+        ..Default::default()
+    };
+    let edit = worker.key(id, &backspace, "").unwrap();
+    assert_eq!(reading(&edit.preedit), "あい");
+    assert_eq!(edit.preedit.cursor_utf16, 1);
+    worker.delete_session(id).unwrap();
+}
+
+#[test]
+#[ignore = "requires the locked Mozc artifact"]
 fn restore_hides_worker_suggestions_only_until_typing_resumes() {
     let profile = tempfile::tempdir().unwrap();
     let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
@@ -339,6 +473,44 @@ fn restore_requires_the_negotiated_version() {
         assert_eq!(reading(typed.preedit.as_ref().unwrap()), "a");
     }
     assert_eq!(count(&calls, "restore"), 0);
+}
+
+#[test]
+fn restore_validates_the_negotiated_cursor_and_checks_the_backend_position() {
+    let (mut engine, calls) = engine();
+    let at = |peer: &Peer, cursor| {
+        let mut request = restore(peer.revision, 1, "あ😀い", private());
+        let Some(request::Body::Restore(restore)) = &mut request.body else {
+            unreachable!()
+        };
+        restore.cursor_utf16 = Some(cursor);
+        request
+    };
+    let legacy = open(&mut engine, LIVE_VERSION);
+    let peer = open(&mut engine, CURRENT_VERSION);
+    // No cursor in version 5, no split surrogate, no offset past the end.
+    for (target, cursor) in [(&legacy, 1), (&peer, 2), (&peer, 5)] {
+        assert_eq!(
+            engine.handle(target.connection, at(target, cursor)),
+            Err(failure::Code::Invalid)
+        );
+    }
+    assert_eq!(count(&calls, "restore"), 0);
+    assert_eq!(
+        engine.handle(peer.connection, at(&peer, 3)),
+        Err(failure::Code::Invalid)
+    );
+    assert_eq!(count(&calls, "reset"), 1);
+    assert!(!engine.composing());
+    let request = at(&peer, 4);
+    let restored = reply(engine.handle(peer.connection, request.clone()));
+    assert_eq!(reply(engine.handle(peer.connection, request)), restored);
+    // The cursor belongs to the event identity, even for the same reading.
+    assert_eq!(
+        engine.handle(peer.connection, at(&peer, 0)),
+        Err(failure::Code::Sequence)
+    );
+    assert_eq!(count(&calls, "restore"), 2);
 }
 
 #[test]

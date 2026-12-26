@@ -39,11 +39,11 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("reload-projects") => {
-            kanade_ui::manage(Manage {
+            let reply = kanade_ui::manage(Manage {
                 action: Action::ReloadProjects as i32,
                 ..Default::default()
             })?;
-            Ok(())
+            check_project_reload(&reply)
         }
         Some("settings") => {
             if args.get(2).map(String::as_str) == Some("set") {
@@ -147,7 +147,27 @@ fn main() -> Result<()> {
             }
         }
         _ => bail!(
-            "usage: kanade-ui [settings|models COMMAND|dictionary [list|edit|status|cancel|promote]|learning [list|delete ID|clear|clear-mozc-conversion|clear-mozc-prediction|block READING]]"
+            "usage: kanade-ui [settings|reload-projects|models COMMAND|dictionary [list|edit|status|cancel|promote]|learning [list|delete ID|clear|clear-mozc-conversion|clear-mozc-prediction|block READING]]"
         ),
     }
+}
+
+fn check_project_reload(reply: &serde_json::Value) -> Result<()> {
+    match reply["reloaded"].as_bool() {
+        Some(true) => Ok(()),
+        Some(false) => bail!(
+            "The engine could not load all project dictionaries. Run `kanade-ui reload-projects` again when the files are readable."
+        ),
+        None => bail!("invalid project reload response"),
+    }
+}
+
+#[test]
+fn project_reload_requires_confirmation_and_explains_how_to_retry() {
+    use serde_json::json;
+    check_project_reload(&json!({"reloaded": true})).unwrap();
+    let error = check_project_reload(&json!({"reloaded": false})).unwrap_err();
+    assert!(error.to_string().contains("kanade-ui reload-projects"));
+    assert!(check_project_reload(&json!({})).is_err());
+    assert!(check_project_reload(&json!({"reloaded": "true"})).is_err());
 }

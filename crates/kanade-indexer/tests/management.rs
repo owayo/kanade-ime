@@ -10,9 +10,8 @@ fn command(data: &Path, args: &[&str]) -> Output {
         .output()
         .unwrap()
 }
-#[cfg(windows)]
 #[test]
-fn both_approval_paths_reserve_disabled_project_ids_ignoring_case() {
+fn both_approval_paths_reserve_disabled_project_ids_before_indexing() {
     use kanade_indexer::workflow::{ApprovalRequest, Service};
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
@@ -32,25 +31,68 @@ fn both_approval_paths_reserve_disabled_project_ids_ignoring_case() {
     let projects = data.join("kanade/projects");
     let file = projects.join("registry.json");
     let original = std::fs::read(&file).unwrap();
-    assert!(
-        !command(
-            &data,
-            &["approve", "alpha", other.to_str().unwrap(), "terminal"]
-        )
-        .status
-        .success()
-    );
+    assert!(!projects.join("Alpha").exists());
+    std::fs::create_dir(projects.join("Probe")).unwrap();
+    let shared = projects.join("probe").try_exists().unwrap();
     let service = Service::start(projects.clone(), temp.path().join("missing"), || true).unwrap();
     let mut request = ApprovalRequest {
         revision: kanade_indexer::Registry::load(&projects).unwrap().revision,
         id: "alpha".into(),
-        root: other,
+        root: other.clone(),
         apps: vec!["terminal".into()],
     };
-    assert!(service.prepare(request.clone()).is_err());
+    assert_eq!(service.prepare(request.clone()).is_err(), shared);
     request.id = "Beta".into();
     assert!(service.prepare(request).is_ok());
     assert_eq!(std::fs::read(&file).unwrap(), original);
+    let approved = command(
+        &data,
+        &["approve", "alpha", other.to_str().unwrap(), "terminal"],
+    );
+    assert_eq!(approved.status.success(), !shared);
+    if shared {
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+    }
+}
+#[test]
+fn project_application_ids_must_fit_the_input_context() {
+    use kanade_indexer::workflow::{ApprovalRequest, Service};
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let root = temp.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    let projects = data.join("kanade/projects");
+    let service = Service::start(projects.clone(), temp.path().join("missing"), || true).unwrap();
+    // Same paths as kanade-tip's application_paths_are_bounded_in_utf8_before_reading_context.
+    let path = |suffix: &str| format!(r"C:\{}\input{suffix}.exe", "あ".repeat(81));
+    let (valid, long) = (path(""), path("2"));
+    assert_eq!((valid.len(), long.len()), (256, 257));
+    let request = |app: &str| ApprovalRequest {
+        revision: 0,
+        id: "sample".into(),
+        root: root.clone(),
+        apps: vec![app.into()],
+    };
+    assert!(service.prepare(request(&long)).is_err());
+    assert_eq!(
+        service.prepare(request(&valid)).unwrap().apps,
+        [valid.as_str()]
+    );
+
+    let folder = root.to_str().unwrap();
+    let rejected = command(&data, &["approve", "sample", folder, &long]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("256 UTF-8 bytes"));
+    assert!(
+        command(&data, &["approve", "sample", folder, &valid])
+            .status
+            .success()
+    );
+    let rejected = command(&data, &["apps", "sample", &valid, &long]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("256 UTF-8 bytes"));
+    let registry = kanade_indexer::Registry::load(&projects).unwrap();
+    assert_eq!(registry.projects[0].apps, [valid]);
 }
 #[test]
 fn project_management_changes_only_approved_state_and_rejects_invalid_edits() {

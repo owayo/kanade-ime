@@ -1734,12 +1734,10 @@ impl<C: ConversionEngine> Engine<C> {
         let choice =
             candidates::Choice::sentence(value, reading(&session.snapshot.preedit), source);
         let preview = self.choose(session, &choice, false)?;
-        if source == CandidateSource::Llm && session.snapshot.preedit.segments.len() == 1 {
-            session
-                .choices
-                .retain(|c| c.source != CandidateSource::Mozc || c.value != choice.value);
+        if let Some(order) = &mut session.frozen {
+            order.set_sentence(&session.snapshot, &choice);
         }
-        session.choices.insert(0, choice);
+        choice.prepend_sentence(&session.snapshot, &mut session.choices);
         session.selected_choice = 0;
         session.automatic = true;
         let mut reply = self.reply(

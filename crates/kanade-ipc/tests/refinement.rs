@@ -5,6 +5,7 @@ use std::{cell::RefCell, collections::VecDeque, io, rc::Rc};
 struct Calls {
     exchanges: Vec<Request>,
     notifications: Vec<Request>,
+    fail_next_notify: bool,
 }
 struct Script {
     responses: VecDeque<io::Result<Response>>,
@@ -27,22 +28,26 @@ impl Transport for Script {
             .unwrap_or_else(|| Err(io::ErrorKind::BrokenPipe.into()))
     }
     fn notify(&mut self, request: &Request) -> io::Result<()> {
-        self.calls.borrow_mut().notifications.push(request.clone());
+        let mut calls = self.calls.borrow_mut();
+        calls.notifications.push(request.clone());
+        if std::mem::take(&mut calls.fail_next_notify) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         Ok(())
     }
 }
 #[derive(Default)]
 struct Doc {
     edits: usize,
-    recovered: usize,
+    recovered: Vec<String>,
 }
 impl Document for Doc {
     fn apply(&mut self, _: &KeyReply) -> bool {
         self.edits += 1;
         true
     }
-    fn finish_reading(&mut self, _: &str) -> bool {
-        self.recovered += 1;
+    fn finish_reading(&mut self, reading: &str) -> bool {
+        self.recovered.push(reading.into());
         true
     }
 }
@@ -125,19 +130,24 @@ fn prepared(responses: Vec<io::Result<Response>>) -> (Client<Script>, Doc, Rc<Re
     (client, doc, calls)
 }
 
-#[test]
-fn candidate_updates_do_not_edit_acknowledge_or_consume_a_key_sequence() {
+fn reranked_page() -> CandidatePage {
     let mut next = page(2);
     next.items.swap(1, 2);
     for (slot, item) in next.items.iter_mut().enumerate() {
         item.handle.as_mut().unwrap().slot = slot as u32;
         item.number = slot as u32 + 1;
     }
+    next
+}
+
+#[test]
+fn candidate_updates_do_not_edit_acknowledge_or_consume_a_key_sequence() {
+    let next = reranked_page();
     let (mut client, mut doc, calls) =
         prepared(vec![Ok(update(Some(next.clone()), false, revision()))]);
     assert_eq!(client.poll_candidates(&page(1)).unwrap(), Some(next));
     assert_eq!(doc.edits, 1);
-    assert_eq!(doc.recovered, 0);
+    assert!(doc.recovered.is_empty());
     assert_eq!(calls.borrow().notifications.len(), 1);
     // A following event must still use sequence 2, irrespective of polling.
     client.key(Key::default(), Context::default(), false, &mut doc);
@@ -190,7 +200,7 @@ fn generated_or_replaced_candidates_are_rejected_without_a_document_edit() {
     assert!(client.poll_candidates(&page(1)).is_err());
     assert!(!client.is_connected());
     assert_eq!(doc.edits, 1);
-    assert_eq!(doc.recovered, 0);
+    assert!(doc.recovered.is_empty());
 }
 
 #[test]
@@ -205,7 +215,7 @@ fn reranking_cannot_move_the_selected_candidate() {
     assert!(client.poll_candidates(&page(1)).is_err());
     assert!(!client.is_connected());
     assert_eq!(doc.edits, 1);
-    assert_eq!(doc.recovered, 0);
+    assert!(doc.recovered.is_empty());
 }
 
 #[test]
@@ -251,15 +261,10 @@ fn status_updates_preserve_candidates_and_report_the_actual_outcome() {
     }
 }
 
-#[test]
-fn live_poll_cannot_commit_change_the_reading_or_reopen_candidates() {
-    let timer = CandidatePage {
-        live_delay_ms: 300,
-        candidate_revision: 1,
-        ..Default::default()
-    };
-    let preview = KeyReply {
+fn preview_reply(value: &str) -> KeyReply {
+    KeyReply {
         event_seq: 2,
+        state_revision: 2,
         revision: Some(Revision {
             composition: 2,
             ..revision()
@@ -268,7 +273,7 @@ fn live_poll_cannot_commit_change_the_reading_or_reopen_candidates() {
         preedit: Some(Preedit {
             segments: vec![Segment {
                 reading: "はる".into(),
-                value: "春".into(),
+                value: value.into(),
                 value_utf16: 1,
                 ..Default::default()
             }],
@@ -280,9 +285,110 @@ fn live_poll_cannot_commit_change_the_reading_or_reopen_candidates() {
             ..Default::default()
         }),
         ..Default::default()
+    }
+}
+
+fn sentence_preview() -> Response {
+    let mut next = page(2);
+    next.items[0].source = CandidateSource::Llm as i32;
+    next.items[0].value = "晴".into();
+    let mut reply = preview_reply(&next.items[0].value);
+    reply.candidates = Some(next);
+    Response {
+        body: Some(response::Body::Key(reply)),
+    }
+}
+
+#[test]
+fn failed_preview_ack_reports_disconnect_and_holds_the_reading_without_replay() {
+    let (mut client, mut doc, calls) = prepared(vec![Ok(sentence_preview())]);
+    calls.borrow_mut().fail_next_notify = true;
+    let result = client.poll_with_preview(&page(1), &mut doc);
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotConnected);
+    assert!(!client.is_connected());
+    assert!(client.is_held());
+    assert!(!client.edit_rejected());
+    assert!(doc.recovered.is_empty());
+
+    // The native document may have shown these handles before the ACK failed.
+    assert!(client.select(page(2).items[0].handle.unwrap(), &mut doc));
+    assert!(
+        client
+            .poll_with_preview(&page(1), &mut doc)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!client.finish(&mut doc));
+    assert_eq!(doc.recovered, ["はる"]);
+    assert_eq!(doc.edits, 2);
+    let calls = calls.borrow();
+    assert_eq!(calls.exchanges.len(), 3);
+    assert_eq!(calls.notifications.len(), 2);
+    assert!(matches!(
+        &calls.notifications[1].body,
+        Some(request::Body::Ack(ack)) if ack.event_seq == 2 && ack.applied
+    ));
+}
+
+#[test]
+fn acknowledged_preview_allows_selection_at_the_new_revision() {
+    let selection = Response {
+        body: Some(response::Body::Key(KeyReply {
+            event_seq: 3,
+            revision: Some(Revision {
+                composition: 3,
+                ..revision()
+            }),
+            consumed: true,
+            commit: Some(Commit {
+                value: "晴".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    };
+    let (mut client, mut doc, calls) = prepared(vec![Ok(sentence_preview()), Ok(selection)]);
+    let next = client
+        .poll_with_preview(&page(1), &mut doc)
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.items[0].value, "晴");
+    assert!(client.is_connected());
+    assert!(!client.is_held());
+    assert_eq!(calls.borrow().notifications.len(), 2);
+    let handle = next.items[0].handle.unwrap();
+    assert_eq!(handle.candidate_revision, 2);
+    assert!(client.select(handle, &mut doc));
+    assert_eq!(doc.edits, 3);
+    assert!(matches!(
+        &calls.borrow().exchanges[3].body,
+        Some(request::Body::Select(s)) if s.event_seq == 3 && s.handle == Some(handle)
+            && s.revision == Some(Revision { composition: 2, ..revision() })
+    ));
+}
+
+#[test]
+fn preview_poll_does_not_acknowledge_a_ranking_update() {
+    let next = reranked_page();
+    let (mut client, mut doc, calls) =
+        prepared(vec![Ok(update(Some(next.clone()), false, revision()))]);
+    assert_eq!(
+        client.poll_with_preview(&page(1), &mut doc).unwrap(),
+        Some(next)
+    );
+    assert_eq!(doc.edits, 1);
+    assert_eq!(calls.borrow().notifications.len(), 1);
+}
+
+#[test]
+fn live_poll_cannot_commit_change_the_reading_or_reopen_candidates() {
+    let timer = CandidatePage {
+        live_delay_ms: 300,
+        candidate_revision: 1,
+        ..Default::default()
     };
     for case in 0..5 {
-        let mut reply = preview.clone();
+        let mut reply = preview_reply("春");
         match case {
             0 => reply.commit = Some(Commit::default()),
             1 => reply.preedit.as_mut().unwrap().segments[0].reading = "は".into(),

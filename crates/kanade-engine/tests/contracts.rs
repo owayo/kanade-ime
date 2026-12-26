@@ -396,7 +396,8 @@ impl Editor {
                             preceding_text: self.document.clone(),
                             surrounding_available: true,
                         }),
-                        passed_through: special == SpecialKey::Backspace,
+                        passed_through: special == SpecialKey::Backspace
+                            || modifiers & MOD_META != 0,
                     })),
                 },
             )
@@ -1287,6 +1288,46 @@ fn calculated_dates_are_not_added_to_persistent_mozc_history() {
 
 #[test]
 #[ignore = "requires the locked worker; make contract"]
+fn application_shortcut_preserves_emoji_and_date_previews_until_enter() {
+    for (roman, expected) in [("iine", "👍"), ("raigetsumatsu", "2024-02-29")] {
+        let (_profile, mut engine, id, revision) = engine();
+        engine.set_date(kanade_engine::dates::Date::new(2024, 1, 31));
+        let mut editor = Editor {
+            engine,
+            id,
+            revision,
+            seq: 0,
+            document: String::new(),
+            last: KeyReply::default(),
+        };
+        for ch in roman.chars() {
+            editor.key(&ch.to_string(), SpecialKey::None);
+        }
+        editor.key("", SpecialKey::Space);
+        for _ in 0..editor.last.candidates.as_ref().unwrap().total {
+            editor.key("", SpecialKey::Down);
+            if surface(editor.last.preedit.as_ref().unwrap()) == expected {
+                break;
+            }
+        }
+        let preedit = editor.last.preedit.clone();
+        assert_eq!(surface(preedit.as_ref().unwrap()), expected);
+        let selected = editor.last.candidates.as_ref().unwrap().selected;
+
+        editor.modified_key("s", SpecialKey::None, MOD_META);
+        assert!(!editor.last.consumed);
+        assert!(editor.last.commit.is_none());
+        assert_eq!(editor.last.preedit, preedit);
+        assert_eq!(editor.last.candidates.as_ref().unwrap().selected, selected);
+
+        editor.key("", SpecialKey::Enter);
+        assert_eq!(editor.document, expected);
+        assert!(editor.last.commit.as_ref().unwrap().synthetic);
+    }
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
 fn typing_after_a_date_preview_commits_the_displayed_value_once() {
     use kanade_engine::dates::Date;
     for text in ["a", "A", "0", "."] {
@@ -1420,12 +1461,18 @@ fn a_number_without_a_row_on_the_last_candidate_page_does_not_commit() {
     let invalid = (page.items.len() + 1).to_string();
     let preedit = editor.last.preedit.clone();
     let selected = page.selected;
-    editor.key(&invalid, SpecialKey::None);
-    assert!(editor.last.consumed);
-    assert!(editor.last.commit.is_none());
-    assert_eq!(editor.last.preedit, preedit);
-    assert_eq!(editor.last.candidates.as_ref().unwrap().selected, selected);
-    assert!(editor.document.is_empty());
+    for size in [page_size, 1] {
+        editor.engine.configure(kanade_engine::config::Config {
+            page_size: size,
+            ..Default::default()
+        });
+        editor.key(&invalid, SpecialKey::None);
+        assert!(editor.last.consumed);
+        assert!(editor.last.commit.is_none());
+        assert_eq!(editor.last.preedit, preedit);
+        assert_eq!(editor.last.candidates.as_ref().unwrap().selected, selected);
+        assert!(editor.document.is_empty());
+    }
 }
 
 fn emoji_editor(roman: &str) -> (tempfile::TempDir, Editor) {

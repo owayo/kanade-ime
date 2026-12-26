@@ -185,6 +185,31 @@ fn changed_list_or_reading_does_not_restore_even_part_of_the_order() {
 }
 
 #[test]
+fn a_frozen_sentence_requires_the_same_reading_and_segment_boundaries() {
+    let snapshot = conversion(
+        &[("かめら", "カメラ"), ("で", "で"), ("とります", "取ります")],
+        &["取ります", "撮ります"],
+    );
+    let mut choices = mozc_choices(&snapshot, usize::MAX);
+    let mut frozen = refine::Frozen::capture(&snapshot, &choices).unwrap();
+    let sentence = Choice::sentence(
+        "カメラで撮ります".into(),
+        reading(&snapshot.preedit),
+        CandidateSource::Llm,
+    );
+    frozen.set_sentence(&snapshot, &sentence);
+    assert!(frozen.restore(&snapshot, &mut choices));
+
+    // The focused segment and all its choices are unchanged in both cases.
+    for (first, second) in [("びでお", "で"), ("かめ", "らで")] {
+        let mut changed = snapshot.clone();
+        changed.preedit.segments[0].reading = first.into();
+        changed.preedit.segments[1].reading = second.into();
+        assert!(!frozen.restore(&changed, &mut choices));
+    }
+}
+
+#[test]
 #[ignore = "表示済みの候補順の復元を release で計測する"]
 fn benchmark_frozen_order() {
     use std::{hint::black_box, time::Instant};

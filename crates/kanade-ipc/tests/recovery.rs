@@ -88,7 +88,7 @@ fn response(
                         ..Default::default()
                     }]
                 },
-                ..Default::default()
+                cursor_utf16: utf16_len(value),
             }),
             commit: commit.map(|s| Commit {
                 value: s.into(),
@@ -335,9 +335,7 @@ struct Wire {
 impl Wire {
     fn new(connection: u64, replies: Vec<io::Result<Response>>) -> Self {
         Self {
-            // Begin recovery on a live-capable connection, even when the
-            // replacement engine only supports restoring the reading.
-            version: LIVE_VERSION,
+            version: CURRENT_VERSION,
             connection,
             replies: replies.into(),
             sent: Default::default(),
@@ -545,6 +543,8 @@ fn a_new_session_restores_the_reading_and_then_takes_the_next_key() {
             event_seq: 1,
             reading: "かんじ".into(),
             context: Some(private()),
+            // The caret in 漢字 is not an offset into かんじ.
+            cursor_utf16: None,
         }))
     );
     assert_eq!(
@@ -656,6 +656,78 @@ fn waiting_romaji_is_restored_as_part_of_the_acknowledged_reading() {
         panic!("expected a restore");
     };
     assert_eq!(restore.reading, "かｎ");
+    assert_eq!(restore.cursor_utf16, Some(2));
+}
+
+fn held_at(cursor_utf16: u32) -> (Client<Wire>, Doc) {
+    let mut initial = with_suggestions(1, 1, "かな").unwrap();
+    let Some(response::Body::Key(reply)) = &mut initial.body else {
+        unreachable!()
+    };
+    reply.preedit.as_mut().unwrap().cursor_utf16 = cursor_utf16;
+    let mut wire = Wire::new(1, vec![Ok(initial)]);
+    wire.lose_acks = true;
+    let mut client = Client::connect(wire).unwrap();
+    let mut doc = Doc::default();
+    assert!(client.key(special(SpecialKey::Left), private(), false, &mut doc));
+    assert!(client.is_held());
+    (client, doc)
+}
+
+#[test]
+fn a_restore_at_another_position_is_never_applied_or_followed_by_a_key() {
+    for cursor in [0, 1] {
+        let (mut client, mut doc) = held_at(cursor);
+        let sent = restores(
+            &mut client,
+            vec![on(2, response(1, 1, "かな", "かな", None))],
+        );
+        assert!(client.key(special(SpecialKey::Backspace), private(), false, &mut doc));
+        assert!(client.is_held() && !client.needs_transport());
+        assert!(doc.suggesting); // Applying the restore would remove the suggestions.
+        assert_eq!(sent.borrow().len(), 1);
+        let Some(request::Body::Restore(restore)) = &sent.borrow()[0].body else {
+            panic!("expected only the restore request")
+        };
+        assert_eq!(restore.cursor_utf16, Some(cursor));
+        assert!(client.key(special(SpecialKey::Enter), private(), false, &mut doc));
+        assert_eq!(doc.commits, ["かな"]);
+    }
+}
+
+#[test]
+fn legacy_restore_only_resumes_an_unconverted_reading_at_its_end() {
+    for version in [RESTORE_VERSION, SUGGESTION_VERSION, LIVE_VERSION] {
+        for cursor in [0, 1, 2] {
+            let (mut client, mut doc) = held_at(cursor);
+            let mut wire = Wire::new(
+                2,
+                vec![
+                    on(2, response(1, 1, "かな", "かな", None)),
+                    on(2, response(2, 1, "か", "か", None)),
+                ],
+            );
+            wire.version = version;
+            let sent = wire.sent.clone();
+            client.reattach(wire).unwrap();
+            assert!(client.key(special(SpecialKey::Backspace), private(), false, &mut doc));
+            if cursor == 2 {
+                assert_eq!(doc.marked, "か");
+                assert!(!client.is_held());
+                let Some(request::Body::Restore(restore)) = &sent.borrow()[0].body else {
+                    panic!("expected a legacy restore")
+                };
+                assert_eq!(restore.cursor_utf16, None);
+            } else {
+                assert!(sent.borrow().is_empty());
+                assert!(client.is_held());
+                assert_eq!(doc.marked, "かな");
+                assert!(client.key(special(SpecialKey::Escape), private(), false, &mut doc));
+                assert!(doc.marked.is_empty() && doc.commits.is_empty());
+                assert!(sent.borrow().is_empty());
+            }
+        }
+    }
 }
 
 #[test]
