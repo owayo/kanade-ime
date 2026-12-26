@@ -68,35 +68,54 @@ struct Searched {
     spans: Vec<(f32, Option<String>)>,
 }
 
+#[derive(Clone, Copy)]
+struct EditCosts {
+    change: f32,
+    stem: f32,
+    // Exactly one alternative beats the display before applying costs.
+    sole_leader: bool,
+}
+
 impl Searched {
     // Charge every path in the window the same price for the same kana.
     // Otherwise a change shared by two paths can reverse their choice of
     // an unrelated word. Leave isolated edits in a phrase alone unless a
     // competing multi-segment correction also has a plausible lead.
-    fn stem_cost(&self, paths: &[Path], margin: f32) -> f32 {
-        let Some((shown, rest)) = paths.split_first() else {
-            return 0.0;
-        };
-        if self.lattice.segments.len() == 1
-            || rest.iter().any(|path| {
-                path.score - shown.score >= margin
-                    && path
-                        .steps
-                        .iter()
-                        .filter(|&&step| step != 0)
-                        .nth(1)
-                        .is_some()
-            })
-        {
-            2.0 * margin
-        } else {
-            0.0
+    fn costs(&self, shown: &Path, alternatives: &[Path], change: f32, margin: f32) -> EditCosts {
+        let mut protect = self.lattice.segments.len() == 1;
+        let mut leaders = 0;
+        for path in alternatives {
+            let lead = path.score - shown.score;
+            if lead > 0.0 {
+                leaders += 1;
+            }
+            if lead >= margin
+                && path
+                    .steps
+                    .iter()
+                    .filter(|&&step| step != 0)
+                    .nth(1)
+                    .is_some()
+            {
+                protect = true;
+            }
+        }
+        EditCosts {
+            change,
+            stem: if protect { 2.0 * margin } else { 0.0 },
+            sole_leader: leaders == 1,
         }
     }
 
-    fn adjusted_score(&self, path: &Path, change: f32, stem_cost: f32) -> Option<f32> {
+    fn adjusted_score(&self, path: &Path, costs: EditCosts) -> Option<f32> {
         let mut value = path.score;
         let mut at = 0;
+        let single = self.lattice.segments.len() == 1;
+        // A single ordinary step in a phrase may only change the script
+        // of a stem. A joined span or a second edit never gets this waiver.
+        let isolated = !single
+            && costs.sole_leader
+            && path.steps.iter().filter(|&&step| step != 0).count() == 1;
         for step in &path.steps {
             let place = usize::from(step & !SPAN_STEP);
             if step & SPAN_STEP != 0 {
@@ -104,16 +123,25 @@ impl Searched {
                 if usize::from(span.first) != at {
                     return None;
                 }
-                value -= change + self.spans.get(place)?.0;
+                value -= costs.change + self.spans.get(place)?.0;
                 at = usize::from(span.end);
             } else {
                 let choices = self.lattice.segments.get(at)?;
                 if place > 0 {
-                    value -= change;
-                    // Prefer a dictionary stem over its bare reading on a close
-                    // call. A strong lead can still put the kana form first.
-                    if kana::drops_stem(choices.first()?, choices.get(place)?) {
-                        value -= stem_cost;
+                    let shown = choices.first()?;
+                    let spelling = choices.get(place)?;
+                    let to_kana = kana::drops_stem(shown, spelling);
+                    let near = place <= 2;
+                    if !(isolated && near && (to_kana || kana::drops_stem(spelling, shown))) {
+                        value -= costs.change;
+                    }
+                    // With no neighbouring segment, a spelling outside
+                    // the first three needs a stronger lead.
+                    if single && !near {
+                        value -= costs.change;
+                    }
+                    if to_kana {
+                        value -= costs.stem;
                     }
                 }
                 at += 1;
@@ -352,19 +380,18 @@ impl Proposal {
     }
 
     // The path of a search that replaces the display of this window, or zero
-    // for the display itself. A path pays for every segment that it respells
-    // and then has to lead the display like any other candidate. How far down
-    // the dictionary a spelling stands costs nothing: with these weights a
-    // cost per place chose no better on the development inputs.
+    // for the display itself. Even an isolated script change has to lead
+    // the displayed text by the full margin after costs.
     fn found(&self, paths: &[Path]) -> usize {
-        let (Some(search), Some(shown)) = (&self.search, paths.first()) else {
+        let (Some(search), Some((shown, alternatives))) = (&self.search, paths.split_first())
+        else {
             return 0;
         };
         let policy = &self.policy;
         let mut best: Option<(usize, f32)> = None;
-        let stem_cost = search.stem_cost(paths, self.margin);
+        let costs = search.costs(shown, alternatives, policy.change, self.margin);
         for (index, path) in paths.iter().enumerate().skip(1) {
-            let Some(value) = search.adjusted_score(path, policy.change, stem_cost) else {
+            let Some(value) = search.adjusted_score(path, costs) else {
                 return 0;
             };
             if best.is_none_or(|(_, other)| value > other)
@@ -1634,6 +1661,74 @@ mod tests {
     use super::preserves_name_spelling;
 
     #[test]
+    fn only_a_clear_single_stem_edit_in_a_phrase_can_skip_the_change_cost() {
+        use super::{Path, Searched, Spellings};
+
+        let mut search = Searched {
+            lattice: Spellings {
+                context: String::new(),
+                reading: "ソトデカク".into(),
+                segments: vec![
+                    vec!["外で".into(), "そとで".into()],
+                    vec!["かく".into(), "書く".into(), "描く".into(), "欠く".into()],
+                ],
+                spans: vec![],
+            },
+            spans: vec![],
+        };
+        let path = |steps: &[u16], score| Path {
+            score,
+            text: String::new(),
+            steps: steps.to_vec(),
+        };
+        let shown = path(&[0, 0], -8.0);
+        let score = |search: &Searched, steps: &[u16], rival| {
+            let paths = [path(steps, -4.5), path(&[1, 0], rival)];
+            let costs = search.costs(&shown, &paths, 1.5, 3.0);
+            search.adjusted_score(&paths[0], costs)
+        };
+        assert_eq!(score(&search, &[0, 1], -9.0), Some(-4.5));
+        assert_eq!(score(&search, &[0, 2], -9.0), Some(-4.5));
+        assert_eq!(score(&search, &[0, 3], -9.0), Some(-6.0));
+        assert_eq!(score(&search, &[0, 1], -7.0), Some(-6.0));
+        assert_eq!(score(&search, &[1, 1], -9.0), Some(-13.5));
+        search.lattice.segments[1].swap(0, 1);
+        assert_eq!(score(&search, &[0, 1], -9.0), Some(-4.5));
+        assert_eq!(score(&search, &[0, 2], -9.0), Some(-6.0));
+    }
+
+    #[test]
+    fn a_lower_dictionary_choice_needs_one_extra_change_cost_in_a_word() {
+        use super::{Path, Searched, Spellings};
+
+        let search = Searched {
+            lattice: Spellings {
+                context: String::new(),
+                reading: "キカン".into(),
+                segments: vec![vec![
+                    "期間".into(),
+                    "機関".into(),
+                    "帰還".into(),
+                    "器官".into(),
+                ]],
+                spans: vec![],
+            },
+            spans: vec![],
+        };
+        let word = |place, score| Path {
+            score,
+            text: String::new(),
+            steps: vec![place],
+        };
+        let shown = word(0, -10.0);
+        let paths = [word(2, -5.0), word(3, -5.0)];
+        let costs = search.costs(&shown, &paths, 1.5, 3.0);
+        assert_eq!(search.adjusted_score(&paths[0], costs), Some(-6.5));
+        assert_eq!(search.adjusted_score(&paths[1], costs), Some(-8.0));
+        assert_eq!(search.adjusted_score(&word(4, -5.0), costs), None);
+    }
+
+    #[test]
     fn a_reading_after_a_joined_span_needs_a_stronger_lead_than_a_new_stem() {
         use super::{Path, SPAN_STEP, Searched, Span, Spellings};
         let search = Searched {
@@ -1662,16 +1757,17 @@ mod tests {
             path("二羽で取る", &[0, 0, 0], -12.0),
             path("二羽でとる", &[0, 0, 1], -4.0),
         ];
-        assert_eq!(search.stem_cost(&paths, 3.0), 0.0);
+        let costs = |paths: &[Path]| search.costs(&paths[0], &paths[1..], 1.5, 3.0);
+        assert_eq!(costs(&paths).stem, 0.0);
         paths.push(path("庭でとる", &[SPAN_STEP, 1], -11.0));
-        assert_eq!(search.stem_cost(&paths, 3.0), 0.0);
+        assert_eq!(costs(&paths).stem, 0.0);
         paths[2].score = -1.0;
-        let cost = search.stem_cost(&paths, 3.0);
-        assert_eq!(cost, 6.0);
+        let cost = costs(&paths);
+        assert_eq!(cost.stem, 6.0);
         // Both paths keep their relative preference for 庭 over 二羽.
-        assert_eq!(search.adjusted_score(&paths[1], 1.5, cost), Some(-11.5));
-        assert_eq!(search.adjusted_score(&paths[2], 1.5, cost), Some(-10.5));
-        let score = |steps: &[u16]| search.adjusted_score(&path("", steps, -1.0), 1.5, cost);
+        assert_eq!(search.adjusted_score(&paths[1], cost), Some(-11.5));
+        assert_eq!(search.adjusted_score(&paths[2], cost), Some(-10.5));
+        let score = |steps: &[u16]| search.adjusted_score(&path("", steps, -1.0), cost);
         assert_eq!(score(&[SPAN_STEP, 0]), Some(-3.0));
         assert_eq!(score(&[SPAN_STEP, 2]), Some(-4.5));
         assert_eq!(score(&[SPAN_STEP]), None);
