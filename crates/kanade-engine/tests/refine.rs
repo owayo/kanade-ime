@@ -882,6 +882,72 @@ fn a_job_carries_only_the_bounded_window_reading_and_displayed_choices() {
 }
 
 #[test]
+fn a_refinement_only_scores_candidates_on_the_displayed_page() {
+    for page_size in [2, 3] {
+        let mut f = fixture(Config {
+            page_size,
+            ..settings(true)
+        });
+        let reply = f.convert("こうえん");
+        let before = page(&reply);
+        assert!(before.refinement_pending);
+        assert_eq!(before.items.len(), page_size as usize);
+        assert_eq!(before.total, 4);
+
+        // 公演 can overtake 講演 only when both are already visible.
+        f.llm.want(&["公演"]);
+        let update = f.poll(before);
+        assert!(!update.pending);
+        assert_eq!(update.refinement_outcome(), RefinementOutcome::Evaluated);
+        if page_size == 2 {
+            assert_eq!(values(before), ["公園", "講演"]);
+            assert!(update.candidates.is_none());
+        } else {
+            assert_eq!(values(before), ["公園", "講演", "公演"]);
+            let after = update.candidates.unwrap();
+            assert_eq!(values(&after), ["公園", "公演", "講演"]);
+            assert_eq!(after.selected, before.selected);
+        }
+        assert_eq!(f.llm.0.lock().unwrap().jobs[0].candidates, values(before));
+        assert_eq!(f.special(SpecialKey::Enter).commit.unwrap().value, "公園");
+    }
+}
+
+#[test]
+fn a_refinement_keeps_the_display_settings_until_the_next_key() {
+    for (page_size, font_size) in [(3, 24.0), (2, 17.0), (4, 24.0)] {
+        let mut f = fixture(Config {
+            page_size: 3,
+            font_size: 17.0,
+            ..settings(true)
+        });
+        let reply = f.convert("こうえん");
+        let before = page(&reply);
+        assert!(before.refinement_pending);
+        f.engine.configure(Config {
+            page_size,
+            font_size,
+            ..settings(true)
+        });
+        f.llm.want(&["公演"]);
+        let after = f.poll(before).candidates.unwrap();
+        assert_eq!(values(&after), ["公園", "公演", "講演"]);
+        assert_eq!(after.font_size, before.font_size);
+        assert_eq!(after.start, before.start);
+        assert_eq!(after.total, before.total);
+        assert_eq!(after.selected, before.selected);
+        assert_eq!(after.footer, before.footer);
+
+        let next = f.special(SpecialKey::Space);
+        assert_eq!(page(&next).font_size, font_size);
+        assert_eq!(page(&next).items.len(), page_size as usize);
+        assert_eq!(page(&next).items[1].value, "公演");
+        f.ack(&next);
+        assert_eq!(f.special(SpecialKey::Enter).commit.unwrap().value, "公演");
+    }
+}
+
+#[test]
 fn an_update_reorders_unselected_mozc_choices_and_keeps_the_displayed_surface() {
     let mut f = fixture(settings(true));
     let reply = f.convert("こうえん");

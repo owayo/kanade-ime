@@ -1164,7 +1164,12 @@ impl<C: ConversionEngine> Engine<C> {
         if !composing {
             session.literal_spelling = None;
         }
-        let page = self.page(session, &snapshot);
+        let page = self.page(
+            session,
+            &snapshot,
+            self.settings.page_size,
+            self.settings.font_size,
+        );
         let reply = KeyReply {
             revision: Some(session.revision),
             event_seq: seq,
@@ -1200,7 +1205,13 @@ impl<C: ConversionEngine> Engine<C> {
 }
 impl<C> Engine<C> {
     /// The displayed page for the session's current choices and selection.
-    fn page(&self, session: &Session, snapshot: &Snapshot) -> Option<CandidatePage> {
+    fn page(
+        &self,
+        session: &Session,
+        snapshot: &Snapshot,
+        page_size: u32,
+        font_size: f32,
+    ) -> Option<CandidatePage> {
         let suggestion = snapshot.suggesting && !snapshot.converting;
         if (!snapshot.converting && !suggestion) || session.choices.is_empty() {
             return None;
@@ -1208,7 +1219,7 @@ impl<C> Engine<C> {
         let page_size = if suggestion {
             session.choices.len()
         } else {
-            self.settings.page_size.clamp(1, 9) as usize
+            page_size.clamp(1, 9) as usize
         };
         let start = (session.selected_choice / page_size) * page_size;
         Some(CandidatePage {
@@ -1244,7 +1255,7 @@ impl<C> Engine<C> {
                 })
                 .collect(),
             footer: reading(&snapshot.preedit),
-            font_size: self.settings.font_size,
+            font_size,
             suggestion,
             suggestion_selected: suggestion && session.suggestion_selected,
             live_delay_ms: 0,
