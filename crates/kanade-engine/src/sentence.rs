@@ -111,10 +111,8 @@ impl Searched {
         let mut value = path.score;
         let mut at = 0;
         let single = self.lattice.segments.len() == 1;
-        // Without preceding text, keep the dictionary's choice on close
-        // calls. A joined span or a second edit never gets this waiver.
+        // A joined span or a second edit never gets a discount.
         let isolated = !single
-            && !self.lattice.context.is_empty()
             && costs.sole_leader
             && path.steps.iter().filter(|&&step| step != 0).count() == 1;
         for step in &path.steps {
@@ -133,15 +131,22 @@ impl Searched {
                     let spelling = choices.get(place)?;
                     let to_kana = kana::drops_stem(shown, spelling);
                     let near = place <= 2;
-                    if !(isolated && near && (to_kana || kana::drops_stem(spelling, shown))) {
-                        value -= costs.change;
-                    }
+                    let stem = to_kana || kana::drops_stem(spelling, shown);
+                    // Keep the full cost for transliterations. The first
+                    // alternative can turn a name into an unrelated word.
+                    value -= if isolated && near && stem && !self.lattice.context.is_empty() {
+                        0.0
+                    } else if isolated && place == 1 && kana::small_edit(shown, spelling) {
+                        costs.change * 0.5
+                    } else {
+                        costs.change
+                    };
                     // With no neighbouring segment, a spelling outside
                     // the first three needs a stronger lead.
                     if single && !near {
                         value -= costs.change;
                     }
-                    if to_kana {
+                    if to_kana || (!single && kana::drops_word(shown, spelling)) {
                         value -= costs.stem;
                     }
                 }
@@ -1660,6 +1665,61 @@ impl<C: ConversionEngine> Engine<C> {
 #[cfg(test)]
 mod tests {
     use super::preserves_name_spelling;
+
+    #[test]
+    fn keep_a_whole_word_when_correcting_its_neighbour() {
+        use super::{Path, Searched, Spellings};
+        let search = Searched {
+            lattice: Spellings {
+                context: String::new(),
+                reading: "カイカゴロ".into(),
+                segments: vec![
+                    vec!["開化".into(), "開花".into()],
+                    vec!["頃".into(), "ごろ".into()],
+                ],
+                spans: vec![],
+            },
+            spans: vec![],
+        };
+        let path = |steps: [u16; 2], score| Path {
+            score,
+            text: String::new(),
+            steps: steps.to_vec(),
+        };
+        let shown = path([0, 0], -24.0);
+        let correction = path([1, 0], -6.0);
+        let both = path([1, 1], -4.0);
+        let costs = search.costs(&shown, std::slice::from_ref(&correction), 1.5, 3.0);
+        assert_eq!(search.adjusted_score(&correction, costs), Some(-6.75));
+        let paths = [correction, both];
+        let costs = search.costs(&shown, &paths, 1.5, 3.0);
+        assert_eq!(search.adjusted_score(&paths[0], costs), Some(-7.5));
+        assert_eq!(search.adjusted_score(&paths[1], costs), Some(-13.0));
+    }
+
+    #[test]
+    fn a_possible_name_pays_the_full_cost_in_either_direction() {
+        use super::{Path, Searched, Spellings};
+        let mut search = Searched {
+            lattice: Spellings {
+                context: "午後は".into(),
+                reading: "ユキトアソブ".into(),
+                segments: vec![vec!["ユキと".into(), "雪と".into()], vec!["遊ぶ".into()]],
+                spans: vec![],
+            },
+            spans: vec![],
+        };
+        let path = |step, score| Path {
+            score,
+            text: String::new(),
+            steps: vec![step, 0],
+        };
+        let alternative = [path(1, -5.0)];
+        let costs = search.costs(&path(0, -9.0), &alternative, 1.5, 3.0);
+        assert_eq!(search.adjusted_score(&alternative[0], costs), Some(-6.5));
+        search.lattice.segments[0].swap(0, 1);
+        assert_eq!(search.adjusted_score(&alternative[0], costs), Some(-6.5));
+    }
 
     #[test]
     fn only_a_clear_single_stem_edit_in_a_phrase_can_skip_the_change_cost() {

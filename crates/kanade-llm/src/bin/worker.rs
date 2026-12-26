@@ -612,6 +612,7 @@ mod llama {
         /// The token of the middle dot and the lead that writes one.
         dot: Option<(i32, f32)>,
         beam: usize,
+        backoff: threads::Backoff,
     }
     impl Drop for Runtime {
         fn drop(&mut self) {
@@ -706,6 +707,7 @@ mod llama {
                     base: 0,
                     dot: None,
                     beam: usize::from(preview.beam),
+                    backoff: threads::Backoff::new(threads),
                 };
                 if runtime.vocab_size == 0
                     || runtime.end as usize >= runtime.vocab_size
@@ -981,10 +983,27 @@ mod llama {
                 let wanted = all_logits || index + 1 == tokens.len();
                 self.batch.set(index, *token, position + index, 0, wanted);
             }
-            let batch = self.batch.first(tokens.len());
-            // SAFETY: the batch holds `tokens.len()` entries of the arrays
-            // that this runtime owns, which fit as checked above.
-            if unsafe { sys::llama_decode(self.context, batch) } != 0 {
+            self.decode_batch(tokens.len(), position == 0)
+        }
+        fn set_threads(&mut self, threads: u8) {
+            // SAFETY: the context is live and exclusively owned. Change both
+            // pool sizes only between synchronous CPU decode calls.
+            let count = i32::from(threads);
+            unsafe { sys::llama_set_n_threads(self.context, count, count) };
+        }
+        fn decode_batch(&mut self, entries: usize, first: bool) -> Result<(), Fault> {
+            if first && let Some(threads) = self.backoff.begin(Instant::now()) {
+                self.set_threads(threads);
+            }
+            let batch = self.batch.first(entries);
+            let start = Instant::now();
+            // SAFETY: both callers initialized the first `entries` in the
+            // owned arrays and checked that they fit.
+            let result = unsafe { sys::llama_decode(self.context, batch) };
+            if let Some(threads) = self.backoff.observe(start, Instant::now(), entries) {
+                self.set_threads(threads);
+            }
+            if result != 0 {
                 return Err(Fault::Decode);
             }
             Ok(())
@@ -1037,12 +1056,7 @@ mod llama {
                 self.batch.set(index, step.token, position, sequence, true);
                 sequences.push(sequence);
             }
-            let batch = self.batch.first(steps.len());
-            // SAFETY: the batch holds `steps.len()` entries of the arrays
-            // that this runtime owns; no more than they hold, as checked above.
-            if unsafe { sys::llama_decode(self.context, batch) } != 0 {
-                return Err(Fault::Decode);
-            }
+            self.decode_batch(steps.len(), false)?;
             let mut out = Vec::with_capacity(sequences.len());
             for (index, sequence) in sequences.into_iter().enumerate() {
                 out.push((sequence, self.log_probabilities(index as i32)?.into()));

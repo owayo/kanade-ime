@@ -30,6 +30,16 @@ fn hiragana(c: char) -> bool {
     ('ぁ'..='ゖ').contains(&c)
 }
 
+/// A standalone kanji can lose its spelling when the search corrects
+/// a neighbouring word. Do not count particles or a different kanji.
+pub(super) fn drops_word(shown: &str, spelling: &str) -> bool {
+    let mut chars = shown.chars();
+    matches!(chars.next(), Some('一'..='鿿'))
+        && chars.next().is_none()
+        && !spelling.is_empty()
+        && spelling.chars().all(hiragana)
+}
+
 /// A single kanji stem with its kana ending left intact, e.g. 泳ぐ → およぐ.
 /// A competing kanji spelling is still a normal conversion.
 pub(super) fn drops_stem(shown: &str, spelling: &str) -> bool {
@@ -39,6 +49,35 @@ pub(super) fn drops_stem(shown: &str, spelling: &str) -> bool {
         && spelling
             .strip_suffix(chars.as_str())
             .is_some_and(|stem| !stem.is_empty() && spelling.chars().all(hiragana))
+}
+
+/// Keep at least one kanji of a compound and change just one other
+/// kanji, or write a repeated word in kana. Never discount a name
+/// written in katakana or a change to an ending.
+pub(super) fn small_edit(shown: &str, spelling: &str) -> bool {
+    let kanji = |c| matches!(c, '一'..='鿿');
+    if let Some(word) = shown.strip_suffix('々') {
+        return word.chars().count() == 1
+            && word.starts_with(kanji)
+            && !spelling.is_empty()
+            && spelling.chars().all(hiragana);
+    }
+    if shown.contains(katakana) || shown.chars().count() != spelling.chars().count() {
+        return false;
+    }
+    let mut changed = 0;
+    let mut kept = false;
+    for (a, b) in shown.chars().zip(spelling.chars()) {
+        if a != b {
+            if !kanji(a) || !kanji(b) {
+                return false;
+            }
+            changed += 1;
+        } else if kanji(a) {
+            kept = true;
+        }
+    }
+    kept && changed == 1
 }
 
 fn katakana(c: char) -> bool {
@@ -144,6 +183,17 @@ pub(super) fn respellable(shown: &[&str], spelling: &str, mut before: Option<cha
 #[cfg(test)]
 mod tests {
     use super::{drops_stem, respellable};
+
+    #[test]
+    fn only_a_partial_compound_edit_or_a_repeated_word_is_small() {
+        assert!(super::small_edit("開化の", "開花の"));
+        assert!(super::small_edit("時々", "ときどき"));
+        assert!(!super::small_edit("公園を", "講演を"));
+        assert!(!super::small_edit("駅前", "えきまえ"));
+        assert!(!super::small_edit("駅前", "駅まえ"));
+        assert!(!super::small_edit("新町に", "新町の"));
+        assert!(!super::small_edit("新町に", "新町"));
+    }
 
     #[test]
     fn a_kana_reading_must_keep_the_entire_ending() {
