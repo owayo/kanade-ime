@@ -536,12 +536,13 @@ impl<C: ConversionEngine> Engine<C> {
                     && session.snapshot.preedit.segments.is_empty()
                     && let Some(visible) = session.visible.as_mut()
                     && !visible.deleting
-                    && preceding.strip_prefix(&visible.anchor) == Some(visible.value.as_str())
-                    && let Some(reading) = visible.history_reading.take()
+                    && let Some(reading) = visible.history_reading.as_deref()
+                    && visible.remaining_in(preceding) == Some(visible.remaining)
                 {
                     self.backend
-                        .add_history(&reading, &visible.value)
+                        .add_history(reading, &visible.value)
                         .map_err(|_| Code::Unavailable)?;
+                    visible.history_reading = None;
                 }
                 if context.surrounding_available {
                     self.observe_deletion(session, input, preceding, privacy);
