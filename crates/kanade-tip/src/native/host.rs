@@ -2952,12 +2952,50 @@ fn candidate_click_losing_the_reply_hides_candidates_and_holds_the_reading() -> 
 
 #[test]
 fn candidate_poll_keeps_the_mark_after_a_refused_read() -> Result<()> {
-    check_refused_candidate_read(|shared| shared.poll_refinement(true), 0)
+    check_refused_candidate_read(|shared| shared.poll_refinement(false), 0)
 }
 
 #[test]
-fn candidate_polling_times_out_with_or_without_a_refused_click() -> Result<()> {
-    for refuse_click in [false, true] {
+fn candidate_poll_cannot_expire_a_page_replaced_during_the_scope_query() -> Result<()> {
+    with_host(|host| unsafe {
+        let manager: ITfThreadMgr =
+            CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+        manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+        let shared = &host.tip.shared;
+        shared.manager.replace(Some(manager));
+        let server = serve(&[Reply::Candidates])?;
+        press(&host.tip, &host.context, starter()?)?;
+        let mut replacement = shared.page.borrow().clone();
+        replacement.candidate_revision += 1;
+        replacement.items.first_mut().ok_or_else(failure)?.handle = Some(ipc::CandidateHandle {
+            candidate_revision: replacement.candidate_revision,
+            ..test_candidate()
+        });
+        let owner = shared.clone();
+        host.store.callback.set(Some((
+            DuringEdit::AfterReadLock,
+            Box::new(move || {
+                owner.show(&replacement);
+                Err(failure())
+            }),
+        )));
+        shared.poll_refinement(true);
+        assert_eq!(shared.page.borrow().candidate_revision, 2);
+        assert!(shared.page.borrow().refinement_pending);
+        assert_eq!(host.store.ends.get(), 0);
+        shared.client.borrow_mut().take();
+        finish(server)
+    })
+}
+
+#[test]
+fn candidate_polling_deadline_survives_refused_clicks_and_reads() -> Result<()> {
+    for (refuse_click, refused_ticks) in [
+        (false, &[][..]),
+        (true, &[]),
+        (false, &[2]),
+        (false, &[11, 12, 13]),
+    ] {
         with_host(|host| unsafe {
             let manager: ITfThreadMgr =
                 CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
@@ -2965,12 +3003,13 @@ fn candidate_polling_times_out_with_or_without_a_refused_click() -> Result<()> {
             let shared = &host.tip.shared;
             shared.manager.replace(Some(manager));
             let mut listener = listener()?;
+            let polls = 13 - refused_ticks.len();
             let server = std::thread::spawn(move || {
                 let pipe = accept_session(&mut listener)?;
-                // Keep scoring pending for twelve ticks and the final expiry poll.
+                // A refused read must skip only that tick's engine request.
                 let steps = [Reply::Candidates]
                     .into_iter()
-                    .chain(std::iter::repeat_n(Reply::Poll, 13))
+                    .chain(std::iter::repeat_n(Reply::Poll, polls))
                     .chain([Reply::Select]);
                 reply_to_session(pipe, steps, None, &[])
             });
@@ -2982,22 +3021,50 @@ fn candidate_polling_times_out_with_or_without_a_refused_click() -> Result<()> {
                 assert_eq!(HINTS.get(), 1);
             }
             assert!(shared.page.borrow().refinement_pending);
+            let mut expected = shared.page.borrow().clone();
+            expected.mark_refinement_timeout();
+            let mark = shared.composition.borrow().clone().ok_or_else(failure)?;
+            let ranges = host.composition_ranges()?;
+            let displayed = host.store.text.borrow().clone();
+            let mut ticks = 0;
             let start = std::time::Instant::now();
             while shared.page.borrow().refinement_pending
+                && ticks < 13
                 && start.elapsed() < Duration::from_secs(2)
             {
                 let mut message = MSG::default();
                 if PeekMessageW(&mut message, None, WM_TIMER, WM_TIMER, PM_REMOVE).as_bool() {
+                    // A refused click also starts a separate tooltip timer.
+                    let mut class = [0; 64];
+                    let len = GetClassNameW(message.hwnd, &mut class) as usize;
+                    if class
+                        .get(..len)
+                        .ok_or_else(failure)?
+                        .iter()
+                        .copied()
+                        .eq("KanadeCandidateWindow".encode_utf16())
+                    {
+                        ticks += 1;
+                        if refused_ticks.contains(&ticks) {
+                            host.store.reject_lock_after.set(Some(0));
+                        }
+                    }
                     DispatchMessageW(&message);
+                    assert_eq!(host.store.reject_lock_after.get(), None);
                 } else {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
+            assert_eq!(ticks, 13);
             assert!(!shared.page.borrow().refinement_pending);
             assert_eq!(
                 shared.page.borrow().refinement_outcome(),
                 ipc::RefinementOutcome::TimedOut
             );
+            assert!(*shared.page.borrow() == expected);
+            assert!(shared.composition.borrow().as_ref() == Some(&mark));
+            assert_eq!(host.composition_ranges()?, ranges);
+            assert!(host.store.text.borrow().as_slice() == displayed);
             assert_eq!(host.store.ends.get(), 0);
             shared.choose(test_candidate());
             assert_eq!(host.store.ends.get(), 1);
@@ -3158,7 +3225,7 @@ fn replace_mark_tail(host: &Host) -> Result<()> {
 
 #[test]
 fn model_preview_replaces_only_the_owned_mark() -> Result<()> {
-    for replaced in [false, true] {
+    for (replaced, refuse_first_read) in [(false, false), (true, false), (false, true)] {
         with_host(|host| unsafe {
             let manager: ITfThreadMgr =
                 CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
@@ -3173,6 +3240,13 @@ fn model_preview_replaces_only_the_owned_mark() -> Result<()> {
             assert_eq!(String::from_utf16_lossy(&host.store.text.borrow()), "ABじ");
             if replaced {
                 replace_mark_tail(host)?;
+            }
+            if refuse_first_read {
+                host.store.reject_lock_after.set(Some(0));
+                shared.poll_refinement(false);
+                assert!(shared.page.borrow().refinement_pending);
+                assert_eq!(shared.page.borrow().candidate_revision, 1);
+                assert_eq!(host.store.ends.get(), 0);
             }
             shared.poll_refinement(false);
             assert_eq!(

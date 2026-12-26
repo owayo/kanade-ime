@@ -963,6 +963,20 @@ impl Shared {
 
     fn poll_now(self: &Rc<Self>, expired: bool) {
         let context = self.context.try_borrow().ok().and_then(|c| c.clone());
+        let epoch = self.focus_epoch.get();
+        let generation = self.composition_generation.get();
+        let page = self.page.try_borrow().ok().map(|p| p.clone());
+        let Some(mut page) = page.filter(|p| p.poll_interval_ms().is_some()) else {
+            self.stop_refinement();
+            return;
+        };
+        // Both focus and scope queries can reenter and replace the pending page.
+        let current = || {
+            self.focus_epoch.get() == epoch
+                && self.composition_generation.get() == generation
+                && self.context.try_borrow().is_ok_and(|c| *c == context)
+                && self.page.try_borrow().is_ok_and(|p| *p == page)
+        };
         let focused = self
             .manager
             .try_borrow()
@@ -970,20 +984,33 @@ impl Shared {
             .and_then(|m| m.clone())
             .and_then(|m| unsafe { m.GetFocus().ok() })
             .and_then(|d| unsafe { d.GetTop().ok() });
-        let Some(context) = context.filter(|c| Some(c) == focused.as_ref()) else {
+        if !current() {
+            return;
+        }
+        let Some(context) = focused.filter(|c| Some(c) == context.as_ref()) else {
             self.hide();
             return;
         };
         // Query input scope only: candidate polling never reads surrounding text.
-        let epoch = self.focus_epoch.get();
-        let previous = self.field.get();
-        let Some(field) = try_refresh_scope(self, &context, FieldScope::Ordinary, false) else {
-            self.field.set(previous);
-            return;
-        };
-        if epoch != self.focus_epoch.get() {
+        let field = query_scope(
+            Some(self),
+            self.tid.get(),
+            &context,
+            FieldScope::Ordinary,
+            false,
+        );
+        if !current() {
             return;
         }
+        let Some(field) = field else {
+            // The window has already stopped the timer on the final tick.
+            if expired && page.refinement_pending {
+                page.mark_refinement_timeout();
+                self.show(&page);
+            }
+            return;
+        };
+        self.field.set(field);
         if field == FieldScope::Bypass {
             self.suspend_secure();
             return;
@@ -996,11 +1023,6 @@ impl Shared {
             self.hide();
             return;
         }
-        let page = self.page.try_borrow().ok().map(|p| p.clone());
-        let Some(mut page) = page.filter(|p| p.poll_interval_ms().is_some()) else {
-            self.stop_refinement();
-            return;
-        };
         if self
             .with_client(&context, |client, doc| {
                 doc.live_preview = page.live_delay_ms != 0;
