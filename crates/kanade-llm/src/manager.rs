@@ -203,6 +203,8 @@ struct State {
     qualification: Recorded,
     worker_present: bool,
     loaded: bool,
+    /// Removal can invalidate a startup read while the state lock is released.
+    removal_epoch: u64,
     /// `Reason::None` means the installed model is qualified for this build.
     reason: Reason,
     serving: bool,
@@ -270,6 +272,7 @@ impl Manager {
                 qualification: Recorded::Missing,
                 worker_present: false,
                 loaded: false,
+                removal_epoch: 0,
                 reason: Reason::ReportMissing,
                 serving: false,
                 job: None,
@@ -445,6 +448,8 @@ impl Manager {
             return RemoveResult::Busy;
         }
         let installed = state.install.is_some();
+        state.removal_epoch += 1;
+        state.loaded = true;
         self.0.service.deactivate();
         state.serving = false;
         state.install = None;
@@ -604,6 +609,10 @@ impl Manager {
     }
     /// `refresh` up to the point where a reserved measurement is handed over.
     fn reload(&self) -> Option<u64> {
+        self.reload_with(|| {})
+    }
+    fn reload_with(&self, before_publish: impl FnOnce()) -> Option<u64> {
+        let removal_epoch = self.lock().removal_epoch;
         let install = self.0.store.install();
         let qualification = self.0.store.qualification();
         let worker = store::sha256_file(&self.0.worker).ok();
@@ -635,12 +644,18 @@ impl Manager {
                 }
             }
         };
+        before_publish();
         let mut state = self.lock();
+        // Removing the model leaves the worker binary in place. Only the
+        // worker check is still valid if the model was removed during I/O.
+        state.worker_present = worker.is_some();
+        if state.removal_epoch != removal_epoch {
+            return None;
+        }
         let changed = state.install != install || state.qualification != qualification;
         state.install = install;
         state.model = model;
         state.qualification = qualification;
-        state.worker_present = worker.is_some();
         state.loaded = true;
         state.reason = reason;
         if changed && state.serving {
@@ -1255,6 +1270,43 @@ mod tests {
         assert!(!Rerank::setup_required(&service));
     }
     #[test]
+    fn removal_during_startup_discards_the_qualified_records_already_read() {
+        let model = &CATALOG[0];
+        let f = fixture();
+        f.install(model);
+        f.record(f.qualified(model));
+        let manager = f.unread(true, Stub::Serving);
+
+        let gate = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let startup = scope.spawn(|| {
+                manager.reload_with(|| {
+                    gate.wait();
+                    gate.wait();
+                })
+            });
+            gate.wait();
+            let result = manager.remove();
+            gate.wait();
+            assert!(matches!(
+                result,
+                RemoveResult::Removed | RemoveResult::NotInstalled
+            ));
+            assert_eq!(startup.join().unwrap(), None);
+        });
+
+        for file in ["model.gguf", "install.json", "qualification.json"] {
+            assert!(!f.data.join(file).try_exists().unwrap());
+        }
+        let status = manager.status();
+        assert_eq!(status.state, Lifecycle::NotInstalled);
+        assert!(!status.ready && !manager.ready());
+        assert!(status.installed.is_none() && status.qualification.is_none());
+        assert_eq!(status.runtime, "available");
+        assert!(!manager.service().active());
+        assert!(Rerank::setup_required(&manager.service()));
+    }
+    #[test]
     fn removing_a_model_that_stays_switched_on_asks_for_the_settings() {
         let tsumugi = &CATALOG[0];
         let f = fixture();
@@ -1268,6 +1320,9 @@ mod tests {
         // it off, and when saving the setting fails, the model is switched on
         // with nothing to serve.
         assert_eq!(manager.remove(), RemoveResult::Removed);
+        let status = manager.status();
+        assert_eq!(status.state, Lifecycle::NotInstalled);
+        assert!(!status.ready && !manager.ready());
         assert!(!service.active());
         assert!(Rerank::setup_required(&service));
         manager.set_enabled(false);
