@@ -3014,6 +3014,75 @@ fn suggestion_uiless_abort_keeps_the_reading() -> Result<()> {
     })
 }
 
+fn dispatch_live_timer(host: &Host) {
+    let shared = &host.tip.shared;
+    assert_eq!(shared.page.borrow().live_delay_ms, 100);
+    let reads = host.store.preceding_reads.get();
+    let start = std::time::Instant::now();
+    while shared.page.borrow().live_delay_ms != 0
+        && start.elapsed() < std::time::Duration::from_secs(1)
+    {
+        let mut message = MSG::default();
+        if unsafe { PeekMessageW(&mut message, None, WM_TIMER, WM_TIMER, PM_REMOVE) }.as_bool() {
+            unsafe { DispatchMessageW(&message) };
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    assert_eq!(shared.page.borrow().live_delay_ms, 0);
+    assert_eq!(host.store.preceding_reads.get(), reads);
+}
+
+#[test]
+fn live_timer_preserves_the_hosts_replacement() -> Result<()> {
+    with_host(|host| unsafe {
+        let manager: ITfThreadMgr =
+            CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+        manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+        let shared = &host.tip.shared;
+        shared.manager.replace(Some(manager));
+        let server = serve_edits(&[Reply::LiveTimer, Reply::LivePreview], Some(2))?;
+        press(&host.tip, &host.context, starter()?)?;
+        assert!(
+            host.store
+                .text
+                .borrow()
+                .iter()
+                .copied()
+                .eq("ABかんじ".encode_utf16())
+        );
+        let mark = shared.composition.borrow().clone().ok_or_else(failure)?;
+
+        // The host replaces one UTF-16 unit without ending the composition.
+        host.store.text.borrow_mut()[4] = 'C' as u16;
+        let sink = host.store.sink.borrow().clone().ok_or_else(failure)?;
+        sink.OnTextChange(
+            TEXT_STORE_TEXT_CHANGE_FLAGS(0),
+            &TS_TEXTCHANGE {
+                acpStart: 4,
+                acpOldEnd: 5,
+                acpNewEnd: 5,
+            },
+        )?;
+        assert!(shared.composition.borrow().as_ref() == Some(&mark));
+        assert_eq!(host.store.compositions.get(), 1);
+        dispatch_live_timer(host);
+        assert!(
+            host.store
+                .text
+                .borrow()
+                .iter()
+                .copied()
+                .eq("ABかんC".encode_utf16())
+        );
+        assert_eq!(host.store.ends.get(), 1);
+        assert_eq!(host.store.compositions.get(), 0);
+        assert!(shared.composition.borrow().is_none());
+        assert!(shared.client.borrow().is_none());
+        finish(server)
+    })
+}
+
 #[test]
 fn live_timer_rechecks_scope_and_replaces_only_the_owned_mark() -> Result<()> {
     for private in [false, true] {
@@ -3034,25 +3103,11 @@ fn live_timer_rechecks_scope_and_replaces_only_the_owned_mark() -> Result<()> {
                 String::from_utf16_lossy(&host.store.text.borrow()),
                 "ABかんじ"
             );
-            assert_eq!(shared.page.borrow().live_delay_ms, 100);
             assert!(shared.ui_element.borrow().is_none());
             if private {
                 host.store.set_scope(IS_PRIVATE);
             }
-            let reads = host.store.preceding_reads.get();
-            let start = std::time::Instant::now();
-            while shared.page.borrow().live_delay_ms != 0
-                && start.elapsed() < std::time::Duration::from_secs(1)
-            {
-                let mut message = MSG::default();
-                if PeekMessageW(&mut message, None, WM_TIMER, WM_TIMER, PM_REMOVE).as_bool() {
-                    DispatchMessageW(&message);
-                } else {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-            }
-            assert_eq!(shared.page.borrow().live_delay_ms, 0);
-            assert_eq!(host.store.preceding_reads.get(), reads);
+            dispatch_live_timer(host);
             assert!(shared.composition.borrow().as_ref() == Some(&mark));
             assert_eq!(host.store.ends.get(), 0);
             assert_eq!(

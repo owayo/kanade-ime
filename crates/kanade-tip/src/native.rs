@@ -416,6 +416,7 @@ impl Shared {
         editing.manager.replace(manager);
         let mut doc = NativeDocument {
             accept_displayed: false,
+            live_preview: false,
             editing: &editing,
             shared: self.clone(),
         };
@@ -449,6 +450,7 @@ impl Shared {
         {
             let mut doc = NativeDocument {
                 accept_displayed: false,
+                live_preview: false,
                 editing,
                 shared: self.clone(),
             };
@@ -1001,6 +1003,7 @@ impl Shared {
         };
         if self
             .with_client(&context, |client, doc| {
+                doc.live_preview = page.live_delay_ms != 0;
                 match client.poll_with_preview(&page, doc) {
                     Ok(Some(page)) => self.show(&page),
                     Ok(None) if expired => {
@@ -1797,6 +1800,7 @@ fn is_enter(key: &Key) -> bool {
 
 struct NativeDocument<'a> {
     accept_displayed: bool,
+    live_preview: bool,
     editing: &'a Editing,
     shared: Rc<Shared>,
 }
@@ -1875,6 +1879,7 @@ impl Document for NativeDocument<'_> {
         let edit: ITfEditSession = ApplyEdit {
             shared: self.shared.clone(),
             context: self.editing.context.clone(),
+            live_preview: self.live_preview,
             reply: reply.clone(),
             _guard: ModuleGuard::new(),
         }
@@ -1979,17 +1984,22 @@ fn range_matches(range: &ITfRange, cookie: u32, surface: &str) -> bool {
 struct ApplyEdit {
     shared: Rc<Shared>,
     context: ITfContext,
+    live_preview: bool,
     reply: KeyReply,
     _guard: ModuleGuard,
 }
 impl ITfEditSession_Impl for ApplyEdit_Impl {
     fn DoEditSession(&self, cookie: u32) -> Result<()> {
-        if self.shared.departing.borrow().is_some() {
+        // The host can edit a mark without ending it while the timer is pending.
+        // Check its acknowledged spelling under the same write lock as SetText.
+        if self.live_preview || self.shared.departing.borrow().is_some() {
             let mark = self.shared.composition.borrow().clone();
             let surface = ipc::surface(&self.shared.preedit.borrow());
-            if let Some(mark) = mark
-                && !range_matches(&unsafe { mark.GetRange()? }, cookie, &surface)
-            {
+            let matches = match mark {
+                Some(mark) => range_matches(&unsafe { mark.GetRange()? }, cookie, &surface),
+                None => !self.live_preview,
+            };
+            if !matches {
                 return Err(TF_E_COMPOSITION_REJECTED.into());
             }
         }
