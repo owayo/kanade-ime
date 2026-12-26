@@ -4775,6 +4775,29 @@ fn field_with_disabled_keyboard_bypasses_conversion() -> Result<()> {
 }
 
 #[test]
+fn application_paths_are_bounded_in_utf8_before_reading_context() {
+    for (suffix, bytes) in [("", 256), ("2", 257)] {
+        let path = format!(r"C:\{}\input{suffix}.exe", "あ".repeat(81));
+        assert_eq!(path.len(), bytes);
+        let buffer: Vec<_> = path.encode_utf16().chain([0]).collect();
+        let len = buffer.len() - 1;
+        assert!(len < ipc::MAX_APP_BYTES);
+        let observed = application_context(&buffer, len, FieldScope::Ordinary, |_| Privacy::Normal);
+        if bytes == 256 {
+            assert_eq!(observed.app, path);
+            assert_eq!(observed.privacy(), Privacy::Normal);
+        } else {
+            assert_eq!(observed, ipc::Context::default());
+        }
+    }
+    // GetModuleFileNameW returns the buffer size if it had to cut the path.
+    let full = [b'x' as u16; 256];
+    let truncated =
+        application_context(&full, full.len(), FieldScope::Ordinary, |_| Privacy::Normal);
+    assert_eq!(truncated, ipc::Context::default());
+}
+
+#[test]
 fn field_with_private_scope_converts_without_reading_context() -> Result<()> {
     with_host(|host| {
         let server = serve(&[Reply::NormalCommit, Reply::PrivateCommit])?;

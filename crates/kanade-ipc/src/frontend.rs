@@ -378,6 +378,13 @@ impl<T: Transport> Client<T> {
         if self.blocked {
             return Some(true);
         }
+        // Restore and the key that follows it must use the same identity.
+        // A path prefix could identify a different application.
+        let context = if context.app.len() > MAX_APP_BYTES {
+            Context::default()
+        } else {
+            context
+        };
         if self.held {
             match self.resume(&key, &context, passed_through, document) {
                 Held::Restored => {}

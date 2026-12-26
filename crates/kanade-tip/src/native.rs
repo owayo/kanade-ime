@@ -2190,30 +2190,22 @@ impl ITfEditSession_Impl for ScopeEdit_Impl {
         if field == FieldScope::Bypass {
             return Ok(());
         }
-        let mut app_buffer = [0u16; 32768];
+        // A fitting UTF-8 identity uses at most as many UTF-16 units. Leave
+        // room for the terminator so a full buffer always means truncation.
+        let mut app_buffer = [0u16; ipc::MAX_APP_BYTES + 1];
         let len = unsafe { GetModuleFileNameW(None, &mut app_buffer) } as usize;
-        let app = app_buffer
-            .get(..len)
-            .and_then(|b| String::from_utf16(b).ok())
-            .unwrap_or_default();
-        let privacy = if field == FieldScope::Private {
-            Privacy::Private
-        } else if let Some(editing) = shared.editing.borrow().as_ref() {
-            editing.app_privacy
-        } else {
+        let mut observed = application_context(&app_buffer, len, field, |app| {
+            if let Some(editing) = shared.editing.borrow().as_ref() {
+                return editing.app_privacy;
+            }
             shared
                 .client
                 .try_borrow()
                 .ok()
-                .and_then(|c| c.as_ref().map(|c| c.privacy_for_app(&app)))
+                .and_then(|c| c.as_ref().map(|c| c.privacy_for_app(app)))
                 .unwrap_or(Privacy::Unknown)
-        };
-        let mut observed = ipc::Context {
-            privacy: privacy as i32,
-            app,
-            ..Default::default()
-        };
-        if self.read_text && privacy == Privacy::Normal {
+        });
+        if self.read_text && observed.privacy() == Privacy::Normal {
             let before = if let Some(composition) =
                 shared.composition.try_borrow().ok().and_then(|c| c.clone())
             {
@@ -2244,6 +2236,33 @@ impl ITfEditSession_Impl for ScopeEdit_Impl {
         Ok(())
     }
 }
+
+fn application_context(
+    buffer: &[u16],
+    len: usize,
+    field: FieldScope,
+    privacy_for_app: impl FnOnce(&str) -> Privacy,
+) -> ipc::Context {
+    let app = buffer
+        .get(..len)
+        .filter(|_| len < buffer.len())
+        .and_then(|path| String::from_utf16(path).ok())
+        .filter(|app| app.len() <= ipc::MAX_APP_BYTES)
+        .unwrap_or_default();
+    let privacy = if field == FieldScope::Private {
+        Privacy::Private
+    } else if app.is_empty() {
+        Privacy::Unknown
+    } else {
+        privacy_for_app(&app)
+    };
+    ipc::Context {
+        privacy: privacy as i32,
+        app,
+        ..Default::default()
+    }
+}
+
 // A later check for the same key can only make its field policy stricter.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum FieldScope {

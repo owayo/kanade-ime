@@ -5,19 +5,46 @@ use std::{cell::Cell, io, rc::Rc};
 struct Wire {
     welcome: Welcome,
     open: Rc<Cell<bool>>,
+    expected_context: Option<Context>,
 }
 impl Transport for Wire {
     fn exchange(&mut self, request: &Request) -> io::Result<Response> {
-        let Some(request::Body::Hello(hello)) = &request.body else {
-            panic!("expected an input handshake");
+        let (revision, event_seq, context) = match &request.body {
+            Some(request::Body::Hello(hello)) => {
+                assert!((hello.min_version..=hello.max_version).contains(&self.welcome.version));
+                return Ok(Response {
+                    body: Some(response::Body::Welcome(self.welcome.clone())),
+                });
+            }
+            Some(request::Body::Key(key)) => (key.revision, key.event_seq, &key.context),
+            Some(request::Body::Restore(restore)) => {
+                assert_eq!(restore.reading, "あ");
+                (restore.revision, restore.event_seq, &restore.context)
+            }
+            _ => panic!("unexpected input request"),
         };
-        assert!((hello.min_version..=hello.max_version).contains(&self.welcome.version));
+        assert_eq!(context, &self.expected_context);
+        let reading = if event_seq == 1 { "あ" } else { "あい" };
         Ok(Response {
-            body: Some(response::Body::Welcome(self.welcome.clone())),
+            body: Some(response::Body::Key(KeyReply {
+                revision,
+                event_seq,
+                consumed: true,
+                preedit: Some(Preedit {
+                    segments: vec![Segment {
+                        reading: reading.into(),
+                        value: reading.into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
         })
     }
-    fn notify(&mut self, _: &Request) -> io::Result<()> {
-        unreachable!("a policy query does not send keys or acknowledgements")
+    fn notify(&mut self, request: &Request) -> io::Result<()> {
+        assert!(matches!(&request.body, Some(request::Body::Ack(ack)) if ack.applied));
+        Ok(())
     }
     fn is_open(&mut self) -> bool {
         self.open.get()
@@ -39,6 +66,7 @@ fn wire(policy: Option<LearningPolicy>, legacy: Vec<String>) -> Wire {
             space_event: 0,
         },
         open: Rc::new(Cell::new(true)),
+        expected_context: None,
     }
 }
 fn policy(enabled: bool, excluded: &[&str]) -> Option<LearningPolicy> {
@@ -73,6 +101,57 @@ fn all_known_apps_are_normal_except_exclusions_and_unknown_identities() {
         disabled.privacy_for_app("com.example.First"),
         Privacy::Unknown
     );
+}
+#[test]
+fn keys_and_restore_share_the_utf8_application_limit() {
+    #[derive(Default)]
+    struct Doc(Vec<String>);
+    impl Document for Doc {
+        fn apply(&mut self, reply: &KeyReply) -> bool {
+            self.0.push(surface(reply.preedit.as_ref().unwrap()));
+            true
+        }
+        fn finish_reading(&mut self, _: &str) -> bool {
+            unreachable!()
+        }
+    }
+    for (suffix, bytes, privacy) in [("", 256, Privacy::Normal), ("2", 257, Privacy::Unknown)] {
+        let app = format!(r"C:\{}\input{suffix}.exe", "あ".repeat(81));
+        assert_eq!(app.len(), bytes);
+        // Even an optimistic caller must not send an oversized identity or its context.
+        let context = Context {
+            app,
+            privacy: Privacy::Normal as i32,
+            preceding_text: "前".into(),
+            surrounding_available: true,
+        };
+        let peer = |connection| {
+            let mut peer = wire(policy(true, &[]), vec![]);
+            peer.welcome.connection = connection;
+            peer.expected_context = Some(if privacy == Privacy::Normal {
+                context.clone()
+            } else {
+                Context::default()
+            });
+            peer
+        };
+        let first = peer(1);
+        let open = first.open.clone();
+        let mut client = Client::connect(first).unwrap();
+        assert_eq!(client.privacy_for_app(&context.app), privacy);
+        let mut doc = Doc::default();
+        let key = |text: &str| Key {
+            text: text.into(),
+            ..Default::default()
+        };
+        assert!(client.key(key("a"), context.clone(), false, &mut doc));
+        open.set(false);
+        assert!(client.needs_transport() && client.is_held());
+        client.reattach(peer(2)).unwrap();
+        assert!(client.key(key("i"), context, false, &mut doc));
+        assert_eq!(doc.0, ["あ", "あ", "あい"]);
+        assert!(!client.is_held());
+    }
 }
 #[test]
 fn older_engine_scope_never_becomes_all_apps() {

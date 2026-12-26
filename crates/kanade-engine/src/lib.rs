@@ -924,7 +924,7 @@ impl<C: ConversionEngine> Engine<C> {
                     || restore.reading.len() > MAX_PREEDIT
                     || restore.reading.chars().any(char::is_control)
                     || context.preceding_text.len() > MAX_CONTEXT
-                    || context.app.len() > 256
+                    || context.app.len() > MAX_APP_BYTES
                 {
                     return Err(Code::Invalid);
                 }
@@ -1300,7 +1300,7 @@ fn validate_key(request: &KeyRequest) -> Result<(), Code> {
     if key.text.len() > 32
         || key.text.contains('\0')
         || context.preceding_text.len() > MAX_CONTEXT
-        || context.app.len() > 256
+        || context.app.len() > MAX_APP_BYTES
         || key.modifiers > 15
         || SpecialKey::try_from(key.special).is_err()
         || (key.special != SpecialKey::None as i32 && !key.text.is_empty())

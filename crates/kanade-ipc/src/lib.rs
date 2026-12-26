@@ -22,6 +22,8 @@ pub const RESTORE_VERSION: u32 = 3;
 pub const OLDEST_VERSION: u32 = 1;
 pub const MAX_FRAME: usize = 1 << 20;
 pub const MAX_CONTEXT: usize = 2048;
+/// Maximum UTF-8 byte length of a complete application identity on the wire.
+pub const MAX_APP_BYTES: usize = 256;
 pub const MAX_PREEDIT: usize = 4096;
 pub const PAGE_SIZE: usize = 9;
 // These limits detect a peer that stopped answering. They are not latency
@@ -160,7 +162,7 @@ impl CandidatePage {
 /// or malformed identity never upgrades an unknown input context to normal.
 pub fn learning_app_allowed(app: &str, excluded: &[String]) -> bool {
     !app.is_empty()
-        && app.len() <= 256
+        && app.len() <= MAX_APP_BYTES
         && app.trim() == app
         && !app.chars().any(char::is_control)
         && !excluded.iter().any(|value| {
