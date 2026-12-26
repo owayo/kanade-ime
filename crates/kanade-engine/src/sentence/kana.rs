@@ -37,7 +37,44 @@ pub(super) fn drops_word(shown: &str, spelling: &str) -> bool {
     matches!(chars.next(), Some('一'..='鿿'))
         && chars.next().is_none()
         && !spelling.is_empty()
-        && spelling.chars().all(hiragana)
+        && (spelling.chars().all(hiragana) || spelling.chars().all(katakana))
+}
+
+/// A neighbouring noun without an inflection or a particle.
+pub(super) fn bare_compound(word: &str) -> bool {
+    word.chars().count() >= 2 && word.chars().all(|c| matches!(c, '一'..='鿿'))
+}
+
+/// Two kanji with an attached ending. Bare homophones are still ranked
+/// with the ordinary dictionary costs.
+pub(super) fn inflected_compound(word: &str) -> bool {
+    let mut chars = word.chars();
+    matches!(chars.next(), Some('一'..='鿿'))
+        && matches!(chars.next(), Some('一'..='鿿'))
+        && !chars.as_str().is_empty()
+        && chars.all(hiragana)
+}
+
+/// The candidate either inserts kanji into the kana following a retained
+/// stem, or spells out part of a prefixed compound in kana.
+pub(super) fn changes_script_inside(shown: &str, spelling: &str) -> bool {
+    let kanji = |c| matches!(c, '一'..='鿿');
+    let Some(first) = shown.chars().next() else {
+        return false;
+    };
+    let Some(rest) = spelling.strip_prefix(first) else {
+        return false;
+    };
+    let tail = &shown[first.len_utf8()..];
+    if kanji(first) {
+        !tail.is_empty() && tail.chars().all(hiragana) && rest.contains(kanji)
+    } else {
+        hiragana(first)
+            && tail.chars().take(2).filter(|&c| kanji(c)).count() == 2
+            && rest.starts_with(hiragana)
+            && rest.chars().filter(|&c| kanji(c)).count()
+                < tail.chars().filter(|&c| kanji(c)).count()
+    }
 }
 
 /// A single kanji stem with its kana ending left intact, e.g. 泳ぐ → およぐ.
@@ -183,6 +220,22 @@ pub(super) fn respellable(shown: &[&str], spelling: &str, mut before: Option<cha
 #[cfg(test)]
 mod tests {
     use super::{drops_stem, respellable};
+
+    #[test]
+    fn distinguish_spelling_inside_a_word_from_a_new_stem() {
+        use super::{changes_script_inside, inflected_compound};
+        assert!(changes_script_inside("持ちかえる", "持ち帰る"));
+        assert!(changes_script_inside("お茶碗", "おちゃ碗"));
+        assert!(changes_script_inside("お茶碗", "おちゃわん"));
+        assert!(!changes_script_inside("持ちかえる", "餅買える"));
+        assert!(!changes_script_inside("お茶", "おちゃ"));
+        assert!(!changes_script_inside("お茶碗", "お皿"));
+        assert!(!changes_script_inside("", "漢字"));
+        assert!(inflected_compound("公園を"));
+        assert!(!inflected_compound("公園"));
+        assert!(!inflected_compound("公園前"));
+        assert!(!inflected_compound("書いた"));
+    }
 
     #[test]
     fn only_a_partial_compound_edit_or_a_repeated_word_is_small() {

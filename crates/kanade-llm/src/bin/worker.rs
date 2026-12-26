@@ -633,6 +633,7 @@ mod llama {
             profile: &Profile,
             preview: &profile::Preview,
         ) -> Result<Self, Fault> {
+            let started = Instant::now();
             let path = CString::new(path).map_err(|_| Fault::ModelUnreadable)?;
             // SAFETY: plain C calls with valid, NUL-terminated arguments. The
             // override array ends with an empty key as the API requires.
@@ -745,6 +746,9 @@ mod llama {
                     && let Some(&[dot]) = runtime.tokenize("・")?.as_deref()
                 {
                     runtime.dot = Some((dot, preview.dot));
+                }
+                if let Some(n) = runtime.backoff.loaded(started, Instant::now()) {
+                    runtime.set_threads(n);
                 }
                 Ok(runtime)
             }

@@ -8,29 +8,55 @@ use std::time::{Duration, Instant};
 /// Only timings survive a request, never the batch or its contents.
 pub(super) struct Backoff {
     normal: u8,
-    retry: Option<Instant>,
+    serial: Option<Serial>,
+}
+
+struct Serial {
+    since: Instant,
+    last_batch: Instant,
 }
 
 impl Backoff {
     pub(super) fn new(normal: u8) -> Self {
         Self {
             normal,
-            retry: None,
+            serial: None,
+        }
+    }
+
+    /// A slow cold start can leave little time for the first decode.
+    /// Avoid waiting for a second stall in that request.
+    pub(super) fn loaded(&mut self, started: Instant, now: Instant) -> Option<u8> {
+        if self.normal > 1 && now.duration_since(started) >= Duration::from_millis(125) {
+            self.enter_serial(now)
+        } else {
+            None
         }
     }
 
     /// Restore parallelism between requests only. If the probe stalls,
     /// the very next batch can switch back to serial execution.
     pub(super) fn begin(&mut self, now: Instant) -> Option<u8> {
-        if now < self.retry? {
+        let serial = self.serial.as_ref()?;
+        let elapsed = now.duration_since(serial.since);
+        // Probing every three seconds can repeatedly stall a busy queue.
+        // Prefer a gap between conversions, but still probe on long bursts.
+        if elapsed < Duration::from_secs(3)
+            || (elapsed < Duration::from_secs(30)
+                && now.duration_since(serial.last_batch) < Duration::from_millis(400))
+        {
             return None;
         }
-        self.retry = None;
+        self.serial = None;
         Some(self.normal)
     }
 
     pub(super) fn observe(&mut self, started: Instant, now: Instant, tokens: usize) -> Option<u8> {
-        if self.normal <= 1 || self.retry.is_some() {
+        if let Some(serial) = self.serial.as_mut() {
+            serial.last_batch = now;
+            return None;
+        }
+        if self.normal <= 1 {
             return None;
         }
         // A long prompt can take longer than a search step even on an idle
@@ -39,7 +65,14 @@ impl Backoff {
         if now.duration_since(started) < Duration::from_millis(stall) {
             return None;
         }
-        self.retry = Some(now + Duration::from_secs(3));
+        self.enter_serial(now)
+    }
+
+    fn enter_serial(&mut self, now: Instant) -> Option<u8> {
+        self.serial = Some(Serial {
+            since: now,
+            last_batch: now,
+        });
         Some(1)
     }
 }
@@ -93,10 +126,38 @@ mod tests {
         assert_eq!(policy.observe(start, slow, 2), Some(1));
         assert_eq!(policy.begin(slow), None);
         let next = slow + Duration::from_secs(3);
-        assert_eq!(policy.observe(slow, next, 2), None);
+        assert_eq!(policy.begin(next - Duration::from_millis(1)), None);
         assert_eq!(policy.begin(next), Some(3));
         assert_eq!(policy.begin(next), None);
         assert_eq!(policy.observe(start, slow, 2), Some(1));
+    }
+
+    #[test]
+    fn serial_batches_defer_the_probe_until_a_pause_or_the_limit() {
+        let start = Instant::now();
+        let slow = start + Duration::from_millis(80);
+        for (seconds, pause) in [(5, 400), (30, 1)] {
+            let mut policy = Backoff::new(2);
+            assert_eq!(policy.observe(start, slow, 32), Some(1));
+            let probe = slow + Duration::from_secs(seconds);
+            let last = probe - Duration::from_millis(pause);
+            assert_eq!(policy.observe(slow, last, 2), None);
+            assert_eq!(policy.begin(probe - Duration::from_millis(1)), None);
+            assert_eq!(policy.begin(probe), Some(2));
+            assert_eq!(policy.begin(probe), None);
+        }
+    }
+
+    #[test]
+    fn only_a_slow_cold_start_reduces_the_first_request() {
+        let start = Instant::now();
+        let mut policy = Backoff::new(2);
+        let slow = start + Duration::from_millis(125);
+        assert_eq!(policy.loaded(start, start), None);
+        assert_eq!(Backoff::new(1).loaded(start, slow), None);
+        assert_eq!(policy.loaded(start, slow), Some(1));
+        assert_eq!(policy.begin(slow), None);
+        assert_eq!(policy.begin(slow + Duration::from_secs(3)), Some(2));
     }
 
     #[test]

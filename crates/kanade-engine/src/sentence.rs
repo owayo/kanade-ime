@@ -74,6 +74,8 @@ struct EditCosts {
     stem: f32,
     // Exactly one alternative beats the display before applying costs.
     sole_leader: bool,
+    // A leading path erases a whole word using a lower dictionary choice.
+    unstable_word: bool,
 }
 
 impl Searched {
@@ -84,6 +86,7 @@ impl Searched {
     fn costs(&self, shown: &Path, alternatives: &[Path], change: f32, margin: f32) -> EditCosts {
         let mut protect = self.lattice.segments.len() == 1;
         let mut leaders = 0;
+        let mut unstable_word = false;
         for path in alternatives {
             let lead = path.score - shown.score;
             if lead > 0.0 {
@@ -98,13 +101,30 @@ impl Searched {
                     .is_some()
             {
                 protect = true;
+                unstable_word |= self.replaces_late_word(path);
             }
         }
         EditCosts {
             change,
             stem: if protect { 2.0 * margin } else { 0.0 },
             sole_leader: leaders == 1,
+            unstable_word,
         }
+    }
+
+    // Spans skip segments. Only use the one-to-one alignment here.
+    fn replaces_late_word(&self, path: &Path) -> bool {
+        let segments = &self.lattice.segments;
+        if path.steps.len() != segments.len() || path.steps.iter().any(|s| s & SPAN_STEP != 0) {
+            return false;
+        }
+        path.steps.iter().zip(segments).any(|(&step, choices)| {
+            step > 2
+                && choices
+                    .first()
+                    .zip(choices.get(usize::from(step)))
+                    .is_some_and(|(shown, word)| kana::drops_word(shown, word))
+        })
     }
 
     fn adjusted_score(&self, path: &Path, costs: EditCosts) -> Option<f32> {
@@ -125,35 +145,86 @@ impl Searched {
                 value -= costs.change + self.spans.get(place)?.0;
                 at = usize::from(span.end);
             } else {
-                let choices = self.lattice.segments.get(at)?;
+                if at >= self.lattice.segments.len() {
+                    return None;
+                }
                 if place > 0 {
-                    let shown = choices.first()?;
-                    let spelling = choices.get(place)?;
-                    let to_kana = kana::drops_stem(shown, spelling);
-                    let near = place <= 2;
-                    let stem = to_kana || kana::drops_stem(spelling, shown);
-                    // Keep the full cost for transliterations. The first
-                    // alternative can turn a name into an unrelated word.
-                    value -= if isolated && near && stem && !self.lattice.context.is_empty() {
-                        0.0
-                    } else if isolated && place == 1 && kana::small_edit(shown, spelling) {
-                        costs.change * 0.5
-                    } else {
-                        costs.change
-                    };
-                    // With no neighbouring segment, a spelling outside
-                    // the first three needs a stronger lead.
-                    if single && !near {
-                        value -= costs.change;
-                    }
-                    if to_kana || (!single && kana::drops_word(shown, spelling)) {
-                        value -= costs.stem;
-                    }
+                    value = self.adjust_segment(value, at, place, costs, isolated)?;
                 }
                 at += 1;
             }
         }
         (at == self.lattice.segments.len()).then_some(value)
+    }
+
+    fn adjust_segment(
+        &self,
+        mut value: f32,
+        at: usize,
+        place: usize,
+        costs: EditCosts,
+        isolated: bool,
+    ) -> Option<f32> {
+        let single = self.lattice.segments.len() == 1;
+        let choices = self.lattice.segments.get(at)?;
+        let shown = choices.first()?;
+        let spelling = choices.get(place)?;
+        let to_kana = kana::drops_stem(shown, spelling);
+        let near = place <= 2;
+        let stem = to_kana || kana::drops_stem(spelling, shown);
+        // Keep the full cost for transliterations. The first
+        // alternative can turn a name into an unrelated word.
+        value -= if isolated && near && stem && !self.lattice.context.is_empty() {
+            0.0
+        } else if isolated && place == 1 && kana::small_edit(shown, spelling) {
+            costs.change * 0.5
+        } else {
+            costs.change
+        };
+        // With no neighbouring segment, a spelling outside
+        // the first three needs a stronger lead.
+        if single && !near {
+            value -= costs.change;
+        }
+        if to_kana || (!single && kana::drops_word(shown, spelling)) {
+            value -= costs.stem;
+        }
+        // A low-ranked transliteration can drag its neighbours
+        // along. In a contested window also charge for changing
+        // those neighbours on paths that keep the word.
+        if costs.unstable_word {
+            value -= costs.change;
+            if !near && kana::drops_word(shown, spelling) {
+                value -= costs.stem;
+            }
+        }
+        if single {
+            // An internal script change loses both the stem
+            // boundary and the original spelling of the ending.
+            if kana::changes_script_inside(shown, spelling) {
+                value -= 2.0 * costs.stem + costs.change;
+            } else if place > 1
+                && self.lattice.context.chars().count() <= 2
+                && kana::inflected_compound(shown)
+            {
+                value -= costs.stem;
+            }
+        } else if self.lattice.context.is_empty()
+            && ((at == 0
+                && self
+                    .lattice
+                    .segments
+                    .get(1)
+                    .and_then(|choices| choices.first())
+                    .is_some_and(|next| kana::bare_compound(next))
+                && kana::inflected_compound(shown)
+                && kana::inflected_compound(spelling)
+                && !kana::small_edit(shown, spelling))
+                || (stem && !to_kana && shown.chars().count() >= 4))
+        {
+            value -= costs.change;
+        }
+        Some(value)
     }
 }
 
@@ -1695,6 +1766,98 @@ mod tests {
         let costs = search.costs(&shown, &paths, 1.5, 3.0);
         assert_eq!(search.adjusted_score(&paths[0], costs), Some(-7.5));
         assert_eq!(search.adjusted_score(&paths[1], costs), Some(-13.0));
+    }
+
+    #[test]
+    fn protect_a_neighbour_only_if_a_low_ranked_reading_can_win() {
+        use super::{Path, Searched, Spellings};
+        let search = Searched {
+            lattice: Spellings {
+                context: "近くの".into(),
+                reading: "モリノナカ".into(),
+                segments: vec![
+                    vec!["森".into(), "守".into(), "盛".into(), "モリ".into()],
+                    vec!["の中".into(), "の仲".into()],
+                ],
+                spans: vec![],
+            },
+            spans: vec![],
+        };
+        let path = |steps: [u16; 2], score| Path {
+            score,
+            steps: steps.to_vec(),
+            text: String::new(),
+        };
+        let shown = path([0, 0], -24.0);
+        let next = path([0, 1], -18.5);
+        for steps in [[3, 0], [2, 1], [4, 1]] {
+            let costs = search.costs(&shown, &[path(steps, -10.0)], 1.5, 3.0);
+            assert!(!costs.unstable_word);
+        }
+        let both = path([3, 1], -8.0);
+        let costs = search.costs(&shown, std::slice::from_ref(&both), 1.5, 3.0);
+        assert!(costs.unstable_word);
+        assert_eq!(search.adjusted_score(&next, costs), Some(-21.5));
+        assert_eq!(search.adjusted_score(&both, costs), Some(-26.0));
+    }
+
+    #[test]
+    fn a_single_segment_needs_support_to_change_the_middle_or_a_compound() {
+        use super::{Path, Searched, Spellings};
+        let score = |context: &str, words: &[&str], place| {
+            let search = Searched {
+                lattice: Spellings {
+                    context: context.into(),
+                    reading: String::new(),
+                    segments: vec![words.iter().map(|s| s.to_string()).collect()],
+                    spans: vec![],
+                },
+                spans: vec![],
+            };
+            let path = |step, score| Path {
+                score,
+                steps: vec![step],
+                text: String::new(),
+            };
+            let alt = path(place, -1.0);
+            let costs = search.costs(&path(0, -10.0), std::slice::from_ref(&alt), 1.5, 3.0);
+            search.adjusted_score(&alt, costs)
+        };
+        assert_eq!(score("家に", &["持ちかえる", "持ち帰る"], 1), Some(-16.0));
+        let words = &["機関を", "期間を", "器官を"];
+        assert_eq!(score("", words, 1), Some(-2.5));
+        assert_eq!(score("この", words, 2), Some(-8.5));
+        assert_eq!(score("呼吸の", words, 2), Some(-2.5));
+    }
+
+    #[test]
+    fn without_context_a_following_verb_still_disambiguates_the_noun() {
+        use super::{Path, Searched, Spellings};
+        let score = |context: &str, shown: &str, other: &str, next: &str| {
+            let search = Searched {
+                lattice: Spellings {
+                    context: context.into(),
+                    reading: String::new(),
+                    segments: vec![vec![shown.into(), other.into()], vec![next.into()]],
+                    spans: vec![],
+                },
+                spans: vec![],
+            };
+            let path = |step, score| Path {
+                score,
+                steps: vec![step, 0],
+                text: String::new(),
+            };
+            let alt = path(1, -1.0);
+            let costs = search.costs(&path(0, -6.0), std::slice::from_ref(&alt), 1.5, 3.0);
+            search.adjusted_score(&alt, costs)
+        };
+        assert_eq!(score("", "公園の", "講演の", "予定"), Some(-4.0));
+        assert_eq!(score("", "公園を", "講演を", "聞く"), Some(-2.5));
+        assert_eq!(score("次の", "公園の", "講演の", "予定"), Some(-2.5));
+        assert_eq!(score("", "かいて", "書いて", "ある"), Some(-2.5));
+        assert_eq!(score("", "えがいて", "描いて", "ある"), Some(-4.0));
+        assert_eq!(score("絵を", "えがいて", "描いて", "ある"), Some(-1.0));
     }
 
     #[test]
