@@ -125,6 +125,8 @@ pub struct Client<T> {
     event_seq: u64,
     applied_seq: u64,
     last_reading: String,
+    // Only a caret in unconverted text has an offset in the reading.
+    last_cursor_utf16: Option<u32>,
     policy: KeyPolicySummary,
     // A peer advertising an initial key policy can resolve the current
     // idle-space setting itself when the host delivers a key in one call.
@@ -222,6 +224,7 @@ impl<T: Transport> Client<T> {
             event_seq: 0,
             applied_seq: 0,
             last_reading: String::new(),
+            last_cursor_utf16: None,
             policy: KeyPolicySummary {
                 enabled: true,
                 idle_space,
@@ -369,6 +372,7 @@ impl<T: Transport> Client<T> {
         if context.privacy == Privacy::Password as i32 {
             self.transport = None;
             self.last_reading.clear();
+            self.last_cursor_utf16 = None;
             self.policy = KeyPolicySummary::default();
             self.blocked = false;
             self.held = false;
@@ -607,6 +611,7 @@ impl<T: Transport> Client<T> {
         };
         if applied {
             self.last_reading = reply.preedit.as_ref().map(reading).unwrap_or_default();
+            self.last_cursor_utf16 = reply.preedit.as_ref().and_then(Preedit::reading_cursor);
             self.policy = reply.key_policy.unwrap_or_default();
         }
         if self
@@ -709,6 +714,7 @@ impl<T: Transport> Client<T> {
     }
     fn release(&mut self) {
         self.last_reading.clear();
+        self.last_cursor_utf16 = None;
         self.policy.composing = false;
         self.held = false;
         self.stranded = false;
@@ -767,9 +773,14 @@ impl<T: Transport> Client<T> {
             self.strand();
             return Held::Used;
         };
-        if self.version < RESTORE_VERSION {
-            // This engine cannot adopt a reading. Keep the connection for
-            // the composition that follows the user's Enter or Escape.
+        let end = utf16_len(&self.last_reading);
+        let cursor = self.last_cursor_utf16.unwrap_or(end);
+        if self.version < RESTORE_VERSION
+            || (self.version < RESTORE_CURSOR_VERSION && cursor != end)
+            || utf16_to_scalar(&self.last_reading, cursor).is_none()
+        {
+            // A legacy restore always puts the caret at the end. Never send
+            // the next edit there if the document accepted another position.
             self.stranded = true;
             record(Event::RestoreFailed);
             return Held::Used;
@@ -780,6 +791,11 @@ impl<T: Transport> Client<T> {
                 event_seq: seq,
                 reading: self.last_reading.clone(),
                 context: Some(context.clone()),
+                cursor_utf16: if self.version >= RESTORE_CURSOR_VERSION {
+                    self.last_cursor_utf16
+                } else {
+                    None
+                },
             })),
         };
         self.event_seq = seq;
@@ -793,7 +809,7 @@ impl<T: Transport> Client<T> {
                 && reply
                     .preedit
                     .as_ref()
-                    .is_some_and(|preedit| reading(preedit) == self.last_reading) =>
+                    .is_some_and(|preedit| preedit.matches_reading(&self.last_reading, cursor)) =>
             {
                 self.held = false;
                 if !self.accept(&reply, seq, document) || self.held {

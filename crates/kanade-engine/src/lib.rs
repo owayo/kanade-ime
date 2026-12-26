@@ -939,7 +939,9 @@ impl<C: ConversionEngine> Engine<C> {
                 }))
             }
             request::Body::Restore(restore) => {
-                if session.version < RESTORE_VERSION {
+                if session.version < RESTORE_VERSION
+                    || (session.version < RESTORE_CURSOR_VERSION && restore.cursor_utf16.is_some())
+                {
                     return Err(Code::Invalid);
                 }
                 if let Some(reply) = duplicate(session, request, restore.event_seq)? {
@@ -958,6 +960,9 @@ impl<C: ConversionEngine> Engine<C> {
                 if restore.reading.is_empty()
                     || restore.reading.len() > MAX_PREEDIT
                     || restore.reading.chars().any(char::is_control)
+                    || restore
+                        .cursor_utf16
+                        .is_some_and(|cursor| utf16_to_scalar(&restore.reading, cursor).is_none())
                     || context.preceding_text.len() > MAX_CONTEXT
                     || context.app.len() > MAX_APP_BYTES
                 {
@@ -985,15 +990,22 @@ impl<C: ConversionEngine> Engine<C> {
                 };
                 session.preceding = preceding.to_owned();
                 session.literal_spelling = None;
-                let mut snapshot = match self.backend.restore(session.id, &restore.reading) {
-                    Ok(snapshot) => snapshot,
-                    // The session is empty again; only this request failed.
-                    Err(kanade_mozc::Error::Unrestorable) => return Err(Code::Invalid),
-                    Err(_) => return Err(Code::Unavailable),
-                };
+                let cursor = restore
+                    .cursor_utf16
+                    .unwrap_or_else(|| utf16_len(&restore.reading));
+                let mut snapshot =
+                    match self
+                        .backend
+                        .restore_at(session.id, &restore.reading, cursor)
+                    {
+                        Ok(snapshot) => snapshot,
+                        // The session is empty again; only this request failed.
+                        Err(kanade_mozc::Error::Unrestorable) => return Err(Code::Invalid),
+                        Err(_) => return Err(Code::Unavailable),
+                    };
                 if snapshot.commit.is_some()
                     || snapshot.converting
-                    || reading(&snapshot.preedit) != restore.reading
+                    || !snapshot.preedit.matches_reading(&restore.reading, cursor)
                 {
                     self.backend
                         .reset(session.id)

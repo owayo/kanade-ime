@@ -213,16 +213,27 @@ pub trait ConversionEngine {
     /// Bounds all calls made until the next change. `None` restores the
     /// per-call limit. An engine sets this once per request.
     fn set_deadline(&mut self, _deadline: Option<Instant>) {}
-    /// Rebuilds an unconverted composition from a kana reading in an empty
-    /// session. Nothing is committed or learned.
     /// False once the worker process itself failed and must be restarted. An
     /// error from a healthy worker concerns one session only.
     fn healthy(&self) -> bool {
         true
     }
+    /// Rebuilds an unconverted reading at its end. Nothing is committed or learned.
     /// `Error::Unrestorable` means the session is empty and usable.
     fn restore(&mut self, _session: SessionId, _reading: &str) -> Result<Snapshot> {
         Err(Error::Unrestorable)
+    }
+    /// Restore at an acknowledged UTF-16 boundary in the reading.
+    fn restore_at(
+        &mut self,
+        session: SessionId,
+        reading: &str,
+        cursor_utf16: u32,
+    ) -> Result<Snapshot> {
+        if cursor_utf16 != ipc::utf16_len(reading) {
+            return Err(Error::Unrestorable);
+        }
+        self.restore(session, reading)
     }
 }
 /// The half of an exchange in which the pipe to the worker failed.
@@ -1143,16 +1154,28 @@ impl Mozc {
         op: SessionOp,
         candidate: Option<i32>,
     ) -> Result<Snapshot> {
+        self.send_command(
+            step,
+            id,
+            pb::SessionCommand {
+                r#type: op as i32,
+                id: candidate,
+                ..Default::default()
+            },
+        )
+    }
+    fn send_command(
+        &mut self,
+        step: Step,
+        id: SessionId,
+        command: pb::SessionCommand,
+    ) -> Result<Snapshot> {
         let output = self.call(
             step,
             pb::Input {
                 r#type: Op::SendCommand as i32,
                 id: Some(id.0),
-                command: Some(pb::SessionCommand {
-                    r#type: op as i32,
-                    id: candidate,
-                    ..Default::default()
-                }),
+                command: Some(command),
                 ..Default::default()
             },
         )?;
@@ -1584,6 +1607,9 @@ impl ConversionEngine for Mozc {
         !self.process.failed
     }
     fn restore(&mut self, id: SessionId, reading: &str) -> Result<Snapshot> {
+        self.restore_at(id, reading, ipc::utf16_len(reading))
+    }
+    fn restore_at(&mut self, id: SessionId, reading: &str, cursor_utf16: u32) -> Result<Snapshot> {
         if reading.is_empty()
             || self
                 .sessions
@@ -1592,6 +1618,7 @@ impl ConversionEngine for Mozc {
         {
             return Err(Error::Protocol);
         }
+        let cursor = ipc::utf16_to_scalar(reading, cursor_utf16).ok_or(Error::Unrestorable)?;
         // The worker reports romaji that is still waiting for its vowel as
         // fullwidth Latin at the end of the reading. Kana before it is inserted
         // as already composed text; the waiting letters are typed again, so
@@ -1651,11 +1678,29 @@ impl ConversionEngine for Mozc {
                 "",
             );
         }
+        // One absolute move keeps restoration bounded even for a long reading.
+        // Leave a waiting romaji suffix untouched when already at the target.
+        if let Ok(snapshot) = &restored
+            && snapshot.commit.is_none()
+            && !snapshot.converting
+            && snapshot.preedit.cursor_utf16 != cursor_utf16
+            && ipc::reading(&snapshot.preedit) == reading
+        {
+            restored = self.send_command(
+                Step::Restore,
+                id,
+                pb::SessionCommand {
+                    r#type: SessionOp::MoveCursor as i32,
+                    cursor_position: Some(cursor),
+                    ..Default::default()
+                },
+            );
+        }
         match restored {
             Ok(snapshot)
                 if snapshot.commit.is_none()
                     && !snapshot.converting
-                    && ipc::reading(&snapshot.preedit) == reading =>
+                    && snapshot.preedit.matches_reading(reading, cursor_utf16) =>
             {
                 Ok(snapshot)
             }
