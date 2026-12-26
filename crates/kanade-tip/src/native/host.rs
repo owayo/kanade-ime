@@ -3109,7 +3109,12 @@ fn live_timer_preserves_the_hosts_replacement() -> Result<()> {
         let mark = shared.composition.borrow().clone().ok_or_else(failure)?;
 
         // The host replaces one UTF-16 unit without ending the composition.
-        host.store.text.borrow_mut()[4] = 'C' as u16;
+        *host
+            .store
+            .text
+            .borrow_mut()
+            .get_mut(4)
+            .ok_or_else(failure)? = 'C' as u16;
         let sink = host.store.sink.borrow().clone().ok_or_else(failure)?;
         sink.OnTextChange(
             TEXT_STORE_TEXT_CHANGE_FLAGS(0),
@@ -4888,13 +4893,13 @@ fn preceding_text_preserves_complete_characters_at_the_utf16_limit() -> Result<(
 #[test]
 fn preceding_text_rejects_unpaired_surrogates() -> Result<()> {
     let mut text = vec!['あ' as u16; 512];
-    text[0] = 0xdc00;
+    *text.first_mut().ok_or_else(failure)? = 0xdc00;
     check_preceding_text(text.clone(), None)?;
     text.insert(0, 'あ' as u16);
     check_preceding_text(text, None)?;
     for invalid in [0xdc00, 0xd800] {
         let mut text: Vec<_> = format!("😀{}", "あ".repeat(511)).encode_utf16().collect();
-        text[2] = invalid;
+        *text.get_mut(2).ok_or_else(failure)? = invalid;
         check_preceding_text(text, None)?;
     }
     Ok(())
