@@ -1064,7 +1064,7 @@ fn show_settings(cx: &mut App) {
                 display_id: display,
                 window_min_size: Some(WINDOW_MIN_SIZE),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Kanade の設定".into()),
+                    title: Some(concat!("Kanade の設定 v", env!("CARGO_PKG_VERSION")).into()),
                     ..Default::default()
                 }),
                 ..Default::default()

@@ -2806,6 +2806,7 @@ dependencies = [
  "kanade-ipc",
  "kanade-llm",
  "kanade-mozc",
+ "kanade-winres",
  "noslop",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -2815,6 +2816,7 @@ dependencies = [
  "serde_json",
  "toml 1.2.3+spec-1.1.0",
  "unicode-segmentation",
+ "windows 0.62.2",
 ]
 
 [[package]]

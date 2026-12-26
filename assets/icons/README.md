@@ -1,6 +1,6 @@
 # Icon assets
 
-`app.png` is the application and settings artwork. The settings header uses it at 44 points.
+`app.png` is the application and settings artwork. The settings header uses it at 44 points. On Windows the native settings executable embeds the same artwork in icon group 1, which GPUI uses for the window class. The build script and the header share the same resampling code.
 
 `input-template.png` is the user-selected rounded-square Mincho mark from [concept 01](designs/rounded-mincho-v1/variant-01.png), exported with the built-in image generation tool. Its black silhouette has a transparent background and a transparent character-shaped cutout; it is an alpha mask, not a black background. No font is loaded to render the mark. The [export prompt](designs/rounded-mincho-v1/export-prompt.md) records the production request.
 

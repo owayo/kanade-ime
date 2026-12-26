@@ -30,6 +30,17 @@ fn hiragana(c: char) -> bool {
     ('ぁ'..='ゖ').contains(&c)
 }
 
+/// A single kanji stem with its kana ending left intact, e.g. 泳ぐ → およぐ.
+/// A competing kanji spelling is still a normal conversion.
+pub(super) fn drops_stem(shown: &str, spelling: &str) -> bool {
+    let mut chars = shown.chars();
+    matches!(chars.next(), Some('一'..='鿿'))
+        && !chars.as_str().is_empty()
+        && spelling
+            .strip_suffix(chars.as_str())
+            .is_some_and(|stem| !stem.is_empty() && spelling.chars().all(hiragana))
+}
+
 fn katakana(c: char) -> bool {
     matches!(c, 'ァ'..='ヺ' | 'ー')
 }
@@ -84,6 +95,15 @@ fn as_hiragana(c: char) -> Option<char> {
 /// of one segment or of several in a row. `before` is the character displayed
 /// ahead of them.
 pub(super) fn respellable(shown: &[&str], spelling: &str, mut before: Option<char>) -> bool {
+    // A change of a nearby noun should not also turn a polite prefix into
+    // kanji. Keep the dictionary form when the rest of the word is identical.
+    if let [word] = shown
+        && let Some(rest) = word.strip_prefix(['お', 'ご'])
+        && matches!(rest.chars().next(), Some('一'..='鿿'))
+        && spelling.strip_prefix('御') == Some(rest)
+    {
+        return false;
+    }
     let spelling: Vec<char> = spelling.chars().collect();
     let whole: Vec<char> = shown.iter().flat_map(|segment| segment.chars()).collect();
     if respelled(&whole, &spelling, as_hiragana) >= KATAKANA {
@@ -123,7 +143,29 @@ pub(super) fn respellable(shown: &[&str], spelling: &str, mut before: Option<cha
 
 #[cfg(test)]
 mod tests {
-    use super::respellable;
+    use super::{drops_stem, respellable};
+
+    #[test]
+    fn a_kana_reading_must_keep_the_entire_ending() {
+        assert!(drops_stem("泳ぐ", "およぐ"));
+        assert!(drops_stem("取って", "とって"));
+        assert!(!drops_stem("取って", "撮って"));
+        assert!(!drops_stem("泳ぐ", "およぎ"));
+        assert!(!drops_stem("泳ぐ", "ぐ"));
+        assert!(!drops_stem("来月", "らいげつ"));
+        assert!(!drops_stem("来", "き"));
+        assert!(!drops_stem("およぐ", "およぐ"));
+    }
+
+    #[test]
+    fn keep_the_prefix_only_for_an_otherwise_unchanged_word() {
+        assert!(!respellable(&["ご案内を"], "御案内を", None));
+        assert!(!respellable(&["お礼に"], "御礼に", None));
+        assert!(respellable(&["ご"], "御", None));
+        assert!(respellable(&["ごはん"], "御飯", None));
+        assert!(respellable(&["お返し"], "御菓子", None));
+        assert!(respellable(&["御礼"], "お礼", None));
+    }
 
     #[test]
     fn the_words_after_a_katakana_name_are_not_written_in_katakana() {

@@ -10,10 +10,10 @@ pub struct Image {
 
 impl Image {
     /// `rgba` holds `size * size` pixels. Icon directories store a size in one
-    /// byte, which limits it to 255.
+    /// byte, where zero stands for 256 pixels.
     pub fn new(size: u32, rgba: Vec<u8>) -> Result<Self, Error> {
-        if !(1..=255).contains(&size) {
-            return Err(Error::Icon("size must be between 1 and 255 pixels"));
+        if !(1..=256).contains(&size) {
+            return Err(Error::Icon("size must be between 1 and 256 pixels"));
         }
         if rgba.len() != (size * size * 4) as usize {
             return Err(Error::Icon("does not hold four bytes for every pixel"));
@@ -211,9 +211,19 @@ mod tests {
     }
 
     #[test]
+    fn largest_image_uses_zero_in_both_directories_and_full_bitmap_dimensions() {
+        let images = [Image::new(256, vec![0; 256 * 256 * 4]).unwrap()];
+        assert_eq!(group(&images, 1).unwrap()[6..8], [0, 0]);
+        assert_eq!(file(&images).unwrap()[6..8], [0, 0]);
+        let bitmap = images[0].bitmap();
+        assert_eq!(long(&bitmap, 4), 256);
+        assert_eq!(long(&bitmap, 8), 512);
+    }
+
+    #[test]
     fn rejects_images_the_formats_cannot_describe() {
         assert!(Image::new(0, Vec::new()).is_err());
-        assert!(Image::new(256, vec![0; 256 * 256 * 4]).is_err());
+        assert!(Image::new(257, vec![0; 257 * 257 * 4]).is_err());
         assert!(Image::new(2, vec![0; 15]).is_err());
         assert!(group(&[], 1).is_err());
         assert!(file(&[]).is_err());

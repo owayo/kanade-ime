@@ -68,6 +68,61 @@ struct Searched {
     spans: Vec<(f32, Option<String>)>,
 }
 
+impl Searched {
+    // Charge every path in the window the same price for the same kana.
+    // Otherwise a change shared by two paths can reverse their choice of
+    // an unrelated word. Leave isolated edits in a phrase alone unless a
+    // competing multi-segment correction also has a plausible lead.
+    fn stem_cost(&self, paths: &[Path], margin: f32) -> f32 {
+        let Some((shown, rest)) = paths.split_first() else {
+            return 0.0;
+        };
+        if self.lattice.segments.len() == 1
+            || rest.iter().any(|path| {
+                path.score - shown.score >= margin
+                    && path
+                        .steps
+                        .iter()
+                        .filter(|&&step| step != 0)
+                        .nth(1)
+                        .is_some()
+            })
+        {
+            2.0 * margin
+        } else {
+            0.0
+        }
+    }
+
+    fn adjusted_score(&self, path: &Path, change: f32, stem_cost: f32) -> Option<f32> {
+        let mut value = path.score;
+        let mut at = 0;
+        for step in &path.steps {
+            let place = usize::from(step & !SPAN_STEP);
+            if step & SPAN_STEP != 0 {
+                let span = self.lattice.spans.get(place)?;
+                if usize::from(span.first) != at {
+                    return None;
+                }
+                value -= change + self.spans.get(place)?.0;
+                at = usize::from(span.end);
+            } else {
+                let choices = self.lattice.segments.get(at)?;
+                if place > 0 {
+                    value -= change;
+                    // Prefer a dictionary stem over its bare reading on a close
+                    // call. A strong lead can still put the kana form first.
+                    if kana::drops_stem(choices.first()?, choices.get(place)?) {
+                        value -= stem_cost;
+                    }
+                }
+                at += 1;
+            }
+        }
+        (at == self.lattice.segments.len()).then_some(value)
+    }
+}
+
 /// A number read across segments, and the candidates that write it with
 /// kanji numerals and with ASCII digits.
 struct Spoken {
@@ -307,19 +362,11 @@ impl Proposal {
         };
         let policy = &self.policy;
         let mut best: Option<(usize, f32)> = None;
+        let stem_cost = search.stem_cost(paths, self.margin);
         for (index, path) in paths.iter().enumerate().skip(1) {
-            let mut value = path.score;
-            for step in &path.steps {
-                let place = usize::from(step & !SPAN_STEP);
-                if step & SPAN_STEP != 0 {
-                    let Some((cost, _)) = search.spans.get(place) else {
-                        return 0;
-                    };
-                    value -= policy.change + cost;
-                } else if place > 0 {
-                    value -= policy.change;
-                }
-            }
+            let Some(value) = search.adjusted_score(path, policy.change, stem_cost) else {
+                return 0;
+            };
             if best.is_none_or(|(_, other)| value > other)
                 && searched_spelling_is_kept(&shown.text, &path.text, policy.katakana)
             {
@@ -1585,6 +1632,52 @@ impl<C: ConversionEngine> Engine<C> {
 #[cfg(test)]
 mod tests {
     use super::preserves_name_spelling;
+
+    #[test]
+    fn a_reading_after_a_joined_span_needs_a_stronger_lead_than_a_new_stem() {
+        use super::{Path, SPAN_STEP, Searched, Span, Spellings};
+        let search = Searched {
+            lattice: Spellings {
+                context: String::new(),
+                reading: "ニワデトル".into(),
+                segments: vec![
+                    vec!["二".into()],
+                    vec!["羽で".into()],
+                    vec!["取る".into(), "とる".into(), "撮る".into()],
+                ],
+                spans: vec![Span {
+                    first: 0,
+                    end: 2,
+                    text: "庭で".into(),
+                }],
+            },
+            spans: vec![(0.5, None)],
+        };
+        let path = |text: &str, steps: &[u16], score| Path {
+            score,
+            text: text.into(),
+            steps: steps.to_vec(),
+        };
+        let mut paths = vec![
+            path("二羽で取る", &[0, 0, 0], -12.0),
+            path("二羽でとる", &[0, 0, 1], -4.0),
+        ];
+        assert_eq!(search.stem_cost(&paths, 3.0), 0.0);
+        paths.push(path("庭でとる", &[SPAN_STEP, 1], -11.0));
+        assert_eq!(search.stem_cost(&paths, 3.0), 0.0);
+        paths[2].score = -1.0;
+        let cost = search.stem_cost(&paths, 3.0);
+        assert_eq!(cost, 6.0);
+        // Both paths keep their relative preference for 庭 over 二羽.
+        assert_eq!(search.adjusted_score(&paths[1], 1.5, cost), Some(-11.5));
+        assert_eq!(search.adjusted_score(&paths[2], 1.5, cost), Some(-10.5));
+        let score = |steps: &[u16]| search.adjusted_score(&path("", steps, -1.0), 1.5, cost);
+        assert_eq!(score(&[SPAN_STEP, 0]), Some(-3.0));
+        assert_eq!(score(&[SPAN_STEP, 2]), Some(-4.5));
+        assert_eq!(score(&[SPAN_STEP]), None);
+        assert_eq!(score(&[SPAN_STEP, 3]), None);
+        assert_eq!(score(&[0, SPAN_STEP, 1]), None);
+    }
 
     #[test]
     fn a_searched_text_may_differ_in_dots_and_heeds_the_katakana_beside_kanji() {
