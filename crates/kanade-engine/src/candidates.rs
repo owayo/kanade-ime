@@ -537,6 +537,9 @@ impl<C: ConversionEngine> Engine<C> {
             .filter(|_| !self.configured_keypad(key))
             .filter(|n| (1..=PAGE_SIZE).contains(n));
         // 設定変更後も、次の描画までは最後に返したページの番号で選ぶ。
+        let reserved = session
+            .displayed_page_size
+            .max(self.settings.page_size as usize);
         let (slot, submit) = if let Some(digit) = digit
             && let Some(page) = session
                 .last_reply
@@ -546,7 +549,7 @@ impl<C: ConversionEngine> Engine<C> {
             && digit <= page.items.len()
         {
             (page.start as usize + digit - 1, true)
-        } else if digit.is_some_and(|n| n <= self.settings.page_size as usize) {
+        } else if digit.is_some_and(|n| n <= reserved) {
             // 最終ページの空き番号や、件数を増やしてもまだ表示していない番号。
             let mut unchanged = session.snapshot.clone();
             unchanged.consumed = true;

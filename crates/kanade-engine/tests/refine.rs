@@ -1354,6 +1354,57 @@ fn navigation_redraws_the_page_with_the_new_page_size() {
 }
 
 #[test]
+fn a_smaller_page_size_keeps_empty_numbers_reserved_until_redraw() {
+    let (mut f, _) = second_page(Some(3));
+    let displayed = f.special(SpecialKey::Down);
+    assert_eq!(values(page(&displayed)), ["後援"]);
+    f.ack(&displayed);
+    f.engine.configure(Config {
+        page_size: 1,
+        ..settings(false)
+    });
+
+    let keys = f.calls.lock().unwrap().keys;
+    let reply = f.text("2");
+    assert!(reply.consumed);
+    assert!(reply.commit.is_none());
+    assert_eq!(reply.preedit, displayed.preedit);
+    assert_eq!(page(&reply).selected, page(&displayed).selected);
+    assert_eq!(f.calls.lock().unwrap().keys, keys);
+    f.ack(&reply);
+
+    let up = f.special(SpecialKey::Up);
+    assert_eq!(values(page(&up)), ["公演"]);
+    f.ack(&up);
+    f.text("2");
+    assert_eq!(f.calls.lock().unwrap().keys, keys + 1);
+}
+
+#[test]
+fn a_refinement_keeps_the_empty_numbers_of_the_displayed_page() {
+    let mut f = fixture(Config {
+        page_size: 9,
+        ..settings(true)
+    });
+    let displayed = f.convert("こうえん");
+    f.engine.configure(Config {
+        page_size: 1,
+        ..settings(true)
+    });
+    f.llm.want(&["公演"]);
+    let updated = f.poll(page(&displayed)).candidates.unwrap();
+    assert_eq!(values(&updated), ["公園", "公演", "講演", "後援"]);
+
+    let keys = f.calls.lock().unwrap().keys;
+    let reply = f.text("9");
+    assert!(reply.consumed && reply.commit.is_none());
+    assert_eq!(reply.preedit, displayed.preedit);
+    assert_eq!(values(page(&reply)), ["公園"]);
+    assert_eq!(f.calls.lock().unwrap().keys, keys);
+    f.ack(&reply);
+}
+
+#[test]
 fn a_larger_page_size_does_not_make_a_hidden_number_selectable() {
     let mut config = settings(false);
     config.page_size = 2;

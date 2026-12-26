@@ -16,8 +16,7 @@ pub(super) struct Refinement {
     job: u64,
     revision: Revision,
     candidate_revision: u64,
-    /// 評価中に設定が変わっても、更新するのは表示済みのページ内だけ。
-    page_size: u32,
+    /// 評価中に設定が変わっても、表示済みの文字サイズを保つ。
     font_size: f32,
     /// 採点を依頼した時点の候補の位置と表記。
     slots: Vec<usize>,
@@ -237,7 +236,6 @@ impl<C: ConversionEngine> Engine<C> {
             job,
             revision: session.revision,
             candidate_revision: session.candidate_revision,
-            page_size: self.settings.page_size,
             font_size: page.font_size,
             slots,
             values,
@@ -422,12 +420,7 @@ impl<C: ConversionEngine> Engine<C> {
             hint,
         });
         let page = self
-            .page(
-                session,
-                &session.snapshot,
-                refinement.page_size,
-                refinement.font_size,
-            )
+            .page(session, &session.snapshot, refinement.font_size)
             .ok_or(())?;
         session.applied = Some(Applied {
             revision: session.revision,

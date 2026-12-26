@@ -1461,12 +1461,18 @@ fn a_number_without_a_row_on_the_last_candidate_page_does_not_commit() {
     let invalid = (page.items.len() + 1).to_string();
     let preedit = editor.last.preedit.clone();
     let selected = page.selected;
-    editor.key(&invalid, SpecialKey::None);
-    assert!(editor.last.consumed);
-    assert!(editor.last.commit.is_none());
-    assert_eq!(editor.last.preedit, preedit);
-    assert_eq!(editor.last.candidates.as_ref().unwrap().selected, selected);
-    assert!(editor.document.is_empty());
+    for size in [page_size, 1] {
+        editor.engine.configure(kanade_engine::config::Config {
+            page_size: size,
+            ..Default::default()
+        });
+        editor.key(&invalid, SpecialKey::None);
+        assert!(editor.last.consumed);
+        assert!(editor.last.commit.is_none());
+        assert_eq!(editor.last.preedit, preedit);
+        assert_eq!(editor.last.candidates.as_ref().unwrap().selected, selected);
+        assert!(editor.document.is_empty());
+    }
 }
 
 fn emoji_editor(roman: &str) -> (tempfile::TempDir, Editor) {
