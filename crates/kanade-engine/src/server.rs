@@ -1026,6 +1026,54 @@ mod tests {
             );
         }
     }
+    fn legacy_learning_store() -> serde_json::Value {
+        serde_json::json!({
+            "next_id": 1,
+            "records": {"1": {
+                "id": 1, "time": 42, "vocabulary": false,
+                "correction": {"reading": "こうせい", "accepted": "校正", "evidence": "Weak"}
+            }}
+        })
+    }
+    #[test]
+    fn unknown_learning_fields_disable_only_learning_and_preserve_the_file() {
+        let data = tempfile::tempdir().unwrap();
+        let path = learning_file(data.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for pointer in ["", "/records/1", "/records/1/correction"] {
+            let mut store = legacy_learning_store();
+            store.pointer_mut(pointer).unwrap()["future_counter"] = 7.into();
+            let original = serde_json::to_vec_pretty(&store).unwrap();
+            std::fs::write(&path, &original).unwrap();
+            let (settings, learning) = open_stores(data.path()).unwrap();
+            assert!(settings.unwrap().learning);
+            let unreadable = learning.is_none();
+            drop(learning);
+            assert_eq!(std::fs::read(&path).unwrap(), original, "at {pointer:?}");
+            assert!(unreadable, "at {pointer:?}");
+        }
+    }
+    #[test]
+    fn legacy_learning_records_can_still_be_read_and_saved() {
+        let data = tempfile::tempdir().unwrap();
+        let path = learning_file(data.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut expected = legacy_learning_store();
+        std::fs::write(&path, expected.to_string()).unwrap();
+        let (_, learning) = open_stores(data.path()).unwrap();
+        let learning = learning.unwrap();
+        learning.flush().unwrap();
+        drop(learning);
+
+        expected["blocked"] = serde_json::json!([]);
+        let record = &mut expected["records"]["1"];
+        record["selection_count"] = 0.into();
+        record["last_selected"] = 0.into();
+        record["correction"]["rejected"] = serde_json::Value::Null;
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved, expected);
+    }
     #[test]
     fn settings_that_cannot_be_read_are_never_saved_and_read_again_on_request() {
         let data = tempfile::tempdir().unwrap();
