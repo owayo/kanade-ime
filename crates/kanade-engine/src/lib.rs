@@ -571,7 +571,11 @@ impl<C: ConversionEngine> Engine<C> {
                         same_context,
                         key.passed_through || pass_keypad,
                     )?
-                } else if pass_keypad {
+                } else if pass_keypad
+                    || (same_context && key.passed_through && session.snapshot.synthetic_preview)
+                {
+                    // Only Kanade knows the preview. Asking Mozc about a shortcut
+                    // would restore the worker's underlying candidate instead.
                     Some((
                         Snapshot {
                             consumed: false,

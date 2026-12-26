@@ -396,7 +396,8 @@ impl Editor {
                             preceding_text: self.document.clone(),
                             surrounding_available: true,
                         }),
-                        passed_through: special == SpecialKey::Backspace,
+                        passed_through: special == SpecialKey::Backspace
+                            || modifiers & MOD_META != 0,
                     })),
                 },
             )
@@ -1283,6 +1284,46 @@ fn calculated_dates_are_not_added_to_persistent_mozc_history() {
             .as_ref()
             .is_none_or(|page| page.items.iter().all(|c| c.value != "2024-02-29"))
     );
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn application_shortcut_preserves_emoji_and_date_previews_until_enter() {
+    for (roman, expected) in [("iine", "👍"), ("raigetsumatsu", "2024-02-29")] {
+        let (_profile, mut engine, id, revision) = engine();
+        engine.set_date(kanade_engine::dates::Date::new(2024, 1, 31));
+        let mut editor = Editor {
+            engine,
+            id,
+            revision,
+            seq: 0,
+            document: String::new(),
+            last: KeyReply::default(),
+        };
+        for ch in roman.chars() {
+            editor.key(&ch.to_string(), SpecialKey::None);
+        }
+        editor.key("", SpecialKey::Space);
+        for _ in 0..editor.last.candidates.as_ref().unwrap().total {
+            editor.key("", SpecialKey::Down);
+            if surface(editor.last.preedit.as_ref().unwrap()) == expected {
+                break;
+            }
+        }
+        let preedit = editor.last.preedit.clone();
+        assert_eq!(surface(preedit.as_ref().unwrap()), expected);
+        let selected = editor.last.candidates.as_ref().unwrap().selected;
+
+        editor.modified_key("s", SpecialKey::None, MOD_META);
+        assert!(!editor.last.consumed);
+        assert!(editor.last.commit.is_none());
+        assert_eq!(editor.last.preedit, preedit);
+        assert_eq!(editor.last.candidates.as_ref().unwrap().selected, selected);
+
+        editor.key("", SpecialKey::Enter);
+        assert_eq!(editor.document, expected);
+        assert!(editor.last.commit.as_ref().unwrap().synthetic);
+    }
 }
 
 #[test]
