@@ -133,6 +133,7 @@ fn registry_project(data: &Path, query: &ScopeQuery) -> Result<Project> {
         registry.revision == query.revision && valid_id(&query.id),
         "project changed"
     );
+    registry.ensure_exclusive_storage(&query.id)?;
     registry
         .projects
         .into_iter()
@@ -172,12 +173,7 @@ impl Service {
         );
         let registry = Registry::load(&self.data)?;
         ensure!(
-            registry.revision == request.revision
-                && registry.projects.len() < 32
-                && !registry
-                    .projects
-                    .iter()
-                    .any(|project| project.id == request.id),
+            registry.revision == request.revision && registry.can_approve(&request.id),
             "approval changed"
         );
         request.root = request.root.canonicalize()?;
@@ -358,12 +354,7 @@ fn approve(data: &Path, plan: Plan) -> Result<(Project, u64)> {
     let mut registry = Registry::load(data)?;
     let preview = plan.preview;
     ensure!(
-        registry.revision == preview.revision
-            && registry.projects.len() < 32
-            && !registry
-                .projects
-                .iter()
-                .any(|project| project.id == preview.id),
+        registry.revision == preview.revision && registry.can_approve(&preview.id),
         "approval changed"
     );
     ensure!(
