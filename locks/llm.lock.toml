@@ -1,16 +1,13 @@
-# Identities registered in crates/kanade-llm/src/profile.rs. A test keeps this
-# file, the source constants and Cargo.lock in step: every registered model and
-# profile has one table here, and no table exists without a registration.
-# Both installers bundle the model. Each release of release_repository carries
-# the file its installers bundle, and a build finds it among the release assets
-# by size and SHA-256. Import requires user consent.
+# crates/kanade-llm/src/profile.rs の各モデルとプロファイルに対応する表を一つずつ置く。
+# 登録内容と Cargo.lock との一致をテストで確認する。
+# 両 OS のインストーラーに同梱するモデルは release_repository のリリース添付ファイルから
+# サイズと SHA-256 で特定する。取り込みには利用者の同意が必要。
 
 [runtime]
 crate = "llama-cpp-sys-2"
-version = "0.1.160"
-checksum = "912d8a0522acec022ae07d099366234067c8af6a18570a603f0749b7bb927e9a"
-# Vendored unmodified by the crate. Four source files were compared with this
-# commit; the 0.1.161 release vendors the identical tree.
+version = "0.1.161"
+checksum = "e9bea77fde41bbc15a278891cd5edd2ba07c5260d162614b41080ba1f100b39b"
+# このコミットと主要な 4 ファイルを照合した 0.1.160 と、同梱の llama.cpp は同一。
 llama_cpp = "https://github.com/ggml-org/llama.cpp"
 llama_cpp_commit = "d81235049384534c167caea52b85a694f6103d14"
 license = "MIT"
@@ -29,7 +26,7 @@ sha256 = "7b06234057ac6446763d3f7a5acbba2cb275c5722d39df1fad8ef0f1c020f349"
 license = "LicenseRef-Kanade-Model-1.0"
 attribution = "Kanade"
 terms_sha256 = "8376d1e3b365942408646c720b8525828419f2fbdfd482da243ecc98ba3a16c1"
-# Score leads that change the displayed conversion, fitted to these weights.
+# このモデルの重みに合わせた、表示中の変換を変更するためのスコア差。
 preview = "sentence=3 clause=3 runner_up=0.75 added=2 ending=1.5 rank=0.75 digits_seen=0 digits=4 shortlist=6 shortlist_cost=32 rounds=2 katakana=0 beam=2 change=1.5 dot=2"
 
 [profile."tsumugi-s"]

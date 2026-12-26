@@ -1014,8 +1014,8 @@ pub fn run() -> Result<()> {
     #[cfg(target_os = "macos")]
     settings_log(LogComponent::Settings, LogEvent::Started);
     let application = gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed);
-    // On macOS the Apple event handler installed below receives reopen
-    // requests first; this remains for a request that still reaches GPUI.
+    // macOS では下の Apple イベント処理が先に再表示要求を受け取る。
+    // GPUI に届いた要求も同じ処理に渡す。
     application.on_reopen(|cx| {
         #[cfg(target_os = "macos")]
         settings_log(LogComponent::Settings, LogEvent::Reopened);
@@ -1027,11 +1027,10 @@ pub fn run() -> Result<()> {
         #[cfg(target_os = "macos")]
         {
             install_commands(cx);
-            // GPUI reports a reopen request only while no window is visible, so
-            // a window on another Space or display would never be shown again.
+            // GPUI だけでは別の操作スペースやディスプレイにある画面の再表示を検知できない。
             let reopen = cx.to_async();
             macos::on_reopen(move || {
-                // Deferred: the event can arrive while GPUI is in an update.
+                // GPUI の更新中に届くことがあるため、更新後に処理する。
                 reopen
                     .spawn(async move |cx| {
                         cx.update(|cx| {
@@ -1046,13 +1045,20 @@ pub fn run() -> Result<()> {
     });
     Ok(())
 }
-/// Answers an explicit request for the settings window: the first launch and
-/// every later request reuse one window and bring it in front of the user.
+struct OpeningSettings;
+impl gpui::Global for OpeningSettings {}
+
+/// 起動時と再表示時で同じ設定ウィンドウを使う。
 fn show_settings(cx: &mut App) {
-    let window = if let Some(window) = cx.windows().first().copied() {
-        window
+    // 作成タスクが完了するまで windows() に現れない間も、再表示で二重に開かない。
+    if cx.has_global::<OpeningSettings>() {
+        return;
+    }
+    if let Some(window) = cx.windows().first().copied() {
+        activate_settings(window, cx);
     } else {
-        // Open on the display in use, not unconditionally on the primary one.
+        cx.set_global(OpeningSettings);
+        // ポインターのあるディスプレイに開く。
         #[cfg(target_os = "macos")]
         let display = macos::pointer_display().map(|id| gpui::DisplayId::new(id.into()));
         #[cfg(not(target_os = "macos"))]
@@ -1107,15 +1113,26 @@ fn show_settings(cx: &mut App) {
                 })
             },
         );
-        let Ok(window) = opened else {
-            #[cfg(target_os = "macos")]
-            settings_log(LogComponent::Settings, LogEvent::WindowFailed);
-            eprintln!("kanade-ui: settings window could not open");
-            cx.quit();
-            return;
-        };
-        window.into()
-    };
+        cx.spawn(async move |cx| {
+            let result = opened.await;
+            cx.update(|cx| {
+                cx.remove_global::<OpeningSettings>();
+                match result {
+                    Ok(window) => activate_settings(window.into(), cx),
+                    Err(_) => {
+                        #[cfg(target_os = "macos")]
+                        settings_log(LogComponent::Settings, LogEvent::WindowFailed);
+                        eprintln!("kanade-ui: settings window could not open");
+                        cx.quit();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+fn activate_settings(window: gpui::AnyWindowHandle, cx: &mut App) {
     cx.activate(true);
     #[cfg(target_os = "macos")]
     {
@@ -1125,8 +1142,7 @@ fn show_settings(cx: &mut App) {
     #[cfg(not(target_os = "macos"))]
     let _ = window.update(cx, |_, window, _| window.activate_window());
 }
-/// Restores, repositions and orders the window front, then records whether it
-/// became visible. Only predefined lifecycle events are written.
+/// 復元と位置調整をして前面に出し、表示状態を定義済みのイベントだけで記録する。
 #[cfg(target_os = "macos")]
 fn present(window: gpui::AnyWindowHandle, cx: &mut App) {
     cx.spawn(async move |cx| {
@@ -1137,8 +1153,7 @@ fn present(window: gpui::AnyWindowHandle, cx: &mut App) {
         else {
             return;
         };
-        // The update above has ended: AppKit reports frame and key changes to
-        // GPUI synchronously, which must not happen inside a GPUI update.
+        // AppKit はウィンドウの変更を GPUI に同期通知するため、更新を抜けてから呼ぶ。
         let presented = macos::present(&native);
         if presented.restored {
             settings_log(LogComponent::Settings, LogEvent::WindowRestored);
@@ -1146,8 +1161,7 @@ fn present(window: gpui::AnyWindowHandle, cx: &mut App) {
         if presented.relocated {
             settings_log(LogComponent::Settings, LogEvent::WindowRelocated);
         }
-        // Occlusion and Space membership settle after the window server has
-        // processed the ordering request.
+        // 表示順が反映されてから、遮蔽の有無と操作スペースを確認する。
         cx.background_executor()
             .timer(std::time::Duration::from_millis(600))
             .await;
@@ -1263,16 +1277,17 @@ pub fn review_window(findings: Vec<crate::writing::Finding>) -> Result<()> {
     gpui_platform::application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
-            if cx
-                .open_window(WindowOptions::default(), |_, cx| {
-                    cx.new(|_| Review { findings })
-                })
-                .is_err()
-            {
-                cx.quit();
-                return;
-            }
-            cx.activate(true);
+            let opened = cx.open_window(WindowOptions::default(), move |_, cx| {
+                cx.new(|_| Review { findings })
+            });
+            cx.spawn(async move |cx| {
+                let result = opened.await;
+                cx.update(|cx| match result {
+                    Ok(_) => cx.activate(true),
+                    Err(_) => cx.quit(),
+                });
+            })
+            .detach();
         });
     Ok(())
 }

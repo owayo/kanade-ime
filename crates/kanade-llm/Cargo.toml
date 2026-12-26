@@ -19,7 +19,7 @@ kanade-ipc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-llama-cpp-sys-2 = { version = "=0.1.160", default-features = false, optional = true }
+llama-cpp-sys-2 = { version = "=0.1.161", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

@@ -1,24 +1,22 @@
 // SPDX-License-Identifier: MIT
-//! The trusted registry: which model files may be imported, and the profile
-//! that fixes how each of them is loaded, prompted, scored and qualified.
+//! 取り込めるモデルと、読み込み・プロンプト・採点・適合判定の条件を登録する。
 //!
-//! Everything here is compiled in. No profile, prompt or corpus is ever read
-//! from a file, a request or the environment. `locks/llm.lock.toml` records
-//! the same values with their sources; a test keeps both in step.
+//! プロファイル、プロンプト、評価用コーパスはすべてビルド時に組み込み、
+//! ファイルやリクエスト、環境変数からは受け取らない。出典を記録した
+//! `locks/llm.lock.toml` と登録内容が一致することをテストで確認する。
 use crate::prompt::{Prompt, Script, Space};
 use sha2::{Digest, Sha256};
 
-/// Runtime crate and the llama.cpp commit it vendors, unmodified.
+/// 推論ランタイムのクレートと、無改変で同梱される llama.cpp のコミット。
 pub const RUNTIME_CRATE: &str = "llama-cpp-sys-2";
-pub const RUNTIME_VERSION: &str = "0.1.160";
+pub const RUNTIME_VERSION: &str = "0.1.161";
 pub const LLAMA_CPP_COMMIT: &str = "d81235049384534c167caea52b85a694f6103d14";
-/// Reported by the worker and stored in every qualification. A worker that
-/// also contains the test-only profiles says so and is refused by an ordinary
-/// build.
+/// ワーカーが通知し、適合判定の結果とともに保存する識別子。
+/// 通常版がテスト専用プロファイルを含むワーカーを拒否できるよう区別する。
 pub const RUNTIME: &str = if cfg!(feature = "fixture-profiles") {
-    "llama-cpp-sys-2 0.1.160 llama.cpp d8123504 cpu fixtures"
+    "llama-cpp-sys-2 0.1.161 llama.cpp d8123504 cpu fixtures"
 } else {
-    "llama-cpp-sys-2 0.1.160 llama.cpp d8123504 cpu"
+    "llama-cpp-sys-2 0.1.161 llama.cpp d8123504 cpu"
 };
 
 /// One importable model file.
