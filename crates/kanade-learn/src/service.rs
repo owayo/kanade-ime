@@ -361,4 +361,33 @@ mod tests {
         );
         drop(learning);
     }
+    #[test]
+    fn blocking_a_reading_must_leave_a_reloadable_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("learning.json");
+        let mut store = Store::default();
+        store.record_selection(term(), 0).unwrap();
+        // Reserve exactly enough space for one more normalized reading.
+        store.blocked = vec![String::new(), reading_key("あ")];
+        let padding = MAX_STORE_BYTES - serde_json::to_vec(&store).unwrap().len();
+        store.blocked = vec!["x".repeat(padding)];
+        store.save(&path).unwrap();
+        let original = fs::read(&path).unwrap();
+        let learning =
+            LearningService::start(path.clone(), temp.path().join("absent.hsd")).unwrap();
+
+        let error = learning
+            .manage(AdminAction::Block("ああ".into()))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(fs::read(&path).unwrap() == original);
+        assert_eq!(Store::load(&path).unwrap().blocked.len(), 1);
+        assert_eq!(learning.read(|s| s.blocked == store.blocked), Some(true));
+
+        learning.manage(AdminAction::Block("あ".into())).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), MAX_STORE_BYTES as u64);
+        let loaded = Store::load(&path).unwrap();
+        assert_eq!(loaded.blocked[1], reading_key("あ"));
+        assert_eq!(loaded.preferences("こうせい"), ["校正"]);
+    }
 }
