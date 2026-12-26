@@ -17,5 +17,6 @@ Reply in Japanese. Read `docs/architecture.md` and `docs/status.md` before chang
 - Validate using `cargo xtask check`; real-worker tests additionally need `cargo xtask build-worker` and `cargo run -p kanade-eval -- contract`.
 - For candidate ordering changes, run `mise exec -- cargo test --locked -p kanade-engine --lib candidates::tests` and `mise exec -- cargo test --locked -p kanade-engine --test refine --test selection_snapshot`. The release benchmarks in [the development guide](docs/development.md#候補の生成時間を測る) measure candidate construction and order restoration separately with synthetic snapshots. Use `make bench` for worker round trips.
 - `make setup` and `make ci` are the shared local/CI entry points. Release installers target Windows x64 and Apple Silicon macOS only; see `docs/distribution.md`.
+- ツールを更新したら `mise lock --check` と `make setup` でロックと導入を確認する。[ロックの対象環境](docs/adr/0006-mise-lock-platforms.md)を参照。
 - Never qualify native installation or signing from compilation alone. The Windows MSI rehearsal runs only on disposable CI runners; macOS archive installers reuse the input-source handoff and preserve personal data.
 - Record design decisions in `docs/adr/`. Add the next numbered file and update `docs/adr/README.md` with its title, status and link.

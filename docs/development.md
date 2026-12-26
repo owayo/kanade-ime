@@ -4,7 +4,9 @@
 
 ## 開発環境
 
-Git と mise を用意します。Rust、Bazelisk、Python、Make、CMake、Ninja、プロジェクト解析器の版は [mise.toml](../mise.toml) で固定しています。
+Git と mise を用意します。Rust、Bazelisk、Python、Make、CMake、Ninja、プロジェクト解析器、depup の版は [mise.toml](../mise.toml) で固定しています。
+
+ツールを更新したら `mise lock --check` で [mise.lock](../mise.lock) を検証します。ロックの対象は Linux x64、macOS の Apple Silicon と Intel、Windows x64 です。[対象を選んだ理由](adr/0006-mise-lock-platforms.md)
 
 - macOS では Xcode が必要です。
 - Windows では Visual Studio の C++ ビルドツールと ATL、Windows SDK、LLVM を用意します。推論ワーカーの llama.cpp は Visual Studio の版にかかわらず clang-cl でビルドします。[ビルド方法と測定結果](llm.md#building-the-worker-on-windows)

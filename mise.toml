@@ -1,13 +1,17 @@
+[settings]
+# Windows ARM64 には conda の Make がなく、ほかの環境でもロックを更新できない。
+lockfile_platforms = ["linux-x64", "macos-arm64", "macos-x64", "windows-x64"]
+
 [tools]
 rust = { version = "1.100.1", profile = "minimal", components = ["rustfmt", "clippy"] }
 bazelisk = "1.31.0"
-python = "3.15.2"
+python = "3.15.3"
 make = "4.4.1"
 cmake = "4.5.1"
 ninja = "1.13.2"
 # プロジェクト辞書で使う API はタグ付き配布版より新しい。
 "cargo:owayo/astro-sight" = { version = "rev:429f894188842b0ba183db766793d4aafca19e12", crate = "astro-sight", bin = "astro-sight", locked = true }
-"github:owayo/depup" = "26.12.101"
+"github:owayo/depup" = "26.12.103"
 
 [env]
 USE_BAZEL_VERSION = "9.0.2"
