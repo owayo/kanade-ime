@@ -97,6 +97,40 @@ struct VisibleCommit {
     deleting: bool,
     history_reading: Option<String>,
 }
+impl VisibleCommit {
+    fn remaining_in(&self, preceding: &str) -> Option<u32> {
+        // TSF and IMK return the last 512 UTF-16 units before the marked text.
+        const WINDOW_UTF16: u32 = 512;
+        let units = utf16_len(preceding);
+        if !(WINDOW_UTF16 - 1..=WINDOW_UTF16).contains(&units) {
+            return preceding
+                .strip_prefix(&self.anchor)
+                .filter(|tail| self.value.starts_with(tail))
+                .map(utf16_len);
+        }
+
+        // The commit may have displaced the start of the anchor. At 511 units
+        // a shift is possible only if the window cut a surrogate pair and the
+        // client discarded its low surrogate. Require some anchor and exactly
+        // one possible split, including an unchanged commit in case of repeats.
+        let matches_anchor = |retained: &str| {
+            self.anchor.strip_suffix(retained).is_some_and(|omitted| {
+                omitted.is_empty()
+                    || units == WINDOW_UTF16
+                    || omitted.ends_with(|c: char| c.len_utf16() == 2)
+            })
+        };
+        let mut splits = preceding
+            .char_indices()
+            .map(|(index, _)| index)
+            .chain(std::iter::once(preceding.len()))
+            .filter(|&index| {
+                self.value.starts_with(&preceding[index..]) && matches_anchor(&preceding[..index])
+            });
+        let split = splits.next()?;
+        (split != 0 && splits.next().is_none()).then(|| utf16_len(&preceding[split..]))
+    }
+}
 struct Session {
     /// Protocol version negotiated for this connection.
     version: u32,
@@ -1047,31 +1081,32 @@ impl<C: ConversionEngine> Engine<C> {
         let Some(visible) = session.visible.as_mut() else {
             return;
         };
-        if visible.deleting {
-            let remainder = preceding
-                .strip_prefix(&visible.anchor)
-                .filter(|tail| visible.value.starts_with(tail));
-            if let Some(remainder) = remainder {
-                let remaining = utf16_len(remainder);
-                if remaining < visible.remaining {
-                    session.detector.deletion(
-                        session.revision.context,
-                        remaining,
-                        Evidence::Strong,
-                        self.started.elapsed().as_millis() as u64,
-                    );
-                    visible.remaining = remaining;
-                    if let Some(learning) = &self.learning {
-                        learning.undo(visible.receipt);
-                    }
-                }
-            } else {
+        let backspace = key.special == SpecialKey::Backspace as i32;
+        if visible.deleting || backspace {
+            // The first Backspace must still be at the acknowledged commit.
+            // Subsequent observations may keep or shorten it, never extend it.
+            let Some(remaining) = visible
+                .remaining_in(preceding)
+                .filter(|&n| n == visible.remaining || (visible.deleting && n < visible.remaining))
+            else {
                 session.detector.cancel();
                 session.visible = None;
                 return;
+            };
+            if remaining < visible.remaining {
+                session.detector.deletion(
+                    session.revision.context,
+                    remaining,
+                    Evidence::Strong,
+                    self.started.elapsed().as_millis() as u64,
+                );
+                visible.remaining = remaining;
+                if let Some(learning) = &self.learning {
+                    learning.undo(visible.receipt);
+                }
             }
         }
-        if key.special == SpecialKey::Backspace as i32 {
+        if backspace {
             visible.deleting = true;
         } else if (key.text.is_empty() && session.snapshot.preedit.segments.is_empty())
             || key.modifiers & (MOD_CONTROL | MOD_ALT | MOD_META) != 0
