@@ -43,7 +43,7 @@ impl LearningService {
     pub fn start(path: PathBuf, dict: PathBuf) -> io::Result<Self> {
         Self::with_store(Store::load(&path)?, path, dict)
     }
-    /// Starts with a store already read from `path`, which it then writes.
+    /// 読み込み済みのストアを受け取り、以降の変更を同じパスに保存する。
     pub fn with_store(store: Store, path: PathBuf, dict: PathBuf) -> io::Result<Self> {
         let snapshot = Arc::new(RwLock::new(store.clone()));
         let shared = snapshot.clone();
@@ -59,7 +59,6 @@ impl LearningService {
                     let previous_sources = source_ids.clone();
                     match job {
                         Job::Manage(action, reply) => {
-                            let before = store.clone();
                             let mut removed = std::collections::BTreeSet::new();
                             match action {
                                 AdminAction::Delete(id) => {
@@ -97,7 +96,7 @@ impl LearningService {
                             if result.is_ok() {
                                 publish(&shared, &store);
                             } else {
-                                store = before;
+                                store = previous;
                                 source_ids = previous_sources;
                             }
                             let _ = reply.send(result);
@@ -155,7 +154,7 @@ impl LearningService {
                             continue;
                         }
                     }
-                    // Disk work and morphology never run in the engine's key thread.
+                    // ディスク操作と形態素解析はキー処理のスレッドから切り離す。
                     if store.save(&path).is_ok() {
                         publish(&shared, &store);
                     } else {
@@ -190,8 +189,8 @@ impl LearningService {
     pub fn corrections(&self, source: u64, corrections: Vec<Correction>, time: u64) -> bool {
         self.learned(source, corrections, vec![], time)
     }
-    /// The engine queues only successful document acknowledgements. No input
-    /// thread waits for morphology or persistence.
+    /// 文書への反映に成功した確定だけをキューに入れる。
+    /// 入力スレッドは形態素解析や保存の完了を待たない。
     pub fn learned(
         &self,
         source: u64,
@@ -265,6 +264,75 @@ mod tests {
             reading: "こうせい".into(),
             value: "校正".into(),
         }
+    }
+    #[test]
+    fn a_full_block_list_preserves_the_record_and_its_undo_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("learning.json");
+        let store = Store {
+            blocked: (1..4096).map(|n| format!("よみ{n}")).collect(),
+            ..Store::default()
+        };
+        let learning =
+            LearningService::with_store(store, path.clone(), temp.path().join("absent.hsd"))
+                .unwrap();
+        assert!(learning.learned(1, vec![], vec![term()], 0));
+        let block = |reading: &str| learning.manage(AdminAction::Block(reading.into()));
+        block("さいご").unwrap();
+        // 正規化後に同じ読みなら、上限に達していても再登録できる。
+        block("サイゴ").unwrap();
+        assert!(block("こうせい").is_err());
+        assert_eq!(learning.read(|s| s.records().count()), Some(1));
+        let disk = Store::load(&path).unwrap();
+        assert_eq!(disk.blocked.len(), 4096);
+        assert_eq!(disk.records().count(), 1);
+        assert!(learning.undo(1));
+        learning.flush().unwrap();
+        assert_eq!(learning.read(|s| s.records().count()), Some(0));
+    }
+
+    #[test]
+    fn blocking_cannot_replace_a_readable_store_with_an_oversized_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("learning.json");
+        let mut store = Store::default();
+        // 同じ訂正を繰り返した記録をまとめて作り、保存上限ちょうどに調整する。
+        let correction = Correction {
+            reading: "こうせい".into(),
+            accepted: "校正".into(),
+            rejected: Some("構成".into()),
+            evidence: Evidence::Strong,
+        };
+        let id = store.apply(correction, 0, true).unwrap();
+        let record = store.records[&id].clone();
+        for id in 2..=4096 {
+            store.records.insert(
+                id,
+                Record {
+                    id,
+                    ..record.clone()
+                },
+            );
+        }
+        store.next_id = 4096;
+        let padding = 4 * 1024 * 1024 - serde_json::to_vec(&store).unwrap().len();
+        for (i, record) in store.records.values_mut().enumerate() {
+            let count = padding / 4096 + usize::from(i < padding % 4096);
+            record
+                .correction
+                .rejected
+                .as_mut()
+                .unwrap()
+                .push_str(&"a".repeat(count));
+        }
+        store.save(&path).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), 4 * 1024 * 1024);
+        let learning =
+            LearningService::start(path.clone(), temp.path().join("absent.hsd")).unwrap();
+        assert!(learning.manage(AdminAction::Block("べつ".into())).is_err());
+        assert_eq!(learning.read(|s| s.blocked.len()), Some(0));
+        learning.flush().unwrap();
+        assert!(Store::load(&path).unwrap().blocked.is_empty());
     }
     #[test]
     fn choices_need_no_dictionary_and_out_of_order_undo_does_not_resurrect_them() {

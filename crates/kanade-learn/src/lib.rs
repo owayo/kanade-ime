@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! Correction evidence is ephemeral; persistent records contain individual terms only.
+//! 訂正の判定材料は一時的に保持し、学習記録には個々の語だけを残す。
 pub mod service;
 use hasami::{Analyzer, ime::TermShape, kana::reading_key};
 use kanade_ipc::{Commit, Privacy, Word, utf16_len};
@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -249,10 +249,10 @@ pub struct Record {
     pub correction: Correction,
     pub time: u64,
     pub vocabulary: bool,
-    /// Zero for correction evidence; explicit choices are aggregated per term.
+    /// 訂正記録では 0。明示的な候補選択は語ごとに集計する。
     #[serde(default)]
     pub selection_count: u32,
-    /// Store-local sequence, independent of wall clock and process lifetime.
+    /// 再起動や時計の変更に左右されない、ストア内の通し番号。
     #[serde(default)]
     pub last_selected: u64,
 }
@@ -342,30 +342,39 @@ impl Store {
         }
     }
     pub fn load(path: &Path) -> io::Result<Self> {
-        match fs::read(path) {
-            Ok(data) if data.len() <= MAX_STORE_BYTES => {
-                let mut store: Self =
-                    serde_json::from_slice(&data).map_err(|_| io::ErrorKind::InvalidData)?;
-                if store.records.len() > MAX_RECORDS || store.blocked.len() > MAX_BLOCKED_READINGS {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-                if store.records.values().any(|r| {
-                    (r.selection_count == 0) != (r.last_selected == 0)
-                        || (r.selection_count > 0
-                            && (r.vocabulary
-                                || r.correction.rejected.is_some()
-                                || r.last_selected > store.next_id
-                                || !valid_selection(&r.correction.reading, &r.correction.accepted)))
-                }) {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-                store.rebuild_index();
-                Ok(store)
-            }
-            Ok(_) => Err(io::ErrorKind::InvalidData.into()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e),
+        let file = match File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+        };
+        // 上限ちょうどのファイルと、上限を超えたファイルを区別する。
+        let mut data = Vec::new();
+        file.take(MAX_STORE_BYTES as u64 + 1)
+            .read_to_end(&mut data)?;
+        if data.len() > MAX_STORE_BYTES {
+            return Err(io::ErrorKind::InvalidData.into());
         }
+        let mut store: Self =
+            serde_json::from_slice(&data).map_err(|_| io::ErrorKind::InvalidData)?;
+        if store.records.len() > MAX_RECORDS || store.blocked.len() > MAX_BLOCKED_READINGS {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // 削除で欠番は生じるが、既存の ID を再利用したり別の記録を消したりしてはならない。
+        if store.records.iter().any(|(&id, r)| {
+            id == 0
+                || r.id != id
+                || id > store.next_id
+                || (r.selection_count == 0) != (r.last_selected == 0)
+                || (r.selection_count > 0
+                    && (r.vocabulary
+                        || r.correction.rejected.is_some()
+                        || !(id..=store.next_id).contains(&r.last_selected)
+                        || !valid_selection(&r.correction.reading, &r.correction.accepted)))
+        }) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        store.rebuild_index();
+        Ok(store)
     }
     pub fn records(&self) -> impl Iterator<Item = &Record> {
         self.records.values()
@@ -490,6 +499,7 @@ impl Store {
     pub fn block_reading(&mut self, reading: &str) -> io::Result<()> {
         let key = reading_key(reading);
         if !self.blocked.contains(&key) {
+            // 登録できないときは、対象の学習記録も削除しない。
             if self.blocked.len() >= MAX_BLOCKED_READINGS {
                 return Err(io::ErrorKind::StorageFull.into());
             }
@@ -538,6 +548,7 @@ impl Store {
         Ok(data)
     }
     pub fn save(&self, path: &Path) -> io::Result<()> {
+        // 除外の追加や取消処理でも、次回起動時に読めるサイズを超えないようにする。
         let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let data = self.encode()?;
         fs::create_dir_all(parent)?;
@@ -680,6 +691,55 @@ mod tests {
         fs::write(&path, data).unwrap();
         assert!(matches!(Store::load(&path), Err(e) if e.kind() == io::ErrorKind::InvalidData));
     }
+    #[test]
+    fn a_broken_record_identity_cannot_redirect_or_overwrite_a_later_edit() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("learning.json");
+        let mut store = Store::default();
+        store.record_selection(selected("校正"), 0).unwrap();
+        store.record_selection(selected("構成"), 0).unwrap();
+        let correction = store.records[&1].correction.clone();
+        store.apply(correction, 0, false).unwrap();
+        let mut mismatched = store.clone();
+        mismatched.records.get_mut(&1).unwrap().id = 2;
+        let mut reversed = store.clone();
+        reversed.records.get_mut(&2).unwrap().last_selected = 1;
+        let mut behind = store.clone();
+        behind.next_id = 2; // 次の採番で ID 3 の訂正記録を上書きしてしまう。
+        for invalid in [mismatched, reversed, behind] {
+            let bytes = serde_json::to_vec(&invalid).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert!(matches!(
+                Store::load(&path),
+                Err(e) if e.kind() == io::ErrorKind::InvalidData
+            ));
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+
+        // 最新の記録を削除しても、割り当て済みの番号は再利用しない。
+        assert!(store.undo(3));
+        store.save(&path).unwrap();
+        let mut loaded = Store::load(&path).unwrap();
+        assert_eq!(loaded.record_selection(selected("更生"), 0).unwrap().id, 4);
+    }
+
+    #[test]
+    fn one_trailing_byte_over_the_limit_is_not_silently_truncated() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("learning.json");
+        let mut bytes = serde_json::to_vec(&Store::default()).unwrap();
+        // 末尾の空白は JSON としては有効。サイズだけで拒否する。
+        bytes.resize(MAX_STORE_BYTES, b' ');
+        fs::write(&path, &bytes).unwrap();
+        Store::load(&path).unwrap();
+        bytes.push(b' ');
+        fs::write(&path, bytes).unwrap();
+        assert!(matches!(
+            Store::load(&path),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData
+        ));
+    }
+
     #[test]
     fn old_correction_files_and_new_selection_counts_survive_loading() {
         let temp = tempfile::tempdir().unwrap();
