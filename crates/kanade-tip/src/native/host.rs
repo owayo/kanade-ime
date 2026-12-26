@@ -1368,6 +1368,8 @@ enum Reply {
     Suggestion,
     LiveTimer,
     LivePreview,
+    ModelPreview,
+    ModelPreviewWithoutAck,
     Select,
     Poll,
     Compose,
@@ -1534,8 +1536,10 @@ fn reply_to_policy(
             continue;
         }
         seq += 1;
+        let model_preview = matches!(step, Reply::ModelPreview | Reply::ModelPreviewWithoutAck);
+        let preview = step == Reply::LivePreview || model_preview;
         let key = match request.body {
-            Some(ipc::request::Body::Poll(poll)) if step == Reply::LivePreview => {
+            Some(ipc::request::Body::Poll(poll)) if preview => {
                 assert_eq!(poll.candidate_revision, 1);
                 let (Some(mut next), Some(event_seq)) = (poll.revision, poll.preview_event_seq)
                 else {
@@ -1556,7 +1560,7 @@ fn reply_to_policy(
                     ..Default::default()
                 }
             }
-            Some(ipc::request::Body::Select(r)) if step == Reply::Select => {
+            Some(ipc::request::Body::Select(r)) if matches!(step, Reply::Select | Reply::Lose) => {
                 assert!(r.submit && r.handle == Some(test_candidate()));
                 ipc::KeyRequest {
                     event_seq: r.event_seq,
@@ -1565,7 +1569,7 @@ fn reply_to_policy(
                 }
             }
             Some(ipc::request::Body::Key(key))
-                if !matches!(step, Reply::Restore | Reply::Select | Reply::LivePreview) =>
+                if !preview && !matches!(step, Reply::Restore | Reply::Select) =>
             {
                 key
             }
@@ -1648,22 +1652,25 @@ fn reply_to_policy(
                     .is_some_and(|k| k.special == SpecialKey::Backspace as i32)
             );
         }
-        let composing = matches!(
-            step,
-            Reply::Compose
-                | Reply::PrivateCompose
-                | Reply::Converted
-                | Reply::CommitAndCompose
-                | Reply::Restore
-                | Reply::UnackedCompose
-                | Reply::ConvertedWithoutAck
-                | Reply::Candidates
-                | Reply::Suggestion
-                | Reply::LiveTimer
-                | Reply::LivePreview
-        );
+        let composing = model_preview
+            || matches!(
+                step,
+                Reply::Compose
+                    | Reply::PrivateCompose
+                    | Reply::Converted
+                    | Reply::CommitAndCompose
+                    | Reply::Restore
+                    | Reply::UnackedCompose
+                    | Reply::ConvertedWithoutAck
+                    | Reply::Candidates
+                    | Reply::Suggestion
+                    | Reply::LiveTimer
+                    | Reply::LivePreview
+            );
         let (reading, surface, width) = if step == Reply::LiveTimer {
             ("かんじ", "かんじ", 3)
+        } else if model_preview {
+            ("じ", "字", 1)
         } else if matches!(
             step,
             Reply::Converted | Reply::ConvertedWithoutAck | Reply::LivePreview
@@ -1715,15 +1722,20 @@ fn reply_to_policy(
                             live_delay_ms: 100,
                             ..Default::default()
                         })
-                    } else if matches!(step, Reply::Candidates | Reply::Suggestion) {
+                    } else if model_preview || matches!(step, Reply::Candidates | Reply::Suggestion)
+                    {
+                        let candidate_revision = if model_preview { 2 } else { 1 };
                         Some(ipc::CandidatePage {
                             items: vec![ipc::CandidateItem {
-                                handle: Some(test_candidate()),
+                                handle: Some(ipc::CandidateHandle {
+                                    candidate_revision,
+                                    ..test_candidate()
+                                }),
                                 value: "字".into(),
-                                number: u32::from(step == Reply::Candidates),
+                                number: u32::from(step != Reply::Suggestion),
                                 ..Default::default()
                             }],
-                            candidate_revision: 1,
+                            candidate_revision,
                             total: 1,
                             refinement_pending: step == Reply::Candidates,
                             suggestion: step == Reply::Suggestion,
@@ -1743,7 +1755,10 @@ fn reply_to_policy(
                 })),
             },
         )?;
-        if matches!(step, Reply::UnackedCompose | Reply::ConvertedWithoutAck) {
+        if matches!(
+            step,
+            Reply::UnackedCompose | Reply::ConvertedWithoutAck | Reply::ModelPreviewWithoutAck
+        ) {
             break;
         }
         let request: ipc::Request = ipc::receive(&mut pipe)?;
@@ -1880,8 +1895,148 @@ fn reentry_after_write_lock_preserves_keys_and_ack_order() -> Result<()> {
 }
 
 #[test]
+fn reentry_enter_follows_the_initial_starter() -> Result<()> {
+    for (test, at) in [
+        (true, DuringEdit::AfterReadLock),
+        (true, DuringEdit::AfterWriteLock),
+        (false, DuringEdit::AfterReadLock),
+    ] {
+        with_host(|host| {
+            let server = serve_keys(
+                &[Reply::Compose, Reply::Commit],
+                None,
+                &[SpecialKey::None, SpecialKey::Enter],
+            )?;
+            let vk = starter()?;
+            if test {
+                assert!(host.test(vk)?);
+            }
+            let keys = host.tip.to_interface();
+            let context = host.context.clone();
+            let claimed = Rc::new(Cell::new(false));
+            let nested = claimed.clone();
+            host.store.callback.set(Some((
+                at,
+                Box::new(move || {
+                    nested.set(deliver(&keys, &context, 0x0d)?);
+                    Ok(())
+                }),
+            )));
+            assert!(host.down(vk)?);
+            assert!(claimed.get(), "Enter overtook the initial starter");
+            host.check_up(0x0d, true)?;
+            host.check_up(vk, true)?;
+            assert_eq!(host.store.ends.get(), 1);
+            assert!(host.composition_ranges()?.is_empty());
+            assert!(
+                host.store
+                    .text
+                    .borrow()
+                    .iter()
+                    .copied()
+                    .eq("AB字".encode_utf16())
+            );
+            assert_eq!(HINTS.get(), 0);
+            host.tip.shared.client.borrow_mut().take();
+            finish(server)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn reentry_refused_starter_read_releases_the_next_press() -> Result<()> {
+    with_host(|host| {
+        let vk = starter()?;
+        let server = serve(&[])?;
+        assert!(host.test(vk)?);
+        host.store.reject_lock_after.set(Some(0));
+        assert!(!host.down(vk)?);
+        host.check_up(vk, false)?;
+        finish(server)?;
+        assert!(!host.tip.shared.busy());
+        assert!(!host.tip.shared.has_queued_starter(&host.context));
+        check_connected_commit(&host.tip, &host.context)
+    })
+}
+
+#[test]
+fn reentry_focus_loss_during_starter_reads_cancels_delivery() -> Result<()> {
+    for after_reconnect in [false, true] {
+        with_host(|host| {
+            let vk = starter()?;
+            let server = if after_reconnect {
+                assert!(host.test(vk)?);
+                serve(&[])?
+            } else {
+                let server = serve(&[])?;
+                assert!(host.test(vk)?);
+                server
+            };
+            let keys: ITfKeyEventSink = host.tip.to_interface();
+            let lose_focus = move || unsafe { keys.OnSetFocus(false) };
+            let store = host.store.clone();
+            host.store.callback.set(Some((
+                DuringEdit::AfterReadLock,
+                Box::new(move || {
+                    if after_reconnect {
+                        store
+                            .callback
+                            .set(Some((DuringEdit::AfterReadLock, Box::new(lose_focus))));
+                        Ok(())
+                    } else {
+                        lose_focus()
+                    }
+                }),
+            )));
+            assert!(!host.down(vk)?);
+            host.check_up(vk, false)?;
+            assert_eq!(OPENS.get(), 1 + usize::from(after_reconnect));
+            assert_eq!(HELLOS.get(), 1);
+            assert_eq!(HINTS.get(), 0);
+            assert!(host.composition_ranges()?.is_empty());
+            assert!(!host.tip.shared.busy());
+            finish(server)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn reentry_starter_checks_the_focused_document_before_a_focus_notification() -> Result<()> {
+    with_host(|host| unsafe {
+        let manager: ITfThreadMgr =
+            CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+        let (next, other) = test_document(&manager, host.owner_id, host.tip.clone())?;
+        manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+        host.tip.shared.manager.replace(Some(manager.clone()));
+        let server = serve(&[])?;
+        let vk = starter()?;
+        assert!(host.test(vk)?);
+        let focused = next.clone();
+        host.store.callback.set(Some((
+            DuringEdit::AfterReadLock,
+            Box::new(move || manager.SetFocus(&focused)),
+        )));
+        assert!(!host.down(vk)?);
+        host.check_up(vk, false)?;
+        assert!(host.composition_ranges()?.is_empty());
+        assert!(other.composition_ranges()?.is_empty());
+        assert_eq!(OPENS.get(), 1);
+        assert_eq!(HINTS.get(), 0);
+        host.tip.shared.client.borrow_mut().take();
+        finish(server)?;
+        next.Pop(TF_POPF_ALL)
+    })
+}
+
+#[test]
 fn reentry_commands_follow_a_queued_starter_during_commit() -> Result<()> {
-    for during_delivery in [false, true] {
+    for during_delivery in [
+        None,
+        Some(DuringEdit::AfterReadLock),
+        Some(DuringEdit::AfterWriteLock),
+    ] {
         with_host(|host| {
             let server = serve_keys(
                 &[
@@ -1919,18 +2074,17 @@ fn reentry_commands_follow_a_queued_starter_during_commit() -> Result<()> {
                         .then_some(())
                         .ok_or_else(failure)?;
                     let commands = move || {
-                        let mut all = !during_delivery || shared.pending.borrow().is_empty();
+                        let mut all =
+                            during_delivery.is_none() || shared.pending.borrow().is_empty();
                         for key in [8, 0x20, 0x25, 0x0d] {
                             all &= deliver(&keys, &context, key)?;
                         }
                         nested.set(all);
                         Ok(())
                     };
-                    if during_delivery {
-                        // The starter has left the queue for its scope check.
-                        store
-                            .callback
-                            .set(Some((DuringEdit::AfterReadLock, Box::new(commands))));
+                    if let Some(at) = during_delivery {
+                        // The starter has left the queue for its scope check or edit.
+                        store.callback.set(Some((at, Box::new(commands))));
                         Ok(())
                     } else {
                         commands()
@@ -2910,13 +3064,80 @@ fn candidate_click_keeps_the_mark_after_a_refused_read() -> Result<()> {
 }
 
 #[test]
-fn candidate_poll_keeps_the_mark_after_a_refused_read() -> Result<()> {
-    check_refused_candidate_read(|shared| shared.poll_refinement(true), 0)
+fn candidate_click_losing_the_reply_hides_candidates_and_holds_the_reading() -> Result<()> {
+    with_host(|host| unsafe {
+        let server = serve(&[Reply::Candidates, Reply::Lose])?;
+        let vk = starter()?;
+        press(&host.tip, &host.context, vk)?;
+        let shared = &host.tip.shared;
+        let behavior: ITfCandidateListUIElementBehavior = uiless::Element::new(shared).into();
+        assert_eq!(behavior.GetCount()?, 1);
+
+        shared.choose(test_candidate());
+        finish(server)?;
+        assert!(shared.client.borrow().as_ref().is_some_and(Client::is_held));
+        assert_eq!(host.composition_ranges()?, [(2, 1)]);
+        assert_eq!(host.store.ends.get(), 0);
+        assert_eq!(behavior.GetCount()?, 0);
+        assert!(!shared.page.borrow().refinement_pending);
+
+        // A stale click must not reconnect or replay the uncertain selection.
+        let fresh = serve(&[Reply::Restore, Reply::Commit])?;
+        assert!(!shared.choose_now(test_candidate()));
+        assert_eq!(OPENS.get(), 1);
+        press(&host.tip, &host.context, vk)?;
+        assert_eq!(host.store.ends.get(), 1);
+        shared.client.borrow_mut().take();
+        finish(fresh)
+    })
 }
 
 #[test]
-fn candidate_polling_times_out_with_or_without_a_refused_click() -> Result<()> {
-    for refuse_click in [false, true] {
+fn candidate_poll_keeps_the_mark_after_a_refused_read() -> Result<()> {
+    check_refused_candidate_read(|shared| shared.poll_refinement(false), 0)
+}
+
+#[test]
+fn candidate_poll_cannot_expire_a_page_replaced_during_the_scope_query() -> Result<()> {
+    with_host(|host| unsafe {
+        let manager: ITfThreadMgr =
+            CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+        manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+        let shared = &host.tip.shared;
+        shared.manager.replace(Some(manager));
+        let server = serve(&[Reply::Candidates])?;
+        press(&host.tip, &host.context, starter()?)?;
+        let mut replacement = shared.page.borrow().clone();
+        replacement.candidate_revision += 1;
+        replacement.items.first_mut().ok_or_else(failure)?.handle = Some(ipc::CandidateHandle {
+            candidate_revision: replacement.candidate_revision,
+            ..test_candidate()
+        });
+        let owner = shared.clone();
+        host.store.callback.set(Some((
+            DuringEdit::AfterReadLock,
+            Box::new(move || {
+                owner.show(&replacement);
+                Err(failure())
+            }),
+        )));
+        shared.poll_refinement(true);
+        assert_eq!(shared.page.borrow().candidate_revision, 2);
+        assert!(shared.page.borrow().refinement_pending);
+        assert_eq!(host.store.ends.get(), 0);
+        shared.client.borrow_mut().take();
+        finish(server)
+    })
+}
+
+#[test]
+fn candidate_polling_deadline_survives_refused_clicks_and_reads() -> Result<()> {
+    for (refuse_click, refused_ticks) in [
+        (false, &[][..]),
+        (true, &[]),
+        (false, &[2]),
+        (false, &[11, 12, 13]),
+    ] {
         with_host(|host| unsafe {
             let manager: ITfThreadMgr =
                 CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
@@ -2924,12 +3145,13 @@ fn candidate_polling_times_out_with_or_without_a_refused_click() -> Result<()> {
             let shared = &host.tip.shared;
             shared.manager.replace(Some(manager));
             let mut listener = listener()?;
+            let polls = 13 - refused_ticks.len();
             let server = std::thread::spawn(move || {
                 let pipe = accept_session(&mut listener)?;
-                // Keep scoring pending for twelve ticks and the final expiry poll.
+                // A refused read must skip only that tick's engine request.
                 let steps = [Reply::Candidates]
                     .into_iter()
-                    .chain(std::iter::repeat_n(Reply::Poll, 13))
+                    .chain(std::iter::repeat_n(Reply::Poll, polls))
                     .chain([Reply::Select]);
                 reply_to_session(pipe, steps, None, &[])
             });
@@ -2941,22 +3163,50 @@ fn candidate_polling_times_out_with_or_without_a_refused_click() -> Result<()> {
                 assert_eq!(HINTS.get(), 1);
             }
             assert!(shared.page.borrow().refinement_pending);
+            let mut expected = shared.page.borrow().clone();
+            expected.mark_refinement_timeout();
+            let mark = shared.composition.borrow().clone().ok_or_else(failure)?;
+            let ranges = host.composition_ranges()?;
+            let displayed = host.store.text.borrow().clone();
+            let mut ticks = 0;
             let start = std::time::Instant::now();
             while shared.page.borrow().refinement_pending
+                && ticks < 13
                 && start.elapsed() < Duration::from_secs(2)
             {
                 let mut message = MSG::default();
                 if PeekMessageW(&mut message, None, WM_TIMER, WM_TIMER, PM_REMOVE).as_bool() {
+                    // A refused click also starts a separate tooltip timer.
+                    let mut class = [0; 64];
+                    let len = GetClassNameW(message.hwnd, &mut class) as usize;
+                    if class
+                        .get(..len)
+                        .ok_or_else(failure)?
+                        .iter()
+                        .copied()
+                        .eq("KanadeCandidateWindow".encode_utf16())
+                    {
+                        ticks += 1;
+                        if refused_ticks.contains(&ticks) {
+                            host.store.reject_lock_after.set(Some(0));
+                        }
+                    }
                     DispatchMessageW(&message);
+                    assert_eq!(host.store.reject_lock_after.get(), None);
                 } else {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
+            assert_eq!(ticks, 13);
             assert!(!shared.page.borrow().refinement_pending);
             assert_eq!(
                 shared.page.borrow().refinement_outcome(),
                 ipc::RefinementOutcome::TimedOut
             );
+            assert!(*shared.page.borrow() == expected);
+            assert!(shared.composition.borrow().as_ref() == Some(&mark));
+            assert_eq!(host.composition_ranges()?, ranges);
+            assert!(host.store.text.borrow().as_slice() == displayed);
             assert_eq!(host.store.ends.get(), 0);
             shared.choose(test_candidate());
             assert_eq!(host.store.ends.get(), 1);
@@ -3088,6 +3338,168 @@ fn dispatch_live_timer(host: &Host) {
     assert_eq!(host.store.preceding_reads.get(), reads);
 }
 
+// Replace one UTF-16 unit without ending the composition.
+fn replace_mark_tail(host: &Host) -> Result<()> {
+    let shared = &host.tip.shared;
+    let mark = shared.composition.borrow().clone().ok_or_else(failure)?;
+    let end = host.store.end();
+    *host
+        .store
+        .text
+        .borrow_mut()
+        .last_mut()
+        .ok_or_else(failure)? = 'C' as u16;
+    let sink = host.store.sink.borrow().clone().ok_or_else(failure)?;
+    unsafe {
+        sink.OnTextChange(
+            TEXT_STORE_TEXT_CHANGE_FLAGS(0),
+            &TS_TEXTCHANGE {
+                acpStart: end - 1,
+                acpOldEnd: end,
+                acpNewEnd: end,
+            },
+        )?;
+    }
+    assert!(shared.composition.borrow().as_ref() == Some(&mark));
+    assert_eq!(host.store.compositions.get(), 1);
+    Ok(())
+}
+
+#[test]
+fn model_preview_replaces_only_the_owned_mark() -> Result<()> {
+    for (replaced, refuse_first_read) in [(false, false), (true, false), (false, true)] {
+        with_host(|host| unsafe {
+            let manager: ITfThreadMgr =
+                CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+            manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+            let shared = &host.tip.shared;
+            shared.manager.replace(Some(manager));
+            let server = serve_edits(
+                &[Reply::Candidates, Reply::ModelPreview],
+                replaced.then_some(2),
+            )?;
+            press(&host.tip, &host.context, starter()?)?;
+            assert_eq!(String::from_utf16_lossy(&host.store.text.borrow()), "ABじ");
+            if replaced {
+                replace_mark_tail(host)?;
+            }
+            if refuse_first_read {
+                host.store.reject_lock_after.set(Some(0));
+                shared.poll_refinement(false);
+                assert!(shared.page.borrow().refinement_pending);
+                assert_eq!(shared.page.borrow().candidate_revision, 1);
+                assert_eq!(host.store.ends.get(), 0);
+            }
+            shared.poll_refinement(false);
+            assert_eq!(
+                String::from_utf16_lossy(&host.store.text.borrow()),
+                if replaced { "ABC" } else { "AB字" }
+            );
+            assert_eq!(host.store.ends.get(), u32::from(replaced));
+            assert_eq!(host.store.compositions.get(), u32::from(!replaced));
+            assert_eq!(shared.client.borrow().is_none(), replaced);
+            if !replaced {
+                assert_eq!(shared.page.borrow().candidate_revision, 2);
+            }
+            shared.client.borrow_mut().take();
+            finish(server)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn model_preview_losing_ack_keeps_the_mark_and_closes_the_page() -> Result<()> {
+    with_host(|host| unsafe {
+        let manager: ITfThreadMgr =
+            CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+        manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+        let shared = &host.tip.shared;
+        shared.manager.replace(Some(manager));
+        let server = serve(&[Reply::Candidates, Reply::ModelPreviewWithoutAck])?;
+        press(&host.tip, &host.context, starter()?)?;
+        FAIL_ACK.set(true);
+        shared.poll_refinement(false);
+        finish(server)?;
+        assert!(shared.client.borrow().as_ref().is_some_and(Client::is_held));
+        assert_eq!(String::from_utf16_lossy(&host.store.text.borrow()), "AB字");
+        assert_eq!(host.store.compositions.get(), 1);
+        assert!(shared.page.borrow().items.is_empty());
+        assert!(!shared.page.borrow().refinement_pending);
+        Ok(())
+    })
+}
+
+fn hold_reading(host: &Host, replaced: bool) -> Result<()> {
+    let original = serve(&[Reply::UnackedCompose])?;
+    FAIL_ACK.set(true);
+    press(&host.tip, &host.context, starter()?)?;
+    finish(original)?;
+    assert_eq!(String::from_utf16_lossy(&host.store.text.borrow()), "ABじ");
+    assert_eq!(host.store.compositions.get(), 1);
+    if replaced {
+        replace_mark_tail(host)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn held_reading_enter_and_escape_preserve_the_hosts_replacement() -> Result<()> {
+    for (vk, unchanged) in [(0x0d, "ABじ"), (0x1b, "AB")] {
+        for replaced in [false, true] {
+            with_host(|host| {
+                hold_reading(host, replaced)?;
+                // Enter and Escape resolve the hold locally, without a restore or ACK.
+                let fresh = serve(&[])?;
+                press(&host.tip, &host.context, vk)?;
+                assert_eq!(
+                    String::from_utf16_lossy(&host.store.text.borrow()),
+                    if replaced { "ABC" } else { unchanged }
+                );
+                assert_eq!(host.store.ends.get(), 1);
+                assert_eq!(host.store.compositions.get(), 0);
+                host.tip.shared.client.borrow_mut().take();
+                finish(fresh)
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn held_reading_restores_only_the_owned_mark_before_the_next_key() -> Result<()> {
+    for replaced in [false, true] {
+        with_host(|host| {
+            hold_reading(host, replaced)?;
+            let fresh = if replaced {
+                // Reject the restore and do not send the triggering key.
+                serve_edits(&[Reply::Restore], Some(1))?
+            } else {
+                serve(&[Reply::Restore, Reply::CommitAndCompose, Reply::Commit])?
+            };
+            press(&host.tip, &host.context, starter()?)?;
+            assert_eq!(
+                String::from_utf16_lossy(&host.store.text.borrow()),
+                if replaced { "ABC" } else { "AB字じ" }
+            );
+            assert_eq!(host.store.ends.get(), 1);
+            assert_eq!(host.store.compositions.get(), u32::from(!replaced));
+            assert_eq!(host.tip.shared.client.borrow().is_none(), replaced);
+            if !replaced {
+                press(&host.tip, &host.context, 0x0d)?;
+                assert_eq!(
+                    String::from_utf16_lossy(&host.store.text.borrow()),
+                    "AB字字"
+                );
+                assert_eq!(host.store.compositions.get(), 0);
+            }
+            host.tip.shared.client.borrow_mut().take();
+            finish(fresh)
+        })?;
+    }
+    Ok(())
+}
+
 #[test]
 fn live_timer_preserves_the_hosts_replacement() -> Result<()> {
     with_host(|host| unsafe {
@@ -3106,26 +3518,7 @@ fn live_timer_preserves_the_hosts_replacement() -> Result<()> {
                 .copied()
                 .eq("ABかんじ".encode_utf16())
         );
-        let mark = shared.composition.borrow().clone().ok_or_else(failure)?;
-
-        // The host replaces one UTF-16 unit without ending the composition.
-        *host
-            .store
-            .text
-            .borrow_mut()
-            .get_mut(4)
-            .ok_or_else(failure)? = 'C' as u16;
-        let sink = host.store.sink.borrow().clone().ok_or_else(failure)?;
-        sink.OnTextChange(
-            TEXT_STORE_TEXT_CHANGE_FLAGS(0),
-            &TS_TEXTCHANGE {
-                acpStart: 4,
-                acpOldEnd: 5,
-                acpNewEnd: 5,
-            },
-        )?;
-        assert!(shared.composition.borrow().as_ref() == Some(&mark));
-        assert_eq!(host.store.compositions.get(), 1);
+        replace_mark_tail(host)?;
         dispatch_live_timer(host);
         assert!(
             host.store

@@ -127,6 +127,7 @@ pub struct Reset {
     pub context: u64,
 }
 /// Rebuilds a kana composition in a fresh session after its previous session was lost. The reading is the last one the document acknowledged.
+/// Version 6: cursor_utf16 is a boundary in the reading. An absent position means the end.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RestoreRequest {
@@ -138,6 +139,8 @@ pub struct RestoreRequest {
     pub reading: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "4")]
     pub context: ::core::option::Option<Context>,
+    #[prost(uint32, optional, tag = "5")]
+    pub cursor_utf16: ::core::option::Option<u32>,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

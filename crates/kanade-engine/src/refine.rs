@@ -16,8 +16,7 @@ pub(super) struct Refinement {
     job: u64,
     revision: Revision,
     candidate_revision: u64,
-    /// 評価中に設定が変わっても、更新するのは表示済みのページ内だけ。
-    page_size: u32,
+    /// 評価中に設定が変わっても、表示済みの文字サイズを保つ。
     font_size: f32,
     /// 採点を依頼した時点の候補の位置と表記。
     slots: Vec<usize>,
@@ -35,8 +34,14 @@ pub(super) struct Frozen {
     segment: usize,
     reading: String,
     values: Vec<String>,
+    sentence: Option<Box<FrozenSentence>>,
     pub(super) hint: Option<String>,
     pub(super) evaluated: bool,
+}
+/// 全文候補は Mozc の文節候補と別に保ち、元の文節ごとの読みで照合する。
+struct FrozenSentence {
+    readings: Vec<String>,
+    choice: candidates::Choice,
 }
 impl Frozen {
     pub(super) fn capture(snapshot: &Snapshot, choices: &[candidates::Choice]) -> Option<Self> {
@@ -49,9 +54,25 @@ impl Frozen {
                 .reading
                 .clone(),
             values: choices.iter().map(|c| c.value.clone()).collect(),
+            sentence: None,
             hint: None,
             evaluated: false,
         })
+    }
+    pub(super) fn set_sentence(&mut self, snapshot: &Snapshot, choice: &candidates::Choice) {
+        self.evaluated = choice.source == CandidateSource::Llm;
+        self.sentence = Some(Box::new(FrozenSentence {
+            readings: snapshot
+                .preedit
+                .segments
+                .iter()
+                .map(|s| s.reading.clone())
+                .collect(),
+            choice: choice.clone(),
+        }));
+    }
+    pub(super) fn sentence(&self) -> Option<&candidates::Choice> {
+        self.sentence.as_ref().map(|s| &s.choice)
     }
     /// 表示中と同じ文節・読み・候補の組み合わせにだけ順序と注釈を復元する。
     pub(super) fn restore(&self, snapshot: &Snapshot, choices: &mut [candidates::Choice]) -> bool {
@@ -62,6 +83,14 @@ impl Frozen {
                 .get(self.segment)
                 .is_none_or(|s| s.reading != self.reading)
             || choices.len() != self.values.len()
+            || self.sentence.as_ref().is_some_and(|sentence| {
+                snapshot.commit.is_some()
+                    || !sentence.readings.iter().eq(snapshot
+                        .preedit
+                        .segments
+                        .iter()
+                        .map(|s| &s.reading))
+            })
         {
             return false;
         }
@@ -207,7 +236,6 @@ impl<C: ConversionEngine> Engine<C> {
             job,
             revision: session.revision,
             candidate_revision: session.candidate_revision,
-            page_size: self.settings.page_size,
             font_size: page.font_size,
             slots,
             values,
@@ -387,16 +415,12 @@ impl<C: ConversionEngine> Engine<C> {
             segment,
             reading,
             evaluated: true,
+            sentence: None,
             values: session.choices.iter().map(|c| c.value.clone()).collect(),
             hint,
         });
         let page = self
-            .page(
-                session,
-                &session.snapshot,
-                refinement.page_size,
-                refinement.font_size,
-            )
+            .page(session, &session.snapshot, refinement.font_size)
             .ok_or(())?;
         session.applied = Some(Applied {
             revision: session.revision,

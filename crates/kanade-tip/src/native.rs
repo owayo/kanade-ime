@@ -296,7 +296,7 @@ struct Shared {
     // Scope and focus queries while delivering a starter can reenter before
     // its reply supplies the new key policy.
     dispatching_starter: RefCell<Option<(u64, ITfContext)>>,
-    draining: Cell<bool>,
+    dispatching: Cell<bool>,
     mode_queued: Cell<bool>,
     japanese: Cell<bool>,
     focus_epoch: Cell<u64>,
@@ -332,7 +332,7 @@ impl Shared {
             departing: RefCell::new(None),
             pending: RefCell::new(VecDeque::new()),
             dispatching_starter: RefCell::new(None),
-            draining: Cell::new(false),
+            dispatching: Cell::new(false),
             mode_queued: Cell::new(false),
             japanese: Cell::new(false),
             focus_epoch: Cell::new(0),
@@ -437,7 +437,9 @@ impl Shared {
             self.departing.replace(Some(editing.clone()));
         }
         self.editing.borrow_mut().take();
-        self.drain();
+        if !self.dispatching.get() {
+            self.drain();
+        }
         Some(result)
     }
 
@@ -471,7 +473,7 @@ impl Shared {
     }
 
     fn busy(&self) -> bool {
-        self.draining.get() || self.editing.borrow().is_some()
+        self.dispatching.get() || self.editing.borrow().is_some()
     }
 
     fn queue_epoch(&self, context: Option<&ITfContext>) -> u64 {
@@ -524,14 +526,18 @@ impl Shared {
             Some(e) => {
                 e.focus_epoch == epoch && context.is_none_or(|c| c == &e.context) && e.attached()
             }
-            None => self.focus_epoch.get() == epoch && context.is_none_or(|c| self.focused(c)),
+            None => self.focus_current(context, epoch),
         }
     }
 
+    fn focus_current(&self, context: Option<&ITfContext>, epoch: u64) -> bool {
+        // Checking the document manager can itself reenter the focus sink.
+        self.focus_epoch.get() == epoch
+            && context.is_none_or(|c| self.focused(c) && self.focus_epoch.get() == epoch)
+    }
+
     fn drain(self: &Rc<Self>) {
-        if self.draining.replace(true) {
-            return;
-        }
+        self.dispatching.set(true);
         let mut discard_location = None;
         loop {
             self.dispatching_starter.take();
@@ -648,7 +654,7 @@ impl Shared {
                 discard_location.get_or_insert(pending.input_rect);
             }
         }
-        self.draining.set(false);
+        self.dispatching.set(false);
     }
 
     fn queued_key(
@@ -963,6 +969,20 @@ impl Shared {
 
     fn poll_now(self: &Rc<Self>, expired: bool) {
         let context = self.context.try_borrow().ok().and_then(|c| c.clone());
+        let epoch = self.focus_epoch.get();
+        let generation = self.composition_generation.get();
+        let page = self.page.try_borrow().ok().map(|p| p.clone());
+        let Some(mut page) = page.filter(|p| p.poll_interval_ms().is_some()) else {
+            self.stop_refinement();
+            return;
+        };
+        // Both focus and scope queries can reenter and replace the pending page.
+        let current = || {
+            self.focus_epoch.get() == epoch
+                && self.composition_generation.get() == generation
+                && self.context.try_borrow().is_ok_and(|c| *c == context)
+                && self.page.try_borrow().is_ok_and(|p| *p == page)
+        };
         let focused = self
             .manager
             .try_borrow()
@@ -970,20 +990,33 @@ impl Shared {
             .and_then(|m| m.clone())
             .and_then(|m| unsafe { m.GetFocus().ok() })
             .and_then(|d| unsafe { d.GetTop().ok() });
-        let Some(context) = context.filter(|c| Some(c) == focused.as_ref()) else {
+        if !current() {
+            return;
+        }
+        let Some(context) = focused.filter(|c| Some(c) == context.as_ref()) else {
             self.hide();
             return;
         };
         // Query input scope only: candidate polling never reads surrounding text.
-        let epoch = self.focus_epoch.get();
-        let previous = self.field.get();
-        let Some(field) = try_refresh_scope(self, &context, FieldScope::Ordinary, false) else {
-            self.field.set(previous);
-            return;
-        };
-        if epoch != self.focus_epoch.get() {
+        let field = query_scope(
+            Some(self),
+            self.tid.get(),
+            &context,
+            FieldScope::Ordinary,
+            false,
+        );
+        if !current() {
             return;
         }
+        let Some(field) = field else {
+            // The window has already stopped the timer on the final tick.
+            if expired && page.refinement_pending {
+                page.mark_refinement_timeout();
+                self.show(&page);
+            }
+            return;
+        };
+        self.field.set(field);
         if field == FieldScope::Bypass {
             self.suspend_secure();
             return;
@@ -996,11 +1029,6 @@ impl Shared {
             self.hide();
             return;
         }
-        let page = self.page.try_borrow().ok().map(|p| p.clone());
-        let Some(mut page) = page.filter(|p| p.poll_interval_ms().is_some()) else {
-            self.stop_refinement();
-            return;
-        };
         if self
             .with_client(&context, |client, doc| {
                 doc.live_preview = page.live_delay_ms != 0;
@@ -1071,11 +1099,15 @@ impl Shared {
         // A refused scope read keeps the page and its original scoring deadline.
         self.stop_refinement();
         self.with_client(&context, |client, doc| {
-            client.is_connected()
-                && !client.is_held()
-                && client.select(handle, doc)
-                && !client.edit_rejected()
-                && !client.is_held()
+            if !client.is_connected() || client.is_held() {
+                return false;
+            }
+            let selected = client.select(handle, doc);
+            if client.is_held() {
+                self.hide();
+                return false;
+            }
+            selected && !client.edit_rejected()
         }) == Some(true)
     }
 }
@@ -1449,7 +1481,12 @@ impl Tip_Impl {
                 true
             })
         } else {
-            self.process_key(context, w, l, test)
+            // The first scope read can pump another key before we have an
+            // Editing or a reply policy. Drain on every exit, including refusal.
+            self.shared.dispatching.set(true);
+            let consumed = self.process_key(context, w, l, test);
+            self.shared.drain();
+            consumed
         };
         Ok(consumed)
     }
@@ -1539,12 +1576,26 @@ impl Tip_Impl {
         let test = tested.map(|key| key.decision);
         let offline_claim = matches!(test, Some(KeyTest::OfflineStarter { .. }));
         let claimed = offline_claim || test == Some(KeyTest::ConnectedStarter);
-        let refresh = |limit| match try_refresh_scope(&self.shared, context, limit, true) {
-            Some(field) if field != FieldScope::Bypass => Ok(field),
-            blocked => {
-                self.shared.suspend_secure();
-                // A confirmed bypass also releases a starter claimed during an outage.
-                Err(blocked.is_none() && offline_claim)
+        let epoch = self.shared.focus_epoch.get();
+        let key = translate(w, l);
+        let starter = key.as_ref().is_some_and(|key| is_starter(w, key));
+        if starter {
+            self.shared
+                .dispatching_starter
+                .replace(Some((epoch, context.clone())));
+        }
+        let refresh = |limit| {
+            let field = try_refresh_scope(&self.shared, context, limit, true);
+            if !self.shared.focus_current(Some(context), epoch) {
+                return Err(false);
+            }
+            match field {
+                Some(field) if field != FieldScope::Bypass => Ok(field),
+                blocked => {
+                    self.shared.suspend_secure();
+                    // A confirmed bypass also releases a starter claimed during an outage.
+                    Err(blocked.is_none() && offline_claim)
+                }
             }
         };
         let field = match refresh(tested.map_or(FieldScope::Ordinary, |key| key.field)) {
@@ -1554,10 +1605,9 @@ impl Tip_Impl {
         if offline_claim && !self.shared.outage_scope() {
             return true;
         }
-        let Some(key) = translate(w, l) else {
+        let Some(key) = key else {
             return offline_claim;
         };
-        let starter = is_starter(w, &key);
         if test
             == Some(KeyTest::OfflineStarter {
                 handshake_failed: true,
@@ -1991,18 +2041,17 @@ struct ApplyEdit {
 }
 impl ITfEditSession_Impl for ApplyEdit_Impl {
     fn DoEditSession(&self, cookie: u32) -> Result<()> {
-        // The host can edit a mark without ending it while the timer is pending.
-        // Check its acknowledged spelling under the same write lock as SetText.
-        if self.live_preview || self.shared.departing.borrow().is_some() {
-            let mark = self.shared.composition.borrow().clone();
+        // The host can edit a mark without ending it, even during a disconnect.
+        // Check the last displayed spelling under the write lock, before any
+        // replacement or deletion. A new mark after a commit has no prior text.
+        let mark = self.shared.composition.borrow().clone();
+        if let Some(mark) = mark {
             let surface = ipc::surface(&self.shared.preedit.borrow());
-            let matches = match mark {
-                Some(mark) => range_matches(&unsafe { mark.GetRange()? }, cookie, &surface),
-                None => !self.live_preview,
-            };
-            if !matches {
+            if !range_matches(&unsafe { mark.GetRange()? }, cookie, &surface) {
                 return Err(TF_E_COMPOSITION_REJECTED.into());
             }
+        } else if self.live_preview {
+            return Err(TF_E_COMPOSITION_REJECTED.into());
         }
         if let Some(commit) = &self.reply.commit {
             write_composition(&self.shared, &self.context, cookie, &commit.value, true)?;

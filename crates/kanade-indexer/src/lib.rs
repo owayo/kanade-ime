@@ -123,24 +123,54 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     }
     result
 }
-// Project IDs are ASCII. Only compare them this way for storage ownership,
-// never when selecting a particular approval for an edit or a revocation.
-fn same_storage(left: &str, right: &str) -> bool {
-    left == right || (cfg!(windows) && left.eq_ignore_ascii_case(right))
+// The registry and dictionary directories share a parent. Probe an existing
+// name there even before the first index, without writing during a reload.
+// On the first registry save the writer has already created the lock directory.
+fn storage_ignores_case(data: &Path) -> Result<bool> {
+    let marker = if data.join("registry.json").try_exists()? {
+        "registry.json"
+    } else {
+        ensure!(data.join(".locks").try_exists()?, "project storage changed");
+        ".locks"
+    };
+    if !data.join(marker.to_ascii_uppercase()).try_exists()? {
+        return Ok(false);
+    }
+    // On case-sensitive storage both spellings could exist independently.
+    let mut seen = false;
+    for entry in std::fs::read_dir(data)? {
+        if entry?
+            .file_name()
+            .eq_ignore_ascii_case(std::ffi::OsStr::new(marker))
+        {
+            if seen {
+                return Ok(false);
+            }
+            seen = true;
+        }
+    }
+    ensure!(seen, "project storage changed");
+    Ok(true)
 }
 impl Registry {
-    pub fn can_approve(&self, id: &str) -> bool {
-        valid_id(id) && self.projects.len() < 32 && !self.storage_in_use(id)
+    pub fn can_approve(&self, data: &Path, id: &str) -> Result<bool> {
+        Ok(valid_id(id) && self.projects.len() < 32 && !self.storage_in_use(data, id)?)
     }
-    fn storage_in_use(&self, id: &str) -> bool {
-        self.projects.iter().any(|p| same_storage(&p.id, id))
+    // Project IDs are ASCII. Case variants matter only for storage ownership,
+    // never when selecting a particular approval for an edit or a revocation.
+    fn has_storage_alias(&self, data: &Path, id: &str) -> Result<bool> {
+        Ok(self
+            .projects
+            .iter()
+            .any(|p| p.id != id && p.id.eq_ignore_ascii_case(id))
+            && storage_ignores_case(data)?)
     }
-    fn ensure_exclusive_storage(&self, id: &str) -> Result<()> {
+    fn storage_in_use(&self, data: &Path, id: &str) -> Result<bool> {
+        Ok(self.projects.iter().any(|p| p.id == id) || self.has_storage_alias(data, id)?)
+    }
+    fn ensure_exclusive_storage(&self, data: &Path, id: &str) -> Result<()> {
         ensure!(
-            !self
-                .projects
-                .iter()
-                .any(|p| p.id != id && same_storage(&p.id, id)),
+            !self.has_storage_alias(data, id)?,
             "project dictionary shared by multiple approvals"
         );
         Ok(())
@@ -157,18 +187,19 @@ impl Registry {
                 valid_id(&p.id)
                     && !p.apps.is_empty()
                     && p.apps.len() <= 64
-                    && p.apps.iter().all(|a| !a.is_empty() && a.len() <= 512),
+                    && p.apps
+                        .iter()
+                        .all(|a| !a.is_empty() && a.len() <= management::LEGACY_MAX_APP_BYTES),
                 "invalid project approval"
             );
             // Legacy case variants can still be read and revoked individually
             // only if their generations are distinguishable by approval.
-            ensure!(
-                registry.projects[..i]
-                    .iter()
-                    .all(|q| !same_storage(&p.id, &q.id)
-                        || (p.id != q.id && p.approval != q.approval)),
-                "ambiguous project approvals"
-            );
+            for q in &registry.projects[..i] {
+                ensure!(p.id != q.id, "ambiguous project approvals");
+                if p.approval == q.approval && p.id.eq_ignore_ascii_case(&q.id) {
+                    ensure!(!storage_ignores_case(data)?, "ambiguous project approvals");
+                }
+            }
         }
         Ok(registry)
     }
@@ -183,12 +214,15 @@ impl Registry {
                 !self.projects[..i].iter().any(|q| p.id == q.id),
                 "duplicate project ID"
             );
-            if !stored
+            let previous = stored
                 .projects
                 .iter()
-                .any(|q| p.id == q.id && p.approval == q.approval)
-            {
-                self.ensure_exclusive_storage(&p.id)?;
+                .find(|q| p.id == q.id && p.approval == q.approval);
+            if previous.is_none() {
+                self.ensure_exclusive_storage(data, &p.id)?;
+            }
+            if previous.is_none_or(|q| p.apps != q.apps) {
+                ensure!(management::valid_apps(&p.apps), "invalid application IDs");
             }
         }
         let next = Self {
@@ -403,13 +437,13 @@ fn project_terms(data: &Path, project: &Project) -> Result<BTreeMap<String, Vec<
         generation.generation == current,
         "project generation mismatch"
     );
-    // A legacy Windows collision may have left this approval's last published
+    // A legacy case collision may have left this approval's last published
     // generation immediately behind the other project's current pointer.
     // This also covers revoking the owner of the newer generation first.
-    if cfg!(windows)
-        && generation.approval != project.approval
+    if generation.approval != project.approval
         && project.approval != 0
         && current > 1
+        && storage_ignores_case(data)?
         && let Ok(previous) =
             read_json::<Generation>(&folder.join(format!("generation-{}.json", current - 1)))
         && previous.generation == current - 1
@@ -471,6 +505,37 @@ mod tests {
             std::fs::read_to_string(target.with_extension("next")).unwrap(),
             "incomplete"
         );
+    }
+    #[test]
+    fn first_save_checks_case_variants_before_a_registry_or_generation_exists() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path();
+        std::fs::create_dir(data.join("Probe")).unwrap();
+        let shared = data.join("probe").try_exists().unwrap();
+        let mut registry = Registry {
+            revision: 0,
+            projects: ["Alpha", "alpha"]
+                .into_iter()
+                .map(|id| Project {
+                    id: id.into(),
+                    approval: 0,
+                    root: data.into(),
+                    apps: vec!["editor".into()],
+                    enabled: true,
+                    monitoring: false,
+                    directory_binding: None,
+                    readings: Default::default(),
+                })
+                .collect(),
+        };
+        assert_eq!(registry.save(data).is_err(), shared);
+        if shared {
+            assert!(!data.join("registry.json").exists());
+        } else {
+            // An unrelated uppercase filename must not make distinct IDs ambiguous.
+            std::fs::File::create_new(data.join("REGISTRY.JSON")).unwrap();
+            assert!(Registry::load(data).unwrap() == registry);
+        }
     }
     #[test]
     fn stale_registry_writes_and_parallel_index_locks_are_rejected() {

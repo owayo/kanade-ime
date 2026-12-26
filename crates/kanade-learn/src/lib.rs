@@ -24,6 +24,7 @@ pub enum Evidence {
     Weak,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Correction {
     pub reading: String,
     pub accepted: String,
@@ -242,6 +243,7 @@ fn word_diff(old: &[Word], new: &[Word], evidence: Evidence) -> Vec<Correction> 
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Record {
     pub id: u64,
     pub correction: Correction,
@@ -276,7 +278,10 @@ impl SelectionUndo {
         }
     }
 }
+// The service saves on shutdown. Reject unknown fields at every level so
+// opening a newer store cannot discard data when the service exits.
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Store {
     records: BTreeMap<u64, Record>,
     next_id: u64,

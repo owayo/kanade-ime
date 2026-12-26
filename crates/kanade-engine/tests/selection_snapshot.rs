@@ -1,11 +1,14 @@
 //! Selection snapshots and rollback with a scripted backend.
-use kanade_engine::Engine;
+use kanade_engine::{Engine, InputChange, config::Config, dates::Date};
 use kanade_ipc::*;
-use kanade_learn::service::LearningService;
+use kanade_learn::{Correction, Evidence, Store, service::LearningService};
 use kanade_mozc::{ConversionEngine, FocusCandidate, Result, SessionId, Snapshot};
+use std::{cell::Cell, rc::Rc};
 
 struct Backend {
     learning: LearningService,
+    history_calls: Rc<Cell<usize>>,
+    reading: &'static str,
     composing: bool,
     converting: bool,
     selected: String,
@@ -20,7 +23,7 @@ impl Backend {
                 cursor_utf16: utf16_len(&self.selected),
                 segments: if self.composing {
                     vec![Segment {
-                        reading: "こうせい".into(),
+                        reading: self.reading.into(),
                         value: self.selected.clone(),
                         focused: true,
                         value_utf16: utf16_len(&self.selected),
@@ -34,7 +37,7 @@ impl Backend {
                     .into_iter()
                     .map(|value| FocusCandidate {
                         value: value.into(),
-                        reading: "こうせい".into(),
+                        reading: self.reading.into(),
                         annotation: String::new(),
                         transliteration: false,
                         history_deletable: false,
@@ -58,12 +61,12 @@ impl ConversionEngine for Backend {
         Ok(())
     }
     fn key(&mut self, _: SessionId, key: &Key, _: &str) -> Result<Snapshot> {
-        self.composing = true;
+        self.composing = key.special != SpecialKey::Escape as i32;
         self.converting = key.special == SpecialKey::Space as i32;
         self.selected = if self.converting {
             "構成"
         } else {
-            "こうせい"
+            self.reading
         }
         .into();
         Ok(self.snapshot())
@@ -76,7 +79,7 @@ impl ConversionEngine for Backend {
                 2,
                 vec![],
                 vec![Word {
-                    reading: "こうせい".into(),
+                    reading: self.reading.into(),
                     value: "公正".into()
                 }],
                 0
@@ -91,10 +94,10 @@ impl ConversionEngine for Backend {
         Ok(Snapshot {
             consumed: true,
             commit: Some(Commit {
-                reading: "こうせい".into(),
+                reading: self.reading.into(),
                 value: self.selected.clone(),
                 words: vec![Word {
-                    reading: "こうせい".into(),
+                    reading: self.reading.into(),
                     value: self.selected.clone(),
                 }],
                 ..Default::default()
@@ -116,18 +119,31 @@ impl ConversionEngine for Backend {
     fn sync(&mut self) -> Result<()> {
         Ok(())
     }
-    fn add_history(&mut self, _: &str, _: &str) -> Result<()> {
+    fn set_input(&mut self, _: kanade_mozc::InputSettings) -> Result<()> {
+        Ok(())
+    }
+    fn add_history(&mut self, reading: &str, value: &str) -> Result<()> {
+        assert_eq!((reading, value), ("こうせい", "厚生"));
+        self.history_calls.set(self.history_calls.get() + 1);
         Ok(())
     }
 }
 
-fn editor(
-    learning: &LearningService,
-    inject_publication: bool,
-) -> impl FnMut(&str, SpecialKey, &str) -> KeyReply {
+struct Editor {
+    engine: Engine<Backend>,
+    revision: Revision,
+    seq: u64,
+    history_calls: Rc<Cell<usize>>,
+    privacy: Privacy,
+}
+
+fn editor(learning: &LearningService, inject_publication: bool, reading: &'static str) -> Editor {
+    let history_calls = Rc::new(Cell::new(0));
     let mut engine = Engine::new(
         Backend {
             learning: learning.clone(),
+            history_calls: history_calls.clone(),
+            reading,
             composing: false,
             converting: false,
             selected: String::new(),
@@ -142,13 +158,22 @@ fn editor(
             ..Default::default()
         })
         .unwrap();
-    let mut revision = Revision {
+    let revision = Revision {
         connection: welcome.connection,
         context: 1,
         composition: 0,
     };
-    let mut seq = 0;
-    move |text, key, document| {
+    Editor {
+        engine,
+        revision,
+        seq: 0,
+        history_calls,
+        privacy: Privacy::Normal,
+    }
+}
+
+impl Editor {
+    fn send(&mut self, text: &str, key: SpecialKey, document: &str) -> KeyReply {
         // Native clients report the last 512 UTF-16 units before this key.
         let units = document.encode_utf16().collect::<Vec<_>>();
         let window = &units[units.len().saturating_sub(512)..];
@@ -157,21 +182,22 @@ fn editor(
             _ => window,
         })
         .unwrap();
-        seq += 1;
-        let response = engine
+        self.seq += 1;
+        let response = self
+            .engine
             .handle(
-                welcome.connection,
+                self.revision.connection,
                 Request {
                     body: Some(request::Body::Key(KeyRequest {
-                        revision: Some(revision),
-                        event_seq: seq,
+                        revision: Some(self.revision),
+                        event_seq: self.seq,
                         key: Some(Key {
                             text: text.into(),
                             special: key as i32,
                             ..Default::default()
                         }),
                         context: Some(Context {
-                            privacy: Privacy::Normal as i32,
+                            privacy: self.privacy as i32,
                             app: "com.apple.TextEdit".into(),
                             surrounding_available: true,
                             preceding_text,
@@ -185,21 +211,173 @@ fn editor(
         let Some(response::Body::Key(reply)) = response.body else {
             panic!("key reply required")
         };
-        revision = reply.revision.unwrap();
-        engine
-            .handle(
-                welcome.connection,
-                Request {
-                    body: Some(request::Body::Ack(Ack {
-                        revision: Some(revision),
-                        event_seq: seq,
-                        applied: true,
-                    })),
-                },
-            )
-            .unwrap();
+        self.revision = reply.revision.unwrap();
         reply
     }
+    fn ack(&mut self, applied: bool) -> std::result::Result<Option<Response>, failure::Code> {
+        self.engine.handle(
+            self.revision.connection,
+            Request {
+                body: Some(request::Body::Ack(Ack {
+                    revision: Some(self.revision),
+                    event_seq: self.seq,
+                    applied,
+                })),
+            },
+        )
+    }
+    fn press(&mut self, text: &str, key: SpecialKey, document: &str) -> KeyReply {
+        let reply = self.send(text, key, document);
+        self.ack(true).unwrap();
+        reply
+    }
+    fn choose(&mut self, anchor: &str, source: CandidateSource) -> Commit {
+        self.press("a", SpecialKey::None, anchor);
+        let page = self
+            .press("", SpecialKey::Space, anchor)
+            .candidates
+            .unwrap();
+        let item = page
+            .items
+            .iter()
+            .find(|c| c.source == source as i32)
+            .unwrap();
+        let reply = self.send(&item.number.to_string(), SpecialKey::None, anchor);
+        let commit = reply.commit.unwrap();
+        assert_eq!(commit.value, item.value);
+        assert!(commit.synthetic);
+        assert_eq!(self.history_calls.get(), 0);
+        commit
+    }
+}
+
+fn vocabulary(dir: &tempfile::TempDir) -> LearningService {
+    let mut store = Store::default();
+    store
+        .apply(
+            Correction {
+                reading: "こうせい".into(),
+                accepted: "厚生".into(),
+                rejected: Some("構成".into()),
+                evidence: Evidence::Strong,
+            },
+            0,
+            true,
+        )
+        .unwrap();
+    LearningService::with_store(
+        store,
+        dir.path().join("learning.json"),
+        dir.path().join("absent.hsd"),
+    )
+    .unwrap()
+}
+
+fn learned_commit(learning: &LearningService, anchor: &str) -> Editor {
+    let mut editor = editor(learning, false, "こうせい");
+    let commit = editor.choose(anchor, CandidateSource::Learned);
+    assert_eq!(commit.value, "厚生");
+    assert!(!commit.transient);
+    editor.ack(true).unwrap();
+    assert_eq!(editor.history_calls.get(), 0);
+    editor
+}
+
+#[test]
+fn history_follows_an_acknowledged_commit_across_the_utf16_window_boundary() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = vocabulary(&temp);
+    for anchor in [
+        "短文".into(),
+        "前".repeat(510),
+        "前".repeat(511),
+        "前".repeat(512),
+        // The new window drops a whole pair or starts on its low surrogate.
+        format!("🚀{}", "前".repeat(510)),
+        format!("先🚀{}", "前".repeat(509)),
+    ] {
+        let mut editor = learned_commit(&learning, &anchor);
+        let document = format!("{anchor}厚生");
+        editor.press("a", SpecialKey::None, &document);
+        assert_eq!(
+            editor.history_calls.get(),
+            1,
+            "anchor length {}",
+            utf16_len(&anchor)
+        );
+        // Return to idle so the second key is eligible for history again.
+        let cancelled = editor.press("", SpecialKey::Escape, &document);
+        assert!(cancelled.preedit.unwrap().segments.is_empty());
+        editor.press("b", SpecialKey::None, &document);
+        assert_eq!(editor.history_calls.get(), 1);
+    }
+}
+
+#[test]
+fn history_requires_the_whole_commit_and_an_unambiguous_anchor() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = vocabulary(&temp);
+    let anchor = "前".repeat(512);
+    let repeated = "厚生".repeat(256);
+    for (before, after) in [
+        (&repeated, format!("{repeated}厚生")),
+        (&anchor, format!("{anchor}厚")),
+        (&anchor, format!("{anchor}別厚生")),
+        (&anchor, format!("{}厚生", "前".repeat(509))),
+    ] {
+        let mut editor = learned_commit(&learning, before);
+        editor.press("a", SpecialKey::None, &after);
+        assert_eq!(editor.history_calls.get(), 0);
+    }
+}
+
+#[test]
+fn history_skips_deletion_disabled_history_and_private_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = vocabulary(&temp);
+    let anchor = "前".repeat(512);
+    let document = format!("{anchor}厚生");
+
+    let mut deleting = learned_commit(&learning, &anchor);
+    deleting.press("", SpecialKey::Backspace, &document);
+    // The application has not removed the text yet.
+    deleting.press("a", SpecialKey::None, &document);
+    assert_eq!(deleting.history_calls.get(), 0);
+
+    let mut disabled = learned_commit(&learning, &anchor);
+    assert_eq!(
+        disabled.engine.configure(Config {
+            use_history_suggest: false,
+            ..Default::default()
+        }),
+        InputChange::Applied
+    );
+    disabled.press("a", SpecialKey::None, &document);
+    assert_eq!(disabled.history_calls.get(), 0);
+
+    let mut private = learned_commit(&learning, &anchor);
+    private.privacy = Privacy::Private;
+    private.press("a", SpecialKey::None, &document);
+    assert_eq!(private.history_calls.get(), 0);
+}
+
+#[test]
+fn history_skips_rejected_edits_and_transient_commits() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = vocabulary(&temp);
+    let anchor = "前".repeat(512);
+    let mut rejected = editor(&learning, false, "こうせい");
+    rejected.choose(&anchor, CandidateSource::Learned);
+    assert_eq!(rejected.ack(false), Err(failure::Code::Unavailable));
+    assert_eq!(rejected.history_calls.get(), 0);
+
+    let mut date = editor(&learning, false, "こんげつまつ");
+    date.engine.set_date(Date::new(2026, 1, 1));
+    let commit = date.choose(&anchor, CandidateSource::Date);
+    assert!(commit.transient);
+    date.ack(true).unwrap();
+    date.press("a", SpecialKey::None, &format!("{anchor}{}", commit.value));
+    assert_eq!(date.history_calls.get(), 0);
 }
 
 #[test]
@@ -220,7 +398,7 @@ fn one_key_uses_one_preference_snapshot_for_selection_and_order() {
         0,
     );
     learning.flush().unwrap();
-    let mut press = editor(&learning, true);
+    let mut editor = editor(&learning, true, "こうせい");
     for (i, (text, key)) in [
         ("a", SpecialKey::None),
         ("", SpecialKey::Space),
@@ -231,7 +409,7 @@ fn one_key_uses_one_preference_snapshot_for_selection_and_order() {
     .into_iter()
     .enumerate()
     {
-        let reply = press(text, key, "");
+        let reply = editor.press(text, key, "");
         if key == SpecialKey::Space {
             let wanted = if i == 1 { "校正" } else { "公正" };
             assert_eq!(surface(reply.preedit.as_ref().unwrap()), wanted);
@@ -248,25 +426,28 @@ fn check_backspaces(anchor: &str, documents: &[&str], undone: bool) {
         temp.path().join("absent.hsd"),
     )
     .unwrap();
-    let mut press = editor(&learning, false);
-    press("a", SpecialKey::None, anchor);
-    press("", SpecialKey::Space, anchor);
-    let reply = press("2", SpecialKey::None, anchor);
+    let mut editor = editor(&learning, false, "こうせい");
+    editor.press("a", SpecialKey::None, anchor);
+    editor.press("", SpecialKey::Space, anchor);
+    let reply = editor.press("2", SpecialKey::None, anchor);
     assert_eq!(reply.commit.unwrap().value, "校正");
     learning.flush().unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(1));
 
     let (after, before) = documents.split_last().unwrap();
     for document in before {
-        assert!(!press("", SpecialKey::Backspace, document).consumed);
+        assert!(!editor.press("", SpecialKey::Backspace, document).consumed);
     }
-    press("a", SpecialKey::None, after);
+    editor.press("a", SpecialKey::None, after);
     learning.flush().unwrap();
     assert_eq!(
         learning.read(|s| s.records().count()),
         Some(usize::from(!undone))
     );
-    let page = press("", SpecialKey::Space, after).candidates.unwrap();
+    let page = editor
+        .press("", SpecialKey::Space, after)
+        .candidates
+        .unwrap();
     assert_eq!(page.items[0].value, if undone { "構成" } else { "校正" });
 }
 

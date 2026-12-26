@@ -50,6 +50,13 @@ impl Choice {
             transliteration: false,
         }
     }
+
+    pub(super) fn prepend_sentence(self, snapshot: &Snapshot, choices: &mut Vec<Self>) {
+        if self.source == CandidateSource::Llm && snapshot.preedit.segments.len() == 1 {
+            choices.retain(|c| c.source != CandidateSource::Mozc || c.value != self.value);
+        }
+        choices.insert(0, self);
+    }
 }
 fn mozc_choices(snapshot: &Snapshot, limit: usize) -> Vec<Choice> {
     let mut surfaces = std::collections::BTreeSet::new();
@@ -332,6 +339,14 @@ impl<C: ConversionEngine> Engine<C> {
         let restored = session
             .frozen
             .as_ref()
+            .filter(|frozen| {
+                frozen.sentence().is_none_or(|sentence| {
+                    session.manual
+                        && self.settings.llm
+                        && (sentence.source != CandidateSource::Date
+                            || self.settings.calculated_dates)
+                })
+            })
             .is_some_and(|frozen| frozen.restore(snapshot, &mut choices));
         if !restored {
             session.frozen = None;
@@ -375,14 +390,21 @@ impl<C: ConversionEngine> Engine<C> {
                 session.frozen = super::refine::Frozen::capture(snapshot, &choices);
             }
         }
-        session.selected_choice = choices
+        // 全文候補は文節候補の順序を戻した後に加える。表記が文節と同じでも
+        // Mozc が選択したのは文節なので、選択位置はその後ろから探す。
+        let sentence = session.frozen.as_ref().and_then(|f| f.sentence());
+        if let Some(sentence) = sentence {
+            sentence.clone().prepend_sentence(snapshot, &mut choices);
+        }
+        let offset = usize::from(sentence.is_some());
+        session.selected_choice = choices[offset..]
             .iter()
             .position(|c| {
                 c.value == selected
                     || (c.source == CandidateSource::Emoji
                         && kanade_emoji::identity(&c.value) == kanade_emoji::identity(selected))
             })
-            .unwrap_or(0);
+            .map_or(0, |index| index + offset);
         session.choices = choices;
         preferred
     }
@@ -515,6 +537,9 @@ impl<C: ConversionEngine> Engine<C> {
             .filter(|_| !self.configured_keypad(key))
             .filter(|n| (1..=PAGE_SIZE).contains(n));
         // 設定変更後も、次の描画までは最後に返したページの番号で選ぶ。
+        let reserved = session
+            .displayed_page_size
+            .max(self.settings.page_size as usize);
         let (slot, submit) = if let Some(digit) = digit
             && let Some(page) = session
                 .last_reply
@@ -524,7 +549,7 @@ impl<C: ConversionEngine> Engine<C> {
             && digit <= page.items.len()
         {
             (page.start as usize + digit - 1, true)
-        } else if digit.is_some_and(|n| n <= self.settings.page_size as usize) {
+        } else if digit.is_some_and(|n| n <= reserved) {
             // 最終ページの空き番号や、件数を増やしてもまだ表示していない番号。
             let mut unchanged = session.snapshot.clone();
             unchanged.consumed = true;

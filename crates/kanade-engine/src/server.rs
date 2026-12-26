@@ -1026,6 +1026,54 @@ mod tests {
             );
         }
     }
+    fn legacy_learning_store() -> serde_json::Value {
+        serde_json::json!({
+            "next_id": 1,
+            "records": {"1": {
+                "id": 1, "time": 42, "vocabulary": false,
+                "correction": {"reading": "こうせい", "accepted": "校正", "evidence": "Weak"}
+            }}
+        })
+    }
+    #[test]
+    fn unknown_learning_fields_disable_only_learning_and_preserve_the_file() {
+        let data = tempfile::tempdir().unwrap();
+        let path = learning_file(data.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for pointer in ["", "/records/1", "/records/1/correction"] {
+            let mut store = legacy_learning_store();
+            store.pointer_mut(pointer).unwrap()["future_counter"] = 7.into();
+            let original = serde_json::to_vec_pretty(&store).unwrap();
+            std::fs::write(&path, &original).unwrap();
+            let (settings, learning) = open_stores(data.path()).unwrap();
+            assert!(settings.unwrap().learning);
+            let unreadable = learning.is_none();
+            drop(learning);
+            assert_eq!(std::fs::read(&path).unwrap(), original, "at {pointer:?}");
+            assert!(unreadable, "at {pointer:?}");
+        }
+    }
+    #[test]
+    fn legacy_learning_records_can_still_be_read_and_saved() {
+        let data = tempfile::tempdir().unwrap();
+        let path = learning_file(data.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut expected = legacy_learning_store();
+        std::fs::write(&path, expected.to_string()).unwrap();
+        let (_, learning) = open_stores(data.path()).unwrap();
+        let learning = learning.unwrap();
+        learning.flush().unwrap();
+        drop(learning);
+
+        expected["blocked"] = serde_json::json!([]);
+        let record = &mut expected["records"]["1"];
+        record["selection_count"] = 0.into();
+        record["last_selected"] = 0.into();
+        record["correction"]["rejected"] = serde_json::Value::Null;
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved, expected);
+    }
     #[test]
     fn settings_that_cannot_be_read_are_never_saved_and_read_again_on_request() {
         let data = tempfile::tempdir().unwrap();
@@ -1127,12 +1175,13 @@ mod tests {
         );
     }
     /// An administration over an empty data directory. A thread stands for
-    /// the engine: it answers each configuration it is handed with the next
-    /// of the given answers, and gives none once they have run out.
+    /// the engine: it acknowledges each project catalogue and answers each
+    /// configuration with the next given answer until they have run out.
     struct Managed {
         data: tempfile::TempDir,
         admin: Arc<admin::Administration>,
         tx: SyncSender<Work>,
+        projects: mpsc::Receiver<Arc<kanade_indexer::Catalog>>,
         engine: std::thread::JoinHandle<Vec<config::Config>>,
     }
     impl Managed {
@@ -1154,12 +1203,16 @@ mod tests {
             );
             let admin = Arc::new(admin.with_patience(Duration::from_millis(100)));
             let (tx, rx) = mpsc::sync_channel::<Work>(4);
+            let (published, projects) = mpsc::channel();
             let mut answers = VecDeque::from(answers.to_vec());
             let engine = std::thread::spawn(move || {
                 let mut configured = vec![];
                 let mut unanswered = vec![];
                 while let Ok(work) = rx.recv() {
-                    if let Work::Configure(settings, ack) = work {
+                    if let Work::Projects(catalog, ack) = work {
+                        published.send(catalog).unwrap();
+                        ack.send(()).unwrap();
+                    } else if let Work::Configure(settings, ack) = work {
                         configured.push(settings);
                         match answers.pop_front() {
                             Some(answer) => drop(ack.send(answer)),
@@ -1174,6 +1227,7 @@ mod tests {
                 data,
                 admin,
                 tx,
+                projects,
                 engine,
             }
         }
@@ -1220,6 +1274,117 @@ mod tests {
             drop(self.tx);
             self.engine.join().unwrap()
         }
+        fn approve_project(&self) -> PathBuf {
+            let data = self.data.path().join("kanade/projects");
+            let root = self.data.path().join("source");
+            std::fs::create_dir(&root).unwrap();
+            let mut registry = kanade_indexer::Registry::default();
+            registry.projects.push(kanade_indexer::Project {
+                id: "sample".into(),
+                approval: 91,
+                root: root.canonicalize().unwrap(),
+                directory_binding: None,
+                apps: vec!["com.example.Editor".into()],
+                enabled: true,
+                monitoring: false,
+                readings: Default::default(),
+            });
+            registry.save(&data).unwrap();
+            data.join("sample")
+        }
+    }
+    fn write_generation(folder: &std::path::Path, generation: u64, value: &str) {
+        use kanade_indexer::{Generation, Term, write_json};
+        let term = Term {
+            reading: "サンプル".into(),
+            value: value.into(),
+        };
+        write_json(
+            &folder.join(format!("generation-{generation}.json")),
+            &Generation {
+                generation,
+                approval: 91,
+                files: [("source.rs".into(), vec![term])].into(),
+            },
+        )
+        .unwrap();
+    }
+    #[test]
+    fn project_reload_reports_when_the_engine_keeps_the_previous_generation() {
+        use kanade_indexer::write_json;
+        let managed = Managed::new(&[]);
+        let folder = managed.approve_project();
+        let current = folder.join("current.json");
+        let reload = |reloaded: bool, expected: &str| {
+            let reply = managed
+                .ask(manage::Action::ReloadProjects, serde_json::Value::Null)
+                .unwrap();
+            let catalog = managed.projects.try_recv().unwrap();
+            assert_eq!(catalog.lookup("com.example.Editor", "サンプル"), [expected]);
+            assert_eq!(reply["reloaded"], reloaded);
+        };
+        write_generation(&folder, 1, "First");
+        write_json(&current, &1u64).unwrap();
+        reload(true, "First");
+        write_json(&current, &2u64).unwrap();
+        reload(false, "First");
+        write_generation(&folder, 2, "Second");
+        reload(true, "Second");
+    }
+    #[test]
+    fn project_edit_reports_a_saved_change_even_when_reload_needs_a_retry() {
+        use kanade_indexer::write_json;
+        use manage::Action::{EditProject, ListProjects, ReloadProjects};
+        use serde_json::{Value, json};
+        let managed = Managed::new(&[]);
+        let folder = managed.approve_project();
+        let current = folder.join("current.json");
+        write_generation(&folder, 1, "First");
+        write_json(&current, &1u64).unwrap();
+        managed.ask(ReloadProjects, Value::Null).unwrap();
+        let catalog = managed.projects.try_recv().unwrap();
+        assert_eq!(catalog.lookup("com.example.Editor", "サンプル"), ["First"]);
+
+        // A changed scope must not retain the old catalogue for either app.
+        let assert_empty = || {
+            let catalog = managed.projects.try_recv().unwrap();
+            for app in ["com.example.Editor", "com.example.Other"] {
+                assert!(catalog.lookup(app, "サンプル").is_empty());
+            }
+        };
+        write_json(&current, &2u64).unwrap();
+        std::fs::write(folder.join("generation-2.json"), "{").unwrap();
+        let listing = managed.ask(ListProjects, Value::Null).unwrap();
+        let edit = json!({
+            "revision": listing["revision"], "id": "sample", "approval": 91,
+            "operation": {"kind": "set_apps", "apps": ["com.example.Other"]}
+        });
+        let saved = managed.ask(EditProject, edit.clone()).unwrap();
+        assert_eq!(saved["result"], "applied");
+        assert_eq!(saved["reloaded"], false);
+        assert_eq!(
+            saved["listing"],
+            managed.ask(ListProjects, Value::Null).unwrap()
+        );
+        assert_eq!(managed.ask(EditProject, edit).unwrap()["result"], "stale");
+        assert_empty();
+
+        let revoke = json!({
+            "revision": saved["listing"]["revision"], "id": "sample", "approval": 91,
+            "operation": {"kind": "revoke"}
+        });
+        let revoked = managed.ask(EditProject, revoke).unwrap();
+        assert_eq!(revoked["result"], "applied");
+        assert_eq!(revoked["reloaded"], true);
+        assert_empty();
+        // Repairing the files after revocation cannot restore the approval.
+        write_generation(&folder, 2, "Second");
+        write_json(&current, &2u64).unwrap();
+        assert_eq!(
+            managed.ask(ReloadProjects, Value::Null).unwrap()["reloaded"],
+            true
+        );
+        assert_empty();
     }
     #[test]
     fn mixed_settings_clients_round_trip_only_the_input_fields_they_know() {

@@ -15,7 +15,8 @@ pub mod unix;
 pub mod windows;
 
 /// The newest version supported by this peer.
-pub const CURRENT_VERSION: u32 = LIVE_VERSION;
+pub const CURRENT_VERSION: u32 = RESTORE_CURSOR_VERSION;
+pub const RESTORE_CURSOR_VERSION: u32 = 6;
 pub const LIVE_VERSION: u32 = 5;
 pub const SUGGESTION_VERSION: u32 = 4;
 pub const RESTORE_VERSION: u32 = 3;
@@ -245,6 +246,29 @@ pub fn utf16_len(s: &str) -> u32 {
 pub fn scalar_to_utf16(s: &str, scalar: usize) -> u32 {
     s.chars().take(scalar).map(char::len_utf16).sum::<usize>() as u32
 }
+/// Reject offsets past the end or between a surrogate pair.
+pub fn utf16_to_scalar(s: &str, mut offset: u32) -> Option<u32> {
+    let mut chars = s.chars();
+    let mut position = 0;
+    while offset > 0 {
+        offset = offset.checked_sub(chars.next()?.len_utf16() as u32)?;
+        position += 1;
+    }
+    Some(position)
+}
+impl Preedit {
+    /// A converted segment has a caret in its spelling, not in its reading.
+    pub fn reading_cursor(&self) -> Option<u32> {
+        self.segments
+            .iter()
+            .all(|segment| !segment.focused && segment.value == segment.reading)
+            .then_some(self.cursor_utf16)
+    }
+
+    pub fn matches_reading(&self, expected: &str, cursor_utf16: u32) -> bool {
+        self.reading_cursor() == Some(cursor_utf16) && reading(self) == expected
+    }
+}
 pub fn reading(preedit: &Preedit) -> String {
     preedit
         .segments
@@ -307,6 +331,11 @@ mod tests {
     fn utf16_positions_are_not_utf8_or_scalar_offsets() {
         assert_eq!(scalar_to_utf16("あ😀い", 2), 3);
         assert_eq!(utf16_len("あ😀い"), 4);
+        assert_eq!(utf16_to_scalar("あ😀い", 0), Some(0));
+        assert_eq!(utf16_to_scalar("あ😀い", 2), None);
+        assert_eq!(utf16_to_scalar("あ😀い", 3), Some(2));
+        assert_eq!(utf16_to_scalar("あ😀い", 4), Some(3));
+        assert_eq!(utf16_to_scalar("あ😀い", 5), None);
     }
     #[test]
     fn accepts_previous_protocol_rejects_disjoint_ranges() {
@@ -327,6 +356,7 @@ mod tests {
         assert_eq!(offer(1, 3), Some(RESTORE_VERSION));
         assert_eq!(offer(1, 4), Some(SUGGESTION_VERSION));
         assert_eq!(offer(1, 5), Some(LIVE_VERSION));
+        assert_eq!(offer(1, 6), Some(RESTORE_CURSOR_VERSION));
         assert_eq!(offer(2, 9), Some(CURRENT_VERSION));
         assert_eq!(offer(CURRENT_VERSION + 1, CURRENT_VERSION + 2), None);
         assert_eq!(offer(2, 1), None);
@@ -367,6 +397,7 @@ mod tests {
                 }),
                 event_seq: 1,
                 reading: "か".into(),
+                cursor_utf16: None,
                 context: Some(Context {
                     privacy: Privacy::Private as i32,
                     ..Default::default()
@@ -383,6 +414,15 @@ mod tests {
             ]
         );
         assert_eq!(Request::decode(bytes.as_slice()).unwrap(), request);
+        // The first position must not disappear as a protobuf default.
+        let mut at_start = request;
+        let Some(request::Body::Restore(restore)) = &mut at_start.body else {
+            unreachable!()
+        };
+        restore.cursor_utf16 = Some(0);
+        let bytes = at_start.encode_to_vec();
+        assert!(bytes.ends_with(&[0x28, 0]));
+        assert_eq!(Request::decode(bytes.as_slice()).unwrap(), at_start);
         // Earlier requests keep their field numbers.
         let key = Request {
             body: Some(request::Body::Key(KeyRequest::default())),

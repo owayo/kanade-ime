@@ -36,7 +36,7 @@ impl Transport for Wire {
                         value: reading.into(),
                         ..Default::default()
                     }],
-                    ..Default::default()
+                    cursor_utf16: utf16_len(reading),
                 }),
                 ..Default::default()
             })),

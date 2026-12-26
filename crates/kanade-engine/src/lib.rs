@@ -146,6 +146,9 @@ struct Session {
     pending: Option<Pending>,
     snapshot: Snapshot,
     candidate_revision: u64,
+    /// Numbered slots in this revision, including unused ones on the last page.
+    /// A refinement reorders the same page. Only the next key reply resizes it.
+    displayed_page_size: usize,
     detector: Detector,
     visible: Option<VisibleCommit>,
     privacy: Privacy,
@@ -375,6 +378,7 @@ impl<C: ConversionEngine> Engine<C> {
                 pending: None,
                 snapshot: Snapshot::default(),
                 candidate_revision: 0,
+                displayed_page_size: 0,
                 detector: Detector::default(),
                 visible: None,
                 privacy: Privacy::Unknown,
@@ -536,12 +540,13 @@ impl<C: ConversionEngine> Engine<C> {
                     && session.snapshot.preedit.segments.is_empty()
                     && let Some(visible) = session.visible.as_mut()
                     && !visible.deleting
-                    && preceding.strip_prefix(&visible.anchor) == Some(visible.value.as_str())
-                    && let Some(reading) = visible.history_reading.take()
+                    && let Some(reading) = visible.history_reading.as_deref()
+                    && visible.remaining_in(preceding) == Some(visible.remaining)
                 {
                     self.backend
-                        .add_history(&reading, &visible.value)
+                        .add_history(reading, &visible.value)
                         .map_err(|_| Code::Unavailable)?;
+                    visible.history_reading = None;
                 }
                 if context.surrounding_available {
                     self.observe_deletion(session, input, preceding, privacy);
@@ -570,7 +575,11 @@ impl<C: ConversionEngine> Engine<C> {
                         same_context,
                         key.passed_through || pass_keypad,
                     )?
-                } else if pass_keypad {
+                } else if pass_keypad
+                    || (same_context && key.passed_through && session.snapshot.synthetic_preview)
+                {
+                    // Only Kanade knows the preview. Asking Mozc about a shortcut
+                    // would restore the worker's underlying candidate instead.
                     Some((
                         Snapshot {
                             consumed: false,
@@ -921,6 +930,7 @@ impl<C: ConversionEngine> Engine<C> {
                 session.last_seq = 0;
                 session.last_request = None;
                 session.last_reply = None;
+                session.displayed_page_size = 0;
                 session.pending = None;
                 session.detector.cancel();
                 session.visible = None;
@@ -938,7 +948,9 @@ impl<C: ConversionEngine> Engine<C> {
                 }))
             }
             request::Body::Restore(restore) => {
-                if session.version < RESTORE_VERSION {
+                if session.version < RESTORE_VERSION
+                    || (session.version < RESTORE_CURSOR_VERSION && restore.cursor_utf16.is_some())
+                {
                     return Err(Code::Invalid);
                 }
                 if let Some(reply) = duplicate(session, request, restore.event_seq)? {
@@ -957,6 +969,9 @@ impl<C: ConversionEngine> Engine<C> {
                 if restore.reading.is_empty()
                     || restore.reading.len() > MAX_PREEDIT
                     || restore.reading.chars().any(char::is_control)
+                    || restore
+                        .cursor_utf16
+                        .is_some_and(|cursor| utf16_to_scalar(&restore.reading, cursor).is_none())
                     || context.preceding_text.len() > MAX_CONTEXT
                     || context.app.len() > MAX_APP_BYTES
                 {
@@ -984,15 +999,22 @@ impl<C: ConversionEngine> Engine<C> {
                 };
                 session.preceding = preceding.to_owned();
                 session.literal_spelling = None;
-                let mut snapshot = match self.backend.restore(session.id, &restore.reading) {
-                    Ok(snapshot) => snapshot,
-                    // The session is empty again; only this request failed.
-                    Err(kanade_mozc::Error::Unrestorable) => return Err(Code::Invalid),
-                    Err(_) => return Err(Code::Unavailable),
-                };
+                let cursor = restore
+                    .cursor_utf16
+                    .unwrap_or_else(|| utf16_len(&restore.reading));
+                let mut snapshot =
+                    match self
+                        .backend
+                        .restore_at(session.id, &restore.reading, cursor)
+                    {
+                        Ok(snapshot) => snapshot,
+                        // The session is empty again; only this request failed.
+                        Err(kanade_mozc::Error::Unrestorable) => return Err(Code::Invalid),
+                        Err(_) => return Err(Code::Unavailable),
+                    };
                 if snapshot.commit.is_some()
                     || snapshot.converting
-                    || reading(&snapshot.preedit) != restore.reading
+                    || !snapshot.preedit.matches_reading(&restore.reading, cursor)
                 {
                     self.backend
                         .reset(session.id)
@@ -1199,12 +1221,12 @@ impl<C: ConversionEngine> Engine<C> {
         if !composing {
             session.literal_spelling = None;
         }
-        let page = self.page(
-            session,
-            &snapshot,
-            self.settings.page_size,
-            self.settings.font_size,
-        );
+        session.displayed_page_size = if snapshot.converting && !session.choices.is_empty() {
+            (self.settings.page_size as usize).clamp(1, PAGE_SIZE)
+        } else {
+            0
+        };
+        let page = self.page(session, &snapshot, self.settings.font_size);
         let reply = KeyReply {
             revision: Some(session.revision),
             event_seq: seq,
@@ -1244,7 +1266,6 @@ impl<C> Engine<C> {
         &self,
         session: &Session,
         snapshot: &Snapshot,
-        page_size: u32,
         font_size: f32,
     ) -> Option<CandidatePage> {
         let suggestion = snapshot.suggesting && !snapshot.converting;
@@ -1254,7 +1275,7 @@ impl<C> Engine<C> {
         let page_size = if suggestion {
             session.choices.len()
         } else {
-            page_size.clamp(1, 9) as usize
+            session.displayed_page_size
         };
         let start = (session.selected_choice / page_size) * page_size;
         Some(CandidatePage {
