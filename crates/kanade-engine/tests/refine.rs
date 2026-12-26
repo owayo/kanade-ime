@@ -1658,6 +1658,73 @@ fn sentence_preview_is_acknowledged_once_and_plain_enter_commits_it() {
     assert!(commit.transient);
 }
 
+fn camera_preview(f: &mut Fixture) -> KeyReply {
+    f.context.preceding_text.clear();
+    let initial = f.convert("かめらでとります");
+    f.llm.answer(&[Some(-4.0), Some(-0.2)]);
+    let response::Body::Key(preview) = preview_poll(f, &initial) else {
+        panic!("expected a preview")
+    };
+    f.seq = preview.event_seq;
+    f.revision = preview.revision.unwrap();
+    f.ack(&preview);
+    preview
+}
+
+#[test]
+fn sentence_preview_survives_a_round_trip_to_a_segment_choice_without_rescoring() {
+    let mut f = fixture(settings(true));
+    let preview = camera_preview(&mut f);
+    assert_eq!(page(&preview).total, 2);
+    assert_eq!(page(&preview).selected, 0);
+    assert_eq!(values(page(&preview)), ["カメラで撮ります", "カメラで"]);
+    assert_eq!(f.llm.jobs(), 1);
+    for (key, index, text) in [
+        (SpecialKey::Down, 1, "カメラで取ります"),
+        (SpecialKey::Up, 0, "カメラで撮ります"),
+    ] {
+        let reply = f.special(key);
+        let current = page(&reply);
+        assert_eq!(current.total, 2);
+        assert_eq!(current.selected, index);
+        assert_eq!(values(current), values(page(&preview)));
+        assert!(current.items[0].ai_recommended);
+        assert!(!current.refinement_pending);
+        assert_eq!(current.refinement_outcome(), RefinementOutcome::Evaluated);
+        assert_eq!(surface(reply.preedit.as_ref().unwrap()), text);
+        f.ack(&reply);
+    }
+    let committed = f.special(SpecialKey::Enter);
+    let commit = committed.commit.as_ref().unwrap();
+    assert_eq!(commit.value, "カメラで撮ります");
+    assert!(commit.transient);
+    f.ack(&committed);
+    assert_eq!(f.llm.jobs(), 1);
+    assert_eq!(f.llm.0.lock().unwrap().takes, 1);
+}
+
+#[test]
+fn an_accepted_sentence_expires_on_cancellation_or_segment_change() {
+    for (leave, reopen) in [
+        (SpecialKey::Escape, SpecialKey::Space),
+        (SpecialKey::Right, SpecialKey::Left),
+    ] {
+        let mut f = fixture(settings(true));
+        camera_preview(&mut f);
+        let down = f.special(SpecialKey::Down);
+        f.ack(&down);
+        let left = f.special(leave);
+        f.ack(&left);
+        let returned = f.special(reopen);
+        assert_eq!(values(page(&returned)), ["カメラで"]);
+        assert_eq!(
+            surface(returned.preedit.as_ref().unwrap()),
+            "カメラで取ります"
+        );
+        f.ack(&returned);
+    }
+}
+
 fn learning_store(temp: &tempfile::TempDir) -> LearningService {
     LearningService::start(
         temp.path().join("learning.json"),
@@ -1737,6 +1804,22 @@ fn a_history_first_spelling_is_compared_with_context_before_enter() {
     f.seq = preview.event_seq;
     f.revision = preview.revision.unwrap();
     f.ack(&preview);
+    // The sentence replaced a Mozc row with the same spelling. Rebuilding the
+    // list must neither duplicate that row nor lose the recommendation.
+    let jobs = f.llm.jobs();
+    for (key, slot) in [
+        (SpecialKey::Down, 1),
+        (SpecialKey::Down, 2),
+        (SpecialKey::Up, 1),
+        (SpecialKey::Up, 0),
+    ] {
+        let moved = f.special(key);
+        assert_eq!(values(page(&moved)), values(updated));
+        assert_eq!(page(&moved).selected, slot);
+        assert!(page(&moved).items[0].ai_recommended);
+        f.ack(&moved);
+    }
+    assert_eq!(f.llm.jobs(), jobs);
     let enter = f.special(SpecialKey::Enter);
     assert_eq!(enter.commit.unwrap().value, "公演");
 }
