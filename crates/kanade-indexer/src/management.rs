@@ -225,7 +225,7 @@ pub fn apply(data: &Path, edit: Edit) -> std::result::Result<Outcome, EditError>
 pub(crate) fn cleanup(data: &Path, id: &str, removed_roots: &[PathBuf]) -> Result<bool> {
     let _lock = storage_lock(data, "registry")?;
     let registry = Registry::load(data)?;
-    if registry.storage_in_use(id) {
+    if registry.storage_in_use(data, id)? {
         return Ok(false);
     }
     let folder = data.join(id);

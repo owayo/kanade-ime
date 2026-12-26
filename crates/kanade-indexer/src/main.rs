@@ -24,7 +24,7 @@ fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         Some("approve") => {
             ensure!(
-                registry.can_approve(id),
+                registry.can_approve(&data, id)?,
                 "project already exists or limit reached"
             );
             let root =
