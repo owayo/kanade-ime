@@ -305,31 +305,34 @@ pub fn safe_context(text: &str) -> bool {
 /// where an address or a path ends, and the value of a label stands after
 /// it, so the text behind the offending part is not taken either.
 pub fn context_window(preceding: &str) -> String {
-    // Line breaks never reach a job. Everything else about the text, such as
-    // the treatment of spaces, is the active profile's prompt format.
-    let normalized: String = preceding
-        .chars()
-        .filter(|c| !matches!(c, '\n' | '\r'))
-        .collect();
-    let total = normalized.chars().count();
+    // Count from the caret. Dropped line breaks must not push a rejected
+    // character out of the safety check, even across a long pasted document.
+    let tail = |text: &str, limit| {
+        text.char_indices()
+            .rev()
+            .filter(|(_, c)| !matches!(c, '\n' | '\r'))
+            .nth(limit)
+            .map_or(0, |(start, c)| start + c.len_utf8())
+    };
     // Examine as much again as is sent: an unbroken run that reaches into
     // the window from further back shows at least `CONTEXT_CHARS + 1`
     // characters here, which is more than `UNBROKEN_ASCII`.
-    let examined: String = normalized
-        .chars()
-        .skip(total.saturating_sub(limits::CONTEXT_CHARS * 2))
-        .collect();
-    if !safe_context(&examined) || examined.chars().any(char::is_control) {
+    let suffix = &preceding[tail(preceding, limits::CONTEXT_CHARS * 2)..];
+    let normalized;
+    let examined = if suffix.contains(['\r', '\n']) {
+        normalized = suffix.replace(['\r', '\n'], "");
+        normalized.as_str()
+    } else {
+        suffix
+    };
+    if !safe_context(examined) || examined.chars().any(char::is_control) {
         return String::new();
     }
-    let window: String = normalized
-        .chars()
-        .skip(total.saturating_sub(limits::CONTEXT_CHARS))
-        .collect();
+    let window = &examined[tail(examined, limits::CONTEXT_CHARS)..];
     if window.trim_matches([' ', '\u{3000}']).is_empty() {
         return String::new();
     }
-    window
+    window.to_owned()
 }
 pub fn katakana(reading: &str) -> String {
     reading
@@ -393,6 +396,20 @@ mod tests {
         // A long credential-like token is refused even when only its tail would be sent.
         let token = "a".repeat(60);
         assert_eq!(context_window(&format!("鍵 {token}")), "");
+    }
+    #[test]
+    fn context_limits_count_scalars_after_line_break_removal() {
+        let visible = "春😀".repeat(limits::CONTEXT_CHARS / 2);
+        let left = "字\r\n".repeat(limits::CONTEXT_CHARS - 1);
+        let prefix = "長い前置き".repeat(300);
+        assert_eq!(context_window(&format!("{prefix}@{left}{visible}")), "");
+        assert_eq!(
+            context_window(&format!("{prefix}@字{left}{visible}")),
+            visible
+        );
+        let run = "a\r\n".repeat(limits::UNBROKEN_ASCII);
+        assert_eq!(context_window(&format!("{prefix}{run}{visible}")), "");
+        assert_eq!(context_window(&format!("{prefix}{visible}\r\n")), visible);
     }
     #[test]
     fn nothing_behind_an_unsafe_part_is_sent_either() {

@@ -518,7 +518,7 @@ pub(super) struct Pending {
 }
 
 impl Pending {
-    pub(super) fn prepare(session: &Session, preceding: &str, dates: bool) -> Option<Self> {
+    pub(super) fn prepare(session: &Session, context: String, dates: bool) -> Option<Self> {
         let parts = &session.snapshot.preedit.segments;
         let whole = reading(&session.snapshot.preedit);
         let punctuation = whole.contains(['、', '。']);
@@ -531,7 +531,6 @@ impl Pending {
         // Empty at the beginning of a field, and where the preceding text
         // may not be sent, as behind an address or a path. The conversion is
         // scored all the same, from its reading alone.
-        let context = kanade_llm::context_window(preceding);
         let is_default = !session.automatic
             && session.choices.get(session.selected_choice)?.source == CandidateSource::Mozc;
         let year = if dates && is_default && whole.contains("ねん") {

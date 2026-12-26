@@ -686,15 +686,15 @@ impl<C: ConversionEngine> Engine<C> {
                 if !key.passed_through {
                     live::schedule(&self.settings, session, input, &mut reply);
                 }
-                if refinable {
-                    self.refine(session, &mut reply, privacy, preceding);
+                if refinable && self.settings.llm && privacy == Privacy::Normal && !session.manual {
+                    // Both jobs see the same checked suffix of the committed text.
+                    let context = kanade_llm::context_window(preceding);
+                    self.refine(session, &mut reply, privacy, &context);
                     if !was_converting
-                        && self.settings.llm
-                        && privacy == Privacy::Normal
                         && let Some(llm) = self.llm.as_deref()
                         && let Some(pending) = sentence::Pending::prepare(
                             session,
-                            preceding,
+                            context,
                             self.settings.calculated_dates,
                         )
                         && let Some(page) = &mut reply.candidates

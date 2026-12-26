@@ -136,7 +136,7 @@ impl<C: ConversionEngine> Engine<C> {
         session: &mut Session,
         reply: &mut KeyReply,
         privacy: Privacy,
-        preceding: &str,
+        context: &str,
     ) {
         let Some(page) = reply.candidates.as_mut() else {
             return;
@@ -156,7 +156,6 @@ impl<C: ConversionEngine> Engine<C> {
         }
         // The focused segment is compared in its context. Where none may be
         // sent, as behind an address, the list keeps the converter's order.
-        let context = kanade_llm::context_window(preceding);
         if context.is_empty() {
             return;
         }
@@ -179,7 +178,7 @@ impl<C: ConversionEngine> Engine<C> {
             .map(|(slot, c)| (slot, c.value.clone()))
             .unzip();
         let job = Job {
-            context,
+            context: context.to_owned(),
             reading: kanade_llm::katakana(&whole),
             prefix: surface(&preedit.segments[..focused]),
             suffix: surface(&preedit.segments[focused + 1..]),
