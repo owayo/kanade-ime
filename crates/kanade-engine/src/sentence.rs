@@ -111,9 +111,10 @@ impl Searched {
         let mut value = path.score;
         let mut at = 0;
         let single = self.lattice.segments.len() == 1;
-        // A single ordinary step in a phrase may only change the script
-        // of a stem. A joined span or a second edit never gets this waiver.
+        // Without preceding text, keep the dictionary's choice on close
+        // calls. A joined span or a second edit never gets this waiver.
         let isolated = !single
+            && !self.lattice.context.is_empty()
             && costs.sole_leader
             && path.steps.iter().filter(|&&step| step != 0).count() == 1;
         for step in &path.steps {
@@ -1687,6 +1688,8 @@ mod tests {
             let costs = search.costs(&shown, &paths, 1.5, 3.0);
             search.adjusted_score(&paths[0], costs)
         };
+        assert_eq!(score(&search, &[0, 1], -9.0), Some(-6.0));
+        search.lattice.context = "今日は".into();
         assert_eq!(score(&search, &[0, 1], -9.0), Some(-4.5));
         assert_eq!(score(&search, &[0, 2], -9.0), Some(-4.5));
         assert_eq!(score(&search, &[0, 3], -9.0), Some(-6.0));
@@ -1695,6 +1698,8 @@ mod tests {
         search.lattice.segments[1].swap(0, 1);
         assert_eq!(score(&search, &[0, 1], -9.0), Some(-4.5));
         assert_eq!(score(&search, &[0, 2], -9.0), Some(-6.0));
+        search.lattice.context.clear();
+        assert_eq!(score(&search, &[0, 1], -9.0), Some(-6.0));
     }
 
     #[test]
