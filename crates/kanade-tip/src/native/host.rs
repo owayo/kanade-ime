@@ -4797,6 +4797,54 @@ fn application_paths_are_bounded_in_utf8_before_reading_context() {
     assert_eq!(truncated, ipc::Context::default());
 }
 
+fn check_preceding_text(text: Vec<u16>, expected: Option<&str>) -> Result<()> {
+    with_host(|host| {
+        host.store.text.replace(text);
+        let end = host.store.end();
+        host.store.selection.set((end, end));
+        let server = serve(&[])?;
+        let shared = &host.tip.shared;
+        assert!(shared.connect(false) == Connection::Attached);
+        assert!(
+            refresh_scope(shared, &host.context, FieldScope::Ordinary, true)
+                == FieldScope::Ordinary
+        );
+        let observed = shared.observed.borrow();
+        assert_eq!(observed.privacy, Privacy::Normal as i32);
+        assert!(host.store.preceding_reads.get() > 0);
+        assert_eq!(observed.surrounding_available, expected.is_some());
+        assert!(observed.preceding_text == expected.unwrap_or_default());
+        shared.client.borrow_mut().take();
+        finish(server)
+    })
+}
+
+#[test]
+fn preceding_text_preserves_complete_characters_at_the_utf16_limit() -> Result<()> {
+    for count in [510, 511, 512] {
+        let suffix = "あ".repeat(count);
+        let text = format!("😀{suffix}");
+        let expected = if count == 510 { &text } else { &suffix };
+        check_preceding_text(text.encode_utf16().collect(), Some(expected))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn preceding_text_rejects_unpaired_surrogates() -> Result<()> {
+    let mut text = vec!['あ' as u16; 512];
+    text[0] = 0xdc00;
+    check_preceding_text(text.clone(), None)?;
+    text.insert(0, 'あ' as u16);
+    check_preceding_text(text, None)?;
+    for invalid in [0xdc00, 0xd800] {
+        let mut text: Vec<_> = format!("😀{}", "あ".repeat(511)).encode_utf16().collect();
+        text[2] = invalid;
+        check_preceding_text(text, None)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn field_with_private_scope_converts_without_reading_context() -> Result<()> {
     with_host(|host| {

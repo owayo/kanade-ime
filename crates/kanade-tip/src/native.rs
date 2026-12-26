@@ -2216,17 +2216,13 @@ impl ITfEditSession_Impl for ScopeEdit_Impl {
             unsafe {
                 before.Collapse(cookie, TF_ANCHOR_START)?;
             }
+            let mut buffer = [0u16; 512];
             let mut moved = 0;
             unsafe {
-                before.ShiftStart(cookie, -512, &mut moved, std::ptr::null())?;
+                before.ShiftStart(cookie, -(buffer.len() as i32), &mut moved, std::ptr::null())?;
             }
-            let mut buffer = [0u16; 512];
-            let mut len = 0;
-            if unsafe { before.GetText(cookie, 0, &mut buffer, &mut len) }.is_ok()
-                && let Some(text) = buffer
-                    .get(..len as usize)
-                    .and_then(|b| String::from_utf16(b).ok())
-                    .filter(|s| s.len() <= ipc::MAX_CONTEXT)
+            if let Some(text) = read_preceding_text(&before, cookie, &mut buffer)
+                .filter(|s| s.len() <= ipc::MAX_CONTEXT)
             {
                 observed.preceding_text = text;
                 observed.surrounding_available = true;
@@ -2235,6 +2231,29 @@ impl ITfEditSession_Impl for ScopeEdit_Impl {
         *shared.observed.try_borrow_mut().map_err(|_| failure())? = observed;
         Ok(())
     }
+}
+
+fn read_preceding_text(range: &ITfRange, cookie: u32, buffer: &mut [u16]) -> Option<String> {
+    let mut len = 0;
+    unsafe { range.GetText(cookie, 0, buffer, &mut len) }.ok()?;
+    let mut units = buffer.get(..len as usize)?;
+    if units.len() == buffer.len()
+        && let [0xdc00..=0xdfff, tail @ ..] = units
+    {
+        // Only skip a low surrogate if its high surrogate is just outside the window.
+        let mut moved = 0;
+        unsafe { range.ShiftStart(cookie, -1, &mut moved, std::ptr::null()) }.ok()?;
+        if moved != -1 {
+            return None;
+        }
+        let mut previous = [0u16; 1];
+        unsafe { range.GetText(cookie, 0, &mut previous, &mut len) }.ok()?;
+        if len != 1 || !matches!(previous[0], 0xd800..=0xdbff) {
+            return None;
+        }
+        units = tail;
+    }
+    String::from_utf16(units).ok()
 }
 
 fn application_context(
