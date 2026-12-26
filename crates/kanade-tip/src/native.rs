@@ -296,7 +296,7 @@ struct Shared {
     // Scope and focus queries while delivering a starter can reenter before
     // its reply supplies the new key policy.
     dispatching_starter: RefCell<Option<(u64, ITfContext)>>,
-    draining: Cell<bool>,
+    dispatching: Cell<bool>,
     mode_queued: Cell<bool>,
     japanese: Cell<bool>,
     focus_epoch: Cell<u64>,
@@ -332,7 +332,7 @@ impl Shared {
             departing: RefCell::new(None),
             pending: RefCell::new(VecDeque::new()),
             dispatching_starter: RefCell::new(None),
-            draining: Cell::new(false),
+            dispatching: Cell::new(false),
             mode_queued: Cell::new(false),
             japanese: Cell::new(false),
             focus_epoch: Cell::new(0),
@@ -437,7 +437,9 @@ impl Shared {
             self.departing.replace(Some(editing.clone()));
         }
         self.editing.borrow_mut().take();
-        self.drain();
+        if !self.dispatching.get() {
+            self.drain();
+        }
         Some(result)
     }
 
@@ -471,7 +473,7 @@ impl Shared {
     }
 
     fn busy(&self) -> bool {
-        self.draining.get() || self.editing.borrow().is_some()
+        self.dispatching.get() || self.editing.borrow().is_some()
     }
 
     fn queue_epoch(&self, context: Option<&ITfContext>) -> u64 {
@@ -524,14 +526,18 @@ impl Shared {
             Some(e) => {
                 e.focus_epoch == epoch && context.is_none_or(|c| c == &e.context) && e.attached()
             }
-            None => self.focus_epoch.get() == epoch && context.is_none_or(|c| self.focused(c)),
+            None => self.focus_current(context, epoch),
         }
     }
 
+    fn focus_current(&self, context: Option<&ITfContext>, epoch: u64) -> bool {
+        // Checking the document manager can itself reenter the focus sink.
+        self.focus_epoch.get() == epoch
+            && context.is_none_or(|c| self.focused(c) && self.focus_epoch.get() == epoch)
+    }
+
     fn drain(self: &Rc<Self>) {
-        if self.draining.replace(true) {
-            return;
-        }
+        self.dispatching.set(true);
         let mut discard_location = None;
         loop {
             self.dispatching_starter.take();
@@ -648,7 +654,7 @@ impl Shared {
                 discard_location.get_or_insert(pending.input_rect);
             }
         }
-        self.draining.set(false);
+        self.dispatching.set(false);
     }
 
     fn queued_key(
@@ -1475,7 +1481,12 @@ impl Tip_Impl {
                 true
             })
         } else {
-            self.process_key(context, w, l, test)
+            // The first scope read can pump another key before we have an
+            // Editing or a reply policy. Drain on every exit, including refusal.
+            self.shared.dispatching.set(true);
+            let consumed = self.process_key(context, w, l, test);
+            self.shared.drain();
+            consumed
         };
         Ok(consumed)
     }
@@ -1565,12 +1576,26 @@ impl Tip_Impl {
         let test = tested.map(|key| key.decision);
         let offline_claim = matches!(test, Some(KeyTest::OfflineStarter { .. }));
         let claimed = offline_claim || test == Some(KeyTest::ConnectedStarter);
-        let refresh = |limit| match try_refresh_scope(&self.shared, context, limit, true) {
-            Some(field) if field != FieldScope::Bypass => Ok(field),
-            blocked => {
-                self.shared.suspend_secure();
-                // A confirmed bypass also releases a starter claimed during an outage.
-                Err(blocked.is_none() && offline_claim)
+        let epoch = self.shared.focus_epoch.get();
+        let key = translate(w, l);
+        let starter = key.as_ref().is_some_and(|key| is_starter(w, key));
+        if starter {
+            self.shared
+                .dispatching_starter
+                .replace(Some((epoch, context.clone())));
+        }
+        let refresh = |limit| {
+            let field = try_refresh_scope(&self.shared, context, limit, true);
+            if !self.shared.focus_current(Some(context), epoch) {
+                return Err(false);
+            }
+            match field {
+                Some(field) if field != FieldScope::Bypass => Ok(field),
+                blocked => {
+                    self.shared.suspend_secure();
+                    // A confirmed bypass also releases a starter claimed during an outage.
+                    Err(blocked.is_none() && offline_claim)
+                }
             }
         };
         let field = match refresh(tested.map_or(FieldScope::Ordinary, |key| key.field)) {
@@ -1580,10 +1605,9 @@ impl Tip_Impl {
         if offline_claim && !self.shared.outage_scope() {
             return true;
         }
-        let Some(key) = translate(w, l) else {
+        let Some(key) = key else {
             return offline_claim;
         };
-        let starter = is_starter(w, &key);
         if test
             == Some(KeyTest::OfflineStarter {
                 handshake_failed: true,

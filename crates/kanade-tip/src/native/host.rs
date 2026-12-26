@@ -1892,8 +1892,148 @@ fn reentry_after_write_lock_preserves_keys_and_ack_order() -> Result<()> {
 }
 
 #[test]
+fn reentry_enter_follows_the_initial_starter() -> Result<()> {
+    for (test, at) in [
+        (true, DuringEdit::AfterReadLock),
+        (true, DuringEdit::AfterWriteLock),
+        (false, DuringEdit::AfterReadLock),
+    ] {
+        with_host(|host| {
+            let server = serve_keys(
+                &[Reply::Compose, Reply::Commit],
+                None,
+                &[SpecialKey::None, SpecialKey::Enter],
+            )?;
+            let vk = starter()?;
+            if test {
+                assert!(host.test(vk)?);
+            }
+            let keys = host.tip.to_interface();
+            let context = host.context.clone();
+            let claimed = Rc::new(Cell::new(false));
+            let nested = claimed.clone();
+            host.store.callback.set(Some((
+                at,
+                Box::new(move || {
+                    nested.set(deliver(&keys, &context, 0x0d)?);
+                    Ok(())
+                }),
+            )));
+            assert!(host.down(vk)?);
+            assert!(claimed.get(), "Enter overtook the initial starter");
+            host.check_up(0x0d, true)?;
+            host.check_up(vk, true)?;
+            assert_eq!(host.store.ends.get(), 1);
+            assert!(host.composition_ranges()?.is_empty());
+            assert!(
+                host.store
+                    .text
+                    .borrow()
+                    .iter()
+                    .copied()
+                    .eq("AB字".encode_utf16())
+            );
+            assert_eq!(HINTS.get(), 0);
+            host.tip.shared.client.borrow_mut().take();
+            finish(server)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn reentry_refused_starter_read_releases_the_next_press() -> Result<()> {
+    with_host(|host| {
+        let vk = starter()?;
+        let server = serve(&[])?;
+        assert!(host.test(vk)?);
+        host.store.reject_lock_after.set(Some(0));
+        assert!(!host.down(vk)?);
+        host.check_up(vk, false)?;
+        finish(server)?;
+        assert!(!host.tip.shared.busy());
+        assert!(!host.tip.shared.has_queued_starter(&host.context));
+        check_connected_commit(&host.tip, &host.context)
+    })
+}
+
+#[test]
+fn reentry_focus_loss_during_starter_reads_cancels_delivery() -> Result<()> {
+    for after_reconnect in [false, true] {
+        with_host(|host| {
+            let vk = starter()?;
+            let server = if after_reconnect {
+                assert!(host.test(vk)?);
+                serve(&[])?
+            } else {
+                let server = serve(&[])?;
+                assert!(host.test(vk)?);
+                server
+            };
+            let keys: ITfKeyEventSink = host.tip.to_interface();
+            let lose_focus = move || unsafe { keys.OnSetFocus(false) };
+            let store = host.store.clone();
+            host.store.callback.set(Some((
+                DuringEdit::AfterReadLock,
+                Box::new(move || {
+                    if after_reconnect {
+                        store
+                            .callback
+                            .set(Some((DuringEdit::AfterReadLock, Box::new(lose_focus))));
+                        Ok(())
+                    } else {
+                        lose_focus()
+                    }
+                }),
+            )));
+            assert!(!host.down(vk)?);
+            host.check_up(vk, false)?;
+            assert_eq!(OPENS.get(), 1 + usize::from(after_reconnect));
+            assert_eq!(HELLOS.get(), 1);
+            assert_eq!(HINTS.get(), 0);
+            assert!(host.composition_ranges()?.is_empty());
+            assert!(!host.tip.shared.busy());
+            finish(server)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn reentry_starter_checks_the_focused_document_before_a_focus_notification() -> Result<()> {
+    with_host(|host| unsafe {
+        let manager: ITfThreadMgr =
+            CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+        let (next, other) = test_document(&manager, host.owner_id, host.tip.clone())?;
+        manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+        host.tip.shared.manager.replace(Some(manager.clone()));
+        let server = serve(&[])?;
+        let vk = starter()?;
+        assert!(host.test(vk)?);
+        let focused = next.clone();
+        host.store.callback.set(Some((
+            DuringEdit::AfterReadLock,
+            Box::new(move || manager.SetFocus(&focused)),
+        )));
+        assert!(!host.down(vk)?);
+        host.check_up(vk, false)?;
+        assert!(host.composition_ranges()?.is_empty());
+        assert!(other.composition_ranges()?.is_empty());
+        assert_eq!(OPENS.get(), 1);
+        assert_eq!(HINTS.get(), 0);
+        host.tip.shared.client.borrow_mut().take();
+        finish(server)?;
+        next.Pop(TF_POPF_ALL)
+    })
+}
+
+#[test]
 fn reentry_commands_follow_a_queued_starter_during_commit() -> Result<()> {
-    for during_delivery in [false, true] {
+    for during_delivery in [
+        None,
+        Some(DuringEdit::AfterReadLock),
+        Some(DuringEdit::AfterWriteLock),
+    ] {
         with_host(|host| {
             let server = serve_keys(
                 &[
@@ -1931,18 +2071,17 @@ fn reentry_commands_follow_a_queued_starter_during_commit() -> Result<()> {
                         .then_some(())
                         .ok_or_else(failure)?;
                     let commands = move || {
-                        let mut all = !during_delivery || shared.pending.borrow().is_empty();
+                        let mut all =
+                            during_delivery.is_none() || shared.pending.borrow().is_empty();
                         for key in [8, 0x20, 0x25, 0x0d] {
                             all &= deliver(&keys, &context, key)?;
                         }
                         nested.set(all);
                         Ok(())
                     };
-                    if during_delivery {
-                        // The starter has left the queue for its scope check.
-                        store
-                            .callback
-                            .set(Some((DuringEdit::AfterReadLock, Box::new(commands))));
+                    if let Some(at) = during_delivery {
+                        // The starter has left the queue for its scope check or edit.
+                        store.callback.set(Some((at, Box::new(commands))));
                         Ok(())
                     } else {
                         commands()
