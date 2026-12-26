@@ -1368,6 +1368,7 @@ enum Reply {
     Suggestion,
     LiveTimer,
     LivePreview,
+    ModelPreview,
     Select,
     Poll,
     Compose,
@@ -1534,8 +1535,9 @@ fn reply_to_policy(
             continue;
         }
         seq += 1;
+        let preview = matches!(step, Reply::LivePreview | Reply::ModelPreview);
         let key = match request.body {
-            Some(ipc::request::Body::Poll(poll)) if step == Reply::LivePreview => {
+            Some(ipc::request::Body::Poll(poll)) if preview => {
                 assert_eq!(poll.candidate_revision, 1);
                 let (Some(mut next), Some(event_seq)) = (poll.revision, poll.preview_event_seq)
                 else {
@@ -1565,7 +1567,7 @@ fn reply_to_policy(
                 }
             }
             Some(ipc::request::Body::Key(key))
-                if !matches!(step, Reply::Restore | Reply::Select | Reply::LivePreview) =>
+                if !preview && !matches!(step, Reply::Restore | Reply::Select) =>
             {
                 key
             }
@@ -1661,9 +1663,12 @@ fn reply_to_policy(
                 | Reply::Suggestion
                 | Reply::LiveTimer
                 | Reply::LivePreview
+                | Reply::ModelPreview
         );
         let (reading, surface, width) = if step == Reply::LiveTimer {
             ("かんじ", "かんじ", 3)
+        } else if step == Reply::ModelPreview {
+            ("じ", "字", 1)
         } else if matches!(
             step,
             Reply::Converted | Reply::ConvertedWithoutAck | Reply::LivePreview
@@ -1715,15 +1720,22 @@ fn reply_to_policy(
                             live_delay_ms: 100,
                             ..Default::default()
                         })
-                    } else if matches!(step, Reply::Candidates | Reply::Suggestion) {
+                    } else if matches!(
+                        step,
+                        Reply::Candidates | Reply::Suggestion | Reply::ModelPreview
+                    ) {
+                        let candidate_revision = if step == Reply::ModelPreview { 2 } else { 1 };
                         Some(ipc::CandidatePage {
                             items: vec![ipc::CandidateItem {
-                                handle: Some(test_candidate()),
+                                handle: Some(ipc::CandidateHandle {
+                                    candidate_revision,
+                                    ..test_candidate()
+                                }),
                                 value: "字".into(),
-                                number: u32::from(step == Reply::Candidates),
+                                number: u32::from(step != Reply::Suggestion),
                                 ..Default::default()
                             }],
-                            candidate_revision: 1,
+                            candidate_revision,
                             total: 1,
                             refinement_pending: step == Reply::Candidates,
                             suggestion: step == Reply::Suggestion,
@@ -3088,6 +3100,139 @@ fn dispatch_live_timer(host: &Host) {
     assert_eq!(host.store.preceding_reads.get(), reads);
 }
 
+// Replace one UTF-16 unit without ending the composition.
+fn replace_mark_tail(host: &Host) -> Result<()> {
+    let shared = &host.tip.shared;
+    let mark = shared.composition.borrow().clone().ok_or_else(failure)?;
+    let end = host.store.end();
+    *host
+        .store
+        .text
+        .borrow_mut()
+        .last_mut()
+        .ok_or_else(failure)? = 'C' as u16;
+    let sink = host.store.sink.borrow().clone().ok_or_else(failure)?;
+    unsafe {
+        sink.OnTextChange(
+            TEXT_STORE_TEXT_CHANGE_FLAGS(0),
+            &TS_TEXTCHANGE {
+                acpStart: end - 1,
+                acpOldEnd: end,
+                acpNewEnd: end,
+            },
+        )?;
+    }
+    assert!(shared.composition.borrow().as_ref() == Some(&mark));
+    assert_eq!(host.store.compositions.get(), 1);
+    Ok(())
+}
+
+#[test]
+fn model_preview_replaces_only_the_owned_mark() -> Result<()> {
+    for replaced in [false, true] {
+        with_host(|host| unsafe {
+            let manager: ITfThreadMgr =
+                CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+            manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+            let shared = &host.tip.shared;
+            shared.manager.replace(Some(manager));
+            let server = serve_edits(
+                &[Reply::Candidates, Reply::ModelPreview],
+                replaced.then_some(2),
+            )?;
+            press(&host.tip, &host.context, starter()?)?;
+            assert_eq!(String::from_utf16_lossy(&host.store.text.borrow()), "ABじ");
+            if replaced {
+                replace_mark_tail(host)?;
+            }
+            shared.poll_refinement(false);
+            assert_eq!(
+                String::from_utf16_lossy(&host.store.text.borrow()),
+                if replaced { "ABC" } else { "AB字" }
+            );
+            assert_eq!(host.store.ends.get(), u32::from(replaced));
+            assert_eq!(host.store.compositions.get(), u32::from(!replaced));
+            assert_eq!(shared.client.borrow().is_none(), replaced);
+            if !replaced {
+                assert_eq!(shared.page.borrow().candidate_revision, 2);
+            }
+            shared.client.borrow_mut().take();
+            finish(server)
+        })?;
+    }
+    Ok(())
+}
+
+fn hold_reading(host: &Host, replaced: bool) -> Result<()> {
+    let original = serve(&[Reply::UnackedCompose])?;
+    FAIL_ACK.set(true);
+    press(&host.tip, &host.context, starter()?)?;
+    finish(original)?;
+    assert_eq!(String::from_utf16_lossy(&host.store.text.borrow()), "ABじ");
+    assert_eq!(host.store.compositions.get(), 1);
+    if replaced {
+        replace_mark_tail(host)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn held_reading_enter_and_escape_preserve_the_hosts_replacement() -> Result<()> {
+    for (vk, unchanged) in [(0x0d, "ABじ"), (0x1b, "AB")] {
+        for replaced in [false, true] {
+            with_host(|host| {
+                hold_reading(host, replaced)?;
+                // Enter and Escape resolve the hold locally, without a restore or ACK.
+                let fresh = serve(&[])?;
+                press(&host.tip, &host.context, vk)?;
+                assert_eq!(
+                    String::from_utf16_lossy(&host.store.text.borrow()),
+                    if replaced { "ABC" } else { unchanged }
+                );
+                assert_eq!(host.store.ends.get(), 1);
+                assert_eq!(host.store.compositions.get(), 0);
+                host.tip.shared.client.borrow_mut().take();
+                finish(fresh)
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn held_reading_restores_only_the_owned_mark_before_the_next_key() -> Result<()> {
+    for replaced in [false, true] {
+        with_host(|host| {
+            hold_reading(host, replaced)?;
+            let fresh = if replaced {
+                // Reject the restore and do not send the triggering key.
+                serve_edits(&[Reply::Restore], Some(1))?
+            } else {
+                serve(&[Reply::Restore, Reply::CommitAndCompose, Reply::Commit])?
+            };
+            press(&host.tip, &host.context, starter()?)?;
+            assert_eq!(
+                String::from_utf16_lossy(&host.store.text.borrow()),
+                if replaced { "ABC" } else { "AB字じ" }
+            );
+            assert_eq!(host.store.ends.get(), 1);
+            assert_eq!(host.store.compositions.get(), u32::from(!replaced));
+            assert_eq!(host.tip.shared.client.borrow().is_none(), replaced);
+            if !replaced {
+                press(&host.tip, &host.context, 0x0d)?;
+                assert_eq!(
+                    String::from_utf16_lossy(&host.store.text.borrow()),
+                    "AB字字"
+                );
+                assert_eq!(host.store.compositions.get(), 0);
+            }
+            host.tip.shared.client.borrow_mut().take();
+            finish(fresh)
+        })?;
+    }
+    Ok(())
+}
+
 #[test]
 fn live_timer_preserves_the_hosts_replacement() -> Result<()> {
     with_host(|host| unsafe {
@@ -3106,26 +3251,7 @@ fn live_timer_preserves_the_hosts_replacement() -> Result<()> {
                 .copied()
                 .eq("ABかんじ".encode_utf16())
         );
-        let mark = shared.composition.borrow().clone().ok_or_else(failure)?;
-
-        // The host replaces one UTF-16 unit without ending the composition.
-        *host
-            .store
-            .text
-            .borrow_mut()
-            .get_mut(4)
-            .ok_or_else(failure)? = 'C' as u16;
-        let sink = host.store.sink.borrow().clone().ok_or_else(failure)?;
-        sink.OnTextChange(
-            TEXT_STORE_TEXT_CHANGE_FLAGS(0),
-            &TS_TEXTCHANGE {
-                acpStart: 4,
-                acpOldEnd: 5,
-                acpNewEnd: 5,
-            },
-        )?;
-        assert!(shared.composition.borrow().as_ref() == Some(&mark));
-        assert_eq!(host.store.compositions.get(), 1);
+        replace_mark_tail(host)?;
         dispatch_live_timer(host);
         assert!(
             host.store

@@ -1991,18 +1991,17 @@ struct ApplyEdit {
 }
 impl ITfEditSession_Impl for ApplyEdit_Impl {
     fn DoEditSession(&self, cookie: u32) -> Result<()> {
-        // The host can edit a mark without ending it while the timer is pending.
-        // Check its acknowledged spelling under the same write lock as SetText.
-        if self.live_preview || self.shared.departing.borrow().is_some() {
-            let mark = self.shared.composition.borrow().clone();
+        // The host can edit a mark without ending it, even during a disconnect.
+        // Check the last displayed spelling under the write lock, before any
+        // replacement or deletion. A new mark after a commit has no prior text.
+        let mark = self.shared.composition.borrow().clone();
+        if let Some(mark) = mark {
             let surface = ipc::surface(&self.shared.preedit.borrow());
-            let matches = match mark {
-                Some(mark) => range_matches(&unsafe { mark.GetRange()? }, cookie, &surface),
-                None => !self.live_preview,
-            };
-            if !matches {
+            if !range_matches(&unsafe { mark.GetRange()? }, cookie, &surface) {
                 return Err(TF_E_COMPOSITION_REJECTED.into());
             }
+        } else if self.live_preview {
+            return Err(TF_E_COMPOSITION_REJECTED.into());
         }
         if let Some(commit) = &self.reply.commit {
             write_composition(&self.shared, &self.context, cookie, &commit.value, true)?;
