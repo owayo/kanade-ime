@@ -386,6 +386,8 @@ make emoji-data EMOJI_FLAGS="--offline --check"
 
 プロジェクト辞書は CLI で管理します。`KANADE_DATA_DIR` を指定してから、フォルダと対象アプリを登録してください。指定外のフォルダを自動で走査しません。
 
+`approve` と `apps` では対象アプリの ID を1〜64件指定できます。各 ID は UTF-8 で256バイトまでです。Windows では実行ファイルのフルパスで数えます。以前のバージョンで登録した257バイト以上の ID は、入力時に照合できません。`list` で確認し、`apps` で対象アプリを変更するか、`remove` でプロジェクトの承認を解除してください。
+
 ```bash
 mise exec -- cargo run -p kanade-indexer -- approve sample ./sample-project com.example.Editor
 mise exec -- cargo run -p kanade-indexer -- list

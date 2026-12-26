@@ -187,7 +187,9 @@ impl Registry {
                 valid_id(&p.id)
                     && !p.apps.is_empty()
                     && p.apps.len() <= 64
-                    && p.apps.iter().all(|a| !a.is_empty() && a.len() <= 512),
+                    && p.apps
+                        .iter()
+                        .all(|a| !a.is_empty() && a.len() <= management::LEGACY_MAX_APP_BYTES),
                 "invalid project approval"
             );
             // Legacy case variants can still be read and revoked individually
@@ -212,12 +214,15 @@ impl Registry {
                 !self.projects[..i].iter().any(|q| p.id == q.id),
                 "duplicate project ID"
             );
-            if !stored
+            let previous = stored
                 .projects
                 .iter()
-                .any(|q| p.id == q.id && p.approval == q.approval)
-            {
+                .find(|q| p.id == q.id && p.approval == q.approval);
+            if previous.is_none() {
                 self.ensure_exclusive_storage(data, &p.id)?;
+            }
+            if previous.is_none_or(|q| p.apps != q.apps) {
+                ensure!(management::valid_apps(&p.apps), "invalid application IDs");
             }
         }
         let next = Self {

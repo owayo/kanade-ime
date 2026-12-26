@@ -42,11 +42,20 @@ pub struct AppScope {
     pub apps: Vec<String>,
 }
 
+/// Maximum UTF-8 length of an app ID that can be sent in an input context.
+pub const MAX_APP_BYTES: usize = 256;
+// Older approvals must remain visible in the scope editor until corrected or revoked.
+pub(crate) const LEGACY_MAX_APP_BYTES: usize = 512;
+
 pub fn valid_apps(apps: &[String]) -> bool {
+    valid_apps_with_limit(apps, MAX_APP_BYTES)
+}
+
+fn valid_apps_with_limit(apps: &[String], max_bytes: usize) -> bool {
     !apps.is_empty()
         && apps.len() <= 64
         && apps.iter().all(|app| {
-            !app.trim().is_empty() && app.len() <= 512 && !app.chars().any(char::is_control)
+            !app.trim().is_empty() && app.len() <= max_bytes && !app.chars().any(char::is_control)
         })
 }
 
@@ -65,7 +74,7 @@ pub fn app_scope(registry: &Registry, query: &ScopeQuery) -> Result<AppScope, Ed
     if project.approval != query.approval {
         return Err(EditError::Stale);
     }
-    if !valid_apps(&project.apps) {
+    if !valid_apps_with_limit(&project.apps, LEGACY_MAX_APP_BYTES) {
         return Err(EditError::Invalid);
     }
     Ok(AppScope {
@@ -429,6 +438,45 @@ mod tests {
         wrong.approval += 1;
         assert!(matches!(apply(&data, wrong), Err(EditError::Stale)));
         assert_eq!(std::fs::read(data.join("registry.json")).unwrap(), before);
+    }
+    #[test]
+    fn legacy_application_ids_can_be_read_replaced_or_revoked_but_not_registered() {
+        let (temp, mut registry) = fixture();
+        let data = temp.path().join("data");
+        registry.projects[0].apps = vec!["a".repeat(512)];
+        assert!(registry.save(&data).is_err());
+        let mut new = registry.clone();
+        new.revision = 0;
+        assert!(new.save(&temp.path().join("new")).is_err());
+        // Simulate an approval written before the input limit was enforced.
+        crate::write_json(&data.join("registry.json"), &registry).unwrap();
+        let mut stored = Registry::load(&data).unwrap();
+        stored.projects[0].enabled = false;
+        stored.save(&data).unwrap();
+        let query = ScopeQuery {
+            revision: stored.revision,
+            id: "sample".into(),
+            approval: 7,
+        };
+        assert_eq!(
+            app_scope(&stored, &query).unwrap().apps,
+            registry.projects[0].apps
+        );
+        let replacement = |app: &str| Operation::SetApps {
+            apps: vec![app.into()],
+        };
+        assert!(matches!(
+            apply(&data, edit(&stored, replacement(&"a".repeat(257)))),
+            Err(EditError::Invalid)
+        ));
+        apply(&data, edit(&stored, replacement("com.example.Editor"))).unwrap();
+        assert_eq!(
+            Registry::load(&data).unwrap().projects[0].apps,
+            ["com.example.Editor"]
+        );
+        crate::write_json(&data.join("registry.json"), &registry).unwrap();
+        apply(&data, edit(&registry, Operation::Revoke)).unwrap();
+        assert!(Registry::load(&data).unwrap().projects.is_empty());
     }
     #[test]
     fn scope_details_are_bounded_and_exclude_reading_overrides() {

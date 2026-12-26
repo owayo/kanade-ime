@@ -136,7 +136,8 @@ fn main() -> Result<()> {
 fn validate_apps(apps: &[String]) -> Result<()> {
     ensure!(
         kanade_indexer::management::valid_apps(apps),
-        "one to 64 application IDs are required"
+        "provide 1 to 64 nonblank application IDs of at most {} UTF-8 bytes each, without control characters",
+        kanade_indexer::management::MAX_APP_BYTES
     );
     Ok(())
 }
