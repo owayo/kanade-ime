@@ -88,6 +88,14 @@ make install CODESIGN_IDENTITY="your code signing identity"
 
 `INSTALL_PATH` で配置先のディレクトリ、`KANADE_DATA_DIR` でデータの保存先を指定できます。`INSTALL_DICTIONARY=0` を指定すると辞書の取得を省きます。
 
+環境変数に `INSTALL_DIR` または `INSTALL_PATH` があると、上記の既定の配置先が変わります。稼働中の Kanade が別の場所にあると、更新は `another Kanade installation is running` で止まります。既定の場所にある Kanade を更新する場合は、次のように配置先を明示します。署名の検証や設定画面の起動にも同じ配置先を使います。
+
+```bash
+make install INSTALL_PATH="$HOME/Library/Input Methods"
+make verify-sign INSTALL_PATH="$HOME/Library/Input Methods"
+make settings INSTALL_PATH="$HOME/Library/Input Methods"
+```
+
 `make status` は登録操作をせず、入力ソースの状態を表示します。表示するのは検出・有効の件数と、有効なモードID (`enabled_modes`)・現在の入力ソースIDです。ひらがなモードの ID は `com.apple.inputmethod.Japanese` です。一覧に出ない場合は、ログアウト・ログイン後に再確認してください。`ENABLE_INPUT_SOURCE=1` はインストール時に有効化も要求します。
 
 Kanade が有効でも `enabled_modes` が空の場合は、以前のモード ID が登録に残っている可能性があります。システム設定の「キーボード → テキスト入力 → 編集」で Kanade を削除し、追加し直してください。古い登録を検出した場合、自動有効化は停止してこの手順を案内します。
