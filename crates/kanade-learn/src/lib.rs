@@ -15,6 +15,7 @@ const FIRST_DELETE_MS: u64 = 10_000;
 const IDLE_MS: u64 = 15_000;
 const TOTAL_MS: u64 = 60_000;
 const MAX_STORE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BLOCKED_READINGS: usize = 4096;
 const MAX_RECORDS: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -340,7 +341,7 @@ impl Store {
             Ok(data) if data.len() <= MAX_STORE_BYTES => {
                 let mut store: Self =
                     serde_json::from_slice(&data).map_err(|_| io::ErrorKind::InvalidData)?;
-                if store.records.len() > MAX_RECORDS || store.blocked.len() > 4096 {
+                if store.records.len() > MAX_RECORDS || store.blocked.len() > MAX_BLOCKED_READINGS {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
                 if store.records.values().any(|r| {
@@ -481,12 +482,16 @@ impl Store {
         self.records.retain(|_, r| r.correction.reading != key);
         self.rebuild_index();
     }
-    pub fn block_reading(&mut self, reading: &str) {
-        self.delete_reading(reading);
+    pub fn block_reading(&mut self, reading: &str) -> io::Result<()> {
         let key = reading_key(reading);
-        if self.blocked.len() < 4096 && !self.blocked.contains(&key) {
+        if !self.blocked.contains(&key) {
+            if self.blocked.len() >= MAX_BLOCKED_READINGS {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
             self.blocked.push(key);
         }
+        self.delete_reading(reading);
+        Ok(())
     }
     pub fn clear(&mut self) {
         self.records.clear();
@@ -643,9 +648,23 @@ mod tests {
                 )
                 .is_none()
         );
-        store.block_reading("こうせい");
+        store.block_reading("こうせい").unwrap();
         assert!(store.record_selection(selected("校正"), 0).is_none());
         assert_eq!(store.records().count(), 0);
+    }
+    #[test]
+    fn full_block_list_preserves_the_record_and_preference_for_a_new_reading() {
+        let mut store = Store {
+            blocked: (0..MAX_BLOCKED_READINGS)
+                .map(|i| format!("よみ{i}"))
+                .collect(),
+            ..Store::default()
+        };
+        let choice = store.record_selection(selected("校正"), 0).unwrap();
+        let error = store.block_reading("こうせい").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(store.records().next().unwrap().id, choice.id);
+        assert_eq!(store.preferences("こうせい"), ["校正"]);
     }
     #[test]
     fn load_rejects_valid_json_one_byte_over_the_limit() {

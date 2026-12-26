@@ -78,7 +78,10 @@ impl LearningService {
                                             .filter(|r| r.correction.reading == key)
                                             .map(|r| r.id),
                                     );
-                                    store.block_reading(&reading);
+                                    if let Err(error) = store.block_reading(&reading) {
+                                        let _ = reply.send(Err(error));
+                                        continue;
+                                    }
                                 }
                             }
                             source_ids.retain(|_, changes| {
@@ -305,6 +308,46 @@ mod tests {
                 5
             );
         }
+    }
+    #[test]
+    fn blocking_the_last_reading_preserves_other_choices_and_their_undo() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("learning.json");
+        let base = Store {
+            blocked: (0..MAX_BLOCKED_READINGS - 1)
+                .map(|i| format!("よみ{i}"))
+                .collect(),
+            ..Store::default()
+        };
+        base.save(&path).unwrap();
+        let learning =
+            LearningService::start(path.clone(), temp.path().join("absent.hsd")).unwrap();
+        let other = Word {
+            reading: "せんたく".into(),
+            value: "選択".into(),
+        };
+        assert!(learning.learned(1, vec![], vec![term(), other], 0));
+        learning
+            .manage(AdminAction::Block("こうせい".into()))
+            .unwrap();
+        learning.manage(AdminAction::Block("ｺｳｾｲ".into())).unwrap();
+        let error = learning
+            .manage(AdminAction::Block("せんたく".into()))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(
+            learning.read(|s| s.preferences("せんたく")),
+            Some(vec!["選択".into()])
+        );
+
+        let mut saved = Store::load(&path).unwrap();
+        assert_eq!(saved.records().count(), 1);
+        assert_eq!(saved.preferences("せんたく"), ["選択"]);
+        assert!(saved.record_selection(term(), 0).is_none());
+
+        assert!(learning.undo(1));
+        learning.flush().unwrap();
+        assert_eq!(learning.read(|s| s.records().count()), Some(0));
     }
     #[test]
     fn administration_does_not_allow_an_old_receipt_to_restore_erased_learning() {
