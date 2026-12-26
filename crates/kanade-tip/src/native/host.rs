@@ -1369,6 +1369,7 @@ enum Reply {
     LiveTimer,
     LivePreview,
     ModelPreview,
+    ModelPreviewWithoutAck,
     Select,
     Poll,
     Compose,
@@ -1535,7 +1536,8 @@ fn reply_to_policy(
             continue;
         }
         seq += 1;
-        let preview = matches!(step, Reply::LivePreview | Reply::ModelPreview);
+        let model_preview = matches!(step, Reply::ModelPreview | Reply::ModelPreviewWithoutAck);
+        let preview = step == Reply::LivePreview || model_preview;
         let key = match request.body {
             Some(ipc::request::Body::Poll(poll)) if preview => {
                 assert_eq!(poll.candidate_revision, 1);
@@ -1650,24 +1652,24 @@ fn reply_to_policy(
                     .is_some_and(|k| k.special == SpecialKey::Backspace as i32)
             );
         }
-        let composing = matches!(
-            step,
-            Reply::Compose
-                | Reply::PrivateCompose
-                | Reply::Converted
-                | Reply::CommitAndCompose
-                | Reply::Restore
-                | Reply::UnackedCompose
-                | Reply::ConvertedWithoutAck
-                | Reply::Candidates
-                | Reply::Suggestion
-                | Reply::LiveTimer
-                | Reply::LivePreview
-                | Reply::ModelPreview
-        );
+        let composing = model_preview
+            || matches!(
+                step,
+                Reply::Compose
+                    | Reply::PrivateCompose
+                    | Reply::Converted
+                    | Reply::CommitAndCompose
+                    | Reply::Restore
+                    | Reply::UnackedCompose
+                    | Reply::ConvertedWithoutAck
+                    | Reply::Candidates
+                    | Reply::Suggestion
+                    | Reply::LiveTimer
+                    | Reply::LivePreview
+            );
         let (reading, surface, width) = if step == Reply::LiveTimer {
             ("かんじ", "かんじ", 3)
-        } else if step == Reply::ModelPreview {
+        } else if model_preview {
             ("じ", "字", 1)
         } else if matches!(
             step,
@@ -1720,11 +1722,9 @@ fn reply_to_policy(
                             live_delay_ms: 100,
                             ..Default::default()
                         })
-                    } else if matches!(
-                        step,
-                        Reply::Candidates | Reply::Suggestion | Reply::ModelPreview
-                    ) {
-                        let candidate_revision = if step == Reply::ModelPreview { 2 } else { 1 };
+                    } else if model_preview || matches!(step, Reply::Candidates | Reply::Suggestion)
+                    {
+                        let candidate_revision = if model_preview { 2 } else { 1 };
                         Some(ipc::CandidatePage {
                             items: vec![ipc::CandidateItem {
                                 handle: Some(ipc::CandidateHandle {
@@ -1755,7 +1755,10 @@ fn reply_to_policy(
                 })),
             },
         )?;
-        if matches!(step, Reply::UnackedCompose | Reply::ConvertedWithoutAck) {
+        if matches!(
+            step,
+            Reply::UnackedCompose | Reply::ConvertedWithoutAck | Reply::ModelPreviewWithoutAck
+        ) {
             break;
         }
         let request: ipc::Request = ipc::receive(&mut pipe)?;
@@ -3403,6 +3406,28 @@ fn model_preview_replaces_only_the_owned_mark() -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+#[test]
+fn model_preview_losing_ack_keeps_the_mark_and_closes_the_page() -> Result<()> {
+    with_host(|host| unsafe {
+        let manager: ITfThreadMgr =
+            CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+        manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+        let shared = &host.tip.shared;
+        shared.manager.replace(Some(manager));
+        let server = serve(&[Reply::Candidates, Reply::ModelPreviewWithoutAck])?;
+        press(&host.tip, &host.context, starter()?)?;
+        FAIL_ACK.set(true);
+        shared.poll_refinement(false);
+        finish(server)?;
+        assert!(shared.client.borrow().as_ref().is_some_and(Client::is_held));
+        assert_eq!(String::from_utf16_lossy(&host.store.text.borrow()), "AB字");
+        assert_eq!(host.store.compositions.get(), 1);
+        assert!(shared.page.borrow().items.is_empty());
+        assert!(!shared.page.borrow().refinement_pending);
+        Ok(())
+    })
 }
 
 fn hold_reading(host: &Host, replaced: bool) -> Result<()> {

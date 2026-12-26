@@ -480,10 +480,14 @@ impl<T: Transport> Client<T> {
                 && valid_preview(&reply, current) =>
             {
                 self.event_seq = reply.event_seq;
-                if document.is_some_and(|doc| self.accept(&reply, reply.event_seq, doc)) {
-                    Ok(reply.candidates)
-                } else {
+                if !document.is_some_and(|doc| self.accept(&reply, reply.event_seq, doc)) {
                     Err(io::ErrorKind::InvalidData.into())
+                } else if !self.is_connected() || self.is_held() {
+                    // The document may have shown the page before its ACK failed.
+                    // Both frontends hide those handles on a polling error.
+                    Err(io::ErrorKind::NotConnected.into())
+                } else {
+                    Ok(reply.candidates)
                 }
             }
             Ok(Response {
