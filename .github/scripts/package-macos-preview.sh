@@ -24,13 +24,13 @@ pkgbuild --nopayload --identifier dev.kanade.preview.tsumugi --version "$version
   --scripts "$stage/activation" "$stage/Tsumugi.pkg"
 productbuild --distribution "$stage/Distribution.xml" --resources "$stage/resources" \
   --package-path "$stage" "$stage/preview.pkg"
-# Check the domains embedded by productbuild without starting an Installer session
-# on the signing machine. CI installs this exact product on a fresh Mac.
+# 署名した Mac ではインストーラーを起動せず、productbuild が埋め込んだ導入先を検査する。
+# CI では同じパッケージを新しい Mac にインストールする。
 (
   cd "$stage"
   /usr/bin/xar -xf preview.pkg Distribution
   domains='/installer-gui-script/domains'
-  valid="count($domains) = 1 and $domains[@enable_currentUserHome='true' and @enable_localSystem='false' and @enable_anywhere='false']"
+  valid="count($domains) = 1 and ${domains}[@enable_currentUserHome='true' and @enable_localSystem='false' and @enable_anywhere='false']"
   if [ "$(/usr/bin/xmllint --xpath "$valid" Distribution)" != true ]; then
     echo "The preview package must offer only the current user's home." >&2
     exit 1
