@@ -137,6 +137,7 @@ impl<C: ConversionEngine> Engine<C> {
         reply: &mut KeyReply,
         privacy: Privacy,
         context: &str,
+        fallback: bool,
     ) {
         let Some(page) = reply.candidates.as_mut() else {
             return;
@@ -187,7 +188,13 @@ impl<C: ConversionEngine> Engine<C> {
         if !job.valid() {
             return;
         }
-        let Some(job) = self.llm.as_deref().and_then(|llm| llm.submit(job)) else {
+        let Some(job) = self.llm.as_deref().and_then(|llm| {
+            if fallback {
+                llm.reserve(job)
+            } else {
+                llm.submit(job)
+            }
+        }) else {
             page.refinement_outcome = unscored(self.llm.as_deref()) as i32;
             return;
         };

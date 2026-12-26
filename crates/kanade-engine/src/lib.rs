@@ -689,14 +689,18 @@ impl<C: ConversionEngine> Engine<C> {
                 if refinable && self.settings.llm && privacy == Privacy::Normal && !session.manual {
                     // Both jobs see the same checked suffix of the committed text.
                     let context = kanade_llm::context_window(preceding);
-                    self.refine(session, &mut reply, privacy, &context);
-                    if !was_converting
-                        && let Some(llm) = self.llm.as_deref()
-                        && let Some(pending) = sentence::Pending::prepare(
+                    let pending = if !was_converting && self.llm.is_some() {
+                        sentence::Pending::prepare(
                             session,
-                            context,
+                            context.clone(),
                             self.settings.calculated_dates,
                         )
+                    } else {
+                        None
+                    };
+                    self.refine(session, &mut reply, privacy, &context, pending.is_some());
+                    if let Some(pending) = pending
+                        && let Some(llm) = self.llm.as_deref()
                         && let Some(page) = &mut reply.candidates
                     {
                         // What became of the focused segment's job. One that

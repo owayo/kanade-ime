@@ -181,6 +181,15 @@ impl Searched {
         } else {
             costs.change
         };
+        // A long kana ending supplies little evidence for erasing
+        // the stem. Reduce the discount on marginal changes only.
+        if to_kana
+            && !single
+            && ((costs.stem > 0.0 && shown.chars().count() >= 3)
+                || (isolated && place == 2 && shown.chars().count() > 3))
+        {
+            value -= 0.5 * costs.change;
+        }
         // With no neighbouring segment, a spelling outside
         // the first three needs a stronger lead.
         if single && !near {
@@ -196,6 +205,29 @@ impl Searched {
             value -= costs.change;
             if !near && kana::drops_word(shown, spelling) {
                 value -= costs.stem;
+            }
+        }
+        if !single && kana::adds_internal_kanji(shown, spelling) {
+            // A fully phonetic expression is particularly vulnerable
+            // to turning an auxiliary verb into a second main verb.
+            value -= if shown.chars().all(kana::hiragana) || (place > 1 && costs.sole_leader) {
+                4.0
+            } else {
+                1.0
+            } * costs.change;
+        }
+        // Avoid changing both the notation of a count and the word
+        // that follows it on a weak single-segment alternative.
+        if single && !near && kana::respells_count_and_word(shown, spelling) {
+            value -= costs.change;
+        }
+        if kana::transliterates_word(shown, spelling) {
+            // Keep close alternatives for names. Phonetic fallbacks
+            // low in the list need evidence proportional to their rank.
+            if place > 2 {
+                value -= 2.0 * place.min(8) as f32 * costs.change;
+            } else if !single {
+                value -= 2.0 * costs.change;
             }
         }
         if single {

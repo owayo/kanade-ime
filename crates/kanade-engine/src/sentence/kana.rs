@@ -26,7 +26,7 @@ const KATAKANA: usize = 2;
 /// encyclopedia: a number, a mountain, an acid, a product.
 const HONORIFIC: [char; 2] = ['さ', 'ん'];
 
-fn hiragana(c: char) -> bool {
+pub(super) fn hiragana(c: char) -> bool {
     ('ぁ'..='ゖ').contains(&c)
 }
 
@@ -115,6 +115,66 @@ pub(super) fn small_edit(shown: &str, spelling: &str) -> bool {
         }
     }
     kept && changed == 1
+}
+
+/// A reading in the middle of a word can also be an auxiliary verb or
+/// a nominalizer. Keep the dictionary choice on a narrow lead.
+pub(super) fn adds_internal_kanji(shown: &str, spelling: &str) -> bool {
+    let kanji = |c| matches!(c, '一'..='鿿');
+    let mut original = shown.chars();
+    let mut proposed = spelling.chars();
+    let mut common = 0;
+    let mut after_kana = false;
+    while let (Some(a), Some(b)) = (original.next(), proposed.next()) {
+        if a != b {
+            return common >= 2
+                && after_kana
+                && hiragana(a)
+                && kanji(b)
+                && original.all(hiragana)
+                && proposed.all(hiragana);
+        }
+        if !hiragana(a) && !kanji(a) {
+            return false;
+        }
+        common += 1;
+        after_kana = hiragana(a);
+    }
+    false
+}
+
+/// The same counter can be spelled with different numerals. A change
+/// to the following word too should not ride on that preference.
+pub(super) fn respells_count_and_word(shown: &str, spelling: &str) -> bool {
+    let tail = shown.trim_start_matches(|c: char| c.is_ascii_digit() || ('０'..='９').contains(&c));
+    let next = spelling.trim_start_matches([
+        '一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '百', '千', '万', '〇',
+    ]);
+    tail.len() < shown.len()
+        && !tail.is_empty()
+        && tail.chars().all(hiragana)
+        && next.len() < spelling.len()
+        && next.contains(|c| matches!(c, '一'..='鿿'))
+}
+
+/// Transliteration of a compound or name, leaving only the ending.
+pub(super) fn transliterates_word(shown: &str, spelling: &str) -> bool {
+    let kanji = |c| matches!(c, '一'..='鿿');
+    let from = shown.trim_end_matches(hiragana);
+    let Some(to) = spelling.strip_suffix(&shown[from.len()..]) else {
+        return false;
+    };
+    if let Some(stem) = from.strip_suffix('々') {
+        return from.len() < shown.len()
+            && stem.chars().count() == 1
+            && stem.starts_with(kanji)
+            && !to.is_empty()
+            && to.chars().all(hiragana);
+    }
+    from.chars().count() >= 2
+        && to.chars().count() >= 2
+        && ((from.chars().all(kanji) && (to.chars().all(katakana) || to.chars().all(hiragana)))
+            || (from.chars().all(katakana) && to.chars().all(kanji)))
 }
 
 fn katakana(c: char) -> bool {
@@ -220,6 +280,38 @@ pub(super) fn respellable(shown: &[&str], spelling: &str, mut before: Option<cha
 #[cfg(test)]
 mod tests {
     use super::{drops_stem, respellable};
+
+    #[test]
+    fn a_kanji_after_a_retained_kana_prefix_is_an_internal_change() {
+        use super::adds_internal_kanji;
+        assert!(adds_internal_kanji("もってきた", "もって来た"));
+        assert!(adds_internal_kanji("歩いていく", "歩いて行く"));
+        assert!(!adds_internal_kanji("歩いていく", "歩いていく"));
+        assert!(!adds_internal_kanji("歩いていく", "歩いて行先"));
+        assert!(!adds_internal_kanji("手紙を", "手形を"));
+        assert!(!adds_internal_kanji("Aからくる", "Aから来る"));
+    }
+
+    #[test]
+    fn changing_a_numeral_alone_keeps_its_normal_cost() {
+        use super::respells_count_and_word;
+        assert!(respells_count_and_word("３つのはこ", "三つの箱"));
+        assert!(!respells_count_and_word("３つのはこ", "三つのはこ"));
+        assert!(!respells_count_and_word("１２", "十二"));
+        assert!(!respells_count_and_word("１２月", "十二月"));
+    }
+
+    #[test]
+    fn a_phonetic_alternative_must_cover_the_word_and_preserve_the_ending() {
+        use super::transliterates_word;
+        assert!(transliterates_word("砂糖を", "さとうを"));
+        assert!(transliterates_word("サトウに", "佐藤に"));
+        assert!(transliterates_word("時々は", "ときどきは"));
+        assert!(!transliterates_word("砂糖を", "さとうに"));
+        assert!(!transliterates_word("砂糖を", "佐藤を"));
+        assert!(!transliterates_word("佐藤", "佐とう"));
+        assert!(!transliterates_word("佐藤", ""));
+    }
 
     #[test]
     fn distinguish_spelling_inside_a_word_from_a_new_stem() {

@@ -37,6 +37,11 @@ pub enum Poll {
 pub trait Rerank: Send {
     /// Queues a job. `None` when the service is inactive or the job is refused.
     fn submit(&self, job: Job) -> Option<u64>;
+    /// A segment order used only if the frontend asks for the list.
+    /// A service may defer the work until the first take.
+    fn reserve(&self, job: Job) -> Option<u64> {
+        self.submit(job)
+    }
     fn submit_sentence(&self, job: Job) -> Option<u64> {
         self.submit(job)
     }
@@ -197,6 +202,7 @@ struct State {
     target: Option<Target>,
     generation: u64,
     queue: VecDeque<Queued>,
+    reserved: VecDeque<Queued>,
     active: Option<u64>,
     discard_active: bool,
     results: VecDeque<(u64, Outcome)>,
@@ -244,6 +250,7 @@ impl Service {
                 target: None,
                 generation: 0,
                 queue: VecDeque::new(),
+                reserved: VecDeque::new(),
                 active: None,
                 discard_active: false,
                 results: VecDeque::new(),
@@ -330,12 +337,13 @@ impl Service {
 fn reset(state: &mut State) {
     state.generation += 1;
     state.queue.clear();
+    state.reserved.clear();
     state.results.clear();
     state.discard_active = true;
     state.retry_at = None;
 }
 impl Service {
-    fn enqueue(&self, work: Work) -> Option<u64> {
+    fn enqueue(&self, work: Work, reserve: bool) -> Option<u64> {
         let valid = match &work {
             Work::Score { job, sentence } => job.valid_for(*sentence),
             Work::Search(lattice) => lattice.valid(),
@@ -377,10 +385,15 @@ impl Service {
         state.next += 1;
         let id = state.next;
         // The newest request is the one still on screen; drop the oldest.
-        while state.queue.len() >= limits::QUEUE {
-            state.queue.pop_front();
+        let queue = if reserve {
+            &mut state.reserved
+        } else {
+            &mut state.queue
+        };
+        if queue.len() >= limits::QUEUE {
+            queue.pop_front();
         }
-        state.queue.push_back(Queued {
+        queue.push_back(Queued {
             id,
             work,
             submitted: Instant::now(),
@@ -391,23 +404,51 @@ impl Service {
     }
 }
 impl Rerank for Service {
+    fn reserve(&self, job: Job) -> Option<u64> {
+        self.enqueue(
+            Work::Score {
+                job,
+                sentence: false,
+            },
+            true,
+        )
+    }
     fn submit(&self, job: Job) -> Option<u64> {
-        self.enqueue(Work::Score {
-            job,
-            sentence: false,
-        })
+        self.enqueue(
+            Work::Score {
+                job,
+                sentence: false,
+            },
+            false,
+        )
     }
     fn submit_sentence(&self, job: Job) -> Option<u64> {
-        self.enqueue(Work::Score {
-            job,
-            sentence: true,
-        })
+        self.enqueue(
+            Work::Score {
+                job,
+                sentence: true,
+            },
+            false,
+        )
     }
     fn submit_search(&self, lattice: Lattice) -> Option<u64> {
-        self.enqueue(Work::Search(lattice))
+        self.enqueue(Work::Search(lattice), false)
     }
     fn take(&self, id: u64) -> Poll {
         let mut state = self.0.lock();
+        if let Some(index) = state.reserved.iter().position(|item| item.id == id)
+            && let Some(item) = state.reserved.remove(index)
+        {
+            if item.submitted.elapsed() >= self.0.tuning.result_ttl
+                || state.queue.len() >= limits::QUEUE
+            {
+                return Poll::Gone;
+            }
+            state.queue.push_back(item);
+            drop(state);
+            self.0.wake.notify_all();
+            return Poll::Pending;
+        }
         if let Some(index) = state.results.iter().position(|(done, _)| *done == id) {
             return match state.results.remove(index) {
                 Some((_, Outcome::Scores(scores))) => Poll::Ready(scores),
@@ -426,6 +467,7 @@ impl Rerank for Service {
     fn cancel(&self, id: u64) {
         let mut state = self.0.lock();
         state.queue.retain(|queued| queued.id != id);
+        state.reserved.retain(|queued| queued.id != id);
         state.results.retain(|(done, _)| *done != id);
         if state.active == Some(id) {
             state.discard_active = true;
@@ -502,6 +544,18 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                         }
                         Some(tuning.idle - idle)
                     }
+                };
+                // An unused fallback expires even if the worker stays idle.
+                state.reserved.retain(|item| {
+                    now.saturating_duration_since(item.submitted) < tuning.result_ttl
+                });
+                let wait = if let Some(item) = state.reserved.front() {
+                    let until = tuning
+                        .result_ttl
+                        .saturating_sub(now.saturating_duration_since(item.submitted));
+                    Some(wait.map_or(until, |other| other.min(until)))
+                } else {
+                    wait
                 };
                 state = match wait {
                     Some(wait) => {
@@ -646,10 +700,12 @@ fn postpone(state: &mut State, wait: Duration) {
     state.health = Health::Backoff;
     state.retry_at = Some(Instant::now() + wait);
     state.queue.clear();
+    state.reserved.clear();
 }
 fn fault(state: &mut State, reason: Reason) {
     state.health = Health::Faulted(reason);
     state.queue.clear();
+    state.reserved.clear();
     state.results.clear();
 }
 /// Identity of everything that determines a score besides the job: the file
@@ -929,6 +985,43 @@ mod tests {
         assert_eq!(service.scored(), 2);
         assert_eq!(script.starts.load(Ordering::SeqCst), 1);
     }
+    #[test]
+    fn sentence_search_runs_before_an_unrequested_segment() {
+        let service = Service::with(Script::default(), tuning());
+        service.activate("model".into(), tsumugi());
+        let deferred = service.reserve(job("a")).unwrap();
+        let search = service.submit_search(lattice("a")).unwrap();
+        assert!(matches!(wait(&service, search), Poll::Found(_)));
+        assert_eq!(service.scored(), 1);
+        assert_eq!(service.take(deferred), Poll::Pending);
+        assert!(matches!(wait(&service, deferred), Poll::Ready(_)));
+        assert_eq!(service.take(deferred), Poll::Gone);
+        assert_eq!(service.scored(), 2);
+    }
+
+    #[test]
+    fn cancelled_expired_and_superseded_reservations_do_no_work() {
+        let service = Service::with(Script::default(), tuning());
+        service.activate("model".into(), tsumugi());
+        let cancelled = service.reserve(job("a")).unwrap();
+        service.cancel(cancelled);
+        assert_eq!(service.take(cancelled), Poll::Gone);
+
+        let expired = service.reserve(job("b")).unwrap();
+        service.0.lock().reserved.front_mut().unwrap().submitted -= tuning().result_ttl;
+        assert_eq!(service.take(expired), Poll::Gone);
+
+        let oldest = service.reserve(job("c")).unwrap();
+        for _ in 0..limits::QUEUE {
+            service.reserve(job("d")).unwrap();
+        }
+        assert_eq!(service.take(oldest), Poll::Gone);
+        let last = service.reserve(job("e")).unwrap();
+        service.deactivate();
+        assert_eq!(service.take(last), Poll::Gone);
+        assert_eq!(service.scored(), 0);
+    }
+
     #[test]
     fn malformed_jobs_are_refused_before_queueing() {
         let service = Service::with(Script::default(), tuning());
