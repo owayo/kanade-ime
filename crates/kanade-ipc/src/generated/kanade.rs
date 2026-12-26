@@ -273,7 +273,8 @@ pub mod manage {
         }
     }
 }
-/// Asks whether a background reordering of the displayed candidates is ready. No event sequence, no acknowledgement.
+/// Without preview_event_seq this only reads candidate order. A preview can
+/// change marked text and needs the next event sequence and a document ACK.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CandidatePoll {
@@ -392,6 +393,8 @@ pub struct CandidateItem {
 }
 /// Version 4 peers can display suggestions during composition. Until the user navigates,
 /// suggestion_selected is false and selected does not identify a highlighted item.
+/// Version 5: live_delay_ms schedules one preview poll after typing stops.
+/// A page without items carries only this timer and opens no candidate window.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CandidatePage {
@@ -420,6 +423,9 @@ pub struct CandidatePage {
     #[prost(bool, tag = "11")]
     #[serde(default)]
     pub suggestion_selected: bool,
+    #[prost(uint32, tag = "12")]
+    #[serde(default)]
+    pub live_delay_ms: u32,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]

@@ -31,6 +31,8 @@ struct Paint {
     select: Box<dyn Fn(ipc::CandidateHandle)>,
     poll: Box<dyn Fn(bool)>,
     polls: Cell<u8>,
+    timer: Cell<usize>,
+    once: Cell<bool>,
 }
 fn text_format(fonts: &IDWriteFactory, size: f32) -> Result<IDWriteTextFormat> {
     unsafe {
@@ -99,6 +101,8 @@ impl CandidateWindow {
             select: Box::new(select),
             poll: Box::new(poll),
             polls: Cell::new(0),
+            timer: Cell::new(0),
+            once: Cell::new(false),
         });
         let hwnd = unsafe {
             CreateWindowExW(
@@ -178,17 +182,21 @@ impl CandidateWindow {
         }
     }
     pub fn stop_refinement(&self) {
+        let id = self.state.timer.get();
+        // KillTimer does not remove a WM_TIMER that is already queued.
+        self.state.timer.set(id.wrapping_add(1).max(1));
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), 1);
+            let _ = KillTimer(Some(self.hwnd), id);
         }
     }
-    pub fn schedule_refinement(&self, pending: bool) {
+    pub fn schedule_refinement(&self, page: &ipc::CandidatePage) {
         self.stop_refinement();
         self.state.polls.set(0);
-        if pending {
+        self.state.once.set(page.live_delay_ms != 0);
+        if let Some(interval) = page.poll_interval_ms() {
             // Window-owned timer messages cannot call an unloaded TIMERPROC.
             unsafe {
-                SetTimer(Some(self.hwnd), 1, 60, None);
+                SetTimer(Some(self.hwnd), self.state.timer.get(), interval, None);
             }
         }
     }
@@ -222,7 +230,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     }
     let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Paint;
     match msg {
-        WM_TIMER if w.0 == 1 && !state.is_null() => {
+        WM_TIMER if !state.is_null() && w.0 == unsafe { (*state).timer.get() } => {
             // A refresh can synchronously replace/destroy the native window.
             // Hold its state and module reference until the callback returns.
             unsafe {
@@ -230,9 +238,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             }
             let state = unsafe { Rc::from_raw(state) };
             let expired = state.polls.get() >= 12;
-            if expired {
+            if expired || state.once.get() {
                 unsafe {
-                    let _ = KillTimer(Some(hwnd), 1);
+                    let _ = KillTimer(Some(hwnd), w.0);
                 }
             } else {
                 state.polls.set(state.polls.get() + 1);
@@ -281,6 +289,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     .and_then(|p| p.items.get(row).and_then(|c| c.handle));
                 if msg == WM_LBUTTONDOWN {
                     state.pressed.set(handle);
+                    // Let a suggestion click finish before any delayed change
+                    // to the marked text could retire the pressed row.
+                    if handle.is_some() && state.once.get() {
+                        let id = state.timer.get();
+                        state.timer.set(id.wrapping_add(1).max(1));
+                        unsafe {
+                            let _ = KillTimer(Some(hwnd), id);
+                        }
+                    }
                 } else if let Some(clicked) = state.pressed.take()
                     && Some(clicked) == handle
                 {

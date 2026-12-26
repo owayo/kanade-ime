@@ -490,6 +490,9 @@ impl Controller {
     fn show(&self, page: &CandidatePage, sender: &AnyObject) {
         if page.items.is_empty() {
             self.hide();
+            if page.live_delay_ms != 0 {
+                self.track_page(page, sender);
+            }
             return;
         }
         let mtm = self.mtm();
@@ -553,13 +556,16 @@ impl Controller {
         }
         panel.setFrame_display(NSRect::new(origin, size), true);
         panel.orderFrontRegardless();
+        self.track_page(page, sender);
+    }
+    fn track_page(&self, page: &CandidatePage, sender: &AnyObject) {
         if let Ok(mut stored) = self.ivars().page.try_borrow_mut() {
             *stored = Some(page.clone());
         }
         if let Ok(mut stored) = self.ivars().sender.try_borrow_mut() {
             *stored = Some(sender.retain());
         }
-        self.schedule_refinement(page.refinement_pending);
+        self.schedule_refinement(page);
     }
 }
 struct NativeDocument<'a> {

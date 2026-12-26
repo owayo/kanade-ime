@@ -1366,6 +1366,8 @@ fn key_routing_down_passes_a_field_protected_during_reconnection() -> Result<()>
 enum Reply {
     Candidates,
     Suggestion,
+    LiveTimer,
+    LivePreview,
     Select,
     Poll,
     Compose,
@@ -1533,6 +1535,19 @@ fn reply_to_policy(
         }
         seq += 1;
         let key = match request.body {
+            Some(ipc::request::Body::Poll(poll)) if step == Reply::LivePreview => {
+                assert_eq!(poll.candidate_revision, 1);
+                let (Some(mut next), Some(event_seq)) = (poll.revision, poll.preview_event_seq)
+                else {
+                    return Err(std::io::Error::other("missing preview identity"));
+                };
+                next.composition += 1;
+                ipc::KeyRequest {
+                    event_seq,
+                    revision: Some(next),
+                    ..Default::default()
+                }
+            }
             Some(ipc::request::Body::Restore(r)) if step == Reply::Restore => {
                 assert!(r.reading == "じ");
                 ipc::KeyRequest {
@@ -1550,7 +1565,7 @@ fn reply_to_policy(
                 }
             }
             Some(ipc::request::Body::Key(key))
-                if !matches!(step, Reply::Restore | Reply::Select) =>
+                if !matches!(step, Reply::Restore | Reply::Select | Reply::LivePreview) =>
             {
                 key
             }
@@ -1644,13 +1659,19 @@ fn reply_to_policy(
                 | Reply::ConvertedWithoutAck
                 | Reply::Candidates
                 | Reply::Suggestion
+                | Reply::LiveTimer
+                | Reply::LivePreview
         );
-        let (reading, surface, width) =
-            if matches!(step, Reply::Converted | Reply::ConvertedWithoutAck) {
-                ("かんじ", "漢字", 2)
-            } else {
-                ("じ", "じ", 1)
-            };
+        let (reading, surface, width) = if step == Reply::LiveTimer {
+            ("かんじ", "かんじ", 3)
+        } else if matches!(
+            step,
+            Reply::Converted | Reply::ConvertedWithoutAck | Reply::LivePreview
+        ) {
+            ("かんじ", "漢字", 2)
+        } else {
+            ("じ", "じ", 1)
+        };
         let commit = matches!(
             step,
             Reply::Commit
@@ -1688,8 +1709,14 @@ fn reply_to_policy(
                         .into(),
                         ..Default::default()
                     }),
-                    candidates: matches!(step, Reply::Candidates | Reply::Suggestion).then(|| {
-                        ipc::CandidatePage {
+                    candidates: if step == Reply::LiveTimer {
+                        Some(ipc::CandidatePage {
+                            candidate_revision: 1,
+                            live_delay_ms: 100,
+                            ..Default::default()
+                        })
+                    } else if matches!(step, Reply::Candidates | Reply::Suggestion) {
+                        Some(ipc::CandidatePage {
                             items: vec![ipc::CandidateItem {
                                 handle: Some(test_candidate()),
                                 value: "字".into(),
@@ -1701,8 +1728,10 @@ fn reply_to_policy(
                             refinement_pending: step == Reply::Candidates,
                             suggestion: step == Reply::Suggestion,
                             ..Default::default()
-                        }
-                    }),
+                        })
+                    } else {
+                        None
+                    },
                     key_policy: Some(ipc::KeyPolicySummary {
                         enabled: true,
                         composing,
@@ -2983,6 +3012,66 @@ fn suggestion_uiless_abort_keeps_the_reading() -> Result<()> {
         host.tip.shared.client.borrow_mut().take();
         finish(server)
     })
+}
+
+#[test]
+fn live_timer_rechecks_scope_and_replaces_only_the_owned_mark() -> Result<()> {
+    for private in [false, true] {
+        with_host(|host| unsafe {
+            let manager: ITfThreadMgr =
+                CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+            manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+            let shared = &host.tip.shared;
+            shared.manager.replace(Some(manager));
+            let server = serve(if private {
+                &[Reply::LiveTimer]
+            } else {
+                &[Reply::LiveTimer, Reply::LivePreview, Reply::CommitConverted]
+            })?;
+            press(&host.tip, &host.context, starter()?)?;
+            let mark = shared.composition.borrow().clone().ok_or_else(failure)?;
+            assert_eq!(
+                String::from_utf16_lossy(&host.store.text.borrow()),
+                "ABかんじ"
+            );
+            assert_eq!(shared.page.borrow().live_delay_ms, 100);
+            assert!(shared.ui_element.borrow().is_none());
+            if private {
+                host.store.set_scope(IS_PRIVATE);
+            }
+            let reads = host.store.preceding_reads.get();
+            let start = std::time::Instant::now();
+            while shared.page.borrow().live_delay_ms != 0
+                && start.elapsed() < std::time::Duration::from_secs(1)
+            {
+                let mut message = MSG::default();
+                if PeekMessageW(&mut message, None, WM_TIMER, WM_TIMER, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&message);
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            assert_eq!(shared.page.borrow().live_delay_ms, 0);
+            assert_eq!(host.store.preceding_reads.get(), reads);
+            assert!(shared.composition.borrow().as_ref() == Some(&mark));
+            assert_eq!(host.store.ends.get(), 0);
+            assert_eq!(
+                String::from_utf16_lossy(&host.store.text.borrow()),
+                if private { "ABかんじ" } else { "AB漢字" }
+            );
+            if !private {
+                press(&host.tip, &host.context, 0x0d)?;
+                assert_eq!(host.store.ends.get(), 1);
+                assert_eq!(
+                    String::from_utf16_lossy(&host.store.text.borrow()),
+                    "AB漢字"
+                );
+            }
+            shared.client.borrow_mut().take();
+            finish(server)
+        })?;
+    }
+    Ok(())
 }
 
 #[test]

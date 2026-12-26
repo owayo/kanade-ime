@@ -13,10 +13,10 @@ struct Script {
 impl Transport for Script {
     fn exchange(&mut self, request: &Request) -> io::Result<Response> {
         self.calls.borrow_mut().exchanges.push(request.clone());
-        if matches!(request.body, Some(request::Body::Hello(_))) {
+        if let Some(request::Body::Hello(hello)) = &request.body {
             return Ok(Response {
                 body: Some(response::Body::Welcome(Welcome {
-                    version: 2,
+                    version: negotiate(hello).expect("compatible input protocol"),
                     connection: 7,
                     ..Default::default()
                 })),
@@ -248,6 +248,55 @@ fn status_updates_preserve_candidates_and_report_the_actual_outcome() {
         assert_eq!(finished.items, current.items);
         assert_eq!(finished.status_line(), format!("1 / 3　{label}"));
         assert_eq!(doc.edits, 1);
+    }
+}
+
+#[test]
+fn live_poll_cannot_commit_change_the_reading_or_reopen_candidates() {
+    let timer = CandidatePage {
+        live_delay_ms: 300,
+        candidate_revision: 1,
+        ..Default::default()
+    };
+    let preview = KeyReply {
+        event_seq: 2,
+        revision: Some(Revision {
+            composition: 2,
+            ..revision()
+        }),
+        consumed: true,
+        preedit: Some(Preedit {
+            segments: vec![Segment {
+                reading: "はる".into(),
+                value: "春".into(),
+                value_utf16: 1,
+                ..Default::default()
+            }],
+            cursor_utf16: 1,
+        }),
+        key_policy: Some(KeyPolicySummary {
+            composing: true,
+            enabled: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for case in 0..5 {
+        let mut reply = preview.clone();
+        match case {
+            0 => reply.commit = Some(Commit::default()),
+            1 => reply.preedit.as_mut().unwrap().segments[0].reading = "は".into(),
+            2 => reply.preedit.as_mut().unwrap().cursor_utf16 = 0,
+            3 => reply.candidates = Some(page(2)),
+            _ => reply.revision = Some(revision()),
+        }
+        let (mut client, mut doc, calls) = prepared(vec![Ok(Response {
+            body: Some(response::Body::Key(reply)),
+        })]);
+        assert!(client.poll_with_preview(&timer, &mut doc).is_err());
+        assert_eq!(doc.edits, 1);
+        assert!(client.is_held());
+        assert_eq!(calls.borrow().notifications.len(), 1);
     }
 }
 

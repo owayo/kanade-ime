@@ -131,12 +131,12 @@ fn engine() -> (Engine<Backend>, Calls) {
 fn open(engine: &mut Engine<Backend>, max_version: u32) -> Peer {
     let welcome = engine
         .open(&Hello {
-            min_version: 1,
             max_version,
-            ..Default::default()
+            ..Hello::for_input()
         })
         .unwrap();
-    assert_eq!(welcome.version, max_version.min(CURRENT_VERSION));
+    // These peers each advertise a supported version, including legacy peers.
+    assert_eq!(welcome.version, max_version);
     Peer {
         connection: welcome.connection,
         revision: Revision {

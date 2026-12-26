@@ -654,6 +654,7 @@ impl Settings {
         #[cfg(windows)]
         let page = page.child(self.default_input_section(cx));
         page.child(self.model_section(cx))
+            .children(self.live_section(cx))
             .child(self.characters_section(cx))
             .children(self.suggestions_section(cx))
             .child(
@@ -678,6 +679,55 @@ impl Settings {
                         )),
                 ),
             )
+    }
+
+    fn live_section(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        // Older engines included the reserved live_conversion flag but
+        // rejected enabling it. The timing controls identify support.
+        if !self.stores.supports_setting("live_delay_ms")
+            || !self.stores.supports_setting("live_min_chars")
+        {
+            return None;
+        }
+        Some(section("ライブ変換").child(
+            card()
+                .child(self.toggle(
+                    "live-conversion",
+                    "入力を止めたら変換",
+                    "ひらがなを漢字かな交じりで仮表示します。Enter で確定、Esc で読みへ戻り、Space で候補を選べます。学習しない入力欄では動作しません。",
+                    self.config.live_conversion,
+                    |c| c.live_conversion = !c.live_conversion,
+                    cx,
+                ))
+                .when(self.config.live_conversion, |card| {
+                    card.child(separator())
+                        .child(self.stepper(
+                            "変換までの待ち時間（ミリ秒）",
+                            "入力中に表示が切り替わるときは、待ち時間を長くしてください。",
+                            self.config.live_delay_ms.to_string(),
+                            ("live-faster", "待ち時間を短くする", |c| {
+                                c.live_delay_ms = c.live_delay_ms.saturating_sub(50).max(100)
+                            }),
+                            ("live-slower", "待ち時間を長くする", |c| {
+                                c.live_delay_ms = (c.live_delay_ms + 50).min(1000)
+                            }),
+                            cx,
+                        ))
+                        .child(separator())
+                        .child(self.stepper(
+                            "変換を始める文字数",
+                            "読みがこの長さに達すると、入力を止めたときに変換します。",
+                            self.config.live_min_chars.to_string(),
+                            ("live-shorter", "開始文字数を減らす", |c| {
+                                c.live_min_chars = c.live_min_chars.saturating_sub(1).max(2)
+                            }),
+                            ("live-longer", "開始文字数を増やす", |c| {
+                                c.live_min_chars = (c.live_min_chars + 1).min(10)
+                            }),
+                            cx,
+                        ))
+                }),
+        ))
     }
 
     /// What the keys for a space, punctuation and symbols type. The

@@ -475,6 +475,216 @@ fn suggestions_editor(dir: &std::path::Path, version: u32) -> (Editor, LearningS
     )
 }
 
+fn live_settings() -> kanade_engine::config::Config {
+    kanade_engine::config::Config {
+        live_conversion: true,
+        live_delay_ms: 100,
+        ..Default::default()
+    }
+}
+
+impl Editor {
+    fn timer(&self) -> Request {
+        let page = self.last.candidates.as_ref().expect("timer page");
+        assert_eq!(page.live_delay_ms, 100);
+        Request {
+            body: Some(request::Body::Poll(CandidatePoll {
+                revision: Some(self.revision),
+                candidate_revision: page.candidate_revision,
+                preview_event_seq: Some(self.seq + 1),
+            })),
+        }
+    }
+    fn preview(&mut self) {
+        let request = self.timer();
+        let before = reading(self.last.preedit.as_ref().unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(110));
+        self.seq += 1;
+        let preview = self.response(request.clone());
+        assert!(preview.commit.is_none() && preview.candidates.is_none());
+        assert_eq!(preview.event_seq, self.seq);
+        let marked = preview.preedit.as_ref().unwrap();
+        assert_eq!(reading(marked), before);
+        assert_eq!(marked.cursor_utf16, utf16_len(&surface(marked)));
+        assert_eq!(self.response(request.clone()), preview);
+        self.acknowledge(true);
+        assert_eq!(self.response(request), preview);
+    }
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn live_conversion_leaves_older_and_protected_clients_in_composition() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut editor, _) = suggestions_editor(dir.path(), SUGGESTION_VERSION);
+    editor.engine.configure(live_settings());
+    editor.type_reading();
+    assert_eq!(editor.suggestion().live_delay_ms, 0);
+    editor.key("", SpecialKey::Enter);
+    assert_eq!(editor.last.commit.as_ref().unwrap().value, "にほんご");
+    let dir = tempfile::tempdir().unwrap();
+    let (mut editor, _) = suggestions_editor(dir.path(), LIVE_VERSION);
+    editor.engine.configure(live_settings());
+    for privacy in [Privacy::Private, Privacy::Unknown] {
+        editor.privacy = privacy;
+        editor.type_reading();
+        assert!(editor.last.candidates.is_none());
+        editor.key("", SpecialKey::Enter);
+        assert_eq!(editor.last.commit.as_ref().unwrap().value, "にほんご");
+    }
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn live_timer_cannot_replace_a_chosen_suggestion_or_a_newer_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut editor, _) = suggestions_editor(dir.path(), LIVE_VERSION);
+    editor.engine.configure(live_settings());
+    editor.type_reading();
+    let timer = editor.timer();
+    editor.key("", SpecialKey::Tab);
+    let suggestion = editor.suggestion();
+    assert!(suggestion.suggestion_selected);
+    assert_eq!(suggestion.live_delay_ms, 0);
+    let chosen = suggestion.items[0].value.clone();
+    std::thread::sleep(std::time::Duration::from_millis(110));
+    let response = editor.engine.handle(editor.id, timer).unwrap().unwrap();
+    assert!(matches!(
+        response.body,
+        Some(response::Body::Candidates(CandidateUpdate {
+            candidates: None,
+            ..
+        }))
+    ));
+    editor.key("", SpecialKey::Enter);
+    assert_eq!(editor.last.commit.as_ref().unwrap().value, chosen);
+    editor.type_reading();
+    let timer = editor.timer();
+    editor.key("a", SpecialKey::None);
+    std::thread::sleep(std::time::Duration::from_millis(110));
+    let response = editor.engine.handle(editor.id, timer).unwrap().unwrap();
+    assert!(matches!(
+        response.body,
+        Some(response::Body::Candidates(CandidateUpdate {
+            candidates: None,
+            ..
+        }))
+    ));
+    editor.engine.configure(Default::default());
+    let timer = editor.timer();
+    let response = editor.engine.handle(editor.id, timer).unwrap().unwrap();
+    assert!(matches!(
+        response.body,
+        Some(response::Body::Candidates(CandidateUpdate {
+            candidates: None,
+            ..
+        }))
+    ));
+    editor.key("", SpecialKey::Enter);
+    assert_eq!(editor.last.commit.as_ref().unwrap().value, "にほんごあ");
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn live_preview_shares_the_explicit_preference_and_preserves_romaji() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut editor, learning) = suggestions_editor(dir.path(), LIVE_VERSION);
+    editor.convert();
+    let chosen = editor.choose_third();
+    editor.acknowledge(true);
+    learning.flush().unwrap();
+    drop(editor);
+    let mut editor = Editor::with_version(&dir.path().join("fresh"), learning, LIVE_VERSION);
+    editor.engine.configure(live_settings());
+    for ch in "kousei".chars() {
+        editor.key(&ch.to_string(), SpecialKey::None);
+    }
+    editor.preview();
+    assert_eq!(surface(editor.last.preedit.as_ref().unwrap()), chosen);
+    editor.key("", SpecialKey::Space);
+    assert_eq!(surface(editor.last.preedit.as_ref().unwrap()), chosen);
+    assert_eq!(editor.last.candidates.as_ref().unwrap().selected, 0);
+    editor.key("", SpecialKey::Enter);
+    editor.type_reading();
+    editor.preview();
+    editor.key_event(frontend::function_key(10, 0).unwrap());
+    assert!(editor.last.commit.is_none());
+    assert_eq!(surface(editor.last.preedit.as_ref().unwrap()), "nihongo");
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn live_preview_edits_the_same_reading_and_submits_only_on_enter() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut editor, learning) = suggestions_editor(dir.path(), LIVE_VERSION);
+    editor.engine.configure(live_settings());
+    editor.type_reading();
+    editor.preview();
+    assert_eq!(surface(editor.last.preedit.as_ref().unwrap()), "日本語");
+    editor.key("n", SpecialKey::None);
+    assert!(editor.last.commit.is_none());
+    assert!(
+        editor
+            .last
+            .candidates
+            .as_ref()
+            .is_none_or(|p| p.live_delay_ms == 0)
+    );
+    for ch in "yuuryoku".chars() {
+        editor.key(&ch.to_string(), SpecialKey::None);
+        assert!(editor.last.commit.is_none());
+    }
+    editor.preview();
+    let marked = editor.last.preedit.as_ref().unwrap();
+    assert!(marked.segments.len() >= 2);
+    assert_eq!(reading(marked), "にほんごにゅうりょく");
+    let displayed = surface(marked);
+    editor.key("", SpecialKey::Enter);
+    assert_eq!(editor.last.commit.as_ref().unwrap().value, displayed);
+    learning.flush().unwrap();
+    assert_eq!(learning.read(|s| s.records().count()), Some(0));
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn live_preview_does_not_steal_editing_or_number_keys_without_suggestions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut editor, _) = suggestions_editor(dir.path(), LIVE_VERSION);
+    editor.engine.configure(kanade_engine::config::Config {
+        use_history_suggest: false,
+        use_dictionary_suggest: false,
+        ..live_settings()
+    });
+    for (special, text, expected) in [
+        (SpecialKey::Backspace, "", "にほん"),
+        (SpecialKey::Escape, "", "にほんご"),
+        (SpecialKey::None, "2", "にほんご２"),
+        (SpecialKey::Left, "", "にほんご"),
+    ] {
+        editor.type_reading();
+        assert!(editor.last.candidates.as_ref().unwrap().items.is_empty());
+        editor.preview();
+        editor.key(text, special);
+        assert!(editor.last.commit.is_none());
+        let marked = editor.last.preedit.as_ref().unwrap();
+        assert_eq!(surface(marked), expected);
+        if special == SpecialKey::Left {
+            assert_eq!(marked.cursor_utf16, 3);
+        }
+        editor.key("", SpecialKey::Escape);
+    }
+    editor.type_reading();
+    editor.preview();
+    editor.key("", SpecialKey::Space);
+    assert!(!editor.last.candidates.as_ref().unwrap().items.is_empty());
+    assert!(editor.last.commit.is_none());
+    let selected = editor.last.candidates.as_ref().unwrap().items[1]
+        .value
+        .clone();
+    editor.key("2", SpecialKey::None);
+    assert_eq!(editor.last.commit.as_ref().unwrap().value, selected);
+}
+
 #[test]
 #[ignore = "requires the locked worker; make contract"]
 fn composing_suggestions_navigate_without_replacing_the_reading_or_stealing_conversion() {

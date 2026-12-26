@@ -11,6 +11,8 @@ use std::{
 /// out of the file so it stays readable until a new setting is changed.
 /// Management sends defaults too, so a setting can be changed back.
 const OMITTED_AT_DEFAULT: &[&str] = &[
+    "live_delay_ms",
+    "live_min_chars",
     "space_character_form",
     "numpad_character_form",
     "punctuation_method",
@@ -65,6 +67,8 @@ pub struct Config {
     pub learning_excluded_apps: Vec<String>,
     pub learning: bool,
     pub live_conversion: bool,
+    pub live_delay_ms: u32,
+    pub live_min_chars: u32,
     pub llm: bool,
     pub writing_assistance: bool,
     pub project_dictionary: bool,
@@ -128,6 +132,8 @@ impl Default for Config {
             learning_excluded_apps: vec![],
             learning: true,
             live_conversion: false,
+            live_delay_ms: 300,
+            live_min_chars: 3,
             llm: false,
             writing_assistance: false,
             project_dictionary: false,
@@ -201,10 +207,12 @@ impl Config {
     pub fn validate(&self) -> io::Result<()> {
         // `llm` is accepted here; administration additionally requires a
         // qualified model and runtime before it can be switched on.
-        if self.live_conversion || self.writing_assistance {
+        if self.writing_assistance {
             return Err(io::ErrorKind::Unsupported.into());
         }
         if !(12.0..=40.0).contains(&self.font_size)
+            || !(100..=1000).contains(&self.live_delay_ms)
+            || !(2..=10).contains(&self.live_min_chars)
             || !(1..=9).contains(&self.page_size)
             || !(1..=9).contains(&self.suggestions_size)
             || self.learning_excluded_apps.len() > 64
@@ -540,6 +548,44 @@ mod tests {
             assert!(serde_json::from_str::<Config>(json).is_err(), "{json}");
         }
     }
+    #[test]
+    fn live_conversion_is_opt_in_and_timing_is_negotiated() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.toml");
+        let defaults = Config::load(&path).unwrap();
+        assert!(!defaults.live_conversion);
+        defaults.save(&path).unwrap();
+        assert!(
+            !saved_keys(&path)
+                .iter()
+                .any(|k| k == "live_delay_ms" || k == "live_min_chars")
+        );
+        let config = Config {
+            live_conversion: true,
+            live_delay_ms: 100,
+            live_min_chars: 10,
+            ..defaults
+        };
+        config.save(&path).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        let legacy = SettingsQuery::default().select(&loaded).unwrap();
+        assert!(!legacy.contains_key("live_delay_ms"));
+        let kept = loaded.replace(legacy).unwrap();
+        assert!(kept.live_conversion);
+        assert_eq!((kept.live_delay_ms, kept.live_min_chars), (100, 10));
+        for (live_delay_ms, live_min_chars) in [(99, 3), (1001, 3), (300, 1), (300, 11)] {
+            assert!(
+                Config {
+                    live_delay_ms,
+                    live_min_chars,
+                    ..Default::default()
+                }
+                .validate()
+                .is_err()
+            );
+        }
+    }
+
     #[test]
     fn suggestion_sources_and_limit_round_trip_independently() {
         let temp = tempfile::tempdir().unwrap();

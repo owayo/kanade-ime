@@ -221,14 +221,8 @@ const JAPANESE: PunctuationMethod = PunctuationMethod::ToutenKuten;
 const WESTERN: PunctuationMethod = PunctuationMethod::CommaPeriod;
 impl Fixture {
     fn open(&mut self) -> Peer {
-        let welcome = self
-            .engine
-            .open(&Hello {
-                min_version: OLDEST_VERSION,
-                max_version: CURRENT_VERSION,
-                ..Default::default()
-            })
-            .unwrap();
+        let welcome = self.engine.open(&Hello::for_input()).unwrap();
+        assert!(welcome.version >= LIVE_VERSION);
         Peer {
             connection: welcome.connection,
             revision: Revision {
@@ -315,6 +309,113 @@ fn shown(reply: &KeyReply) -> String {
 }
 fn committed(reply: &KeyReply) -> Option<&str> {
     reply.commit.as_ref().map(|commit| commit.value.as_str())
+}
+
+#[test]
+fn live_preview_requires_an_ack_and_a_matching_timer_and_rejection_ends_just_its_session() {
+    let mut f = fixture();
+    let mut peer = f.open();
+    let mut other = f.open();
+    f.engine.configure(Config {
+        live_conversion: true,
+        live_delay_ms: 100,
+        ..Default::default()
+    });
+    let key = f.send(&mut peer, typed("ひとつ"), false);
+    let page = key.candidates.as_ref().unwrap();
+    let timer = CandidatePoll {
+        revision: key.revision,
+        candidate_revision: page.candidate_revision,
+        preview_event_seq: Some(2),
+    };
+    let poll = |timer| Request {
+        body: Some(request::Body::Poll(timer)),
+    };
+    std::thread::sleep(std::time::Duration::from_millis(110));
+    let no_edit = |reply: Option<Response>| {
+        assert!(matches!(
+            reply.unwrap().body,
+            Some(response::Body::Candidates(CandidateUpdate {
+                candidates: None,
+                ..
+            }))
+        ));
+    };
+    no_edit(f.engine.handle(peer.connection, poll(timer)).unwrap());
+    f.ack(&peer, &key, true).unwrap();
+    for stale in [
+        CandidatePoll {
+            candidate_revision: 0,
+            ..timer
+        },
+        CandidatePoll {
+            preview_event_seq: None,
+            ..timer
+        },
+        CandidatePoll {
+            revision: Some(Revision {
+                context: 2,
+                ..peer.revision
+            }),
+            ..timer
+        },
+    ] {
+        no_edit(f.engine.handle(peer.connection, poll(stale)).unwrap());
+    }
+    assert_eq!(f.count("key"), 1);
+    let reply = f
+        .engine
+        .handle(peer.connection, poll(timer))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        f.engine.handle(peer.connection, poll(timer)).unwrap(),
+        Some(reply.clone())
+    );
+    assert_eq!(f.count("key"), 2);
+    let Some(response::Body::Key(preview)) = reply.body else {
+        panic!("missing preview")
+    };
+    assert_eq!(shown(&preview), "一");
+    assert!(preview.commit.is_none());
+    assert_eq!(
+        f.ack(&peer, &preview, false),
+        Err(failure::Code::Unavailable)
+    );
+    assert_eq!(f.count("undo"), 0);
+    assert_eq!(f.count("reset"), 1);
+    assert_eq!(f.count("delete"), 1);
+    assert_eq!(shown(&f.press(&mut other, typed("に"))), "に");
+}
+
+#[test]
+fn live_timer_skips_short_decorated_or_unfinished_readings_and_learning_exclusions() {
+    for (text, excluded, armed) in [
+        ("えーー", false, false),
+        ("ーーー", false, false),
+        ("ほげｋ", false, false),
+        ("ひと", false, false),
+        ("ひとつ", false, true),
+        ("ひとつ", true, false),
+        ("こーひー", false, true),
+        ("ひとつ。", false, false),
+    ] {
+        let mut f = fixture();
+        let mut peer = f.open();
+        f.engine.configure(Config {
+            live_conversion: true,
+            learning_excluded_apps: if excluded { vec![APP.into()] } else { vec![] },
+            ..Default::default()
+        });
+        let key = f.press(&mut peer, typed(text));
+        assert_eq!(
+            key.candidates
+                .as_ref()
+                .and_then(CandidatePage::poll_interval_ms),
+            armed.then_some(300)
+        );
+        assert_eq!(f.count("key"), 1);
+    }
 }
 
 #[test]

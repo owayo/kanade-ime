@@ -89,6 +89,52 @@ impl Document for Editor {
 
 #[test]
 #[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+fn live_preview_round_trip_uses_one_mark_and_one_commit() {
+    let engine = Engine::start_with_files(
+        "live",
+        &[(
+            "kanade/settings.toml",
+            "live_conversion = true\nlive_delay_ms = 100\n",
+        )],
+    );
+    let mut client = engine.client().unwrap();
+    let mut editor = Editor::default();
+    let context = Context {
+        privacy: Privacy::Normal as i32,
+        app: "com.example.Editor".into(),
+        ..Default::default()
+    };
+    for ch in "nihongo".chars() {
+        assert!(client.key(
+            Key {
+                text: ch.into(),
+                ..Default::default()
+            },
+            context.clone(),
+            false,
+            &mut editor
+        ));
+    }
+    let page = editor.page.clone().unwrap();
+    assert!(page.suggestion);
+    assert_eq!(page.poll_interval_ms(), Some(100));
+    assert_eq!(editor.preedit, "にほんご");
+    std::thread::sleep(Duration::from_millis(110));
+    assert!(client.poll_candidates(&page).unwrap().is_none());
+    client.poll_with_preview(&page, &mut editor).unwrap();
+    assert_eq!(editor.preedit, "日本語");
+    assert!(editor.page.is_none() && editor.committed.is_empty());
+    let enter = Key {
+        special: SpecialKey::Enter as i32,
+        ..Default::default()
+    };
+    assert!(client.key(enter, context, false, &mut editor));
+    assert!(editor.preedit.is_empty());
+    assert_eq!(editor.committed, "日本語");
+}
+
+#[test]
+#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
 fn composing_suggestions_reach_a_windows_client_and_its_document() {
     let engine = Engine::start("suggestions");
     let mut client = engine.client().unwrap();
@@ -173,11 +219,7 @@ fn hello() -> Vec<u8> {
     send(
         &mut frame,
         &Request {
-            body: Some(request::Body::Hello(Hello {
-                min_version: OLDEST_VERSION,
-                max_version: CURRENT_VERSION,
-                ..Default::default()
-            })),
+            body: Some(request::Body::Hello(Hello::for_input())),
         },
     )
     .unwrap();
@@ -320,11 +362,7 @@ fn a_frontend_that_leaves_during_a_request_frees_its_session() {
         send(
             &mut pipe,
             &Request {
-                body: Some(request::Body::Hello(Hello {
-                    min_version: OLDEST_VERSION,
-                    max_version: CURRENT_VERSION,
-                    ..Default::default()
-                })),
+                body: Some(request::Body::Hello(Hello::for_input())),
             },
         )
         .unwrap();

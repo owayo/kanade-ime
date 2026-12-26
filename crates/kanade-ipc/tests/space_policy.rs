@@ -54,10 +54,10 @@ impl Engine {
 impl Transport for Engine {
     fn exchange(&mut self, request: &Request) -> io::Result<Response> {
         let key = match request.body.as_ref() {
-            Some(request::Body::Hello(_)) => {
+            Some(request::Body::Hello(hello)) => {
                 return Ok(Response {
                     body: Some(response::Body::Welcome(Welcome {
-                        version: CURRENT_VERSION,
+                        version: negotiate(hello).expect("compatible input protocol"),
                         space_event: self.event,
                         connection: 1,
                         learning_apps: vec![],

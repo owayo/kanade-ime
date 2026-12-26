@@ -147,11 +147,7 @@ enum Held {
 }
 fn handshake<T: Transport>(transport: &mut T) -> io::Result<Welcome> {
     let response = transport.exchange(&Request {
-        body: Some(request::Body::Hello(Hello {
-            min_version: OLDEST_VERSION,
-            max_version: CURRENT_VERSION,
-            ..Default::default()
-        })),
+        body: Some(request::Body::Hello(Hello::for_input())),
     })?;
     let Some(response::Body::Welcome(welcome)) = response.body else {
         return Err(io::ErrorKind::InvalidData.into());
@@ -438,12 +434,16 @@ impl<T: Transport> Client<T> {
         current: &CandidatePage,
         document: Option<&mut dyn Document>,
     ) -> io::Result<Option<CandidatePage>> {
-        if self.blocked
-            || !self.policy.composing
-            || current.suggestion
-            || !current.refinement_pending
-            || self.transport.is_none()
-        {
+        let live = current.live_delay_ms != 0;
+        let allowed = if live {
+            self.version >= LIVE_VERSION
+                && document.is_some()
+                && !current.suggestion_selected
+                && !current.refinement_pending
+        } else {
+            !current.suggestion && current.refinement_pending
+        };
+        if !allowed || self.blocked || !self.policy.composing || self.transport.is_none() {
             return Ok(None);
         }
         let preview_event_seq = document
@@ -470,11 +470,7 @@ impl<T: Transport> Client<T> {
                 && reply.revision.is_some_and(|r| {
                     Some(r.composition) == self.revision.composition.checked_add(1)
                 })
-                && reply.candidates.as_ref().is_some_and(|p| {
-                    !p.suggestion
-                        && !p.refinement_pending
-                        && p.candidate_revision > current.candidate_revision
-                }) =>
+                && valid_preview(&reply, current) =>
             {
                 self.event_seq = reply.event_seq;
                 if document.is_some_and(|doc| self.accept(&reply, reply.event_seq, doc)) {
@@ -491,7 +487,8 @@ impl<T: Transport> Client<T> {
                 }
                 match update.candidates {
                     Some(page)
-                        if !update.pending
+                        if !live
+                            && !update.pending
                             && valid_refinement(&page, current, self.revision.connection) =>
                     {
                         Ok(Some(page))
@@ -500,6 +497,7 @@ impl<T: Transport> Client<T> {
                     None if update.pending => Ok(None),
                     None => {
                         let mut finished = current.clone();
+                        finished.live_delay_ms = 0;
                         finished.refinement_pending = false;
                         finished.refinement_outcome = update.refinement_outcome;
                         Ok(Some(finished))
@@ -854,9 +852,28 @@ fn bounded_reply(reply: &KeyReply) -> bool {
     })
 }
 
+/// Live conversion retires suggestions and leaves the caret at the end.
+/// A model preview instead replaces an existing conversion page.
+fn valid_preview(reply: &KeyReply, current: &CandidatePage) -> bool {
+    if current.live_delay_ms == 0 {
+        return reply.candidates.as_ref().is_some_and(|p| {
+            !p.suggestion
+                && p.poll_interval_ms().is_none()
+                && p.candidate_revision > current.candidate_revision
+        });
+    }
+    reply.candidates.is_none()
+        && reply.consumed
+        && reply.key_policy.is_some_and(|p| p.composing)
+        && reply.preedit.as_ref().is_some_and(|p| {
+            let value = surface(p);
+            !value.is_empty() && p.cursor_utf16 == utf16_len(&value)
+        })
+}
+
 fn valid_refinement(page: &CandidatePage, current: &CandidatePage, connection: u64) -> bool {
     if page.suggestion
-        || page.refinement_pending
+        || page.poll_interval_ms().is_some()
         || page.candidate_revision <= current.candidate_revision
         || page.total != current.total
         || page.start != current.start

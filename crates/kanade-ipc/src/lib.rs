@@ -15,7 +15,8 @@ pub mod unix;
 pub mod windows;
 
 /// The newest version supported by this peer.
-pub const CURRENT_VERSION: u32 = SUGGESTION_VERSION;
+pub const CURRENT_VERSION: u32 = LIVE_VERSION;
+pub const LIVE_VERSION: u32 = 5;
 pub const SUGGESTION_VERSION: u32 = 4;
 pub const RESTORE_VERSION: u32 = 3;
 pub const OLDEST_VERSION: u32 = 1;
@@ -101,6 +102,16 @@ impl RuntimeStatus {
 }
 
 impl CandidatePage {
+    /// A live preview uses one delayed poll. Model scoring uses a bounded
+    /// series of polls and can only start after explicit conversion.
+    pub fn poll_interval_ms(&self) -> Option<u32> {
+        if self.live_delay_ms != 0 {
+            Some(self.live_delay_ms)
+        } else {
+            self.refinement_pending.then_some(60)
+        }
+    }
+
     /// A suggestion is initially only displayed. Enter still commits the typed reading.
     pub fn highlighted_row(&self) -> Option<u32> {
         if self.suggestion && !self.suggestion_selected {
@@ -159,6 +170,18 @@ pub fn learning_app_allowed(app: &str, excluded: &[String]) -> bool {
                 value == app
             }
         })
+}
+
+impl Hello {
+    /// Input clients offer the full supported range on every connection.
+    /// A replacement engine may predate live previews or even restore.
+    pub fn for_input() -> Self {
+        Self {
+            min_version: OLDEST_VERSION,
+            max_version: CURRENT_VERSION,
+            management_only: false,
+        }
+    }
 }
 
 pub fn negotiate(hello: &Hello) -> Option<u32> {
@@ -285,6 +308,10 @@ mod tests {
     }
     #[test]
     fn accepts_previous_protocol_rejects_disjoint_ranges() {
+        let input = Hello::for_input();
+        assert!(!input.management_only);
+        assert_eq!(input.min_version, 1);
+        assert_eq!(negotiate(&input), Some(CURRENT_VERSION));
         let offer = |min_version, max_version| {
             negotiate(&Hello {
                 min_version,
@@ -297,6 +324,7 @@ mod tests {
         assert_eq!(offer(1, 2), Some(2));
         assert_eq!(offer(1, 3), Some(RESTORE_VERSION));
         assert_eq!(offer(1, 4), Some(SUGGESTION_VERSION));
+        assert_eq!(offer(1, 5), Some(LIVE_VERSION));
         assert_eq!(offer(2, 9), Some(CURRENT_VERSION));
         assert_eq!(offer(CURRENT_VERSION + 1, CURRENT_VERSION + 2), None);
         assert_eq!(offer(2, 1), None);

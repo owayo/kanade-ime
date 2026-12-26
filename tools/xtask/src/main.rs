@@ -140,6 +140,7 @@ fn generate(root: &Path) -> Result<()> {
         .field_attribute("kanade.KeyPolicySummary.keypad_policy", "#[serde(default)]")
         .field_attribute("kanade.CandidateItem.ai_recommended", "#[serde(default)]")
         .field_attribute("kanade.CandidatePage.suggestion", "#[serde(default)]")
+        .field_attribute("kanade.CandidatePage.live_delay_ms", "#[serde(default)]")
         .field_attribute(
             "kanade.CandidatePage.suggestion_selected",
             "#[serde(default)]",

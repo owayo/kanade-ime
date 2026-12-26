@@ -467,13 +467,7 @@ fn fixture_with_backend(config: Config, backend: Backend) -> Fixture {
     engine.configure(config);
     let llm = Reranker::default();
     engine.set_reranker(Some(Box::new(llm.clone())));
-    let welcome = engine
-        .open(&Hello {
-            min_version: OLDEST_VERSION,
-            max_version: CURRENT_VERSION,
-            ..Default::default()
-        })
-        .unwrap();
+    let welcome = engine.open(&Hello::for_input()).unwrap();
     Fixture {
         engine,
         calls,

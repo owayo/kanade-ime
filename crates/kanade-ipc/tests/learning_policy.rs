@@ -8,7 +8,10 @@ struct Wire {
 }
 impl Transport for Wire {
     fn exchange(&mut self, request: &Request) -> io::Result<Response> {
-        assert!(matches!(request.body, Some(request::Body::Hello(_))));
+        let Some(request::Body::Hello(hello)) = &request.body else {
+            panic!("expected an input handshake");
+        };
+        assert!((hello.min_version..=hello.max_version).contains(&self.welcome.version));
         Ok(Response {
             body: Some(response::Body::Welcome(self.welcome.clone())),
         })
@@ -23,7 +26,12 @@ impl Transport for Wire {
 fn wire(policy: Option<LearningPolicy>, legacy: Vec<String>) -> Wire {
     Wire {
         welcome: Welcome {
-            version: CURRENT_VERSION,
+            // Exercise the allowlist fallback with a pre-policy engine.
+            version: if policy.is_some() {
+                LIVE_VERSION
+            } else {
+                OLDEST_VERSION
+            },
             connection: 1,
             learning_apps: legacy,
             learning_policy: policy,

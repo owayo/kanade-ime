@@ -10,6 +10,7 @@ mod candidates;
 pub mod config;
 pub mod dates;
 mod english;
+mod live;
 mod refine;
 mod sentence;
 #[cfg(any(unix, windows))]
@@ -99,6 +100,7 @@ struct VisibleCommit {
 struct Session {
     /// Protocol version negotiated for this connection.
     version: u32,
+    live: live::State,
     preview_base: Option<Snapshot>,
     literal_spelling: Option<String>,
     date_candidates: Option<(String, dates::Date)>,
@@ -193,6 +195,8 @@ impl<C: ConversionEngine> Engine<C> {
     /// settings holds from the next key on; see `settle_input` for those.
     pub fn configure(&mut self, settings: config::Config) -> InputChange {
         for session in self.sessions.values_mut() {
+            // A displayed preview still needs to be unwound on the next edit.
+            session.live.cancel_timer();
             if session.snapshot.suggesting
                 && (settings.input().suggestions != self.input.suggestions
                     || !settings.learning_allowed(&session.app))
@@ -321,6 +325,7 @@ impl<C: ConversionEngine> Engine<C> {
             connection,
             Session {
                 version,
+                live: live::State::Idle,
                 preview_base: None,
                 literal_spelling: None,
                 date_candidates: None,
@@ -445,6 +450,7 @@ impl<C: ConversionEngine> Engine<C> {
                 }
                 // Any new event ends a background reordering of the old list.
                 refine::cancel(self.llm.as_deref(), session);
+                session.live.cancel_timer();
                 let context = key.context.as_ref().ok_or(Code::Invalid)?;
                 let mut privacy = Privacy::try_from(context.privacy).map_err(|_| Code::Privacy)?;
                 if privacy == Privacy::Normal && !self.settings.learning_allowed(&context.app) {
@@ -471,7 +477,8 @@ impl<C: ConversionEngine> Engine<C> {
                     session.selection_intents.clear();
                     session.frozen = None;
                 }
-                if session.privacy != privacy || session.app != context.app {
+                let same_context = session.privacy == privacy && session.app == context.app;
+                if !same_context {
                     session.literal_spelling = None;
                     if session.snapshot.suggesting {
                         session.choices.clear();
@@ -507,16 +514,29 @@ impl<C: ConversionEngine> Engine<C> {
                 } else {
                     self.observe_weak_deletion(session, input, privacy);
                 }
-                let was_converting = session.snapshot.converting;
                 let was_composing = !session.snapshot.preedit.segments.is_empty();
                 // A passed keypad event is only an observation, even during a
                 // composition. Preserve the displayed selection and leave the
                 // one physical keystroke to the application. Resolve stale
                 // frontend ownership from the worker's applied settings.
-                let handled = if frontend::is_keypad(input)
+                let pass_keypad = frontend::is_keypad(input)
                     && (key.passed_through
-                        || !self.key_policy(was_composing, false).would_consume(input))
-                {
+                        || !self.key_policy(was_composing, false).would_consume(input));
+                let open_live = session.live == live::State::Showing
+                    && same_context
+                    && !key.passed_through
+                    && frontend::is_plain_space(input);
+                let handled = if open_live {
+                    session.live = live::State::Idle;
+                    None
+                } else if session.live == live::State::Showing {
+                    self.edit_live(
+                        session,
+                        input,
+                        same_context,
+                        key.passed_through || pass_keypad,
+                    )?
+                } else if pass_keypad {
                     Some((
                         Snapshot {
                             consumed: false,
@@ -544,6 +564,7 @@ impl<C: ConversionEngine> Engine<C> {
                     session.last_reply = Some(reply.clone());
                     return Ok(Some(key_response(reply)));
                 }
+                let was_converting = session.snapshot.converting && !open_live;
                 let history_delete = kanade_ipc::frontend::is_history_delete(input);
                 let overlay = if history_delete {
                     Some(self.delete_selected_history(session, privacy, key.passed_through)?)
@@ -556,6 +577,12 @@ impl<C: ConversionEngine> Engine<C> {
                 session.manual |= overlay.is_some() && !history_delete;
                 let mut snapshot = match overlay {
                     Some(snapshot) => snapshot,
+                    // The worker already holds this conversion. Open its first
+                    // page without advancing the candidate or converting twice.
+                    None if open_live => Snapshot {
+                        consumed: true,
+                        ..session.snapshot.clone()
+                    },
                     // A native host delivering Space in one call lets the
                     // current setting decide. The application inserts its
                     // own halfwidth space. It needs no Mozc key dispatch.
@@ -614,8 +641,7 @@ impl<C: ConversionEngine> Engine<C> {
                         }
                     }
                 }
-                let mut automatic = false;
-                if !was_converting && snapshot.converting {
+                if !was_converting && snapshot.converting && !open_live {
                     session.automatic = false;
                 }
                 if was_converting
@@ -638,30 +664,12 @@ impl<C: ConversionEngine> Engine<C> {
                     input,
                 );
                 if !snapshot.synthetic_preview {
-                    let preferred = self.refresh_choices(session, &snapshot);
-                    if prefer_initial
-                        && let Some(value) = preferred
-                        && snapshot
-                            .preedit
-                            .segments
-                            .get(snapshot.focused_segment)
-                            .is_some_and(|s| s.value != value)
-                    {
-                        // Reuse the same published preference snapshot for both
-                        // the selected surface and the displayed order.
-                        snapshot = self
-                            .backend
-                            .select(session.id, &value)
-                            .map_err(|_| Code::Unavailable)?;
-                        automatic = true;
-                        session.automatic = true;
-                        let _ = self.refresh_choices(session, &snapshot);
-                    }
+                    self.prepare_choices(session, &mut snapshot, prefer_initial)?;
                 }
                 if !snapshot.converting {
                     session.manual = false;
                 }
-                automatic |= session.automatic;
+                let automatic = session.automatic;
                 let refinable = context.surrounding_available
                     && !key.passed_through
                     && snapshot.converting
@@ -675,6 +683,9 @@ impl<C: ConversionEngine> Engine<C> {
                     privacy,
                     automatic,
                 )?;
+                if !key.passed_through {
+                    live::schedule(&self.settings, session, input, &mut reply);
+                }
                 if refinable {
                     self.refine(session, &mut reply, privacy, preceding);
                     if !was_converting
@@ -745,6 +756,7 @@ impl<C: ConversionEngine> Engine<C> {
                 if slot >= session.choices.len() {
                     return Err(Code::Stale);
                 }
+                session.live.cancel_timer();
                 self.last_activity = Instant::now();
                 if session.privacy == Privacy::Normal
                     && !self.settings.learning_allowed(&session.app)
@@ -875,6 +887,7 @@ impl<C: ConversionEngine> Engine<C> {
                 session.detector.cancel();
                 session.visible = None;
                 session.snapshot = Snapshot::default();
+                session.live = live::State::Idle;
                 session.preview_base = None;
                 session.preceding.clear();
                 session.choices.clear();
@@ -967,6 +980,15 @@ impl<C: ConversionEngine> Engine<C> {
                     && let Some(reply) = duplicate(session, request, seq)?
                 {
                     return Ok(Some(key_response(reply)));
+                }
+                if let Some(seq) = poll.preview_event_seq
+                    && poll.revision == Some(session.revision)
+                    && poll.candidate_revision == session.candidate_revision
+                    && session.pending.is_none()
+                    && session.live.due(Instant::now())
+                {
+                    check_revision(session, poll.revision.as_ref(), seq)?;
+                    return self.preview_live(session, request, seq);
                 }
                 if session.sentence.is_none() || poll.preview_event_seq.is_none() {
                     return self.poll(session, poll);
@@ -1217,6 +1239,7 @@ impl<C> Engine<C> {
             font_size: self.settings.font_size,
             suggestion,
             suggestion_selected: suggestion && session.suggestion_selected,
+            live_delay_ms: 0,
             refinement_pending: false,
             refinement_outcome: if self.settings.llm
                 && session.privacy == Privacy::Normal

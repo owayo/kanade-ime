@@ -201,6 +201,34 @@ pub(super) fn remember_selection(session: &mut Session, choice: &Choice) {
     }
 }
 impl<C: ConversionEngine> Engine<C> {
+    /// Live and explicit conversion share the same first choice. Freeze the
+    /// preference snapshot before selecting it so opening the page cannot
+    /// replace the spelling the user just saw.
+    pub(super) fn prepare_choices(
+        &mut self,
+        session: &mut Session,
+        snapshot: &mut Snapshot,
+        prefer_initial: bool,
+    ) -> Result<(), Code> {
+        let preferred = self.refresh_choices(session, snapshot);
+        if prefer_initial
+            && let Some(value) = preferred
+            && snapshot
+                .preedit
+                .segments
+                .get(snapshot.focused_segment)
+                .is_some_and(|s| s.value != value)
+        {
+            *snapshot = self
+                .backend
+                .select(session.id, &value)
+                .map_err(|_| Code::Unavailable)?;
+            session.automatic = true;
+            let _ = self.refresh_choices(session, snapshot);
+        }
+        Ok(())
+    }
+
     pub(super) fn refresh_choices(
         &self,
         session: &mut Session,

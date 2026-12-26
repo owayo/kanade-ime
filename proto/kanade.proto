@@ -24,7 +24,8 @@ message Reset { uint64 context = 1; }
 // Rebuilds a kana composition in a fresh session after its previous session was lost. The reading is the last one the document acknowledged.
 message RestoreRequest { Revision revision = 1; uint64 event_seq = 2; string reading = 3; Context context = 4; }
 message Manage { enum Action { GET_SETTINGS = 0; SET_SETTINGS = 1; LIST_LEARNING = 2; DELETE_LEARNING = 3; CLEAR_LEARNING = 4; BLOCK_READING = 5; RELOAD_PROJECTS = 6; CLEAR_MOZC_CONVERSION = 7; CLEAR_MOZC_PREDICTION = 8; LIST_MOZC_DICTIONARY = 9; EDIT_MOZC_DICTIONARY = 10; DICTIONARY_JOB_STATUS = 11; CANCEL_DICTIONARY_JOB = 12; PROMOTE_LEARNING = 13; LIST_PROJECTS = 14; EDIT_PROJECT = 15; LLM_STATUS = 16; LLM_IMPORT = 17; LLM_QUALIFY = 18; LLM_REMOVE = 19; PREPARE_PROJECT = 20; START_PROJECT_JOB = 21; PROJECT_JOB_STATUS = 22; CANCEL_PROJECT_JOB = 23; LIST_PROJECT_READINGS = 24; PROJECT_MONITOR_STATUS = 25; SET_LEARNING_APPS = 26 [deprecated = true]; SET_LEARNING_EXCLUSIONS = 27; } Action action = 1; string json = 2; uint64 record_id = 3; uint32 offset = 4; uint64 job_id = 5; }
-// Asks whether a background reordering of the displayed candidates is ready. No event sequence, no acknowledgement.
+// Without preview_event_seq this only reads candidate order. A preview can
+// change marked text and needs the next event sequence and a document ACK.
 message CandidatePoll { Revision revision = 1; uint64 candidate_revision = 2; optional uint64 preview_event_seq = 3; }
 // One read-only exchange on a fresh connection. No Hello, conversion session or document context.
 message RuntimeStatusRequest {}
@@ -43,7 +44,9 @@ message CandidateItem { CandidateHandle handle = 1; string value = 2; string rea
 enum RefinementOutcome { REFINEMENT_OUTCOME_UNSPECIFIED = 0; REFINEMENT_OUTCOME_EVALUATED = 1; REFINEMENT_OUTCOME_UNAVAILABLE = 2; REFINEMENT_OUTCOME_TIMED_OUT = 3; REFINEMENT_OUTCOME_SETUP_REQUIRED = 4; }
 // Version 4 peers can display suggestions during composition. Until the user navigates,
 // suggestion_selected is false and selected does not identify a highlighted item.
-message CandidatePage { uint64 candidate_revision = 1; uint32 total = 2; uint32 start = 3; uint32 selected = 4; repeated CandidateItem items = 5; string footer = 6; float font_size = 7; bool refinement_pending = 8; RefinementOutcome refinement_outcome = 9; bool suggestion = 10; bool suggestion_selected = 11; }
+// Version 5: live_delay_ms schedules one preview poll after typing stops.
+// A page without items carries only this timer and opens no candidate window.
+message CandidatePage { uint64 candidate_revision = 1; uint32 total = 2; uint32 start = 3; uint32 selected = 4; repeated CandidateItem items = 5; string footer = 6; float font_size = 7; bool refinement_pending = 8; RefinementOutcome refinement_outcome = 9; bool suggestion = 10; bool suggestion_selected = 11; uint32 live_delay_ms = 12; }
 // `idle_space`: with nothing composed, an unmodified Space belongs to the input method, which types a fullwidth space for it. It describes the settings the worker holds. Unset, the application receives the key.
 enum KeypadPolicy { KEYPAD_POLICY_UNSUPPORTED = 0; KEYPAD_POLICY_PLATFORM_DEFAULT = 1; KEYPAD_POLICY_COMPOSE = 2; KEYPAD_POLICY_DIRECT = 3; }
 message KeyPolicySummary { bool composing = 1; bool enabled = 2; bool can_undo_learning = 3; bool idle_space = 4; KeypadPolicy keypad_policy = 5; }

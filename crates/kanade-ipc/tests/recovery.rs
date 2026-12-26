@@ -333,7 +333,9 @@ struct Wire {
 impl Wire {
     fn new(connection: u64, replies: Vec<io::Result<Response>>) -> Self {
         Self {
-            version: CURRENT_VERSION,
+            // Begin recovery on a live-capable connection, even when the
+            // replacement engine only supports restoring the reading.
+            version: LIVE_VERSION,
             connection,
             replies: replies.into(),
             sent: Default::default(),
@@ -595,7 +597,13 @@ fn waiting_romaji_is_restored_as_part_of_the_acknowledged_reading() {
 }
 
 #[test]
-fn a_new_frontend_can_restore_with_a_version_three_engine() {
+fn a_live_capable_frontend_restores_with_pre_live_engines() {
+    for version in [RESTORE_VERSION, SUGGESTION_VERSION] {
+        restore_with_older_engine(version);
+    }
+}
+
+fn restore_with_older_engine(version: u32) {
     let (mut client, mut doc) = held_after(Err(io::ErrorKind::TimedOut.into()));
     let mut wire = Wire::new(
         2,
@@ -604,7 +612,7 @@ fn a_new_frontend_can_restore_with_a_version_three_engine() {
             on(2, response(2, 1, "かんじ", "漢字", None)),
         ],
     );
-    wire.version = RESTORE_VERSION;
+    wire.version = version;
     let sent = wire.sent.clone();
     client.reattach(wire).unwrap();
     assert!(client.key(special(SpecialKey::Space), private(), false, &mut doc));

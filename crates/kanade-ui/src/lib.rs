@@ -233,6 +233,8 @@ mod tests {
         assert_eq!(request.action, Action::GetSettings as i32);
         let query: SettingsQuery = serde_json::from_str(&request.json).unwrap();
         for name in [
+            "live_delay_ms",
+            "live_min_chars",
             "space_character_form",
             "numpad_character_form",
             "punctuation_method",
@@ -250,6 +252,8 @@ mod tests {
         let (config, stores) = decode_settings(old.clone(), Stores::UNKNOWN).unwrap();
         assert!(stores.supports_setting("punctuation_commit"));
         for name in [
+            "live_delay_ms",
+            "live_min_chars",
             "space_character_form",
             "numpad_character_form",
             "punctuation_method",

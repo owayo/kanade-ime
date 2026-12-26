@@ -53,11 +53,11 @@ impl Controller {
             timer.invalidate();
         }
     }
-    pub(super) fn schedule_refinement(&self, pending: bool) {
+    pub(super) fn schedule_refinement(&self, page: &CandidatePage) {
         self.stop_refinement();
-        if !pending {
+        let Some(interval) = page.poll_interval_ms() else {
             return;
-        }
+        };
         self.ivars().refinement.attempts.set(0);
         let target = PollTarget::alloc(self.mtm()).set_ivars(TargetState {
             controller: Weak::new(self),
@@ -67,11 +67,11 @@ impl Controller {
         let target: Retained<PollTarget> = unsafe { msg_send![super(target), init] };
         let timer = unsafe {
             NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                0.06,
+                f64::from(interval) / 1000.0,
                 &target,
                 sel!(pollCandidates:),
                 None,
-                true,
+                page.live_delay_ms == 0,
             )
         };
         if let Ok(mut slot) = self.ivars().refinement.timer.try_borrow_mut() {
@@ -102,7 +102,7 @@ impl Controller {
             self.stop_refinement();
             return;
         };
-        if !page.refinement_pending {
+        if page.poll_interval_ms().is_none() {
             self.stop_refinement();
             return;
         }

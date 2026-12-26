@@ -10,6 +10,8 @@ Windows distribution requires native testing of x64 hosts with x64/x86 applicati
 
 ## Measured locally
 
+Opt-in live conversion (protocol 5) passed Windows x64 tests with the locked Mozc worker for continued typing, multi-segment Enter, editing, digits, F10, explicit conversion, preferred spelling, stale polls, suggestion selection and protocol 4 fallback. All 18 worker-backed selection and learning tests and 18 named-pipe tests passed, including a single marked spelling followed by one commit. Scripted tests cover preview ACK rejection, retries, stale revisions and exclusions. On x64 and x86, an in-process TSF host with a scripted peer dispatched the real window timer, retained its original composition, committed once and skipped the preview when the input scope became private. The Apple Silicon IMK target passed a cross-platform cargo check. Installed Windows applications and native macOS behavior still need desktop verification.
+
 Environment: Apple Silicon, macOS 27.2.1, Rust 1.99.1, Xcode 27.2; debug Rust with an optimized Mozc worker.
 
 | Check | Result |
@@ -123,7 +125,7 @@ Repeat each command with `--target i686-pc-windows-msvc`.
 
 These are not implemented or advertised as working:
 
-- Live conversion, LLM-generated candidates and automatic model download. Local inference currently reranks existing Mozc choices only; a middle dot between katakana is the one character it adds to them. Live conversion and automatic writing assistance settings remain rejected.
+- LLM-generated candidates and automatic model download. Local inference currently reranks existing Mozc choices only. A middle dot between katakana is the one character it adds to them. Automatic writing assistance settings remain rejected.
 - Automatic post-commit writing indicators, frontend panel invocation, verified document replacement and acceptance records. Explicit writing review only reports findings.
 - Automatic vocabulary promotion. Explicit dictionary editing is available in settings and the CLI; correction records can prefill a reviewed registration form. Automatic promotion needs ranking-impact measurements before selecting its size budget. Candidate-specific history deletion is limited to the selected upstream first candidate until Mozc's other-index erasure can preserve unrelated terms. Separate bulk clears are available through settings and the CLI; Kanade deletion does not erase Mozc's independent learning.
 - Project comment/string vocabulary. Settings can approve folders, create/rebuild dictionaries, edit readings and application scopes, opt into automatic updates, enable/disable and revoke approvals. Declared identifiers use the bundled technical readings; general English pronunciation beyond that table and user overrides remains unavailable. Unlisted Latin parts use spelling readings. Manual incremental scans do not yet share all full-scan exclusions ([astro-sight #395](https://github.com/owayo/astro-sight/issues/395)); monitoring uses full scans. Windows notifications are disabled because the current backend can silently lose a watch on overflow; use explicit indexing and `reload-projects` there until a reliable backend is implemented and qualified.

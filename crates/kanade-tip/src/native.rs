@@ -856,11 +856,20 @@ impl Shared {
         }
     }
     fn show(self: &Rc<Self>, page: &ipc::CandidatePage) {
+        if page.items.is_empty() {
+            // An empty page can arm a live preview with suggestions disabled.
+            // Do not present an empty candidate list to a UILess host.
+            self.hide();
+            if page.live_delay_ms == 0 {
+                return;
+            }
+        }
         if let Ok(mut current) = self.page.try_borrow_mut() {
             *current = page.clone();
         }
         self.ui_selection.set(page.highlighted_row());
-        if let Ok(manager) = self.ui_manager.try_borrow()
+        if !page.items.is_empty()
+            && let Ok(manager) = self.ui_manager.try_borrow()
             && let Some(manager) = manager.as_ref()
         {
             let current = self
@@ -884,7 +893,7 @@ impl Shared {
                 }
             }
         }
-        if !self.ui_native.get() && !page.refinement_pending {
+        if !self.ui_native.get() && page.poll_interval_ms().is_none() {
             if let Ok(window) = self.window.try_borrow()
                 && let Some(window) = window.as_ref()
             {
@@ -919,12 +928,12 @@ impl Shared {
                 .ok();
             }
             if let Some(window) = window.as_mut() {
-                if self.ui_native.get() {
+                if self.ui_native.get() && !page.items.is_empty() {
                     let _ = window.show(page, self.caret.get());
                 } else {
                     window.hide();
                 }
-                window.schedule_refinement(page.refinement_pending);
+                window.schedule_refinement(page);
             }
         }
     }
@@ -986,7 +995,7 @@ impl Shared {
             return;
         }
         let page = self.page.try_borrow().ok().map(|p| p.clone());
-        let Some(mut page) = page.filter(|p| p.refinement_pending) else {
+        let Some(mut page) = page.filter(|p| p.poll_interval_ms().is_some()) else {
             self.stop_refinement();
             return;
         };
