@@ -1558,7 +1558,7 @@ fn reply_to_policy(
                     ..Default::default()
                 }
             }
-            Some(ipc::request::Body::Select(r)) if step == Reply::Select => {
+            Some(ipc::request::Body::Select(r)) if matches!(step, Reply::Select | Reply::Lose) => {
                 assert!(r.submit && r.handle == Some(test_candidate()));
                 ipc::KeyRequest {
                     event_seq: r.event_seq,
@@ -2919,6 +2919,35 @@ fn check_refused_candidate_read(action: fn(&Rc<Shared>), expected_discards: usiz
 #[test]
 fn candidate_click_keeps_the_mark_after_a_refused_read() -> Result<()> {
     check_refused_candidate_read(|shared| shared.choose(test_candidate()), 1)
+}
+
+#[test]
+fn candidate_click_losing_the_reply_hides_candidates_and_holds_the_reading() -> Result<()> {
+    with_host(|host| unsafe {
+        let server = serve(&[Reply::Candidates, Reply::Lose])?;
+        let vk = starter()?;
+        press(&host.tip, &host.context, vk)?;
+        let shared = &host.tip.shared;
+        let behavior: ITfCandidateListUIElementBehavior = uiless::Element::new(shared).into();
+        assert_eq!(behavior.GetCount()?, 1);
+
+        shared.choose(test_candidate());
+        finish(server)?;
+        assert!(shared.client.borrow().as_ref().is_some_and(Client::is_held));
+        assert_eq!(host.composition_ranges()?, [(2, 1)]);
+        assert_eq!(host.store.ends.get(), 0);
+        assert_eq!(behavior.GetCount()?, 0);
+        assert!(!shared.page.borrow().refinement_pending);
+
+        // A stale click must not reconnect or replay the uncertain selection.
+        let fresh = serve(&[Reply::Restore, Reply::Commit])?;
+        assert!(!shared.choose_now(test_candidate()));
+        assert_eq!(OPENS.get(), 1);
+        press(&host.tip, &host.context, vk)?;
+        assert_eq!(host.store.ends.get(), 1);
+        shared.client.borrow_mut().take();
+        finish(fresh)
+    })
 }
 
 #[test]

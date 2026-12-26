@@ -1071,11 +1071,15 @@ impl Shared {
         // A refused scope read keeps the page and its original scoring deadline.
         self.stop_refinement();
         self.with_client(&context, |client, doc| {
-            client.is_connected()
-                && !client.is_held()
-                && client.select(handle, doc)
-                && !client.edit_rejected()
-                && !client.is_held()
+            if !client.is_connected() || client.is_held() {
+                return false;
+            }
+            let selected = client.select(handle, doc);
+            if client.is_held() {
+                self.hide();
+                return false;
+            }
+            selected && !client.edit_rejected()
         }) == Some(true)
     }
 }
