@@ -950,7 +950,7 @@ impl<C: ConversionEngine> Engine<C> {
                 };
                 session.preceding = preceding.to_owned();
                 session.literal_spelling = None;
-                let snapshot = match self.backend.restore(session.id, &restore.reading) {
+                let mut snapshot = match self.backend.restore(session.id, &restore.reading) {
                     Ok(snapshot) => snapshot,
                     // The session is empty again; only this request failed.
                     Err(kanade_mozc::Error::Unrestorable) => return Err(Code::Invalid),
@@ -965,6 +965,10 @@ impl<C: ConversionEngine> Engine<C> {
                         .map_err(|_| Code::Unavailable)?;
                     return Err(Code::Invalid);
                 }
+                // Restore only the acknowledged reading. Mozc may suggest words
+                // for the replayed kana, but the next key gets fresh suggestions.
+                snapshot.suggesting = false;
+                snapshot.candidates.clear();
                 let _ = self.refresh_choices(session, &snapshot);
                 let reply = self.reply(
                     session,

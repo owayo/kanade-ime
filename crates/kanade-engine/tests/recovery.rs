@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! Engine contracts for keeping sessions alive and for rebuilding a lost
-//! composition, with a scripted conversion backend. No worker is involved.
+//! composition, with a scripted backend and one pinned-worker regression.
 use kanade_engine::Engine;
 use kanade_ipc::*;
-use kanade_mozc::{ConversionEngine, Error, Result, SessionId, Snapshot};
+use kanade_mozc::{ConversionEngine, Error, FocusCandidate, Mozc, Result, SessionId, Snapshot};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -115,7 +115,18 @@ impl ConversionEngine for Backend {
             return Err(Error::Unrestorable);
         }
         self.readings.insert(id, reading.to_owned());
-        Ok(self.snapshot(id))
+        // Mozc can suggest words when it receives the restored kana as input.
+        Ok(Snapshot {
+            suggesting: true,
+            candidates: vec![FocusCandidate {
+                reading: reading.into(),
+                value: "漢字".into(),
+                annotation: String::new(),
+                transliteration: false,
+                history_deletable: false,
+            }],
+            ..self.snapshot(id)
+        })
     }
 }
 
@@ -128,7 +139,7 @@ fn engine() -> (Engine<Backend>, Calls) {
     let calls = backend.calls.clone();
     (Engine::new(backend, None), calls)
 }
-fn open(engine: &mut Engine<Backend>, max_version: u32) -> Peer {
+fn open(engine: &mut Engine<impl ConversionEngine>, max_version: u32) -> Peer {
     let welcome = engine
         .open(&Hello {
             max_version,
@@ -163,12 +174,21 @@ fn restore(revision: Revision, seq: u64, reading: &str, context: Context) -> Req
     }
 }
 fn key(revision: Revision, seq: u64, key: Key, passed_through: bool) -> Request {
+    key_in(revision, seq, key, passed_through, private())
+}
+fn key_in(
+    revision: Revision,
+    seq: u64,
+    key: Key,
+    passed_through: bool,
+    context: Context,
+) -> Request {
     Request {
         body: Some(request::Body::Key(KeyRequest {
             revision: Some(revision),
             event_seq: seq,
             key: Some(key),
-            context: Some(private()),
+            context: Some(context),
             passed_through,
         })),
     }
@@ -252,6 +272,54 @@ fn restore_rebuilds_the_reading_without_a_commit_and_follows_event_rules() {
     );
     assert_eq!(count(&calls, "restore"), 1);
     assert_eq!(count(&calls, "undo"), 0);
+}
+
+#[test]
+#[ignore = "requires the locked Mozc artifact"]
+fn restore_hides_worker_suggestions_only_until_typing_resumes() {
+    let profile = tempfile::tempdir().unwrap();
+    let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
+    let mut engine = Engine::new(worker, None);
+    for privacy in [Privacy::Normal, Privacy::Private] {
+        let context = Context {
+            app: ALLOWED.into(),
+            privacy: privacy as i32,
+            ..Default::default()
+        };
+        for (initial, keys) in [
+            ("かんじ", [("a", "かんじあ"), ("i", "かんじあい")]),
+            ("にほん", [("g", "にほんｇ"), ("o", "にほんご")]),
+        ] {
+            let peer = open(&mut engine, CURRENT_VERSION);
+            let request = restore(peer.revision, 1, initial, context.clone());
+            let mut edit = reply(engine.handle(peer.connection, request));
+            assert_eq!(reading(edit.preedit.as_ref().unwrap()), initial);
+            assert!(edit.candidates.is_none() && edit.commit.is_none());
+            engine.handle(peer.connection, ack(&edit, true)).unwrap();
+
+            for (text, expected) in keys {
+                let request = key_in(
+                    edit.revision.unwrap(),
+                    edit.event_seq + 1,
+                    typed(text),
+                    false,
+                    context.clone(),
+                );
+                edit = reply(engine.handle(peer.connection, request));
+                assert_eq!(reading(edit.preedit.as_ref().unwrap()), expected);
+                assert!(edit.commit.is_none());
+                if privacy == Privacy::Private {
+                    assert!(edit.candidates.is_none());
+                }
+                engine.handle(peer.connection, ack(&edit, true)).unwrap();
+            }
+            if privacy == Privacy::Normal && initial == "にほん" {
+                let page = edit.candidates.expect("suggestions for にほんご");
+                assert!(page.suggestion && !page.items.is_empty());
+            }
+            engine.close(peer.connection);
+        }
+    }
 }
 
 #[test]
@@ -375,7 +443,7 @@ fn restore_switches_learning_off_before_text_reaches_the_worker() {
         let calls = calls.lock().unwrap();
         match expected {
             Some(privacy) => {
-                assert!(result.is_ok());
+                assert!(reply(result).candidates.is_none());
                 assert_eq!(*calls, [privacy, "restore:かんじ"]);
             }
             None => {

@@ -36,6 +36,7 @@ impl Transport for Script {
 struct Doc {
     commits: Vec<String>,
     marked: String,
+    suggesting: bool,
     fail: bool,
     reject_after_apply: bool,
 }
@@ -48,6 +49,7 @@ impl Document for Doc {
             self.commits.push(c.value.clone());
         }
         self.marked = r.preedit.as_ref().map(surface).unwrap_or_default();
+        self.suggesting = r.candidates.as_ref().is_some_and(|page| page.suggestion);
         !self.reject_after_apply
     }
     fn finish_reading(&mut self, r: &str) -> bool {
@@ -568,6 +570,66 @@ fn a_new_session_restores_the_reading_and_then_takes_the_next_key() {
     )));
 }
 
+fn with_suggestions(connection: u64, seq: u64, reading: &str) -> io::Result<Response> {
+    let mut response = on(connection, response(seq, 1, reading, reading, None))?;
+    let Some(response::Body::Key(reply)) = response.body.as_mut() else {
+        unreachable!()
+    };
+    reply.candidates = Some(CandidatePage {
+        suggestion: true,
+        total: 1,
+        items: vec![CandidateItem {
+            value: "漢字".into(),
+            reading: reading.into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    Ok(response)
+}
+
+#[test]
+fn normal_input_acknowledges_the_reading_before_accepting_suggestions_again() {
+    let context = Context {
+        privacy: Privacy::Normal as i32,
+        app: "org.example.editor".into(),
+        ..Default::default()
+    };
+    let wire = Wire::new(1, vec![with_suggestions(1, 1, "かんじ")]);
+    let open = wire.open.clone();
+    let mut client = Client::connect(wire).unwrap();
+    let mut doc = Doc::default();
+    assert!(client.key(typed("i"), context.clone(), false, &mut doc));
+    assert!(doc.suggesting);
+    open.set(false);
+    let sent = restores(
+        &mut client,
+        vec![
+            on(2, response(1, 1, "かんじ", "かんじ", None)),
+            with_suggestions(2, 2, "かんじあ"),
+            with_suggestions(2, 3, "かんじあい"),
+        ],
+    );
+    assert!(client.key(typed("a"), context.clone(), false, &mut doc));
+    assert!(!client.is_held() && doc.suggesting);
+    assert_eq!(doc.marked, "かんじあ");
+    assert!(client.key(typed("i"), context, false, &mut doc));
+    assert!(!client.is_held() && doc.suggesting);
+    assert_eq!(doc.marked, "かんじあい");
+    assert!(doc.commits.is_empty());
+
+    let sent = sent.borrow();
+    assert!(matches!(sent[0].body, Some(request::Body::Restore(_))));
+    assert_eq!(sent.len(), 6);
+    for seq in 1..=3 {
+        let Some(request::Body::Ack(ack)) = &sent[2 * seq - 1].body else {
+            panic!("expected an acknowledgement");
+        };
+        assert!(ack.applied);
+        assert_eq!(ack.event_seq, seq as u64);
+    }
+}
+
 #[test]
 fn waiting_romaji_is_restored_as_part_of_the_acknowledged_reading() {
     let wire = Wire::new(
@@ -655,6 +717,8 @@ fn a_refused_restore_leaves_the_composition_for_an_explicit_end() {
         failure(failure::Code::Invalid),
         failure(failure::Code::Sequence),
         failure(failure::Code::Privacy),
+        // Suggestions may accompany the next key, never the restore itself.
+        with_suggestions(2, 1, "かんじ"),
         // Another reading, a commit, or another event: none is applied.
         on(2, response(1, 1, "かんし", "かんし", None)),
         on(2, response(1, 1, "かんじ", "かんじ", Some("漢字"))),
