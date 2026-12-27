@@ -18,16 +18,87 @@ pub struct CandidateWindow {
     owner: HWND,
     state: Rc<Paint>,
 }
+struct RenderResources {
+    target: ID2D1HwndRenderTarget,
+    ink: ID2D1SolidColorBrush,
+    accent: ID2D1SolidColorBrush,
+}
+
+#[derive(Clone, Default)]
+struct DisplayRow {
+    number: Option<u32>,
+    value: String,
+    annotation: String,
+    label: Vec<u16>,
+    ai_recommended: bool,
+    handle: Option<ipc::CandidateHandle>,
+}
+
+impl DisplayRow {
+    fn update(&mut self, item: &ipc::CandidateItem, suggestion: bool) {
+        // Handles expire with each revision, even when the label is identical.
+        self.handle = item.handle;
+        self.ai_recommended = item.ai_recommended;
+        let number = (!suggestion).then_some(item.number);
+        let annotation = match item.annotation.as_str() {
+            "ひらがな" | "カタカナ" | "アルファベット" => "",
+            other => other,
+        };
+        if !self.label.is_empty()
+            && self.number == number
+            && self.value == item.value
+            && self.annotation == annotation
+        {
+            return;
+        }
+        self.number = number;
+        self.value.clone_from(&item.value);
+        annotation.clone_into(&mut self.annotation);
+        self.label.clear();
+        if let Some(number) = number {
+            self.label.extend(number.to_string().encode_utf16());
+            self.label.extend("  ".encode_utf16());
+        }
+        self.label.extend(item.value.encode_utf16());
+        self.label.extend("   ".encode_utf16());
+        self.label.extend(annotation.encode_utf16());
+        #[cfg(test)]
+        tests::record(|stats| stats.labels += 1);
+    }
+}
+
+#[derive(Clone, Default)]
+struct DisplayPage {
+    rows: Vec<DisplayRow>,
+    highlighted: Option<u32>,
+    footer: Vec<u16>,
+}
+
+impl DisplayPage {
+    fn update(&mut self, page: &ipc::CandidatePage) {
+        self.rows.resize_with(page.items.len(), DisplayRow::default);
+        for (row, item) in self.rows.iter_mut().zip(&page.items) {
+            row.update(item, page.suggestion);
+        }
+        self.highlighted = page.highlighted_row();
+        self.footer.clear();
+        self.footer.extend(page.status_line().encode_utf16());
+        #[cfg(test)]
+        tests::record(|stats| stats.footers += 1);
+    }
+}
+
 struct Paint {
     _guard: ModuleGuard,
-    page: RefCell<ipc::CandidatePage>,
+    page: RefCell<Option<Rc<DisplayPage>>>,
     pressed: Cell<Option<ipc::CandidateHandle>>,
     factory: ID2D1Factory,
     text: RefCell<IDWriteTextFormat>,
+    font_size: Cell<f32>,
     footer: IDWriteTextFormat,
     badge: IDWriteTextFormat,
     fonts: IDWriteFactory,
-    target: RefCell<Option<ID2D1HwndRenderTarget>>,
+    target: RefCell<Option<RenderResources>>,
     select: Box<dyn Fn(ipc::CandidateHandle)>,
     poll: Box<dyn Fn(bool)>,
     polls: Cell<u8>,
@@ -81,7 +152,8 @@ impl CandidateWindow {
         let factory =
             unsafe { D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         let fonts: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
-        let text = text_format(&fonts, 17.0)?;
+        let font_size = 17.0;
+        let text = text_format(&fonts, font_size)?;
         let footer = text_format(&fonts, 13.0)?;
         let badge = text_format(&fonts, 13.0)?;
         unsafe {
@@ -90,10 +162,11 @@ impl CandidateWindow {
         }
         let state = Rc::new(Paint {
             _guard: ModuleGuard::new(),
-            page: RefCell::new(ipc::CandidatePage::default()),
+            page: RefCell::default(),
             pressed: Cell::new(None),
             factory,
             text: RefCell::new(text),
+            font_size: Cell::new(font_size),
             footer,
             badge,
             fonts,
@@ -127,25 +200,32 @@ impl CandidateWindow {
         self.owner == owner && unsafe { IsWindow(Some(self.hwnd)) }.as_bool()
     }
     pub fn show(&mut self, page: &ipc::CandidatePage, caret: RECT) -> Result<()> {
-        let old_size = self
-            .state
-            .page
-            .try_borrow()
-            .map_err(|_| failure())?
-            .font_size;
-        if old_size != page.font_size {
-            let text = text_format(&self.state.fonts, page.font_size.clamp(12.0, 40.0))?;
+        let font_size = page.font_size.clamp(12.0, 40.0);
+        if self.state.font_size.get() != font_size {
+            let text = text_format(&self.state.fonts, font_size)?;
             *self.state.text.try_borrow_mut().map_err(|_| failure())? = text;
+            self.state.font_size.set(font_size);
         }
-        if let Ok(mut current) = self.state.page.try_borrow_mut() {
-            *current = page.clone();
+        self.state.update_page(page)?;
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
+        let height = page.items.len() as f64 * (f64::from(font_size) + 19.0) + 34.0;
+        if self.place(caret, height, dpi)? {
+            // Moving the popup to the caret's monitor can change its effective DPI.
+            let moved_dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
+            if moved_dpi != dpi {
+                self.place(caret, height, moved_dpi)?;
+            }
         }
-        let scale = unsafe { GetDpiForWindow(self.hwnd) }.max(96) as f64 / 96.0;
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+        Ok(())
+    }
+
+    fn place(&self, caret: RECT, height: f64, dpi: u32) -> Result<bool> {
+        let scale = f64::from(dpi) / 96.0;
         let width = (520.0 * scale) as i32;
-        let height = ((page.items.len() as f64
-            * (f64::from(page.font_size.clamp(12.0, 40.0)) + 19.0)
-            + 34.0)
-            * scale) as i32;
+        let height = (height * scale) as i32;
         let mut x = caret.left;
         let mut y = caret.bottom + 4;
         let monitor = unsafe { MonitorFromRect(&caret, MONITOR_DEFAULTTONEAREST) };
@@ -162,6 +242,18 @@ impl CandidateWindow {
             }
         }
         unsafe {
+            let mut current = RECT::default();
+            if IsWindowVisible(self.hwnd).as_bool()
+                && GetWindowRect(self.hwnd, &mut current).is_ok()
+                && current.left == x
+                && current.top == y
+                && current.right - current.left == width
+                && current.bottom - current.top == height
+            {
+                return Ok(false);
+            }
+            #[cfg(test)]
+            tests::record(|stats| stats.positions += 1);
             SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
@@ -171,12 +263,11 @@ impl CandidateWindow {
                 height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )?;
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
-        Ok(())
+        Ok(true)
     }
     pub fn hide(&self) {
-        self.state.pressed.set(None);
+        self.state.clear_page();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -263,7 +354,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             }
             return LRESULT(0);
         }
-        WM_SIZE => {
+        WM_SHOWWINDOW if w.0 == 0 => {
+            if let Some(state) = unsafe { state.as_ref() } {
+                state.clear_page();
+            }
+        }
+        WM_SIZE | WM_DPICHANGED => {
             if let Some(state) = unsafe { state.as_ref() }
                 && let Ok(mut target) = state.target.try_borrow_mut()
             {
@@ -276,17 +372,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 unsafe { Rc::increment_strong_count(state) };
                 let state = unsafe { Rc::from_raw(state) };
                 let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f64 / 96.0;
-                let row_height = state
-                    .page
-                    .try_borrow()
-                    .map(|p| f64::from(p.font_size.clamp(12.0, 40.0)) + 19.0)
-                    .unwrap_or(36.0);
+                let row_height = f64::from(state.font_size.get()) + 19.0;
                 let row = (((l.0 >> 16) & 0xffff) as f64 / scale / row_height) as usize;
                 let handle = state
                     .page
                     .try_borrow()
                     .ok()
-                    .and_then(|p| p.items.get(row).and_then(|c| c.handle));
+                    .and_then(|p| p.as_ref()?.rows.get(row)?.handle);
                 if msg == WM_LBUTTONDOWN {
                     state.pressed.set(handle);
                     // Let a suggestion click finish before any delayed change
@@ -311,38 +403,42 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }
 impl Paint {
-    fn draw(&self, hwnd: HWND) -> Result<()> {
-        let mut target = self.target.try_borrow_mut().map_err(|_| failure())?;
-        if target.is_none() {
-            let mut rect = RECT::default();
-            unsafe {
-                GetClientRect(hwnd, &mut rect)?;
-            }
-            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
-            *target = Some(unsafe {
-                self.factory.CreateHwndRenderTarget(
-                    &D2D1_RENDER_TARGET_PROPERTIES {
-                        dpiX: dpi,
-                        dpiY: dpi,
-                        ..Default::default()
-                    },
-                    &D2D1_HWND_RENDER_TARGET_PROPERTIES {
-                        hwnd,
-                        pixelSize: D2D_SIZE_U {
-                            width: (rect.right - rect.left).max(1) as u32,
-                            height: (rect.bottom - rect.top).max(1) as u32,
-                        },
-                        presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-                    },
-                )?
-            });
+    fn update_page(&self, page: &ipc::CandidatePage) -> Result<()> {
+        let mut current = self.page.try_borrow_mut().map_err(|_| failure())?;
+        Rc::make_mut(current.get_or_insert_default()).update(page);
+        Ok(())
+    }
+
+    fn clear_page(&self) {
+        self.pressed.set(None);
+        self.page.take();
+    }
+
+    fn create_target(&self, hwnd: HWND) -> Result<RenderResources> {
+        let mut rect = RECT::default();
+        unsafe {
+            GetClientRect(hwnd, &mut rect)?;
         }
-        let rt = target.as_ref().ok_or_else(failure)?;
-        let page = self.page.try_borrow().map_err(|_| failure())?;
-        let text_format = self.text.try_borrow().map_err(|_| failure())?;
-        let row_height = page.font_size.clamp(12.0, 40.0) + 19.0;
+        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
+        let target = unsafe {
+            self.factory.CreateHwndRenderTarget(
+                &D2D1_RENDER_TARGET_PROPERTIES {
+                    dpiX: dpi,
+                    dpiY: dpi,
+                    ..Default::default()
+                },
+                &D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                    hwnd,
+                    pixelSize: D2D_SIZE_U {
+                        width: (rect.right - rect.left).max(1) as u32,
+                        height: (rect.bottom - rect.top).max(1) as u32,
+                    },
+                    presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+                },
+            )?
+        };
         let ink = unsafe {
-            rt.CreateSolidColorBrush(
+            target.CreateSolidColorBrush(
                 &D2D1_COLOR_F {
                     r: 0.12,
                     g: 0.15,
@@ -353,7 +449,7 @@ impl Paint {
             )?
         };
         let accent = unsafe {
-            rt.CreateSolidColorBrush(
+            target.CreateSolidColorBrush(
                 &D2D1_COLOR_F {
                     r: 0.9,
                     g: 0.94,
@@ -363,6 +459,31 @@ impl Paint {
                 None,
             )?
         };
+        #[cfg(test)]
+        tests::record(|stats| stats.brushes += 2);
+        Ok(RenderResources {
+            target,
+            ink,
+            accent,
+        })
+    }
+
+    fn draw(&self, hwnd: HWND) -> Result<()> {
+        // Native drawing may reenter hide. Keep this frame alive without blocking a clear.
+        let Some(page) = self.page.try_borrow().map_err(|_| failure())?.clone() else {
+            return Ok(());
+        };
+        let mut target = self.target.try_borrow_mut().map_err(|_| failure())?;
+        if target.is_none() {
+            *target = Some(self.create_target(hwnd)?);
+        }
+        let RenderResources {
+            target: rt,
+            ink,
+            accent,
+        } = target.as_ref().ok_or_else(failure)?;
+        let text_format = self.text.try_borrow().map_err(|_| failure())?;
+        let row_height = self.font_size.get() + 19.0;
         unsafe {
             rt.BeginDraw();
             rt.Clear(Some(&D2D1_COLOR_F {
@@ -372,7 +493,7 @@ impl Paint {
                 a: 1.0,
             }));
         }
-        for (row, item) in page.items.iter().enumerate() {
+        for (row, item) in page.rows.iter().enumerate() {
             let top = row as f32 * row_height;
             let mut rect = D2D_RECT_F {
                 left: 8.0,
@@ -380,9 +501,9 @@ impl Paint {
                 right: 512.0,
                 bottom: top + row_height - 1.0,
             };
-            if page.highlighted_row() == Some(row as u32) {
+            if page.highlighted == Some(row as u32) {
                 unsafe {
-                    rt.FillRectangle(&rect, &accent);
+                    rt.FillRectangle(&rect, accent);
                 }
             }
             if item.ai_recommended {
@@ -398,44 +519,33 @@ impl Paint {
                     radiusY: 5.0,
                 };
                 unsafe {
-                    rt.DrawRoundedRectangle(&badge, &ink, 1.0, None);
+                    rt.DrawRoundedRectangle(&badge, ink, 1.0, None);
                     rt.DrawText(
                         &[b'A' as u16, b'I' as u16],
                         &self.badge,
                         &badge.rect,
-                        &ink,
+                        ink,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
                         DWRITE_MEASURING_MODE_NATURAL,
                     );
                 }
                 rect.right = badge.rect.left - 6.0;
             }
-            let annotation = match item.annotation.as_str() {
-                "ひらがな" | "カタカナ" | "アルファベット" => "",
-                other => other,
-            };
-            let label = if page.suggestion {
-                format!("{}   {}", item.value, annotation)
-            } else {
-                format!("{}  {}   {}", item.number, item.value, annotation)
-            };
-            let text: Vec<u16> = label.encode_utf16().collect();
             unsafe {
                 rt.DrawText(
-                    &text,
+                    &item.label,
                     &*text_format,
                     &rect,
-                    &ink,
+                    ink,
                     D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
             }
         }
-        let footer: Vec<u16> = page.status_line().encode_utf16().collect();
-        let top = page.items.len() as f32 * row_height;
+        let top = page.rows.len() as f32 * row_height;
         unsafe {
             rt.DrawText(
-                &footer,
+                &page.footer,
                 &self.footer,
                 &D2D_RECT_F {
                     left: 10.0,
@@ -443,15 +553,16 @@ impl Paint {
                     right: 510.0,
                     bottom: top + 32.0,
                 },
-                &ink,
+                ink,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         }
-        if unsafe { rt.EndDraw(None, None) }.is_err() {
+        let result = unsafe { rt.EndDraw(None, None) };
+        if result.is_err() {
             target.take();
         }
-        Ok(())
+        result
     }
 }
 
@@ -474,10 +585,10 @@ fn a_mouse_click_uses_the_handle_from_the_pressed_page() -> Result<()> {
         }],
         ..Default::default()
     };
-    window.state.page.replace(current(handle));
+    window.state.update_page(&current(handle))?;
     unsafe { SendMessageW(window.hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), None) };
     handle.candidate_revision += 1;
-    window.state.page.replace(current(handle));
+    window.state.update_page(&current(handle))?;
     unsafe { SendMessageW(window.hwnd, WM_LBUTTONUP, None, None) };
     assert_eq!(clicked.get(), None);
     unsafe {
@@ -486,4 +597,289 @@ fn a_mouse_click_uses_the_handle_from_the_pressed_page() -> Result<()> {
     }
     assert_eq!(clicked.get(), Some(handle));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(super) struct Stats {
+        pub(super) labels: usize,
+        pub(super) footers: usize,
+        pub(super) brushes: usize,
+        pub(super) positions: usize,
+    }
+
+    thread_local! {
+        static STATS: Cell<Stats> = Cell::default();
+    }
+
+    pub(super) fn record(update: impl FnOnce(&mut Stats)) {
+        let mut stats = STATS.get();
+        update(&mut stats);
+        STATS.set(stats);
+    }
+
+    fn nine_rows() -> ipc::CandidatePage {
+        ipc::CandidatePage {
+            items: (1..=9)
+                .map(|number| ipc::CandidateItem {
+                    number,
+                    value: format!("候補{number}"),
+                    ..Default::default()
+                })
+                .collect(),
+            total: 9,
+            font_size: 17.0,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn labels_track_only_visible_text_and_leave_selection_and_badges_live() -> Result<()> {
+        STATS.take();
+        let mut page = nine_rows();
+        page.items.first_mut().ok_or_else(failure)?.value = "🧑‍💻".into();
+        page.items.first_mut().ok_or_else(failure)?.annotation = "ひらがな".into();
+        let mut display = DisplayPage::default();
+        display.update(&page);
+        assert_eq!(
+            String::from_utf16(&display.rows.first().ok_or_else(failure)?.label)
+                .map_err(|_| failure())?,
+            "1  🧑‍💻   "
+        );
+        page.items.first_mut().ok_or_else(failure)?.annotation = "カタカナ".into();
+        page.items.first_mut().ok_or_else(failure)?.ai_recommended = true;
+        page.selected = 1;
+        page.refinement_pending = true;
+        display.update(&page);
+        assert_eq!(STATS.get().labels, 9);
+        assert!(display.rows.first().ok_or_else(failure)?.ai_recommended);
+        assert_eq!(display.highlighted, Some(1));
+        assert_eq!(
+            String::from_utf16(&display.footer).map_err(|_| failure())?,
+            "2 / 9　AI 評価中…"
+        );
+
+        page.items.first_mut().ok_or_else(failure)?.annotation = "絵文字".into();
+        page.items.get_mut(1).ok_or_else(failure)?.number = 10;
+        page.items.get_mut(2).ok_or_else(failure)?.value = "変更".into();
+        display.update(&page);
+        assert_eq!(STATS.get().labels, 12);
+        assert_eq!(
+            String::from_utf16(&display.rows.first().ok_or_else(failure)?.label)
+                .map_err(|_| failure())?,
+            "1  🧑‍💻   絵文字"
+        );
+        page.suggestion = true;
+        page.items.truncate(1);
+        page.selected = 0;
+        display.update(&page);
+        assert_eq!(display.rows.len(), 1);
+        assert_eq!(display.highlighted, None);
+        assert_eq!(
+            String::from_utf16(&display.rows.first().ok_or_else(failure)?.label)
+                .map_err(|_| failure())?,
+            "🧑‍💻   絵文字"
+        );
+        page.suggestion_selected = true;
+        page.items.first_mut().ok_or_else(failure)?.number += 1;
+        display.update(&page);
+        assert_eq!(STATS.get().labels, 13);
+        assert_eq!(display.highlighted, Some(0));
+        assert_eq!(
+            String::from_utf16(&display.footer).map_err(|_| failure())?,
+            page.status_line()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn popup_reuses_brushes_until_resize_dpi_change_or_draw_failure() -> Result<()> {
+        host::hidden_desktop(|| unsafe {
+            let mut window = CandidateWindow::new(HWND::default(), |_| {}, |_| {})?;
+            let mut page = nine_rows();
+            page.items.truncate(2);
+            let mut caret = RECT::default();
+            window.show(&page, caret)?;
+            window.state.draw(window.hwnd)?;
+            STATS.take();
+            page.selected = 1;
+            window.show(&page, caret)?;
+            window.state.draw(window.hwnd)?;
+            assert_eq!(STATS.get().positions, 0);
+            assert_eq!(STATS.get().brushes, 0);
+            assert_eq!(STATS.get().labels, 0);
+
+            caret.bottom += 30;
+            window.show(&page, caret)?;
+            assert_eq!(STATS.get().positions, 1);
+            page.font_size = 24.0;
+            window.show(&page, caret)?;
+            window.state.draw(window.hwnd)?;
+            assert_eq!(window.state.text.borrow().GetFontSize(), 24.0);
+            assert_eq!(STATS.get().brushes, 2);
+            assert_eq!(STATS.get().labels, 0);
+
+            let mut rect = RECT::default();
+            GetWindowRect(window.hwnd, &mut rect)?;
+            SendMessageW(
+                window.hwnd,
+                WM_DPICHANGED,
+                Some(WPARAM(144 | (144 << 16))),
+                Some(LPARAM((&rect as *const RECT) as isize)),
+            );
+            assert!(window.state.target.borrow().is_none());
+            window.state.draw(window.hwnd)?;
+            assert_eq!(STATS.get().brushes, 4);
+
+            // A second BeginDraw before EndDraw makes Direct2D report a drawing error.
+            window
+                .state
+                .target
+                .borrow()
+                .as_ref()
+                .ok_or_else(failure)?
+                .target
+                .BeginDraw();
+            assert!(window.state.draw(window.hwnd).is_err());
+            assert!(window.state.target.borrow().is_none());
+            window.state.draw(window.hwnd)?;
+            assert_eq!(STATS.get().brushes, 6);
+
+            window.hide();
+            assert!(window.state.page.borrow().is_none());
+            window.show(&page, caret)?;
+            assert!(IsWindowVisible(window.hwnd).as_bool());
+            assert_eq!(STATS.get().labels, 2);
+            Ok(())
+        })
+    }
+
+    #[implement(ITfUIElementMgr)]
+    struct UiHost {
+        updates: Rc<Cell<u32>>,
+    }
+
+    impl ITfUIElementMgr_Impl for UiHost_Impl {
+        fn BeginUIElement(
+            &self,
+            _: Ref<ITfUIElement>,
+            native: *mut BOOL,
+            id: *mut u32,
+        ) -> Result<()> {
+            unsafe {
+                *native = false.into();
+                *id = 1;
+            }
+            Ok(())
+        }
+        fn UpdateUIElement(&self, id: u32) -> Result<()> {
+            if id == 1 {
+                self.updates.set(self.updates.get() + 1);
+            }
+            Ok(())
+        }
+        fn EndUIElement(&self, _: u32) -> Result<()> {
+            Ok(())
+        }
+        fn GetUIElement(&self, _: u32) -> Result<ITfUIElement> {
+            Err(E_NOTIMPL.into())
+        }
+        fn EnumUIElements(&self) -> Result<IEnumTfUIElements> {
+            Err(E_NOTIMPL.into())
+        }
+    }
+
+    #[test]
+    fn uiless_host_still_gets_selection_and_status_updates_without_a_popup() -> Result<()> {
+        let shared = Shared::new();
+        let updates = Rc::new(Cell::new(0));
+        shared.ui_manager.replace(Some(
+            UiHost {
+                updates: updates.clone(),
+            }
+            .into(),
+        ));
+        let mut page = nine_rows();
+        shared.show(&page);
+        let element = shared
+            .ui_element
+            .borrow()
+            .as_ref()
+            .ok_or_else(failure)?
+            .1
+            .cast::<ITfCandidateListUIElement>()?;
+        for row in (1..9).chain((0..8).rev()) {
+            page.selected = row;
+            shared.show(&page);
+            assert_eq!(unsafe { element.GetSelection()? }, row);
+            assert!(
+                unsafe { element.GetDescription()? }
+                    .to_string()
+                    .ends_with(&page.status_line())
+            );
+        }
+        assert_eq!(updates.get(), 16);
+        assert!(shared.window.borrow().is_none());
+        shared.hide();
+        Ok(())
+    }
+
+    fn resources() -> Result<(u32, u32)> {
+        use windows::Win32::System::Threading::{
+            GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources, GetProcessHandleCount,
+        };
+        let process = unsafe { GetCurrentProcess() };
+        let mut handles = 0;
+        unsafe { GetProcessHandleCount(process, &mut handles)? };
+        Ok((unsafe { GetGuiResources(process, GR_GDIOBJECTS) }, handles))
+    }
+
+    #[test]
+    #[ignore = "measures a real Direct2D popup on a hidden Windows desktop; run alone in release mode"]
+    fn measure_nine_row_selection() -> Result<()> {
+        use std::time::Instant;
+        host::hidden_desktop(|| {
+            let mut window = CandidateWindow::new(HWND::default(), |_| {}, |_| {})?;
+            let mut page = nine_rows();
+            let caret = RECT::default();
+            let mut show = Duration::ZERO;
+            let mut draw = Duration::ZERO;
+            let mut frames = 0;
+            window.show(&page, caret)?;
+            window.state.draw(window.hwnd)?;
+            let warmup = STATS.take();
+            let before = resources()?;
+            for _ in 0..10 {
+                for row in (1..9).chain((0..8).rev()) {
+                    page.selected = row;
+                    let start = Instant::now();
+                    window.show(&page, caret)?;
+                    show += start.elapsed();
+                    let start = Instant::now();
+                    window.state.draw(window.hwnd)?;
+                    draw += start.elapsed();
+                    frames += 1;
+                }
+            }
+            let after = resources()?;
+            let stats = STATS.take();
+            eprintln!(
+                "frames={frames} show/frame={:?} draw/frame={:?} warmup={warmup:?} measured={stats:?} gdi={}→{} handles={}→{}",
+                show / frames,
+                draw / frames,
+                before.0,
+                after.0,
+                before.1,
+                after.1
+            );
+            assert_eq!(stats.labels, 0);
+            assert_eq!(stats.brushes, 0);
+            assert_eq!(stats.positions, 0);
+            assert_eq!(stats.footers, frames as usize);
+            Ok(())
+        })
+    }
 }

@@ -16,6 +16,33 @@ pub trait Document {
         })
     }
 }
+
+/// Distinguishes a document edit from a page the native UI still needs to show.
+#[derive(Debug, PartialEq)]
+pub enum PreviewPoll {
+    /// Document::apply already handled the page (or closed it for live conversion).
+    Applied,
+    Candidates(CandidatePage),
+    Pending,
+    /// The request was ineligible or its response belonged to another revision.
+    Ignored,
+}
+
+impl PreviewPoll {
+    /// A final timer tick may expire a pending evaluation, never an applied edit.
+    pub fn page_to_show(self, current: &CandidatePage, expired: bool) -> Option<CandidatePage> {
+        match self {
+            Self::Candidates(page) => Some(page),
+            Self::Pending if expired && current.refinement_pending => {
+                let mut finished = current.clone();
+                finished.mark_refinement_timeout();
+                Some(finished)
+            }
+            Self::Applied | Self::Ignored | Self::Pending => None,
+        }
+    }
+}
+
 pub trait Transport {
     fn exchange(&mut self, request: &Request) -> io::Result<Response>;
     fn notify(&mut self, request: &Request) -> io::Result<()>;
@@ -431,20 +458,21 @@ impl<T: Transport> Client<T> {
         current: &CandidatePage,
     ) -> io::Result<Option<CandidatePage>> {
         self.poll(current, None)
+            .map(|result| result.page_to_show(current, false))
     }
     /// A focused native editor may accept a revision-bound provisional spelling.
     pub fn poll_with_preview(
         &mut self,
         current: &CandidatePage,
         document: &mut impl Document,
-    ) -> io::Result<Option<CandidatePage>> {
+    ) -> io::Result<PreviewPoll> {
         self.poll(current, Some(document))
     }
     fn poll(
         &mut self,
         current: &CandidatePage,
         document: Option<&mut dyn Document>,
-    ) -> io::Result<Option<CandidatePage>> {
+    ) -> io::Result<PreviewPoll> {
         let live = current.live_delay_ms != 0;
         let allowed = if live {
             self.version >= LIVE_VERSION
@@ -455,7 +483,7 @@ impl<T: Transport> Client<T> {
             !current.suggestion && current.refinement_pending
         };
         if !allowed || self.blocked || !self.policy.composing || self.transport.is_none() {
-            return Ok(None);
+            return Ok(PreviewPoll::Ignored);
         }
         let preview_event_seq = document
             .as_ref()
@@ -491,14 +519,14 @@ impl<T: Transport> Client<T> {
                     // Both frontends hide those handles on a polling error.
                     Err(io::ErrorKind::NotConnected.into())
                 } else {
-                    Ok(reply.candidates)
+                    Ok(PreviewPoll::Applied)
                 }
             }
             Ok(Response {
                 body: Some(response::Body::Candidates(update)),
             }) => {
                 if update.revision != Some(self.revision) {
-                    return Ok(None);
+                    return Ok(PreviewPoll::Ignored);
                 }
                 match update.candidates {
                     Some(page)
@@ -506,16 +534,16 @@ impl<T: Transport> Client<T> {
                             && !update.pending
                             && valid_refinement(&page, current, self.revision.connection) =>
                     {
-                        Ok(Some(page))
+                        Ok(PreviewPoll::Candidates(page))
                     }
                     Some(_) => Err(io::ErrorKind::InvalidData.into()),
-                    None if update.pending => Ok(None),
+                    None if update.pending => Ok(PreviewPoll::Pending),
                     None => {
                         let mut finished = current.clone();
                         finished.live_delay_ms = 0;
                         finished.refinement_pending = false;
                         finished.refinement_outcome = update.refinement_outcome;
-                        Ok(Some(finished))
+                        Ok(PreviewPoll::Candidates(finished))
                     }
                 }
             }
