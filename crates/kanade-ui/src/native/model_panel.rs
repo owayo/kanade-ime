@@ -87,6 +87,7 @@ impl Settings {
                         Ok(value) if value["result"] == "consent_required" => {
                             Some("利用条件が変更されました。最新の内容を確認してください。")
                         }
+                        _ if this.models.as_ref().is_some_and(Status::can_retry_removal) => None,
                         Ok(value) if value["result"] == "failed" => {
                             Some("モデルの削除を完了できませんでした。ファイルへのアクセスを確認してください。")
                         }
@@ -149,6 +150,7 @@ impl Settings {
         let label = match status {
             _ if busy => "準備中",
             None => "状態未取得",
+            Some(state) if state.can_retry_removal() => "削除失敗",
             Some(state) if state.ready && state.enabled => "オン",
             Some(state) if state.ready => "オフ",
             Some(state) if state.installed.is_some() => "要確認",
@@ -199,6 +201,27 @@ impl Settings {
         let Some(state) = status else {
             return body.child(self.model_refresh_button(cx));
         };
+        if state.can_retry_removal() {
+            return body.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(self.model_refresh_button(cx))
+                    .child(
+                        button(
+                            "retry-remove-model",
+                            "削除を再試行",
+                            "残ったモデルと記録を削除する",
+                        )
+                        .text_color(rgb(DANGER))
+                        .inactive(!editable)
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.model_operation(models::remove, cx)),
+                        ),
+                    ),
+            );
+        }
         if state.ready {
             let label = if state.enabled {
                 "AI変換をオフ"

@@ -173,6 +173,7 @@ pub enum StartResult {
     UnsupportedModel,
     NotInstalled,
     RuntimeMissing,
+    RemovalFailed,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Started {
@@ -346,6 +347,7 @@ impl Manager {
         let running = state.busy();
         let (lifecycle, reason) = match (&state.install, health) {
             _ if !state.loaded => (Lifecycle::Loading, Reason::None),
+            _ if state.reason == Reason::RemovalFailed => (Lifecycle::Faulted, state.reason),
             (None, _) => (Lifecycle::NotInstalled, Reason::None),
             (Some(_), _) if running => (Lifecycle::Qualifying, Reason::None),
             (Some(_), Health::Faulted(reason)) => (Lifecycle::Faulted, reason),
@@ -447,27 +449,37 @@ impl Manager {
         if state.busy() {
             return RemoveResult::Busy;
         }
-        let installed = state.install.is_some();
+        let installed = state.install.is_some() || state.reason == Reason::RemovalFailed;
         state.removal_epoch += 1;
-        state.loaded = true;
         self.0.service.deactivate();
         state.serving = false;
-        state.install = None;
-        state.model = None;
-        state.qualification = Recorded::Missing;
-        state.reason = Reason::ReportMissing;
         state.job = None;
-        // The caller switches the setting off next. Until it has, and if it
-        // cannot, the model is switched on with nothing left to serve.
-        self.announce(&state);
-        if self.0.store.remove().is_err() {
-            return RemoveResult::Failed;
-        }
-        if installed {
-            RemoveResult::Removed
+        let result = if self.0.store.remove().is_err() {
+            // A partial removal may leave either record unreadable or absent.
+            // Report what remains without serving or renewing the model.
+            state.install = self.0.store.install();
+            state.model = state
+                .install
+                .as_ref()
+                .and_then(|install| profile::model(&install.model));
+            state.qualification = self.0.store.qualification();
+            state.reason = Reason::RemovalFailed;
+            RemoveResult::Failed
         } else {
-            RemoveResult::NotInstalled
-        }
+            state.install = None;
+            state.model = None;
+            state.qualification = Recorded::Missing;
+            state.reason = Reason::ReportMissing;
+            if installed {
+                RemoveResult::Removed
+            } else {
+                RemoveResult::NotInstalled
+            }
+        };
+        state.loaded = true;
+        // The caller switches the setting off next.
+        self.announce(&state);
+        result
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -476,6 +488,12 @@ impl Manager {
     fn start(&self, kind: JobKind, task: impl FnOnce(u64) -> Task) -> Started {
         let reserved = {
             let mut state = self.lock();
+            if kind == JobKind::Qualify && state.reason == Reason::RemovalFailed {
+                return Started {
+                    result: StartResult::RemovalFailed,
+                    job: None,
+                };
+            }
             let reserved = state.reserve(kind);
             if reserved.is_some() {
                 // The settings show the job; nothing more is asked of the user.
@@ -649,7 +667,8 @@ impl Manager {
         // Removing the model leaves the worker binary in place. Only the
         // worker check is still valid if the model was removed during I/O.
         state.worker_present = worker.is_some();
-        if state.removal_epoch != removal_epoch {
+        // A queued startup read may also have begun after a failed removal.
+        if state.removal_epoch != removal_epoch || state.reason == Reason::RemovalFailed {
             return None;
         }
         let changed = state.install != install || state.qualification != qualification;
@@ -1305,6 +1324,90 @@ mod tests {
         assert_eq!(status.runtime, "available");
         assert!(!manager.service().active());
         assert!(Rerank::setup_required(&manager.service()));
+    }
+    #[test]
+    fn failed_removal_keeps_remaining_files_retryable_without_serving_them() {
+        let files = [
+            "qualification.json",
+            "model.import",
+            "model.gguf",
+            "install.json",
+        ];
+        for (index, name) in files.into_iter().enumerate() {
+            let model = &CATALOG[0];
+            let f = fixture();
+            f.install(model);
+            f.record(f.qualified(model));
+            f.write("model.import", "staging");
+            let manager = f.unread(true, Stub::Serving);
+            assert_eq!(manager.reload(), None);
+            assert!(manager.service().active());
+
+            let blocked = f.data.join(name);
+            // Windows can deny deletion while keeping the file readable.
+            // Elsewhere a directory at the file path forces remove_file to fail.
+            #[cfg(windows)]
+            let handle = {
+                use std::os::windows::fs::OpenOptionsExt;
+                std::fs::File::options()
+                    .read(true)
+                    .share_mode(1)
+                    .open(&blocked)
+                    .unwrap()
+            };
+            #[cfg(not(windows))]
+            {
+                std::fs::rename(&blocked, f.data.join("held")).unwrap();
+                std::fs::create_dir(&blocked).unwrap();
+            }
+
+            // Neither a stale startup read nor one still queued may undo the failure.
+            assert_eq!(
+                manager.reload_with(|| assert_eq!(manager.remove(), RemoveResult::Failed)),
+                None
+            );
+            manager.set_enabled(false);
+            manager.set_enabled(true);
+            assert_eq!(manager.reload(), None);
+            let status = manager.status();
+            assert_eq!(
+                (status.state, status.reason),
+                (Lifecycle::Faulted, Reason::RemovalFailed)
+            );
+            assert!(!status.ready && !manager.ready() && !manager.service().active());
+            assert!(status.job.is_none() && Rerank::setup_required(&manager.service()));
+            assert_eq!(
+                status.installed.is_some(),
+                cfg!(windows) || name != "install.json"
+            );
+            assert_eq!(status.qualification.is_some(), cfg!(windows) && index == 0);
+            if status.installed.is_some() {
+                assert_eq!(manager.qualify().result, StartResult::RemovalFailed);
+            }
+            for (i, file) in files.into_iter().enumerate() {
+                assert_eq!(
+                    f.data.join(file).try_exists().unwrap(),
+                    i >= index,
+                    "{file}"
+                );
+            }
+
+            #[cfg(windows)]
+            drop(handle);
+            #[cfg(not(windows))]
+            {
+                std::fs::remove_dir(&blocked).unwrap();
+                std::fs::rename(f.data.join("held"), &blocked).unwrap();
+            }
+            assert_eq!(manager.remove(), RemoveResult::Removed);
+            let status = manager.status();
+            assert_eq!(status.state, Lifecycle::NotInstalled);
+            assert!(status.installed.is_none() && status.qualification.is_none());
+            for file in files {
+                assert!(!f.data.join(file).try_exists().unwrap());
+            }
+            assert_eq!(manager.remove(), RemoveResult::NotInstalled);
+        }
     }
     #[test]
     fn removing_a_model_that_stays_switched_on_asks_for_the_settings() {
