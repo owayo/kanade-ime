@@ -9,6 +9,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 const FIRST_DELETE_MS: u64 = 10_000;
@@ -262,6 +263,11 @@ struct SelectionUndo {
     version: u64,
     previous: Option<Record>,
 }
+#[derive(Clone)]
+enum Change {
+    Correction(u64),
+    Selection(SelectionUndo),
+}
 impl SelectionUndo {
     /// Remove an earlier contribution from a later rollback snapshot too.
     /// Otherwise undoing two selections out of order could restore the first.
@@ -288,57 +294,71 @@ pub struct Store {
     #[serde(default)]
     blocked: Vec<String>,
     #[serde(skip)]
-    index: BTreeMap<String, ReadingIndex>,
+    index: BTreeMap<String, Arc<ReadingIndex>>,
+    #[cfg(test)]
+    #[serde(skip)]
+    rebuilds: usize,
 }
 #[derive(Clone, Default)]
 struct ReadingIndex {
+    ids: Vec<u64>,
     preferences: Vec<String>,
     vocabulary: Vec<String>,
     rejected: std::collections::BTreeSet<String>,
 }
-impl Store {
-    fn rebuild_index(&mut self) {
-        self.index.clear();
-        let mut scores = BTreeMap::<String, BTreeMap<String, (u64, u64)>>::new();
-        for record in self.records.values().rev() {
-            let key = reading_key(&record.correction.reading);
-            let entry = self.index.entry(key.clone()).or_default();
+impl ReadingIndex {
+    fn refresh(&mut self, records: &BTreeMap<u64, Record>) {
+        self.vocabulary.clear();
+        self.rejected.clear();
+        let mut scores = BTreeMap::<&str, (u64, u64)>::new();
+        for id in self.ids.iter().rev() {
+            let record = &records[id];
             let accepted = &record.correction.accepted;
-            let rank = scores
-                .entry(key)
-                .or_default()
-                .entry(accepted.clone())
-                .or_default();
-            let frequency = if record.selection_count > 0 {
-                u64::from(record.selection_count)
-            } else {
-                1
-            };
-            rank.0 = rank.0.saturating_add(frequency).min(1_000_000);
+            let rank = scores.entry(accepted).or_default();
+            rank.0 = (rank.0 + u64::from(record.selection_count.max(1))).min(1_000_000);
             rank.1 = rank.1.max(record.id.max(record.last_selected));
             if record.vocabulary
-                && entry.vocabulary.len() < 16
-                && !entry.vocabulary.contains(accepted)
+                && self.vocabulary.len() < 16
+                && !self.vocabulary.contains(accepted)
             {
-                entry.vocabulary.push(accepted.clone());
+                self.vocabulary.push(accepted.clone());
             }
             if let Some(rejected) = &record.correction.rejected {
-                entry.rejected.insert(rejected.clone());
+                self.rejected.insert(rejected.clone());
             }
         }
-        for (reading, values) in scores {
-            let latest = values.values().map(|v| v.1).max().unwrap_or(0);
-            let mut values: Vec<_> = values.into_iter().collect();
-            // A deliberate new choice beats even a frequent old preference.
-            // Other choices use frequency, with recency breaking ties.
-            values.sort_by_key(|(_, (frequency, last))| {
-                std::cmp::Reverse((
-                    frequency + if *last == latest { 1_000_001 } else { 0 },
-                    *last,
-                ))
-            });
-            self.index.entry(reading).or_default().preferences =
-                values.into_iter().take(32).map(|v| v.0).collect();
+        let latest = scores.values().map(|v| v.1).max().unwrap_or(0);
+        let mut values: Vec<_> = scores.into_iter().collect();
+        // A deliberate new choice beats even a frequent old preference.
+        // Other choices use frequency, with recency breaking ties.
+        values.sort_by_key(|(_, (frequency, last))| {
+            std::cmp::Reverse((
+                frequency + if *last == latest { 1_000_001 } else { 0 },
+                *last,
+            ))
+        });
+        self.preferences = values
+            .into_iter()
+            .take(32)
+            .map(|v| v.0.to_owned())
+            .collect();
+    }
+}
+impl Store {
+    fn rebuild_index(&mut self) {
+        #[cfg(test)]
+        {
+            self.rebuilds += 1;
+        }
+        self.index.clear();
+        for (&id, record) in &self.records {
+            let key = reading_key(&record.correction.reading);
+            Arc::make_mut(self.index.entry(key).or_default())
+                .ids
+                .push(id);
+        }
+        for entry in self.index.values_mut() {
+            Arc::make_mut(entry).refresh(&self.records);
         }
     }
     pub fn load(path: &Path) -> io::Result<Self> {
@@ -379,93 +399,155 @@ impl Store {
     pub fn records(&self) -> impl Iterator<Item = &Record> {
         self.records.values()
     }
-    pub fn apply(
-        &mut self,
-        mut correction: Correction,
-        time: u64,
-        vocabulary: bool,
-    ) -> Option<u64> {
-        correction.reading = reading_key(&correction.reading);
-        if self.records.len() >= MAX_RECORDS
-            || self.blocked.contains(&correction.reading)
-            || correction.reading.len() > 256
-            || correction.accepted.len() > 256
-            || correction.accepted.is_empty()
-            || correction.accepted.contains(['@', '/', '\\', ':'])
-            || correction.accepted.chars().any(char::is_whitespace)
+    pub fn apply(&mut self, correction: Correction, time: u64, vocabulary: bool) -> Option<u64> {
+        match self
+            .learn(vec![], [(correction, vocabulary)], time, None)
+            .pop()?
         {
-            return None;
+            Change::Correction(id) => Some(id),
+            Change::Selection(_) => unreachable!(),
         }
-        let id = self.next_id.checked_add(1)?;
-        self.next_id = id;
-        self.records.insert(
-            id,
-            Record {
+    }
+    #[cfg(test)]
+    fn record_selection(&mut self, word: Word, time: u64) -> Option<SelectionUndo> {
+        match self.learn(vec![word], [], time, None).pop()? {
+            Change::Selection(undo) => Some(undo),
+            Change::Correction(_) => unreachable!(),
+        }
+    }
+    fn selection_ids(&self, reading: &str) -> BTreeMap<String, u64> {
+        let mut ids = BTreeMap::new();
+        if let Some(entry) = self.index.get(reading) {
+            for id in &entry.ids {
+                let record = &self.records[id];
+                if record.selection_count > 0 && record.correction.reading == reading {
+                    ids.entry(record.correction.accepted.clone()).or_insert(*id);
+                }
+            }
+        }
+        ids
+    }
+    fn learn(
+        &mut self,
+        selections: Vec<Word>,
+        corrections: impl IntoIterator<Item = (Correction, bool)>,
+        time: u64,
+        saved_len: Option<usize>,
+    ) -> Vec<Change> {
+        // A legacy file need not be in the encoder's canonical form. Measure
+        // it once and use the actual byte count from subsequent saves.
+        let Some(mut bytes) = saved_len.or_else(|| serde_json::to_vec(self).ok().map(|v| v.len()))
+        else {
+            return vec![];
+        };
+        let mut changes = vec![];
+        let mut touched = BTreeMap::new();
+        for word in selections {
+            let reading = reading_key(&word.reading);
+            if !valid_selection(&reading, &word.value) || self.blocked.contains(&reading) {
+                continue;
+            }
+            // Look at the existing records for each reading just once, including
+            // choices outside its top 32. Repeated words see earlier changes.
+            let ids = touched
+                .entry(reading.clone())
+                .or_insert_with(|| self.selection_ids(&reading));
+            let previous = ids.get(&word.value).map(|id| &self.records[id]);
+            if previous.is_none() && self.records.len() >= MAX_RECORDS {
+                continue;
+            }
+            let Some(version) = self.next_id.checked_add(1) else {
+                break;
+            };
+            let id = previous.map_or(version, |r| r.id);
+            let record = Record {
+                id,
+                correction: Correction {
+                    reading,
+                    accepted: word.value.clone(),
+                    rejected: None,
+                    evidence: Evidence::Weak,
+                },
+                time,
+                vocabulary: false,
+                selection_count: previous.map_or(1, |r| r.selection_count.saturating_add(1)),
+                last_selected: version,
+            };
+            if let Ok(previous) = self.insert_record(record, version, &mut bytes) {
+                ids.insert(word.value, id);
+                changes.push(Change::Selection(SelectionUndo {
+                    id,
+                    version,
+                    previous,
+                }));
+            }
+        }
+        for (mut correction, vocabulary) in corrections {
+            correction.reading = reading_key(&correction.reading);
+            if self.records.len() >= MAX_RECORDS
+                || self.blocked.contains(&correction.reading)
+                || correction.reading.len() > 256
+                || correction.accepted.len() > 256
+                || correction.accepted.is_empty()
+                || correction.accepted.contains(['@', '/', '\\', ':'])
+                || correction.accepted.chars().any(char::is_whitespace)
+            {
+                continue;
+            }
+            let Some(id) = self.next_id.checked_add(1) else {
+                break;
+            };
+            let reading = correction.reading.clone();
+            let record = Record {
                 id,
                 correction,
                 time,
                 vocabulary,
                 selection_count: 0,
                 last_selected: 0,
-            },
-        );
-        if self.encode().is_err() {
-            self.records.remove(&id);
-            return None;
+            };
+            if self.insert_record(record, id, &mut bytes).is_ok() {
+                touched.entry(reading).or_default();
+                changes.push(Change::Correction(id));
+            }
         }
-        self.rebuild_index();
-        Some(id)
+        for reading in touched.keys() {
+            if let Some(entry) = self.index.get_mut(reading) {
+                Arc::make_mut(entry).refresh(&self.records);
+            }
+        }
+        changes
     }
-    fn record_selection(&mut self, word: Word, time: u64) -> Option<SelectionUndo> {
-        let reading = reading_key(&word.reading);
-        if !valid_selection(&reading, &word.value) || self.blocked.contains(&reading) {
-            return None;
-        }
-        let previous = self
-            .records
-            .values()
-            .find(|record| {
-                record.selection_count > 0
-                    && record.correction.reading == reading
-                    && record.correction.accepted == word.value
-            })
-            .cloned();
-        if previous.is_none() && self.records.len() >= MAX_RECORDS {
-            return None;
-        }
-        let version = self.next_id.checked_add(1)?;
-        let id = previous.as_ref().map_or(version, |r| r.id);
-        let count = previous
-            .as_ref()
-            .map_or(1, |r| r.selection_count.saturating_add(1));
+    fn insert_record(
+        &mut self,
+        record: Record,
+        version: u64,
+        bytes: &mut usize,
+    ) -> io::Result<Option<Record>> {
+        // Even a choice rejected for size consumes its sequence number.
+        *bytes += version.to_string().len() - self.next_id.to_string().len();
         self.next_id = version;
-        self.records.insert(
-            id,
-            Record {
-                id,
-                correction: Correction {
-                    reading,
-                    accepted: word.value,
-                    rejected: None,
-                    evidence: Evidence::Weak,
-                },
-                time,
-                vocabulary: false,
-                selection_count: count,
-                last_selected: version,
-            },
-        );
-        let undo = SelectionUndo {
-            id,
-            version,
-            previous,
-        };
-        if self.encode().is_err() {
-            self.undo_selection(undo);
-            return None;
+        let mut next = *bytes + serde_json::to_vec(&record)?.len();
+        if let Some(old) = self.records.get(&record.id) {
+            next -= serde_json::to_vec(old)?.len();
+        } else {
+            // Compact JSON uses a quoted decimal map key, a colon and, for
+            // every entry after the first, a comma.
+            next += record.id.to_string().len() + 3 + usize::from(!self.records.is_empty());
         }
-        self.rebuild_index();
-        Some(undo)
+        if next > MAX_STORE_BYTES {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        *bytes = next;
+        let id = record.id;
+        let previous = self.records.insert(id, record);
+        if previous.is_none() {
+            let key = self.records[&id].correction.reading.clone();
+            Arc::make_mut(self.index.entry(key).or_default())
+                .ids
+                .push(id);
+        }
+        Ok(previous)
     }
     fn undo_selection(&mut self, undo: SelectionUndo) {
         let Some(current) = self.records.get_mut(&undo.id) else {
@@ -482,7 +564,6 @@ impl Store {
                 self.records.insert(record.id, record);
             }
         }
-        self.rebuild_index();
     }
     pub fn undo(&mut self, id: u64) -> bool {
         let removed = self.records.remove(&id).is_some();
@@ -548,6 +629,9 @@ impl Store {
         Ok(data)
     }
     pub fn save(&self, path: &Path) -> io::Result<()> {
+        self.save_with_len(path).map(|_| ())
+    }
+    fn save_with_len(&self, path: &Path) -> io::Result<usize> {
         // 除外の追加や取消処理でも、次回起動時に読めるサイズを超えないようにする。
         let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
         let data = self.encode()?;
@@ -567,7 +651,7 @@ impl Store {
         fs::rename(temp, path)?;
         #[cfg(unix)]
         File::open(parent)?.sync_all()?;
-        Ok(())
+        Ok(data.len())
     }
 }
 fn valid_selection(reading: &str, value: &str) -> bool {
@@ -601,6 +685,108 @@ mod tests {
             reading: "こうせい".into(),
             value: value.into(),
         }
+    }
+    #[test]
+    fn a_batch_charges_each_json_change_in_order_even_across_a_digit_boundary() {
+        let mut store = Store::default();
+        for _ in 0..9 {
+            store.record_selection(selected("校正"), 0).unwrap();
+        }
+        // Leave exactly enough room for a failed choice (which consumes
+        // sequence 10), a short escaped value, and a count changing 9 -> 10.
+        store.blocked.push(String::new());
+        let mut target = store.clone();
+        target.next_id = 10;
+        target.record_selection(selected("語\""), 1).unwrap();
+        target.record_selection(selected("校正"), 1).unwrap();
+        let padding = MAX_STORE_BYTES - target.encode().unwrap().len();
+        store.blocked[0] = "x".repeat(padding);
+        let saved_len = store.encode().unwrap().len();
+        let changes = store.learn(
+            vec![selected("長い語"), selected("語\""), selected("校正")],
+            [],
+            1,
+            Some(saved_len),
+        );
+        assert_eq!(changes.len(), 2);
+        assert_eq!(store.next_id, 12);
+        assert_eq!(store.records[&1].selection_count, 10);
+        assert_eq!(store.records[&11].last_selected, 11);
+        assert_eq!(store.preferences("こうせい"), ["校正", "語\""]);
+        assert_eq!(store.encode().unwrap().len(), MAX_STORE_BYTES);
+    }
+    #[test]
+    fn a_batch_can_reselect_a_choice_outside_the_displayed_preferences() {
+        let mut store = Store::default();
+        let first = store.record_selection(selected("校正"), 0).unwrap();
+        let words = (0..32).map(|i| selected(&format!("語{i}"))).collect();
+        store.learn(words, [], 0, None);
+        assert!(
+            !store
+                .preferences("こうせい")
+                .iter()
+                .any(|value| value == "校正")
+        );
+        let changes = store.learn(vec![selected("校正"), selected("校正")], [], 1, None);
+        assert_eq!(changes.len(), 2);
+        assert_eq!(store.records.len(), 33);
+        assert_eq!(store.records[&first.id].selection_count, 3);
+        assert_eq!(store.preferences("こうせい")[0], "校正");
+        assert_eq!(store.rebuilds, 0);
+    }
+    #[test]
+    fn a_shorter_timestamp_can_make_room_for_a_later_word_only() {
+        let mut store = Store::default();
+        store.record_selection(selected("校正"), u64::MAX).unwrap();
+        store.blocked.push(String::new());
+        let mut target = store.clone();
+        target.record_selection(selected("校正"), 0).unwrap();
+        target.record_selection(selected("構成"), 0).unwrap();
+        store.blocked[0] = "x".repeat(MAX_STORE_BYTES - target.encode().unwrap().len());
+        let changes = store.learn(
+            vec![selected("更生"), selected("校正"), selected("構成")],
+            [],
+            0,
+            None,
+        );
+        assert_eq!(changes.len(), 2);
+        assert_eq!(store.preferences("こうせい"), ["構成", "校正"]);
+        assert_eq!(store.records[&4].selection_count, 1);
+        assert_eq!(store.encode().unwrap().len(), MAX_STORE_BYTES);
+    }
+    #[test]
+    fn a_batch_refreshes_only_the_affected_readings_and_keeps_correction_evidence() {
+        let mut store = Store::default();
+        let other = Word {
+            reading: "せんたく".into(),
+            value: "選択".into(),
+        };
+        store.record_selection(other.clone(), 1).unwrap();
+        let unchanged = store.index[&reading_key(&other.reading)].clone();
+        let correction = Correction {
+            reading: "ｺｳｾｲ".into(),
+            accepted: "校正".into(),
+            rejected: Some("更生".into()),
+            evidence: Evidence::Strong,
+        };
+        let changes = store.learn(
+            vec![selected("校正"), selected("構成"), selected("構成")],
+            [(correction, true)],
+            2,
+            None,
+        );
+        assert_eq!(changes.len(), 4);
+        assert_eq!(store.records.len(), 4);
+        assert!(Arc::ptr_eq(
+            &unchanged,
+            &store.index[&reading_key(&other.reading)]
+        ));
+        assert_eq!(store.preferences("こうせい"), ["校正", "構成"]);
+        assert_eq!(store.vocabulary("こうせい"), ["校正"]);
+        assert!(store.rejects("こうせい", "更生"));
+        store.record_selection(selected("校正"), 3).unwrap();
+        assert_eq!(store.records[&2].selection_count, 2);
+        assert_eq!(store.records[&5].selection_count, 0);
     }
     #[test]
     fn explicit_choices_aggregate_frequency_but_the_latest_choice_wins() {
