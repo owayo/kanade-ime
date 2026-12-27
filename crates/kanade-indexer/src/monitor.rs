@@ -39,14 +39,37 @@ pub struct Report {
     pub healthy: bool,
     pub projects: Vec<Status>,
 }
+impl Report {
+    fn update(&mut self, tracks: &BTreeMap<String, Track>, healthy: bool) {
+        self.healthy = healthy;
+        if self.projects.len() == tracks.len()
+            && self
+                .projects
+                .iter()
+                .zip(tracks)
+                .all(|(status, (id, track))| status.id == *id && status.state == track.state)
+        {
+            return;
+        }
+        self.projects = tracks
+            .iter()
+            .map(|(id, track)| Status {
+                id: id.clone(),
+                state: track.state,
+            })
+            .collect();
+    }
+}
 pub struct Manager {
     stop: Arc<AtomicBool>,
+    sender: mpsc::SyncSender<()>,
     report: Arc<Mutex<Report>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 impl Manager {
     pub fn start(data: PathBuf, service: Arc<Service>) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = mpsc::sync_channel(1);
         let report = Arc::new(Mutex::new(Report {
             supported: !cfg!(windows),
             healthy: !cfg!(windows),
@@ -57,14 +80,16 @@ impl Manager {
         } else {
             let shared = report.clone();
             let stopped = stop.clone();
+            let notify = sender.clone();
             Some(
                 std::thread::Builder::new()
                     .name("kanade-project-monitor".into())
-                    .spawn(move || run(data, service, stopped, shared))?,
+                    .spawn(move || run(data, service, stopped, shared, notify, receiver))?,
             )
         };
         Ok(Self {
             stop,
+            sender,
             report,
             thread,
         })
@@ -77,6 +102,8 @@ impl Drop for Manager {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
+            // 既に通知があれば、その通知で停止フラグを確認できる。
+            let _ = self.sender.try_send(());
             let _ = thread.join();
         }
     }
@@ -114,12 +141,12 @@ impl Track {
         self.dirty.get_or_insert(now);
         self.quiet = now + Duration::from_millis(500);
     }
-    fn due(&self, now: Instant) -> bool {
-        self.dirty.is_some_and(|since| {
-            now >= self
-                .not_before
-                .max(self.quiet.min(since + Duration::from_secs(2)))
-        })
+    fn deadline(&self) -> Option<Instant> {
+        let since = self.dirty?;
+        Some(
+            self.not_before
+                .max(self.quiet.min(since + Duration::from_secs(2))),
+        )
     }
 }
 fn relevant(root: &Path, event: &Event) -> bool {
@@ -135,7 +162,7 @@ fn observe(
     roots: &[(String, PathBuf)],
     wake: Arc<Mutex<Wake>>,
     sender: mpsc::SyncSender<()>,
-) -> (Option<RecommendedWatcher>, BTreeSet<String>) {
+) -> (Option<RecommendedWatcher>, BTreeSet<String>, bool) {
     let source = roots.to_vec();
     let registry = data.join("registry.json");
     let callback = move |event: notify::Result<Event>| {
@@ -166,22 +193,28 @@ fn observe(
             }
             _ => return,
         }
-        let _ = sender.try_send(());
+        if flags.registry || !flags.projects.is_empty() {
+            let _ = sender.try_send(());
+        }
     };
     let mut failed = BTreeSet::new();
     let Ok(mut watcher) = RecommendedWatcher::new(
         callback,
         notify::Config::default().with_follow_symlinks(false),
     ) else {
-        return (None, roots.iter().map(|(id, _)| id.clone()).collect());
+        return (
+            None,
+            roots.iter().map(|(id, _)| id.clone()).collect(),
+            false,
+        );
     };
-    let _ = watcher.watch(data, RecursiveMode::NonRecursive);
+    let registry_watched = watcher.watch(data, RecursiveMode::NonRecursive).is_ok();
     for (id, root) in roots {
         if watcher.watch(root, RecursiveMode::Recursive).is_err() {
             failed.insert(id.clone());
         }
     }
-    (Some(watcher), failed)
+    (Some(watcher), failed, registry_watched)
 }
 fn cancel(track: &Track, service: &Service) {
     if let Some((id, _)) = track.active {
@@ -202,18 +235,42 @@ fn next_project(tracks: &BTreeMap<String, Track>, now: Instant) -> Option<String
     tracks
         .iter()
         .filter(|(_, track)| {
-            track.state != State::Unavailable && track.active.is_none() && track.due(now)
+            track.state != State::Unavailable
+                && track.active.is_none()
+                && track.deadline().is_some_and(|deadline| deadline <= now)
         })
         .min_by_key(|(_, track)| track.dirty)
         .map(|(id, _)| id.clone())
 }
-fn run(data: PathBuf, service: Arc<Service>, stop: Arc<AtomicBool>, report: Arc<Mutex<Report>>) {
-    let (sender, receiver) = mpsc::sync_channel(1);
+fn next_check(tracks: &BTreeMap<String, Track>, registry: Instant, now: Instant) -> Instant {
+    tracks
+        .values()
+        .filter(|track| track.state != State::Unavailable)
+        .filter_map(|track| {
+            if track.active.is_some() {
+                // 解析キューは完了通知を持たない。実行中だけ進捗を確認する。
+                Some(now + Duration::from_millis(250))
+            } else {
+                track.deadline()
+            }
+        })
+        .fold(registry, Instant::min)
+}
+
+fn run(
+    data: PathBuf,
+    service: Arc<Service>,
+    stop: Arc<AtomicBool>,
+    report: Arc<Mutex<Report>>,
+    sender: mpsc::SyncSender<()>,
+    receiver: mpsc::Receiver<()>,
+) {
     let wake = Arc::new(Mutex::new(Wake::default()));
     let mut tracks: BTreeMap<String, Track> = BTreeMap::new();
     let mut previous: Option<Registry> = None;
     let mut roots = vec![];
     let mut observer = None;
+    let mut registry_watched = false;
     let mut failed = BTreeSet::new();
     let mut retry_observer = Instant::now();
     let mut next_registry = Instant::now();
@@ -252,20 +309,32 @@ fn run(data: PathBuf, service: Arc<Service>, stop: Arc<AtomicBool>, report: Arc<
                         .filter(|(_, t)| bound(&data, &t.project))
                         .map(|(id, t)| (id.clone(), t.project.root.clone()))
                         .collect();
+                    // 登録ファイルだけの監視失敗で、正常なソースの再解析を繰り返さない。
+                    let retry_watch = observer.is_none()
+                        || !failed.is_empty()
+                        || (tracks.is_empty() && !registry_watched);
                     if flags.rebuild
                         || current != roots
                         || previous.as_ref() != Some(&registry)
-                        || (now >= retry_observer && (observer.is_none() || !failed.is_empty()))
+                        || (now >= retry_observer && retry_watch)
                     {
                         // Attach before marking scans dirty; changes during indexing stay pending.
-                        let (new, errors) = observe(&data, &current, wake.clone(), sender.clone());
+                        let (new, errors, watched) =
+                            observe(&data, &current, wake.clone(), sender.clone());
                         observer = new;
+                        registry_watched = watched;
                         failed = errors;
                         roots = current;
                         retry_observer = now + Duration::from_secs(5);
                         for track in tracks.values_mut() {
                             track.changed();
                         }
+                    } else if retry_watch {
+                        next_registry = next_registry.min(retry_observer);
+                    } else if tracks.is_empty() {
+                        // 監視開始直後は短い間隔で再確認し、通知の取りこぼしを補う。
+                        // 監視中の承認がある場合は従来の 2 秒ごとの確認を保つ。
+                        next_registry = now + Duration::from_secs(10);
                     }
                     for track in tracks.values_mut() {
                         if !roots.iter().any(|(id, _)| id == &track.project.id)
@@ -286,13 +355,15 @@ fn run(data: PathBuf, service: Arc<Service>, stop: Arc<AtomicBool>, report: Arc<
                     }
                     tracks.clear();
                     observer = None;
+                    registry_watched = false;
                     roots.clear();
                     previous = None;
                     if let Ok(mut status) = report.lock() {
                         status.healthy = false;
                         status.projects.clear();
                     }
-                    let _ = receiver.recv_timeout(Duration::from_millis(250));
+                    let _ = receiver
+                        .recv_timeout(next_registry.saturating_duration_since(Instant::now()));
                     continue;
                 }
             }
@@ -336,7 +407,9 @@ fn run(data: PathBuf, service: Arc<Service>, stop: Arc<AtomicBool>, report: Arc<
                 }
             }
         }
-        if let Some(id) = next_project(&tracks, now) {
+        if !stop.load(Ordering::Acquire)
+            && let Some(id) = next_project(&tracks, now)
+        {
             let track = tracks.get_mut(&id).expect("selected track");
             let Some(registry) = &previous else {
                 continue;
@@ -361,16 +434,10 @@ fn run(data: PathBuf, service: Arc<Service>, stop: Arc<AtomicBool>, report: Arc<
             }
         }
         if let Ok(mut status) = report.lock() {
-            status.healthy = observer.is_some() && failed.is_empty();
-            status.projects = tracks
-                .values()
-                .map(|track| Status {
-                    id: track.project.id.clone(),
-                    state: track.state,
-                })
-                .collect();
+            status.update(&tracks, observer.is_some() && failed.is_empty());
         }
-        let _ = receiver.recv_timeout(Duration::from_millis(250));
+        let deadline = next_check(&tracks, next_registry, now);
+        let _ = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     }
     for track in tracks.values() {
         cancel(track, &service);
@@ -380,6 +447,103 @@ fn run(data: PathBuf, service: Arc<Service>, stop: Arc<AtomicBool>, report: Arc<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_track() -> Track {
+        Track::new(Project {
+            id: "sample".into(),
+            approval: 1,
+            root: "source".into(),
+            directory_binding: None,
+            monitoring: true,
+            apps: vec!["com.example.Editor".into()],
+            enabled: true,
+            readings: BTreeMap::new(),
+        })
+    }
+
+    #[test]
+    fn idle_checks_and_pending_work_use_their_own_deadlines() {
+        let now = Instant::now();
+        let registry = now + Duration::from_secs(2);
+        let mut tracks = BTreeMap::new();
+        assert_eq!(next_check(&tracks, registry, now), registry);
+        let mut track = sample_track();
+        track.dirty = None;
+        track.state = State::Watching;
+        tracks.insert("sample".into(), track);
+        assert_eq!(next_check(&tracks, registry, now), registry);
+
+        let track = tracks.get_mut("sample").unwrap();
+        track.not_before = now;
+        track.dirty = Some(now);
+        track.quiet = now + Duration::from_millis(500);
+        assert_eq!(
+            next_check(&tracks, registry, now),
+            now + Duration::from_millis(500)
+        );
+        // 連続保存でも最初の変更から 2 秒で処理を始める。失敗時の再試行制限は守る。
+        let track = tracks.get_mut("sample").unwrap();
+        track.dirty = Some(now - Duration::from_millis(1800));
+        assert_eq!(
+            next_check(&tracks, registry, now),
+            now + Duration::from_millis(200)
+        );
+        tracks.get_mut("sample").unwrap().not_before = now + Duration::from_secs(5);
+        assert_eq!(next_check(&tracks, registry, now), registry);
+        tracks.get_mut("sample").unwrap().active = Some((1, now));
+        assert_eq!(
+            next_check(&tracks, registry, now),
+            now + Duration::from_millis(250)
+        );
+        tracks.get_mut("sample").unwrap().state = State::Unavailable;
+        assert_eq!(next_check(&tracks, registry, now), registry);
+    }
+
+    #[test]
+    fn unchanged_report_keeps_the_same_project_ids() {
+        let mut report = Report::default();
+        let mut tracks = BTreeMap::from([("sample".into(), sample_track())]);
+        report.update(&tracks, true);
+        let id = report.projects[0].id.as_ptr();
+        report.update(&tracks, false);
+        assert!(!report.healthy);
+        assert_eq!(report.projects[0].id.as_ptr(), id);
+        tracks.get_mut("sample").unwrap().state = State::Unavailable;
+        report.update(&tracks, true);
+        assert!(report.projects[0].state == State::Unavailable);
+        tracks.clear();
+        report.update(&tracks, true);
+        assert!(report.projects.is_empty());
+    }
+
+    #[test]
+    fn shutdown_wakes_the_waiter_even_when_a_notification_is_pending() {
+        for pending in [false, true] {
+            let (sender, receiver) = mpsc::sync_channel(1);
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopped = stop.clone();
+            if pending {
+                sender.try_send(()).unwrap();
+            }
+            let (done, result) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                while receiver.recv_timeout(Duration::from_secs(5)).is_ok() {
+                    if stopped.load(Ordering::Acquire) {
+                        done.send(()).unwrap();
+                        break;
+                    }
+                }
+            });
+            drop(Manager {
+                stop,
+                sender,
+                report: Default::default(),
+                thread: Some(thread),
+            });
+            result.try_recv().unwrap();
+        }
+    }
+
     #[test]
     fn an_older_waiting_project_precedes_a_frequently_changed_project() {
         let now = Instant::now();
