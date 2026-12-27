@@ -1,5 +1,6 @@
 use super::*;
 use std::{
+    collections::HashSet,
     process::{Command, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
@@ -216,25 +217,29 @@ fn index_inner(
     }
     for file in files {
         let path = file["path"].as_str().context("analysis path missing")?;
-        let mut terms = vec![];
-        for symbol in file["symbols"].as_array().into_iter().flatten() {
-            let Some(name) = symbol["name"].as_str() else {
-                continue;
-            };
-            if let Some(reading) = readings.get(name) {
-                let term = Term {
-                    reading: reading.clone(),
-                    value: name.to_owned(),
-                };
-                if valid_term(&term) && !terms.contains(&term) {
-                    terms.push(term);
-                }
-            }
-        }
+        let symbols = file["symbols"].as_array().into_iter().flatten();
+        let terms = file_terms(symbols.filter_map(|symbol| {
+            let name = symbol["name"].as_str()?;
+            Some((readings.get(name)?.as_str(), name))
+        }));
         generation.files.insert(path.to_owned(), terms);
     }
     publish_controlled(data, project, &identity, previous, generation, control)
 }
+
+fn file_terms<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<Term> {
+    // Borrow the keys for this file only. Iteration order determines the output.
+    let mut seen = HashSet::new();
+    pairs
+        .filter(|pair| seen.insert(*pair))
+        .map(|(reading, value)| Term {
+            reading: reading.to_owned(),
+            value: value.to_owned(),
+        })
+        .filter(valid_term)
+        .collect()
+}
+
 #[cfg(test)]
 fn publish(
     data: &Path,
@@ -360,6 +365,43 @@ fn pronounce(word: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_terms_keep_first_occurrences_of_valid_reading_and_value_pairs() {
+        let pairs = [
+            ("カナ", "Z"),
+            ("", "EmptyReading"),
+            ("カナ", "A"),
+            ("カナ", "Z"),
+            ("ヨミ", "Bad Name"),
+            ("ヨミ", "Z"),
+            ("カナ", "A"),
+            ("ヨミ", "Bad Name"),
+        ];
+        let terms = file_terms(pairs.into_iter());
+        let actual: Vec<_> = terms
+            .iter()
+            .map(|term| (term.reading.as_str(), term.value.as_str()))
+            .collect();
+        assert_eq!(actual, [("カナ", "Z"), ("カナ", "A"), ("ヨミ", "Z")]);
+    }
+
+    #[test]
+    fn file_terms_deduplicate_only_within_each_file() {
+        assert!(file_terms(std::iter::empty()).is_empty());
+        let pair = ("カナ", "Kana");
+        let single = file_terms(std::iter::once(pair));
+        assert_eq!(single.len(), 1);
+        assert_eq!(file_terms(std::iter::repeat_n(pair, 10_000)), single);
+    }
+
+    #[test]
+    fn file_terms_preserve_all_distinct_values_at_the_identifier_limit() {
+        let values: Vec<_> = (0..10_000).map(|i| format!("Item{i}")).collect();
+        let terms = file_terms(values.iter().map(|value| ("アイテム", value.as_str())));
+        assert!(terms.iter().map(|term| &term.value).eq(&values));
+    }
+
     #[test]
     fn project_generations_follow_storage_case_sensitivity_and_survive_either_revocation() {
         use crate::management::{Edit, Operation, apply};
