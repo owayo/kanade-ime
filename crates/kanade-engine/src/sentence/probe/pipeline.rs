@@ -97,7 +97,7 @@ struct Trace {
 }
 
 #[derive(Clone, Default)]
-struct Model {
+pub(super) struct Model {
     trace: Arc<Mutex<Trace>>,
     delay: Duration,
     pending: Option<SyncSender<()>>,
@@ -165,7 +165,7 @@ impl Fixture {
         });
         let (tx, rx) = mpsc::sync_channel(1);
         let mut worker = Worker::new(std::path::Path::new("synthetic"));
-        worker.jobs = Some(tx);
+        worker.jobs = Some(Arc::new(tx));
         engine.probe = Some(worker);
         let connection = engine.open(&Hello::for_input()).unwrap().connection;
         let request = request::Body::Key(KeyRequest {
