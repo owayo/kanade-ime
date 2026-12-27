@@ -103,6 +103,11 @@ fn retained_settings_menu(
     }
     cached.menu.clone()
 }
+struct CandidatePanel {
+    panel: Retained<NSPanel>,
+    content: Option<candidates::Content>,
+}
+
 #[derive(Default)]
 struct State {
     // The host can reactivate this same controller and sender during a callback.
@@ -114,7 +119,7 @@ struct State {
     connect_after: Cell<Option<Instant>>,
     preedit: RefCell<Preedit>,
     engine: RefCell<Option<EngineClient>>,
-    panel: RefCell<Option<Retained<NSPanel>>>,
+    panel: RefCell<Option<CandidatePanel>>,
     sender: RefCell<Option<Retained<AnyObject>>>,
     page: RefCell<Option<CandidatePage>>,
     caret: RefCell<NSRect>,
@@ -235,17 +240,19 @@ define_class!(
         #[unsafe(method(chooseCandidate:))]
         fn choose(&self, button: &NSButton) {
             guarded(|| {
-                self.stop_refinement();
                 if unsafe { IsSecureEventInputEnabled() } { self.clear_context(); return; }
                 // A replaced page may still have an action queued for one of its buttons.
                 if button.window().is_none() { return; }
                 let choice = self.ivars().page.try_borrow().ok()
                     .and_then(|p| {
                         let page = p.as_ref()?;
-                        Some((page.items.get(button.tag() as usize)?.handle?, page.suggestion))
+                        let panel = self.ivars().panel.try_borrow().ok()?;
+                        let content = panel.as_ref()?.content.as_ref()?;
+                        Some((content.choice(page, button)?, page.suggestion))
                     });
                 let sender = self.ivars().sender.try_borrow().ok().and_then(|s| s.clone());
                 let (Some((handle, suggestion)), Some(sender)) = (choice, sender) else { return; };
+                self.stop_refinement();
                 let client = self.ivars().engine.try_borrow_mut().ok().and_then(|mut c| c.take());
                 if let Some(mut client) = client {
                     if suggestion && client.privacy_for_app(&Self::app_id(&sender)) != Privacy::Normal {
@@ -484,13 +491,14 @@ impl Controller {
     }
     fn hide(&self) {
         self.stop_refinement();
-        if let Ok(panel) = self.ivars().panel.try_borrow()
-            && let Some(panel) = panel.as_ref()
-        {
-            panel.orderOut(None);
-        }
         if let Ok(mut page) = self.ivars().page.try_borrow_mut() {
             page.take();
+        }
+        if let Ok(mut slot) = self.ivars().panel.try_borrow_mut()
+            && let Some(display) = slot.as_mut()
+            && display.content.is_some()
+        {
+            candidates::hide(&mut display.content, &display.panel);
         }
     }
     fn show(&self, page: &CandidatePage, sender: &AnyObject) {
@@ -501,6 +509,31 @@ impl Controller {
                 self.track_page(page, sender);
             }
             return;
+        }
+        // Host calls may transfer focus, even to a document using the same client.
+        // Keep the panel available for hide() while the host is running.
+        let mut caret = self
+            .ivars()
+            .caret
+            .try_borrow()
+            .map(|c| *c)
+            .unwrap_or_default();
+        guarded(|| unsafe {
+            let _: Option<Retained<AnyObject>> =
+                msg_send![sender,attributesForCharacterIndex:0usize,lineHeightRectangle:&mut caret];
+        });
+        if self.ivars().context_epoch.get() != epoch {
+            return;
+        }
+        let level = guarded(|| unsafe {
+            let level: isize = msg_send![sender, windowLevel];
+            level
+        });
+        if self.ivars().context_epoch.get() != epoch {
+            return;
+        }
+        if let Ok(mut last) = self.ivars().caret.try_borrow_mut() {
+            *last = caret;
         }
         let mtm = self.mtm();
         let Ok(mut panel_slot) = self.ivars().panel.try_borrow_mut() else {
@@ -521,31 +554,35 @@ impl Controller {
             unsafe {
                 panel.setReleasedWhenClosed(false);
             }
-            *panel_slot = Some(panel);
+            *panel_slot = Some(CandidatePanel {
+                panel,
+                content: None,
+            });
         }
-        let Some(panel) = panel_slot.as_ref() else {
+        let Some(display) = panel_slot.as_mut() else {
             return;
         };
-        let (view, size) = candidates::content(page, Some(self), mtm);
-        let NSSize { width, height } = size;
-        panel.setContentView(Some(&view));
-        let mut caret = self
+        let panel = &display.panel;
+        let same_sender = self.ivars().sender.try_borrow().is_ok_and(|stored| {
+            stored
+                .as_deref()
+                .is_some_and(|old| std::ptr::eq(old, sender))
+        });
+        let previous = self
             .ivars()
-            .caret
-            .try_borrow()
-            .map(|c| *c)
-            .unwrap_or_default();
-        guarded(|| unsafe {
-            let _: Option<Retained<AnyObject>> =
-                msg_send![sender,attributesForCharacterIndex:0usize,lineHeightRectangle:&mut caret];
-        });
-        if let Ok(mut last) = self.ivars().caret.try_borrow_mut() {
-            *last = caret;
-        }
-        let level = guarded(|| unsafe {
-            let level: isize = msg_send![sender, windowLevel];
-            level
-        });
+            .page
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let size = candidates::present(
+            &mut display.content,
+            panel,
+            previous.as_ref().filter(|_| same_sender),
+            page,
+            Some(self),
+            mtm,
+        );
+        let NSSize { width, height } = size;
         panel.setLevel(level.saturating_add(1));
         let mut origin = NSPoint::new(caret.origin.x, caret.origin.y - height - 4.0);
         if let Some(screen) = NSScreen::mainScreen(mtm) {
@@ -561,18 +598,16 @@ impl Controller {
                 .y
                 .min((frame.origin.y + frame.size.height - height).max(frame.origin.y));
         }
-        // Looking up the caret and window level calls back into the host.
+        if self.ivars().context_epoch.get() == epoch {
+            panel.setFrame_display(NSRect::new(origin, size), true);
+            panel.orderFrontRegardless();
+        }
         if self.ivars().context_epoch.get() != epoch {
-            panel.orderOut(None);
+            candidates::hide(&mut display.content, panel);
             return;
         }
-        panel.setFrame_display(NSRect::new(origin, size), true);
-        panel.orderFrontRegardless();
-        if self.ivars().context_epoch.get() == epoch {
-            self.track_page(page, sender);
-        } else {
-            panel.orderOut(None);
-        }
+        drop(panel_slot);
+        self.track_page(page, sender);
     }
     fn track_page(&self, page: &CandidatePage, sender: &AnyObject) {
         if let Ok(mut stored) = self.ivars().page.try_borrow_mut() {
@@ -763,39 +798,6 @@ fn input_method_connection() -> Result<(Retained<NSString>, Retained<NSString>)>
     Ok((id, name))
 }
 
-// Exercised by the packaged input method's --check on macOS.
-fn check_suggestion_rows(mtm: MainThreadMarker) {
-    let mut page = CandidatePage {
-        items: vec![kanade_ipc::CandidateItem {
-            value: "候補".into(),
-            number: 1,
-            ..Default::default()
-        }],
-        suggestion: true,
-        ..Default::default()
-    };
-    for selected in [false, true] {
-        page.suggestion_selected = selected;
-        let (view, _) = candidates::content(&page, None, mtm);
-        let rows = view.subviews();
-        let button_index = usize::from(selected);
-        assert_eq!(rows.len(), button_index + 2);
-        if selected {
-            assert!(
-                rows.objectAtIndex(0)
-                    .downcast::<objc2_app_kit::NSBox>()
-                    .is_ok()
-            );
-        }
-        let button = rows
-            .objectAtIndex(button_index)
-            .downcast::<NSButton>()
-            .unwrap();
-        assert_eq!(button.attributedTitle().string().to_string(), "候補");
-        assert_eq!(button.tag(), 0);
-    }
-}
-
 pub fn run() -> Result<()> {
     autoreleasepool(|_| {
         let mtm = MainThreadMarker::new().context("input method requires the main thread")?;
@@ -823,7 +825,7 @@ pub fn run() -> Result<()> {
                 let key = translate(&event).context("candidate key was not translated")?;
                 assert_eq!((key.special(), key.modifiers), (special, modifiers));
             }
-            check_suggestion_rows(mtm);
+            candidates::check(mtm);
             for selector in [
                 sel!(menu),
                 sel!(showPreferences:),
