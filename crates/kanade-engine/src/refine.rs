@@ -35,6 +35,8 @@ pub(super) struct Frozen {
     reading: String,
     values: Vec<String>,
     sentence: Option<Box<FrozenSentence>>,
+    /// 仮表示から一覧を開くまでの間だけ、表示順の決定に使う情報を保つ。
+    pub(super) live: Option<Box<candidates::LiveOrder>>,
     pub(super) hint: Option<String>,
     pub(super) evaluated: bool,
 }
@@ -55,6 +57,7 @@ impl Frozen {
                 .clone(),
             values: choices.iter().map(|c| c.value.clone()).collect(),
             sentence: None,
+            live: None,
             hint: None,
             evaluated: false,
         })
@@ -416,6 +419,7 @@ impl<C: ConversionEngine> Engine<C> {
             reading,
             evaluated: true,
             sentence: None,
+            live: None,
             values: session.choices.iter().map(|c| c.value.clone()).collect(),
             hint,
         });
