@@ -3,10 +3,12 @@
 use anyhow::{Context, Result, ensure};
 use hasami::kana::reading_key;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 pub mod management;
 pub mod monitor;
@@ -56,6 +58,12 @@ pub struct Catalog {
 }
 struct ProjectTerms {
     project: Project,
+    binding: Option<String>,
+    index: Arc<GenerationIndex>,
+}
+struct GenerationIndex {
+    generation: u64,
+    digest: [u8; 32],
     terms: BTreeMap<String, Vec<String>>,
 }
 pub fn valid_id(id: &str) -> bool {
@@ -66,6 +74,9 @@ pub fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
 pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    Ok(serde_json::from_slice(&read_json_bytes(path)?)?)
+}
+fn read_json_bytes(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = vec![];
     std::fs::File::open(path)?
         .take(8 * 1024 * 1024 + 1)
@@ -74,7 +85,7 @@ pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
         bytes.len() <= 8 * 1024 * 1024,
         "project data exceeds its limit"
     );
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok(bytes)
 }
 pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     let bytes = serde_json::to_vec(value)?;
@@ -404,38 +415,50 @@ impl Catalog {
         Self::refresh(data, &Self::default()).map(|(catalog, _)| catalog)
     }
     pub fn refresh(data: &Path, previous: &Self) -> Result<(Self, bool)> {
-        let registry = Registry::load(data)?;
+        Self::refresh_registry(data, previous, &Registry::load(data)?)
+    }
+    fn refresh_registry(data: &Path, previous: &Self, registry: &Registry) -> Result<(Self, bool)> {
         let mut catalog = Self::default();
         let mut retry = false;
         for project in registry.projects.iter().filter(|p| p.enabled) {
-            if project
-                .directory_binding
-                .as_ref()
-                .is_some_and(|expected| !directory_matches(&project.root, expected))
+            let identity = RootIdentity::capture(&project.root).ok();
+            if let Some(expected) = &project.directory_binding
+                && identity
+                    .as_ref()
+                    .is_none_or(|root| !root.matches_saved(expected))
             {
                 continue;
             }
-            let terms = match project_terms(data, project) {
-                Ok(terms) => terms,
+            // Legacy approvals without a saved binding are still readable. Only
+            // share a validated index when the actual directory is unchanged.
+            let binding = identity.map(|root| root.binding);
+            let old = previous.projects.iter().find(|p| {
+                p.project.id == project.id
+                    && p.project.approval == project.approval
+                    && p.project.root == project.root
+                    && p.project.directory_binding == project.directory_binding
+                    && p.binding == binding
+            });
+            let cached = old.filter(|_| binding.is_some()).map(|p| &p.index);
+            let index = match project_terms(data, project, cached) {
+                Ok(Some(index)) => index,
+                Ok(None) => continue,
                 Err(_) => {
                     retry = true;
-                    let Some(old) = previous
-                        .projects
-                        .iter()
-                        .find(|p| project.can_reuse_terms_from(&p.project))
-                    else {
+                    let Some(old) = old.filter(|p| project.can_reuse_terms_from(&p.project)) else {
                         continue;
                     };
-                    old.terms.clone()
+                    old.index.clone()
                 }
             };
             catalog.projects.push(ProjectTerms {
                 project: project.clone(),
-                terms,
+                binding,
+                index,
             });
         }
         ensure!(
-            Registry::load(data)? == registry,
+            &Registry::load(data)? == registry,
             "project approvals changed during reload"
         );
         Ok((catalog, retry))
@@ -446,7 +469,7 @@ impl Catalog {
             .projects
             .iter()
             .filter(|p| p.project.apps.iter().any(|a| a == app))
-            .filter_map(|p| p.terms.get(&key))
+            .filter_map(|p| p.index.terms.get(&key))
             .flatten()
             .take(16)
             .cloned()
@@ -456,44 +479,76 @@ impl Catalog {
         values
     }
 }
-fn project_terms(data: &Path, project: &Project) -> Result<BTreeMap<String, Vec<String>>> {
+fn project_terms(
+    data: &Path,
+    project: &Project,
+    cached: Option<&Arc<GenerationIndex>>,
+) -> Result<Option<Arc<GenerationIndex>>> {
     let folder = data.join(&project.id);
     let current: u64 = read_json(&folder.join("current.json"))?;
-    let mut generation: Generation = read_json(&folder.join(format!("generation-{current}.json")))?;
-    ensure!(
-        generation.generation == current,
-        "project generation mismatch"
-    );
+    let load = |number| generation_index(&folder, number, project.approval, cached);
+    let index = load(current)?;
     // A legacy case collision may have left this approval's last published
     // generation immediately behind the other project's current pointer.
-    // This also covers revoking the owner of the newer generation first.
-    if generation.approval != project.approval
-        && project.approval != 0
-        && current > 1
-        && storage_ignores_case(data)?
-        && let Ok(previous) =
-            read_json::<Generation>(&folder.join(format!("generation-{}.json", current - 1)))
-        && previous.generation == current - 1
-        && previous.approval == project.approval
+    if index.is_none() && project.approval != 0 && current > 1 && storage_ignores_case(data)? {
+        let previous = current - 1;
+        // A new approval need not have a previous generation. If we already
+        // used that generation, even its disappearance must trigger a retry.
+        if cached.is_some_and(|index| index.generation == previous)
+            || folder
+                .join(format!("generation-{previous}.json"))
+                .try_exists()?
+        {
+            return load(previous);
+        }
+    }
+    Ok(index)
+}
+fn generation_index(
+    folder: &Path,
+    number: u64,
+    approval: u64,
+    cached: Option<&Arc<GenerationIndex>>,
+) -> Result<Option<Arc<GenerationIndex>>> {
+    // Check the bytes on every reload, including explicit retries after a
+    // replacement or corruption under the same generation number.
+    let bytes = read_json_bytes(&folder.join(format!("generation-{number}.json")))?;
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    if let Some(index) = cached
+        && index.generation == number
+        && index.digest == digest
     {
-        generation = previous;
+        return Ok(Some(index.clone()));
+    }
+    #[cfg(test)]
+    catalog_tests::PARSES.set(catalog_tests::PARSES.get() + 1);
+    let generation: Generation = serde_json::from_slice(&bytes)?;
+    drop(bytes);
+    ensure!(
+        generation.generation == number,
+        "project generation mismatch"
+    );
+    if generation.approval != approval {
+        return Ok(None);
     }
     let mut terms = BTreeMap::<String, Vec<String>>::new();
-    if generation.approval == project.approval {
-        for term in generation.files.into_values().flatten().take(50_000) {
-            if valid_term(&term) {
-                terms
-                    .entry(reading_key(&term.reading))
-                    .or_default()
-                    .push(term.value);
-            }
+    for term in generation.files.into_values().flatten().take(50_000) {
+        if valid_term(&term) {
+            terms
+                .entry(reading_key(&term.reading))
+                .or_default()
+                .push(term.value);
         }
     }
     for values in terms.values_mut() {
         values.sort();
         values.dedup();
     }
-    Ok(terms)
+    Ok(Some(Arc::new(GenerationIndex {
+        generation: number,
+        digest,
+        terms,
+    })))
 }
 pub fn valid_term(term: &Term) -> bool {
     !term.value.is_empty()
@@ -505,6 +560,8 @@ pub fn valid_term(term: &Term) -> bool {
             .chars()
             .all(|c| matches!(c, 'ァ'..='ヺ' | 'ー'))
 }
+#[cfg(test)]
+mod catalog_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

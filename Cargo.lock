@@ -2741,6 +2741,7 @@ dependencies = [
  "notify",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
  "windows-sys 0.101.0",
 ]

@@ -15,6 +15,7 @@ pub(super) struct Administration {
     project_jobs: OnceLock<io::Result<Arc<kanade_indexer::workflow::Service>>>,
     project_monitor: OnceLock<io::Result<kanade_indexer::monitor::Manager>>,
     dictionary: OnceLock<io::Result<dictionary::Service>>,
+    dictionary_pages: kanade_mozc::dictionary::PageCache,
     llm: kanade_llm::Manager,
     /// How long a request waits for the engine to answer settings handed to it.
     patience: Duration,
@@ -113,6 +114,7 @@ impl Administration {
             project_jobs: OnceLock::new(),
             project_monitor: OnceLock::new(),
             dictionary: OnceLock::new(),
+            dictionary_pages: Default::default(),
             llm,
             patience: Duration::from_secs(5),
         }
@@ -286,7 +288,7 @@ impl Administration {
                 })
             })).unwrap_or_else(|| serde_json::json!({"records":[],"total":0,"offset":0})),
             Action::ListMozcDictionary => serde_json::to_value(
-                kanade_mozc::dictionary::read(&self.data.join("mozc"), request.offset)
+                self.dictionary_pages.read(&self.data.join("mozc"), request.offset)
                     .map_err(|_| io::ErrorKind::InvalidData)?
             )?,
             Action::EditMozcDictionary => {
@@ -565,4 +567,34 @@ fn reload_catalog(
 fn project_summary(registry: kanade_indexer::Registry) -> serde_json::Value {
     // Management lists metadata only; large reading overrides stay on disk.
     serde_json::json!(kanade_indexer::management::Listing::from(&registry))
+}
+
+#[test]
+fn listing_dictionary_pages_does_not_enqueue_input_work() {
+    let data = tempfile::tempdir().unwrap();
+    let llm = kanade_llm::Manager::open(
+        data.path().join("kanade/llm"),
+        data.path().join("no-worker"),
+        false,
+    );
+    let admin = Arc::new(Administration::new(
+        data.path().to_owned(),
+        Some(config::Config::default()),
+        None,
+        Arc::default(),
+        llm,
+    ));
+    let (tx, rx) = mpsc::sync_channel(2);
+    for offset in [0, 50] {
+        let request = Manage {
+            action: manage::Action::ListMozcDictionary as i32,
+            offset,
+            ..Default::default()
+        };
+        let reply = admin.handle(&request, &tx).unwrap();
+        let page: kanade_mozc::dictionary::Page = serde_json::from_str(&reply.json).unwrap();
+        assert_eq!(page.offset, offset);
+    }
+    assert!(admin.dictionary.get().is_none());
+    assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
 }
