@@ -1,12 +1,13 @@
 //! Opt-in source notifications submit bounded jobs to the shared index queue.
-//! Events retain project identities only; paths and vocabulary are never logged.
+//! Relative paths are bounded, kept in memory, and never exposed in status or logs.
 use crate::{
     Project, Registry,
     management::ScopeQuery,
+    scan::Update,
     workflow::{Service, Stage},
 };
 use anyhow::Result;
-use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::ModifyKind};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -108,11 +109,51 @@ impl Drop for Manager {
         }
     }
 }
+const MAX_PATHS: usize = 128;
+
+enum Batch {
+    Full,
+    Files(BTreeSet<String>),
+}
+impl Batch {
+    fn from_event(root: &Path, event: &Event) -> Self {
+        // A rename can span projects. Never treat either side as a content edit.
+        if !event.need_rescan()
+            && matches!(event.kind, EventKind::Modify(ModifyKind::Data(_)))
+            && let [path] = event.paths.as_slice()
+            && let Ok(relative) = path.strip_prefix(root)
+            && let Some(name) = relative.to_str()
+            && !name.is_empty()
+            && name.len() <= 4096
+            && !name.contains('\\')
+            && relative.components().all(|part| {
+                matches!(part, Component::Normal(n) if !n.as_encoded_bytes().starts_with(b"."))
+            })
+        {
+            Self::Files(BTreeSet::from([name.to_owned()]))
+        } else {
+            Self::Full
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        if let Self::Files(paths) = self
+            && let Self::Files(more) = other
+        {
+            paths.extend(more);
+            if paths.len() <= MAX_PATHS {
+                return;
+            }
+        }
+        *self = Self::Full;
+    }
+}
+
 #[derive(Default)]
 struct Wake {
     registry: bool,
     rebuild: bool,
-    projects: BTreeSet<String>,
+    projects: BTreeMap<String, Batch>,
 }
 struct Track {
     project: Project,
@@ -122,6 +163,8 @@ struct Track {
     not_before: Instant,
     backoff: Duration,
     active: Option<(u64, Instant)>,
+    generation: Option<u64>,
+    pending: Batch,
 }
 impl Track {
     fn new(project: Project) -> Self {
@@ -134,13 +177,56 @@ impl Track {
             not_before: now,
             backoff: Duration::from_secs(5),
             active: None,
+            generation: None,
+            pending: Batch::Full,
         }
     }
-    fn changed(&mut self) {
+    fn changed(&mut self, batch: Batch) {
+        self.pending.merge(batch);
         let now = Instant::now();
         self.dirty.get_or_insert(now);
         self.quiet = now + Duration::from_millis(500);
     }
+    fn update(&self) -> Update {
+        match (&self.pending, self.generation) {
+            (Batch::Files(paths), Some(generation)) if !paths.is_empty() => Update::Monitored {
+                generation,
+                paths: paths.iter().cloned().collect(),
+            },
+            _ => Update::Full,
+        }
+    }
+
+    fn submitted(&mut self, id: u64, now: Instant) {
+        self.active = Some((id, now));
+        self.dirty = None;
+        self.pending = Batch::Files(BTreeSet::new());
+        self.state = State::Indexing;
+    }
+
+    fn finished(&mut self, stage: Option<Stage>, generation: Option<u64>, now: Instant) {
+        let (_, started) = self.active.take().expect("active index job");
+        // Saves during analysis belong to the next batch, including a second
+        // save of the same file. A failed publication invalidates both batches.
+        if stage == Some(Stage::Ready) {
+            self.generation = generation;
+        } else {
+            self.generation = None;
+            self.changed(Batch::Full);
+        }
+        if matches!(stage, Some(Stage::Ready | Stage::Cancelled)) {
+            self.state = State::Watching;
+            self.backoff = Duration::from_secs(5);
+            self.not_before = now + (started.elapsed() * 4).max(Duration::from_secs(2));
+        } else {
+            self.state = State::Backoff;
+            self.not_before = now + self.backoff;
+            if stage == Some(Stage::Failed) {
+                self.backoff = (self.backoff * 2).min(Duration::from_secs(300));
+            }
+        }
+    }
+
     fn deadline(&self) -> Option<Instant> {
         let since = self.dirty?;
         Some(
@@ -152,8 +238,11 @@ impl Track {
 fn relevant(root: &Path, event: &Event) -> bool {
     event.paths.is_empty() || event.paths.iter().any(|path| {
         root.starts_with(path) || path.strip_prefix(root).is_ok_and(|relative| {
-            !relative.components().any(|part|matches!(part,Component::Normal(n) if matches!(n.to_str(),Some(".git"|".hg"|".svn"))))
-                || relative==Path::new(".git/info/exclude")
+            relative.ends_with(".git/info/exclude")
+                || Path::new(".git/info/exclude").starts_with(relative)
+                || !relative.components().any(|part| {
+                    matches!(part, Component::Normal(n) if matches!(n.to_str(), Some(".git" | ".hg" | ".svn")))
+                })
         })
     })
 }
@@ -170,7 +259,7 @@ fn observe(
             return;
         };
         match event {
-            Ok(event) if !matches!(event.kind, EventKind::Access(_)) => {
+            Ok(event) if event.need_rescan() || !matches!(event.kind, EventKind::Access(_)) => {
                 let all = event.need_rescan();
                 flags.rebuild |= all;
                 flags.registry |= all
@@ -179,17 +268,19 @@ fn observe(
                         .iter()
                         .any(|p| p == &registry || registry.starts_with(p));
                 for (id, root) in &source {
-                    if all || relevant(root, &event) {
-                        flags.projects.insert(id.clone());
+                    if !all && relevant(root, &event) {
+                        flags
+                            .projects
+                            .entry(id.clone())
+                            .or_insert_with(|| Batch::Files(BTreeSet::new()))
+                            .merge(Batch::from_event(root, &event));
                     }
                 }
             }
             Err(_) => {
                 flags.registry = true;
                 flags.rebuild = true;
-                flags
-                    .projects
-                    .extend(source.iter().map(|(id, _)| id.clone()));
+                // Reattaching the observer schedules a full scan for every root.
             }
             _ => return,
         }
@@ -327,7 +418,7 @@ fn run(
                         roots = current;
                         retry_observer = now + Duration::from_secs(5);
                         for track in tracks.values_mut() {
-                            track.changed();
+                            track.changed(Batch::Full);
                         }
                     } else if retry_watch {
                         next_registry = next_registry.min(retry_observer);
@@ -344,7 +435,7 @@ fn run(
                             track.state = State::Unavailable;
                         } else if track.state == State::Unavailable {
                             track.state = State::Waiting;
-                            track.changed();
+                            track.changed(Batch::Full);
                         }
                     }
                     previous = Some(registry);
@@ -368,42 +459,22 @@ fn run(
                 }
             }
         }
-        for id in flags.projects {
+        for (id, batch) in flags.projects {
             if let Some(track) = tracks.get_mut(&id) {
-                track.changed();
+                track.changed(batch);
             }
         }
         for track in tracks.values_mut() {
             if track.state == State::Unavailable {
                 continue;
             }
-            if let Some((id, started)) = track.active {
-                if let Ok(status) = service.status(id)
-                    && let Some(job) = status.first()
-                {
-                    if !job.finished() {
-                        continue;
+            if let Some((id, _)) = track.active {
+                match service.background_status(id) {
+                    Some((job, generation)) if job.finished() => {
+                        track.finished(Some(job.state), generation, now)
                     }
-                    track.active = None;
-                    if job.state == Stage::Failed {
-                        track.state = State::Backoff;
-                        track.changed();
-                        track.not_before = now + track.backoff;
-                        track.backoff = (track.backoff * 2).min(Duration::from_secs(300));
-                    } else {
-                        track.state = State::Watching;
-                        track.backoff = Duration::from_secs(5);
-                        track.not_before =
-                            now + (started.elapsed() * 4).max(Duration::from_secs(2));
-                        if job.state == Stage::Cancelled {
-                            track.dirty = None;
-                        }
-                    }
-                } else {
-                    track.active = None;
-                    track.state = State::Backoff;
-                    track.changed();
-                    track.not_before = now + track.backoff;
+                    None => track.finished(None, None, now),
+                    _ => {}
                 }
             }
         }
@@ -419,12 +490,10 @@ fn run(
                 id: track.project.id.clone(),
                 approval: track.project.approval,
             };
-            match service.submit_background(query) {
+            match service.submit_background(query, track.update()) {
                 Ok(job) => {
                     if let Ok(id) = job.id.parse() {
-                        track.active = Some((id, now));
-                        track.dirty = None;
-                        track.state = State::Indexing;
+                        track.submitted(id, now);
                     }
                 }
                 Err(_) => {
@@ -544,13 +613,102 @@ mod tests {
         }
     }
 
+    fn track(id: &str) -> Track {
+        let project: Project = serde_json::from_value(serde_json::json!({
+            "id":id,"approval":7,"root":"source","apps":["com.example.Editor"],"enabled":true,"readings":{}
+        })).unwrap();
+        assert!(!project.monitoring);
+        Track::new(project)
+    }
+
+    fn edit(path: &str) -> Batch {
+        let root = Path::new("source");
+        let kind = EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content));
+        Batch::from_event(root, &Event::new(kind).add_path(root.join(path)))
+    }
+
+    #[test]
+    fn only_bounded_regular_edits_can_reuse_a_generation() {
+        use notify::event::{CreateKind, RemoveKind, RenameMode};
+        let root = Path::new("source");
+        let mut batch = edit("one.rs");
+        for _ in 0..=MAX_PATHS {
+            batch.merge(edit("one.rs"));
+        }
+        assert!(
+            matches!(&batch, Batch::Files(paths) if paths.len() == 1 && paths.contains("one.rs"))
+        );
+        for i in 0..MAX_PATHS {
+            batch.merge(edit(&format!("file{i}.rs")));
+        }
+        batch.merge(edit("one.rs"));
+        assert!(matches!(batch, Batch::Full));
+
+        for kind in [
+            EventKind::Any,
+            EventKind::Create(CreateKind::File),
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+            EventKind::Remove(RemoveKind::File),
+            EventKind::Remove(RemoveKind::Folder),
+        ] {
+            let event = Event::new(kind).add_path(root.join("one.rs"));
+            assert!(matches!(Batch::from_event(root, &event), Batch::Full));
+        }
+        for path in [
+            "",
+            "../outside.rs",
+            ".gitignore",
+            ".ignore",
+            ".git/info/exclude",
+        ] {
+            assert!(matches!(edit(path), Batch::Full));
+        }
+        let kind = EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content));
+        let event = Event::new(kind)
+            .add_path(root.join("one.rs"))
+            .set_flag(notify::event::Flag::Rescan);
+        assert!(matches!(Batch::from_event(root, &event), Batch::Full));
+    }
+
+    #[test]
+    fn pending_saves_survive_publication_failure_cancellation_and_lost_status() {
+        let now = Instant::now();
+        for stage in [
+            Some(Stage::Ready),
+            Some(Stage::Failed),
+            Some(Stage::Cancelled),
+            None,
+        ] {
+            let mut track = track("sample");
+            track.changed(edit("one.rs"));
+            assert!(matches!(track.update(), Update::Full));
+            track.submitted(1, now);
+            track.changed(edit("one.rs"));
+            track.finished(Some(Stage::Ready), Some(5), now);
+            assert!(
+                matches!(track.update(), Update::Monitored { generation: 5, paths } if paths == ["one.rs"])
+            );
+            track.submitted(2, now);
+            track.changed(edit("one.rs"));
+            track.changed(edit("two.rs"));
+            track.finished(stage, Some(6), now);
+            assert!(track.dirty.is_some());
+            assert!(track.deadline().is_some_and(|deadline| deadline > now));
+            if stage == Some(Stage::Ready) {
+                assert!(
+                    matches!(track.update(), Update::Monitored { generation: 6, paths } if paths == ["one.rs", "two.rs"])
+                );
+            } else {
+                assert!(matches!(track.update(), Update::Full));
+            }
+        }
+    }
+
     #[test]
     fn an_older_waiting_project_precedes_a_frequently_changed_project() {
         let now = Instant::now();
         let make = |id: &str, age: Duration| {
-            let project:Project=serde_json::from_value(serde_json::json!({"id":id,"approval":7,"root":"source","apps":["com.example.Editor"],"enabled":true,"readings":{}})).unwrap();
-            assert!(!project.monitoring);
-            let mut track = Track::new(project);
+            let mut track = track(id);
             track.dirty = Some(now - age);
             track.not_before = now;
             track.quiet = now;
@@ -572,7 +730,9 @@ mod tests {
         let root = Path::new("project");
         for (path, expected) in [
             ("project/.git/index", false),
+            ("project/.git/info", true),
             ("project/.git/info/exclude", true),
+            ("project/nested/.git/info/exclude", true),
             ("project/.gitignore", true),
             ("project/build/main.rs", true),
             ("other/main.rs", false),
@@ -652,6 +812,18 @@ mod tests {
         assert_eq!(std::fs::read(&pointer).unwrap(), before);
         std::fs::write(root.join("two.rs"), "pub struct NetworkClient;\n").unwrap();
         wait(|| contains("ネットワーククライアント", "NetworkClient"));
+        std::fs::rename(root.join("two.rs"), root.join("renamed.rs")).unwrap();
+        wait(|| {
+            let n: u64 = crate::read_json(&pointer).unwrap();
+            let snapshot: crate::Generation =
+                crate::read_json(&data.join(format!("sample/generation-{n}.json"))).unwrap();
+            snapshot.files.contains_key("renamed.rs") && !snapshot.files.contains_key("two.rs")
+        });
+        std::fs::remove_file(root.join("renamed.rs")).unwrap();
+        wait(|| {
+            contains("キャッシュリクエスト", "CacheRequest")
+                && !contains("ネットワーククライアント", "NetworkClient")
+        });
         enable(false);
         wait(|| manager.status().projects.is_empty());
         let before = std::fs::read(&pointer).unwrap();

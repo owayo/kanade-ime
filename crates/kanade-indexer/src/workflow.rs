@@ -1,4 +1,4 @@
-//! Explicit project approval and full-index jobs. Status retains metadata only.
+//! Explicit project approval and indexing jobs. Status retains metadata only.
 use crate::{
     Project, Registry, directory_binding,
     management::{ScopeQuery, valid_apps},
@@ -97,6 +97,7 @@ struct Plan {
 }
 struct Slot {
     status: Status,
+    generation: Option<u64>,
     control: Arc<Control>,
     background: bool,
 }
@@ -113,6 +114,7 @@ enum Input {
 struct Job {
     id: u64,
     input: Input,
+    update: scan::Update,
     control: Arc<Control>,
 }
 pub struct Service {
@@ -217,12 +219,17 @@ impl Service {
         Ok(preview)
     }
     pub fn submit(&self, request: Request) -> Result<Status> {
-        self.submit_inner(request, false)
+        self.submit_inner(request, None)
     }
-    pub(crate) fn submit_background(&self, query: ScopeQuery) -> Result<Status> {
-        self.submit_inner(Request::Index { query }, true)
+    pub(crate) fn submit_background(
+        &self,
+        query: ScopeQuery,
+        update: scan::Update,
+    ) -> Result<Status> {
+        self.submit_inner(Request::Index { query }, Some(update))
     }
-    fn submit_inner(&self, request: Request, background: bool) -> Result<Status> {
+    fn submit_inner(&self, request: Request, update: Option<scan::Update>) -> Result<Status> {
+        let background = update.is_some();
         let indexed = match &request {
             Request::Index { query } => Some(registry_project(&self.data, query)?),
             _ => None,
@@ -290,6 +297,7 @@ impl Service {
             .try_send(Job {
                 id,
                 input,
+                update: update.unwrap_or(scan::Update::Full),
                 control: control.clone(),
             })
             .map_err(|_| anyhow::anyhow!("project service unavailable"))?;
@@ -297,6 +305,7 @@ impl Service {
             id,
             Slot {
                 status: status.clone(),
+                generation: None,
                 control,
                 background,
             },
@@ -305,6 +314,11 @@ impl Service {
             state.jobs.pop_first();
         }
         Ok(status)
+    }
+    pub(crate) fn background_status(&self, id: u64) -> Option<(Status, Option<u64>)> {
+        let state = self.state.lock().ok()?;
+        let slot = state.jobs.get(&id)?;
+        Some((slot.status.clone(), slot.generation))
     }
     pub fn status(&self, id: u64) -> Result<Vec<Status>> {
         let state = self
@@ -344,11 +358,11 @@ impl Service {
         Ok(slot.status.clone())
     }
 }
-fn update(state: &Mutex<State>, id: u64, change: impl FnOnce(&mut Status)) {
+fn update(state: &Mutex<State>, id: u64, change: impl FnOnce(&mut Slot)) {
     if let Ok(mut state) = state.lock()
         && let Some(slot) = state.jobs.get_mut(&id)
     {
-        change(&mut slot.status);
+        change(slot);
     }
 }
 fn approve(data: &Path, plan: Plan) -> Result<(Project, u64)> {
@@ -387,44 +401,47 @@ fn approve(data: &Path, plan: Plan) -> Result<(Project, u64)> {
     Ok((project, registry.revision))
 }
 fn run(job: Job, data: &Path, analyzer: &Path, state: &Mutex<State>, notify: &impl Fn() -> bool) {
-    update(state, job.id, |status| status.state = Stage::Preparing);
-    let outcome = (|| -> Result<usize> {
+    update(state, job.id, |slot| slot.status.state = Stage::Preparing);
+    let outcome = (|| -> Result<(usize, u64)> {
         ensure!(!job.control.cancelled(), "index cancelled");
         let project = match job.input {
             Input::Approve(plan) => {
                 let (project, revision) = approve(data, plan)?;
-                update(state, job.id, |status| {
-                    status.saved_revision = Some(revision.to_string())
+                update(state, job.id, |slot| {
+                    slot.status.saved_revision = Some(revision.to_string())
                 });
                 project
             }
             Input::Index(project) => project,
             Input::Reading(edit) => {
                 let (project, revision) = crate::overrides::apply(data, edit)?;
-                update(state, job.id, |status| {
-                    status.saved_revision = Some(revision.to_string())
+                update(state, job.id, |slot| {
+                    slot.status.saved_revision = Some(revision.to_string())
                 });
                 project
             }
         };
         ensure!(!job.control.cancelled(), "index cancelled");
-        update(state, job.id, |status| status.state = Stage::Indexing);
-        scan::index_bound(data, &project, analyzer, &job.control)
+        update(state, job.id, |slot| slot.status.state = Stage::Indexing);
+        scan::index_bound(data, &project, analyzer, &job.control, job.update)
     })();
     match outcome {
-        Ok(terms) => {
-            update(state, job.id, |status| {
-                status.state = Stage::Reloading;
-                status.terms = Some(terms);
+        Ok((terms, generation)) => {
+            update(state, job.id, |slot| {
+                slot.generation = Some(generation);
+                slot.status.state = Stage::Reloading;
+                slot.status.terms = Some(terms);
             });
             let reloaded = notify();
-            update(state, job.id, |status| {
+            update(state, job.id, |slot| {
+                let status = &mut slot.status;
                 status.state = Stage::Ready;
                 status.reloaded = reloaded;
                 status.reason = None;
             });
         }
-        Err(_) => update(state, job.id, |status| {
+        Err(_) => update(state, job.id, |slot| {
+            let status = &mut slot.status;
             status.state = if job.control.cancelled() {
                 Stage::Cancelled
             } else {
@@ -600,7 +617,9 @@ mod tests {
             id: "sample".into(),
             approval: 7,
         };
-        let background = service.submit_background(query.clone()).unwrap();
+        let background = service
+            .submit_background(query.clone(), scan::Update::Full)
+            .unwrap();
         waiting.recv_timeout(Duration::from_secs(30)).unwrap();
         let manual = service
             .submit(Request::Reading {
@@ -766,12 +785,23 @@ mod tests {
         assert_eq!(std::fs::read(&pointer).unwrap(), before);
         let cancelled = Control::new();
         assert!(cancelled.cancel());
-        assert!(scan::index_bound(&data, &project, &analyzer, &cancelled).is_err());
+        assert!(
+            scan::index_bound(&data, &project, &analyzer, &cancelled, scan::Update::Full).is_err()
+        );
         assert_eq!(std::fs::read(&pointer).unwrap(), before);
         let previous = crate::Catalog::load(&data).unwrap();
         std::fs::rename(&source, temp.path().join("previous")).unwrap();
         std::fs::create_dir(&source).unwrap();
-        assert!(scan::index_bound(&data, &project, &analyzer, &Control::new()).is_err());
+        assert!(
+            scan::index_bound(
+                &data,
+                &project,
+                &analyzer,
+                &Control::new(),
+                scan::Update::Full
+            )
+            .is_err()
+        );
         let (catalog, _) = crate::Catalog::refresh(&data, &previous).unwrap();
         assert!(
             catalog

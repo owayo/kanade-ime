@@ -51,6 +51,8 @@ fn rpc(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
+    #[cfg(all(test, unix))]
+    tests::RPC_COUNT.set(tests::RPC_COUNT.get() + 1);
     let mut stdin = child.stdin.take().context("missing analysis input")?;
     let stdout = child.stdout.take().context("missing analysis output")?;
     let (tx, rx) = mpsc::sync_channel(1);
@@ -99,20 +101,69 @@ fn rpc(
     );
     Ok(response.get("data").cloned().unwrap_or(response))
 }
+pub(crate) enum Update {
+    Full,
+    Manual(Vec<String>),
+    Monitored { generation: u64, paths: Vec<String> },
+}
+
+impl Update {
+    fn sources(self, root: &Path, base: Option<&Generation>) -> Option<Vec<String>> {
+        let base = base?;
+        match self {
+            Self::Full => None,
+            Self::Manual(paths) => Some(paths),
+            // The analyzer's explicit path mode doesn't apply every full-scan
+            // exclusion. Only reuse files admitted by this observer's own scan.
+            Self::Monitored { generation, paths } => (generation == base.generation
+                && !paths.is_empty()
+                && paths.iter().all(|path| {
+                    base.files.contains_key(path) && regular_file(root, Path::new(path))
+                }))
+            .then_some(paths),
+        }
+    }
+}
+
+fn regular_file(root: &Path, relative: &Path) -> bool {
+    let mut path = root.to_path_buf();
+    let mut parts = relative.components().peekable();
+    while let Some(std::path::Component::Normal(name)) = parts.next() {
+        path.push(name);
+        let Ok(meta) = path.symlink_metadata() else {
+            return false;
+        };
+        if parts.peek().is_none() {
+            // An in-place write also changes every other name of a hard link.
+            #[cfg(unix)]
+            if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+                return false;
+            }
+            return meta.is_file();
+        }
+        if !meta.is_dir() {
+            return false;
+        }
+    }
+    false
+}
+
 pub fn index(data: &Path, id: &str, binary: &Path, changed: Option<Vec<String>>) -> Result<usize> {
-    index_inner(data, id, binary, changed, None, None)
+    let update = changed.map_or(Update::Full, Update::Manual);
+    index_inner(data, id, binary, update, None, None).map(|(count, _)| count)
 }
 pub(crate) fn index_bound(
     data: &Path,
     project: &Project,
     binary: &Path,
     control: &crate::workflow::Control,
-) -> Result<usize> {
+    update: Update,
+) -> Result<(usize, u64)> {
     index_inner(
         data,
         &project.id,
         binary,
-        None,
+        update,
         Some(project),
         Some(control),
     )
@@ -121,10 +172,10 @@ fn index_inner(
     data: &Path,
     id: &str,
     binary: &Path,
-    changed: Option<Vec<String>>,
+    update: Update,
     expected: Option<&Project>,
     control: Option<&crate::workflow::Control>,
-) -> Result<usize> {
+) -> Result<(usize, u64)> {
     ensure!(valid_id(id), "invalid project ID");
     let _index_lock = storage_lock(data, &format!("index-{id}"))?;
     let registry = Registry::load(data)?;
@@ -157,7 +208,8 @@ fn index_inner(
         .ok()
         .filter(|g| previous != 0 && g.generation == previous && g.approval == project.approval);
     // An incremental update is meaningful only on a complete generation of this approval.
-    let changed = changed.filter(|_| base.is_some());
+    let monitored = matches!(update, Update::Monitored { .. });
+    let changed = update.sources(&root, base.as_ref());
     let report = rpc(
         binary,
         serde_json::json!({"command":"scan_symbols", "dir":root, "source_files":changed}),
@@ -188,6 +240,18 @@ fn index_inner(
     let files = report["files"]
         .as_array()
         .context("invalid analysis report")?;
+    #[cfg(all(test, unix))]
+    tests::FILE_COUNT.set(files.len());
+    if monitored && let Some(paths) = &changed {
+        ensure!(
+            files.len() == paths.len()
+                && paths.iter().all(|path| files
+                    .iter()
+                    .any(|file| file["path"].as_str() == Some(path.as_str())))
+                && report["removed"].as_array().is_none_or(Vec::is_empty),
+            "monitored analysis did not cover the requested files"
+        );
+    }
     let names: Vec<_> = files
         .iter()
         .flat_map(|f| f["symbols"].as_array().into_iter().flatten())
@@ -248,7 +312,7 @@ fn publish(
     previous: u64,
     generation: Generation,
 ) -> Result<usize> {
-    publish_controlled(data, project, identity, previous, generation, None)
+    publish_controlled(data, project, identity, previous, generation, None).map(|(count, _)| count)
 }
 fn publish_controlled(
     data: &Path,
@@ -257,7 +321,7 @@ fn publish_controlled(
     previous: u64,
     mut generation: Generation,
     control: Option<&crate::workflow::Control>,
-) -> Result<usize> {
+) -> Result<(usize, u64)> {
     let _registry_lock = storage_lock(data, "registry")?;
     let approved = Registry::load(data)?;
     approved.ensure_exclusive_storage(data, &project.id)?;
@@ -272,6 +336,9 @@ fn publish_controlled(
     generation.generation = previous.checked_add(1).context("generation exhausted")?;
     generation.approval = project.approval;
     let count = generation.files.values().map(Vec::len).sum();
+    if control.is_some() {
+        ensure!(count <= 10_000, "too many identifiers");
+    }
     write_json(
         &folder.join(format!("generation-{}.json", generation.generation)),
         &generation,
@@ -289,7 +356,7 @@ fn publish_controlled(
             let _ = std::fs::remove_file(entry.path());
         }
     }
-    Ok(count)
+    Ok((count, generation.generation))
 }
 fn identifier_reading(
     name: &str,
@@ -365,6 +432,137 @@ fn pronounce(word: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitored_edits_require_known_regular_files_in_the_observers_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("one.rs"), "").unwrap();
+        std::fs::write(root.join("ignored.rs"), "").unwrap();
+        std::fs::create_dir(root.join("nested")).unwrap();
+        let mut base = Generation {
+            generation: 7,
+            ..Default::default()
+        };
+        for path in ["one.rs", "nested", "gone.rs", "alias/one.rs"] {
+            base.files.insert(path.to_owned(), vec![]);
+        }
+        let edit = |generation, name: &str| Update::Monitored {
+            generation,
+            paths: vec![name.to_owned()],
+        };
+        assert_eq!(
+            edit(7, "one.rs").sources(root, Some(&base)).unwrap(),
+            ["one.rs"]
+        );
+        assert!(edit(7, "one.rs").sources(root, None).is_none());
+        assert!(edit(6, "one.rs").sources(root, Some(&base)).is_none());
+        for name in ["ignored.rs", "nested", "gone.rs"] {
+            assert!(edit(7, name).sources(root, Some(&base)).is_none());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root, root.join("alias")).unwrap();
+            assert!(edit(7, "alias/one.rs").sources(root, Some(&base)).is_none());
+            std::fs::hard_link(root.join("one.rs"), root.join("other.rs")).unwrap();
+            assert!(edit(7, "one.rs").sources(root, Some(&base)).is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    thread_local! {
+        pub(super) static RPC_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static FILE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires the pinned analyzer; run alone with --ignored --nocapture --test-threads 1"]
+    fn monitored_scan_matches_full_and_measures_publication() {
+        fn cpu_time() -> Duration {
+            [libc::RUSAGE_SELF, libc::RUSAGE_CHILDREN]
+                .into_iter()
+                .map(|who| {
+                    let mut usage = std::mem::MaybeUninit::uninit();
+                    // SAFETY: getrusage initializes the record on success.
+                    let usage = unsafe {
+                        assert_eq!(libc::getrusage(who, usage.as_mut_ptr()), 0);
+                        usage.assume_init()
+                    };
+                    [usage.ru_utime, usage.ru_stime]
+                        .into_iter()
+                        .map(|t| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000))
+                        .sum::<Duration>()
+                })
+                .sum()
+        }
+        let analyzer = PathBuf::from(std::env::var_os("KANADE_ASTRO_SIGHT").expect("set analyzer"));
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let root = temp.path().join("source");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let project = Project {
+            id: "sample".into(),
+            approval: 7,
+            root: root.clone(),
+            apps: vec!["editor".into()],
+            directory_binding: Some(crate::directory_binding(&root).unwrap()),
+            enabled: true,
+            monitoring: true,
+            readings: Default::default(),
+        };
+        Registry {
+            revision: 0,
+            projects: vec![project.clone()],
+        }
+        .save(&data)
+        .unwrap();
+        let names: Vec<_> = (0..64).map(|i| format!("file{i}.rs")).collect();
+        for path in &names {
+            std::fs::write(root.join(path), "pub struct CacheRequest;\n").unwrap();
+        }
+        let measure = |update, saved, expected| {
+            RPC_COUNT.set(0);
+            let cpu = cpu_time();
+            let start = Instant::now();
+            let (_, generation) = index_bound(
+                &data,
+                &project,
+                &analyzer,
+                &crate::workflow::Control::new(),
+                update,
+            )
+            .unwrap();
+            let elapsed = start.elapsed();
+            let cpu = cpu_time() - cpu;
+            let (files, processes) = (FILE_COUNT.get(), RPC_COUNT.get());
+            eprintln!(
+                "saved={saved} analyzed={files} processes={processes} cpu={cpu:?} publication={elapsed:?}"
+            );
+            assert_eq!(files, expected);
+            assert_eq!(processes, 2);
+            read_json::<Generation>(&data.join(format!("sample/generation-{generation}.json")))
+                .unwrap()
+        };
+        let mut base = measure(Update::Full, 0, names.len());
+        for saved in [1, 32] {
+            let paths = names[..saved].to_vec();
+            for path in &paths {
+                std::fs::write(root.join(path), "pub struct NetworkClient;\n").unwrap();
+            }
+            let incremental = measure(
+                Update::Monitored {
+                    generation: base.generation,
+                    paths,
+                },
+                saved,
+                saved,
+            );
+            base = measure(Update::Full, saved, names.len());
+            assert!(incremental.files == base.files);
+        }
+    }
 
     #[test]
     fn file_terms_keep_first_occurrences_of_valid_reading_and_value_pairs() {
