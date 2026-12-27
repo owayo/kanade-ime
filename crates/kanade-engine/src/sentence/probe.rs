@@ -7,12 +7,16 @@ use kanade_mozc::{ConversionEngine, Mozc};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc, Weak,
+        Arc, Mutex, Weak,
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
+
+// Match the inference service's ten-minute grace period between bursts of input.
+const IDLE: Duration = Duration::from_secs(600);
+const RETRY_DELAY: Duration = Duration::from_secs(1);
 
 type Answer = Result<Option<Vec<Proposal>>, RefinementOutcome>;
 
@@ -33,7 +37,7 @@ struct Request {
 }
 
 pub(super) struct Ticket {
-    // Dropping a pending preview cancels work that hasn't started.
+    // Only the ticket and a running search hold this input.
     _input: Arc<Input>,
     // Disconnecting wakes a score wait, including when a session goes away.
     _cancel: SyncSender<()>,
@@ -51,6 +55,10 @@ impl Ticket {
 }
 
 impl Request {
+    fn cancelled(&self) -> bool {
+        matches!(self.cancelled.try_recv(), Err(TryRecvError::Disconnected))
+    }
+
     fn ready(&self) -> Option<Arc<Input>> {
         let input = self.input.upgrade()?;
         let outcome = if Instant::now() >= self.expires {
@@ -64,7 +72,7 @@ impl Request {
         None
     }
 
-    fn execute(self, search: impl FnOnce(&Input, Instant) -> Answer) {
+    fn execute(&self, search: impl FnOnce(&Input, Instant) -> Answer) {
         let Some(input) = self.ready() else {
             return;
         };
@@ -87,7 +95,7 @@ impl Request {
     // is pending and wake immediately on cancellation. Idle workers sleep
     // on the request channel with no timer.
     fn score(&self, mut scoring: Scoring, llm: &(dyn Rerank + Sync)) -> Scan {
-        let cancelled = || matches!(self.cancelled.try_recv(), Err(TryRecvError::Disconnected));
+        let cancelled = || self.cancelled();
         let mut delay = Duration::from_millis(1);
         loop {
             let previous = scoring.work.as_ref().map(|(id, _)| *id);
@@ -115,7 +123,7 @@ pub(crate) struct Worker {
     /// Where the profile of a search is created; the system's directory for
     /// temporary files when none is named.
     scratch: Option<PathBuf>,
-    jobs: Option<SyncSender<Request>>,
+    jobs: Option<Arc<Queue>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -156,12 +164,12 @@ impl Worker {
             {
                 return None;
             }
-            let (tx, rx) = mpsc::sync_channel(1);
+            let (tx, requests) = Requests::channel();
             let binary = self.binary.clone();
             let scratch = self.scratch.clone();
             let thread = std::thread::Builder::new()
                 .name(diagnostics::Thread::SENTENCE_SEARCH.into())
-                .spawn(move || run(&binary, scratch.as_deref(), rx))
+                .spawn(move || run(&binary, scratch.as_deref(), requests, IDLE))
                 .ok()?;
             self.thread = Some(thread);
             self.jobs = Some(tx);
@@ -212,27 +220,88 @@ fn open(binary: &Path, scratch: Option<&Path>) -> kanade_mozc::Result<(Mozc, tem
     Ok((mozc, profile))
 }
 
-fn run(binary: &Path, scratch: Option<&Path>, jobs: Receiver<Request>) {
-    let mut process = None;
-    let mut retry_at = Instant::now();
-    for request in jobs {
-        // Do not retain the input while the disposable worker starts.
-        if request.ready().is_none() {
-            continue;
+// Signal an occupied slot, not a particular request. Until the receiver
+// takes the slot we can replace an abandoned request without another wakeup.
+struct Queue {
+    ready: SyncSender<()>,
+    pending: Mutex<Option<Request>>,
+}
+
+impl Queue {
+    fn try_send(&self, request: Request) -> Result<(), TrySendError<()>> {
+        let mut slot = self
+            .pending
+            .lock()
+            .map_err(|_| TrySendError::Disconnected(()))?;
+        if let Some(old) = slot.as_ref() {
+            if old.input.strong_count() != 0 {
+                if Instant::now() < old.expires {
+                    return Err(TrySendError::Full(()));
+                }
+                let _ = old
+                    .reply
+                    .try_send(Scan::Finished(None, RefinementOutcome::TimedOut));
+            }
+        } else {
+            self.ready.try_send(())?;
         }
-        if process.is_none() && Instant::now() >= retry_at {
-            process = open(binary, scratch).ok();
-            if process.is_none() {
-                diagnostics::record(diagnostics::Event::ProbeCallFailed);
-                retry_at = Instant::now() + Duration::from_secs(1);
+        *slot = Some(request);
+        Ok(())
+    }
+}
+
+struct Requests {
+    jobs: Receiver<()>,
+    // A disconnected channel still yields queued signals. Do not restart
+    // the process for one of them after the owner has disabled searches.
+    owner: Weak<Queue>,
+}
+
+impl Requests {
+    fn channel() -> (Arc<Queue>, Self) {
+        let (ready, jobs) = mpsc::sync_channel(1);
+        let tx = Arc::new(Queue {
+            ready,
+            pending: Mutex::new(None),
+        });
+        let owner = Arc::downgrade(&tx);
+        (tx, Self { jobs, owner })
+    }
+
+    fn stopped(&self) -> bool {
+        self.owner.strong_count() == 0
+    }
+
+    fn next<T>(&self, process: &mut Option<T>, idle: Duration) -> Option<Request> {
+        // Start the clock only after the previous search. Discarded jobs
+        // must not keep a process alive. Once cold, sleep without a timer.
+        let since = Instant::now();
+        loop {
+            if process.is_some() {
+                match self.jobs.recv_timeout(idle.saturating_sub(since.elapsed())) {
+                    Ok(()) => {}
+                    Err(RecvTimeoutError::Timeout) => {
+                        // Drop Mozc before its profile. Keep the receiver so
+                        // a request arriving during cleanup is not lost.
+                        *process = None;
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return None,
+                }
+            } else {
+                self.jobs.recv().ok()?;
+            }
+            let request = self.owner.upgrade()?.pending.lock().ok()?.take()?;
+            if self.stopped() {
+                return None;
+            }
+            if request.ready().is_some() {
+                return Some(request);
             }
         }
-        let Some((backend, _profile)) = &mut process else {
-            let _ = request
-                .reply
-                .try_send(Scan::Finished(None, RefinementOutcome::Unavailable));
-            continue;
-        };
+    }
+
+    fn explore(&self, request: &Request, backend: &mut impl ConversionEngine) {
         request.execute(|input, deadline| {
             backend.set_deadline(Some(deadline));
             let proposal = backend.set_privacy(Privacy::Normal).map(|()| {
@@ -242,19 +311,47 @@ fn run(binary: &Path, scratch: Option<&Path>, jobs: Receiver<Request>) {
                     &input.context,
                     input.years,
                     &input.policy,
+                    || {
+                        (Instant::now() < deadline && !self.stopped() && !request.cancelled())
+                            .then_some(())
+                    },
                 )
             });
             if Instant::now() >= deadline {
                 Err(RefinementOutcome::TimedOut)
-            } else if !backend.healthy() {
+            } else if !backend.healthy() || self.stopped() {
                 Err(RefinementOutcome::Unavailable)
             } else {
                 proposal.map_err(|_| RefinementOutcome::Unavailable)
             }
         });
+    }
+}
+
+fn run(binary: &Path, scratch: Option<&Path>, requests: Requests, idle: Duration) {
+    let mut process = None;
+    let mut retry_at = Instant::now();
+    while let Some(request) = requests.next(&mut process, idle) {
+        if process.is_none() && Instant::now() >= retry_at {
+            process = open(binary, scratch).ok();
+            if process.is_none() {
+                diagnostics::record(diagnostics::Event::ProbeCallFailed);
+                retry_at = Instant::now() + RETRY_DELAY;
+            }
+        }
+        let Some((backend, _profile)) = &mut process else {
+            let _ = request
+                .reply
+                .try_send(Scan::Finished(None, RefinementOutcome::Unavailable));
+            continue;
+        };
+        if requests.stopped() {
+            break;
+        }
+        requests.explore(&request, backend);
         if !backend.healthy() {
             process = None;
-            retry_at = Instant::now() + Duration::from_secs(1);
+            retry_at = Instant::now() + RETRY_DELAY;
         }
     }
 }
@@ -264,7 +361,10 @@ mod pipeline;
 
 #[cfg(test)]
 mod tests {
+    use super::super::{TEST_POLICY, search};
     use super::*;
+    use kanade_ipc::{self as ipc, Key, Segment, SpecialKey};
+    use kanade_mozc::{FocusCandidate, Result, SessionId, Snapshot};
 
     fn entries(directory: &Path) -> usize {
         std::fs::read_dir(directory).map_or(0, Iterator::count)
@@ -292,5 +392,455 @@ mod tests {
         drop(mozc);
         drop(profile);
         assert_eq!(entries(&scratch), 0);
+    }
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    fn pending(expires: Instant) -> Pending {
+        Pending {
+            revision: Default::default(),
+            candidate_revision: 0,
+            started: expires - Duration::from_millis(limits::RESULT_TTL_MS),
+            context: String::new(),
+            year: None,
+            search: None,
+            inline: None,
+        }
+    }
+
+    fn model() -> Arc<dyn Rerank + Sync> {
+        Arc::new(pipeline::Model::default())
+    }
+
+    fn submit(worker: &mut Worker, expires: Instant) -> Ticket {
+        let preedit = Preedit {
+            segments: vec![kanade_ipc::Segment {
+                reading: "かな".into(),
+                value: "仮名".into(),
+                focused: true,
+                value_utf16: 2,
+            }],
+            cursor_utf16: 2,
+        };
+        worker
+            .submit(
+                &preedit,
+                &pending(expires),
+                super::super::TEST_POLICY,
+                model(),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn a_live_request_keeps_its_slot_but_an_expired_one_can_be_replaced() {
+        let (tx, requests) = Requests::channel();
+        let mut worker = Worker::new(Path::new("unused"));
+        worker.jobs = Some(tx);
+        let expired = submit(&mut worker, Instant::now());
+        let latest = submit(&mut worker, Instant::now() + WAIT);
+        assert!(matches!(
+            expired.poll(),
+            Scan::Finished(None, RefinementOutcome::TimedOut)
+        ));
+        assert!(
+            worker
+                .submit(
+                    &Preedit::default(),
+                    &pending(Instant::now() + WAIT),
+                    TEST_POLICY,
+                    model()
+                )
+                .is_none()
+        );
+        let request = requests.next(&mut None::<()>, IDLE).unwrap();
+        assert!(
+            request
+                .reply
+                .send(Scan::Finished(None, RefinementOutcome::Unspecified))
+                .is_ok()
+        );
+        assert!(matches!(
+            latest.poll(),
+            Scan::Finished(None, RefinementOutcome::Unspecified)
+        ));
+    }
+
+    #[derive(Default)]
+    struct Script {
+        calls: usize,
+        deletes: usize,
+        pause_at: usize,
+        pause: Option<Box<dyn FnOnce()>>,
+        focused: usize,
+        fragment: bool,
+    }
+
+    impl Script {
+        fn call(&mut self) {
+            self.calls += 1;
+            if self.calls == self.pause_at {
+                self.pause.take().unwrap()();
+            }
+        }
+
+        fn snapshot(&self) -> Snapshot {
+            let count = if self.fragment { 1 } else { 3 };
+            let reading = if self.fragment { "あい" } else { "かな" };
+            Snapshot {
+                consumed: true,
+                converting: true,
+                focused_segment: self.focused,
+                preedit: Preedit {
+                    segments: (0..count)
+                        .map(|i| Segment {
+                            reading: reading.into(),
+                            value: "仮名".into(),
+                            focused: i == self.focused,
+                            value_utf16: 2,
+                        })
+                        .collect(),
+                    cursor_utf16: 2 * count as u32,
+                },
+                candidates: ["仮名", "かな"]
+                    .map(|value| FocusCandidate {
+                        reading: reading.into(),
+                        value: value.into(),
+                        annotation: String::new(),
+                        transliteration: false,
+                        history_deletable: false,
+                    })
+                    .into(),
+                ..Default::default()
+            }
+        }
+    }
+
+    impl ConversionEngine for Script {
+        fn create_session(&mut self) -> Result<SessionId> {
+            Ok(SessionId::scripted(1))
+        }
+        fn delete_session(&mut self, _: SessionId) -> Result<()> {
+            self.deletes += 1;
+            Ok(())
+        }
+        fn set_privacy(&mut self, _: Privacy) -> Result<()> {
+            Ok(())
+        }
+        fn restore(&mut self, _: SessionId, reading: &str) -> Result<Snapshot> {
+            self.call();
+            self.focused = 0;
+            self.fragment = reading == "あい";
+            Ok(Snapshot::default())
+        }
+        fn key(&mut self, _: SessionId, key: &Key, _: &str) -> Result<Snapshot> {
+            self.call();
+            self.focused += usize::from(key.special == SpecialKey::Right as i32);
+            Ok(self.snapshot())
+        }
+        fn reset(&mut self, _: SessionId) -> Result<()> {
+            self.call();
+            Ok(())
+        }
+        fn select(&mut self, _: SessionId, _: &str) -> Result<Snapshot> {
+            Ok(self.snapshot())
+        }
+        fn add_history(&mut self, _: &str, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn delete_candidate_history(&mut self, _: SessionId, _: &str) -> Result<Snapshot> {
+            unreachable!()
+        }
+        fn submit(&mut self, _: SessionId) -> Result<Snapshot> {
+            unreachable!()
+        }
+        fn undo_learning(&mut self, _: SessionId) -> Result<()> {
+            unreachable!()
+        }
+        fn sync(&mut self) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_key_repeated_conversion_or_focus_change_leaves_only_cleanup_before_the_latest_search() {
+        let typing = Key {
+            text: "あ".into(),
+            ..Default::default()
+        };
+        let space = super::super::key(SpecialKey::Space);
+        // Hold restore, conversion and the first segment move in turn.
+        for (pause_at, key) in [(1, None), (2, Some(typing)), (3, Some(space))] {
+            let (tx, requests) = Requests::channel();
+            let mut worker = Worker::new(Path::new("unused"));
+            worker.jobs = Some(tx);
+            let mut live = crate::Engine::new(Script::default(), None);
+            let id = live.open(&ipc::Hello::for_input()).unwrap().connection;
+            let mut session = live.sessions.remove(&id).unwrap();
+            let shown = live.backend.snapshot();
+            live.refresh_choices(&mut session, &shown);
+            session.snapshot = shown;
+            let revision = session.revision;
+            let preedit = &session.snapshot.preedit;
+            let mut pending = Pending::prepare(&session, "今日は".into(), false).unwrap();
+            pending.search = worker.submit(preedit, &pending, TEST_POLICY, model());
+            assert!(pending.search.is_some());
+            session.sentence = Some(pending);
+            live.sessions.insert(id, session);
+
+            let (ready, started) = mpsc::sync_channel(1);
+            let (resume, gate) = mpsc::sync_channel(1);
+            let thread = std::thread::spawn(move || {
+                let mut backend = Script {
+                    pause_at,
+                    pause: Some(Box::new(move || {
+                        ready.send(()).unwrap();
+                        gate.recv_timeout(WAIT).unwrap();
+                    })),
+                    ..Default::default()
+                };
+                let old = requests.next(&mut Some(()), IDLE).unwrap();
+                requests.explore(&old, &mut backend);
+                assert_eq!((backend.calls, backend.deletes), (pause_at, 1));
+                let latest = requests.next(&mut Some(()), IDLE).unwrap();
+                requests.explore(&latest, &mut backend);
+                // A complete search uses restore, conversion and two moves.
+                assert_eq!((backend.calls, backend.deletes), (pause_at + 4, 2));
+            });
+            started.recv_timeout(WAIT).unwrap();
+            let body = match key {
+                Some(key) => ipc::request::Body::Key(ipc::KeyRequest {
+                    revision: Some(revision),
+                    event_seq: 1,
+                    key: Some(key),
+                    context: Some(ipc::Context {
+                        privacy: Privacy::Normal as i32,
+                        ..Default::default()
+                    }),
+                    passed_through: false,
+                }),
+                None => ipc::request::Body::Reset(ipc::Reset { context: 2 }),
+            };
+            live.handle(id, ipc::Request { body: Some(body) }).unwrap();
+            assert!(live.sessions[&id].sentence.is_none());
+            assert_eq!(live.backend.deletes, 0);
+            for _ in 0..8 {
+                drop(submit(&mut worker, Instant::now() + WAIT));
+            }
+            let latest = worker
+                .submit(
+                    &live.backend.snapshot().preedit,
+                    &Pending {
+                        context: "今日は".into(),
+                        ..self::pending(Instant::now() + WAIT)
+                    },
+                    TEST_POLICY,
+                    model(),
+                )
+                .unwrap();
+            resume.send(()).unwrap();
+            assert!(matches!(
+                latest.result.recv_timeout(WAIT),
+                Ok(Scan::Finished(Some(_), _))
+            ));
+            thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn dropping_a_ticket_during_a_fragment_skips_the_remaining_calls_and_the_other_half() {
+        let (tx, requests) = Requests::channel();
+        let mut worker = Worker::new(Path::new("unused"));
+        worker.jobs = Some(tx);
+        let mut probe = Script::default();
+        let displayed = probe.snapshot().preedit;
+        let _initial = worker
+            .submit(
+                &displayed,
+                &Pending {
+                    context: "今日は".into(),
+                    ..self::pending(Instant::now() + WAIT)
+                },
+                TEST_POLICY,
+                model(),
+            )
+            .unwrap();
+        let initial = requests.next(&mut Some(()), IDLE).unwrap();
+        let input = initial.ready().unwrap();
+        let mut proposals = alternatives(
+            &mut probe,
+            &input.preedit,
+            &input.context,
+            input.years,
+            &input.policy,
+            || Some(()),
+        )
+        .unwrap();
+        let parts = [Segment {
+            reading: "あいあい".into(),
+            value: "仮名".into(),
+            ..Default::default()
+        }];
+        // There is a cut between the two pairs. Cancel during reset,
+        // restore or conversion of the first pair, without a wall-clock race.
+        for pause_at in 1..=3 {
+            let ticket = submit(&mut worker, Instant::now() + WAIT);
+            let request = requests.next(&mut Some(()), IDLE).unwrap();
+            let mut backend = Script {
+                pause_at,
+                pause: Some(Box::new(move || drop(ticket))),
+                ..Default::default()
+            };
+            let splits = search::resegment(
+                &mut backend,
+                SessionId::scripted(1),
+                &parts,
+                &mut proposals[0],
+                Instant::now() + WAIT,
+                &|| (request.input.strong_count() > 0).then_some(()),
+            );
+            assert!(splits.is_empty());
+            assert_eq!(backend.calls, pause_at);
+        }
+    }
+
+    #[test]
+    fn a_request_arriving_during_idle_cleanup_survives_on_the_same_channel() {
+        struct Child(SyncSender<()>, Receiver<()>);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+                let _ = self.1.recv_timeout(WAIT);
+            }
+        }
+        let (tx, requests) = Requests::channel();
+        let mut worker = Worker::new(Path::new("unused"));
+        worker.jobs = Some(tx);
+        let (closing, started) = mpsc::sync_channel(1);
+        let (resume, gate) = mpsc::sync_channel(1);
+        let scratch = tempfile::tempdir().unwrap();
+        let profile = tempfile::tempdir_in(scratch.path()).unwrap();
+        let mut process = Some((Child(closing, gate), profile));
+        // A queued request can reuse the existing process. Its execution
+        // does not run an idle timer on another thread.
+        let _active = submit(&mut worker, Instant::now() + WAIT);
+        assert!(requests.next(&mut process, IDLE).is_some());
+        assert!(process.is_some());
+        let thread = std::thread::spawn(move || {
+            let next = requests.next(&mut process, Duration::ZERO).unwrap();
+            assert!(process.is_none());
+            let _ = next
+                .reply
+                .send(Scan::Finished(None, RefinementOutcome::Unspecified));
+        });
+        started.recv_timeout(WAIT).unwrap();
+        assert_eq!(entries(scratch.path()), 1);
+        let ticket = submit(&mut worker, Instant::now() + WAIT);
+        resume.send(()).unwrap();
+        assert!(matches!(
+            ticket.result.recv_timeout(WAIT),
+            Ok(Scan::Finished(None, RefinementOutcome::Unspecified))
+        ));
+        thread.join().unwrap();
+        assert_eq!(entries(scratch.path()), 0);
+    }
+
+    #[test]
+    fn stopping_with_a_queued_request_does_not_start_a_probe() {
+        let (tx, requests) = Requests::channel();
+        let mut worker = Worker::new(Path::new("unused"));
+        worker.jobs = Some(tx);
+        let queued = submit(&mut worker, Instant::now() + WAIT);
+        worker.stop();
+        assert!(requests.next(&mut None::<()>, IDLE).is_none());
+        assert!(matches!(
+            queued.poll(),
+            Scan::Finished(None, RefinementOutcome::Unavailable)
+        ));
+    }
+
+    #[test]
+    fn an_expired_request_does_not_start_a_probe_and_a_failed_start_leaves_no_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let scratch = temp.path().join("probe");
+        let mut worker = Worker::new(&temp.path().join("absent-worker"));
+        worker.keep_profiles_in(scratch.clone());
+        let expired = submit(&mut worker, Instant::now());
+        assert!(matches!(
+            expired.result.recv_timeout(WAIT),
+            Ok(Scan::Finished(None, RefinementOutcome::TimedOut))
+        ));
+        assert!(!scratch.exists());
+        let next = submit(&mut worker, Instant::now() + WAIT);
+        assert!(matches!(
+            next.result.recv_timeout(WAIT),
+            Ok(Scan::Finished(None, RefinementOutcome::Unavailable))
+        ));
+        assert!(scratch.is_dir());
+        assert_eq!(entries(&scratch), 0);
+        worker.stop();
+    }
+
+    #[test]
+    #[ignore = "requires the locked Mozc worker"]
+    fn idle_and_disabling_ai_release_only_the_search_worker() {
+        let temp = tempfile::tempdir().unwrap();
+        let scratch = temp.path().join("probe");
+        let live = tempfile::tempdir_in(temp.path()).unwrap();
+        let binary = kanade_mozc::default_worker();
+        let mut engine = crate::Engine::new(Mozc::start(&binary, live.path()).unwrap(), None);
+        engine.configure(crate::config::Config {
+            llm: true,
+            ..Default::default()
+        });
+        let worker = engine.probe.as_mut().unwrap();
+        let (tx, requests) = Requests::channel();
+        worker.jobs = Some(tx);
+        let root = scratch.clone();
+        let thread = std::thread::spawn(move || {
+            run(&binary, Some(&root), requests, Duration::from_secs(1));
+        });
+        let search = |worker: &mut Worker| {
+            let ticket = submit(worker, Instant::now() + WAIT);
+            assert!(
+                matches!(ticket.result.recv_timeout(WAIT).unwrap(), Scan::Finished(_, outcome) if !matches!(outcome, RefinementOutcome::TimedOut | RefinementOutcome::Unavailable))
+            );
+            std::fs::read_dir(&scratch)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path()
+        };
+        let first = search(worker);
+        assert!(search(worker) == first);
+        let limit = Instant::now() + WAIT;
+        while first.exists() && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(entries(&scratch), 0);
+        assert!(engine.backend.running().unwrap());
+
+        // An unusable scratch directory blocks a restart; it must not
+        // redirect the search to another profile or end the live process.
+        std::fs::remove_dir(&scratch).unwrap();
+        std::fs::write(&scratch, []).unwrap();
+        let failed = submit(worker, Instant::now() + WAIT);
+        assert!(matches!(
+            failed.result.recv_timeout(WAIT),
+            Ok(Scan::Finished(None, RefinementOutcome::Unavailable))
+        ));
+        assert!(engine.backend.running().unwrap());
+        std::fs::remove_file(&scratch).unwrap();
+        std::thread::sleep(RETRY_DELAY);
+        assert!(search(worker) != first);
+
+        engine.configure(crate::config::Config {
+            llm: false,
+            ..Default::default()
+        });
+        thread.join().unwrap();
+        assert_eq!(entries(&scratch), 0);
+        assert!(engine.backend.running().unwrap());
     }
 }

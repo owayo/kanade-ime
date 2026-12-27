@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Exercise the same ACK, background queue and preview poll as a native client.
-use super::{Input, Request as Search, Worker, alternatives};
+use super::{Input, Request as Search, Requests, Worker, alternatives};
 use crate::{Engine, config::Config, sentence::TEST_POLICY};
 use kanade_ipc::*;
 use kanade_llm::{Job, Poll, Rerank, limits};
@@ -8,11 +8,25 @@ use kanade_mozc::{ConversionEngine, FocusCandidate, Result, SessionId, Snapshot}
 use std::{
     sync::{
         Arc, Mutex,
-        mpsc::{self, Receiver, SyncSender},
+        mpsc::{self, SyncSender},
     },
     thread,
     time::{Duration, Instant},
 };
+
+impl Requests {
+    fn take(&self) -> Option<Search> {
+        self.owner.upgrade()?.pending.lock().ok()?.take()
+    }
+    fn try_recv(&self) -> Option<Search> {
+        self.jobs.try_recv().ok()?;
+        self.take()
+    }
+    fn recv_timeout(&self, timeout: Duration) -> Option<Search> {
+        self.jobs.recv_timeout(timeout).ok()?;
+        self.take()
+    }
+}
 
 struct Conversion;
 
@@ -91,13 +105,14 @@ struct Trace {
     search: Option<Instant>,
     found: Option<Instant>,
     started: Vec<Instant>,
+    counts: Vec<usize>,
     finished: Vec<Instant>,
     takes: usize,
     cancelled: usize,
 }
 
 #[derive(Clone, Default)]
-struct Model {
+pub(super) struct Model {
     trace: Arc<Mutex<Trace>>,
     delay: Duration,
     pending: Option<SyncSender<()>>,
@@ -113,6 +128,7 @@ impl Model {
             &input.context,
             input.years,
             &input.policy,
+            || Some(()),
         );
         self.trace.lock().unwrap().found = Some(Instant::now());
         Ok(proposals)
@@ -120,9 +136,10 @@ impl Model {
 }
 
 impl Rerank for Model {
-    fn submit(&self, _: Job) -> Option<u64> {
+    fn submit(&self, job: Job) -> Option<u64> {
         let mut trace = self.trace.lock().unwrap();
         trace.started.push(Instant::now());
+        trace.counts.push(job.candidates.len());
         Some(trace.started.len() as u64)
     }
     fn take(&self, id: u64) -> Poll {
@@ -138,7 +155,11 @@ impl Rerank for Model {
         // only asks for it later. Include that wait in time to display.
         let ready = trace.started[id as usize - 1] + self.delay;
         trace.finished.push(ready);
-        Poll::Ready(vec![Some(-40.0), Some(0.0)])
+        let mut scores = vec![Some(-40.0); trace.counts[id as usize - 1]];
+        if let Some(second) = scores.get_mut(1) {
+            *second = Some(0.0);
+        }
+        Poll::Ready(scores)
     }
     fn cancel(&self, _: u64) {
         self.trace.lock().unwrap().cancelled += 1;
@@ -154,7 +175,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(model: Model) -> (Self, Receiver<Search>) {
+    fn new(model: Model) -> (Self, Requests) {
         let mut engine = Engine::new(Conversion, None);
         engine.set_preview(TEST_POLICY);
         engine.set_reranker(Some(Box::new(model)));
@@ -163,7 +184,7 @@ impl Fixture {
             llm: true,
             ..Config::default()
         });
-        let (tx, rx) = mpsc::sync_channel(1);
+        let (tx, rx) = Requests::channel();
         let mut worker = Worker::new(std::path::Path::new("synthetic"));
         worker.jobs = Some(tx);
         engine.probe = Some(worker);
@@ -255,13 +276,13 @@ impl Fixture {
 #[test]
 fn only_a_successful_ack_starts_one_search_without_a_poll() {
     let (mut f, requests) = Fixture::new(Model::default());
-    assert!(requests.try_recv().is_err());
+    assert!(requests.try_recv().is_none());
     assert!(matches!(f.send(f.poll.clone()), Some(response::Body::Candidates(u)) if u.pending));
-    assert!(requests.try_recv().is_err());
+    assert!(requests.try_recv().is_none());
     assert!(f.send(f.ack.clone()).is_none());
     let _search = requests.recv_timeout(Duration::from_secs(1)).unwrap();
     assert!(f.send(f.ack.clone()).is_none());
-    assert!(requests.try_recv().is_err());
+    assert!(requests.try_recv().is_none());
 
     let (mut f, requests) = Fixture::new(Model::default());
     let request::Body::Ack(mut ack) = f.ack else {
@@ -275,10 +296,10 @@ fn only_a_successful_ack_starts_one_search_without_a_poll() {
         f.engine.handle(f.connection, request),
         Err(failure::Code::Unavailable)
     ));
-    assert!(requests.try_recv().is_err());
+    assert!(requests.try_recv().is_none());
 }
 
-fn worker(requests: Receiver<Search>, model: Model) -> thread::JoinHandle<()> {
+fn worker(requests: Requests, model: Model) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let request = requests.recv_timeout(Duration::from_secs(2)).unwrap();
         request.execute(|input, deadline| model.search(input, deadline));
@@ -347,7 +368,7 @@ fn a_late_ack_keeps_the_original_deadlines_and_expired_answers_are_discarded() {
     let (mut f, requests) = Fixture::new(Model::default());
     f.age(limits::RESULT_TTL_MS + 1);
     f.send(f.ack.clone());
-    assert!(requests.try_recv().is_err());
+    assert!(requests.try_recv().is_none());
 }
 
 #[test]

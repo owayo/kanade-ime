@@ -1420,6 +1420,7 @@ fn alternatives<C: ConversionEngine>(
     context: &str,
     years: bool,
     policy: &Preview,
+    check: impl Fn() -> Option<()>,
 ) -> Option<Vec<Proposal>> {
     let parts = &original.segments;
     let whole = reading(original);
@@ -1429,9 +1430,14 @@ fn alternatives<C: ConversionEngine>(
         None
     };
     let split_deadline = Instant::now() + Duration::from_millis(80);
+    check()?;
     let probe = backend.create_session().ok()?;
+    // Finish the current exchange before observing cancellation. All exits
+    // from collect still delete the disposable session below.
     let collect = |backend: &mut C| -> Option<Vec<Proposal>> {
+        check()?;
         backend.restore(probe, &whole).ok()?;
+        check()?;
         let mut snap = backend.key(probe, &key(SpecialKey::Space), context).ok()?;
         let mut lists = Vec::with_capacity(parts.len());
         let job = Job {
@@ -1442,6 +1448,7 @@ fn alternatives<C: ConversionEngine>(
             candidates: Vec::new(),
         };
         for pos in 0..parts.len() {
+            check()?;
             if !snap.converting
                 || snap.commit.is_some()
                 || snap.focused_segment != pos
@@ -1480,6 +1487,7 @@ fn alternatives<C: ConversionEngine>(
                 lists.push(list);
             }
             if pos + 1 < parts.len() {
+                check()?;
                 snap = backend.key(probe, &key(SpecialKey::Right), context).ok()?;
             }
         }
@@ -1493,15 +1501,15 @@ fn alternatives<C: ConversionEngine>(
             Some((parts, lists)) => (parts.as_slice(), lists.as_slice()),
             None => (parts.as_slice(), lists.as_slice()),
         };
-        let found = if whole.contains(['、', '。']) {
-            clause::proposals(parts, lists, &job, policy, |segments, p| {
-                search::resegment(backend, probe, segments, p, split_deadline)
-            })
-        } else {
-            scored_windows(parts, lists, &job, MAX_WINDOWS, policy, |segments, p| {
-                search::resegment(backend, probe, segments, p, split_deadline)
-            })
+        let resegment = |segments: &[Segment], p: &mut Proposal| {
+            search::resegment(backend, probe, segments, p, split_deadline, &check)
         };
+        let found = if whole.contains(['、', '。']) {
+            clause::proposals(parts, lists, &job, policy, resegment)
+        } else {
+            scored_windows(parts, lists, &job, MAX_WINDOWS, policy, resegment)
+        };
+        check()?;
         (!found.is_empty()).then_some(found)
     };
     let result = collect(backend);
@@ -1675,7 +1683,8 @@ impl Pending {
                 return Scan::Finished(None, refine::unscored(Some(llm)));
             }
             let years = self.year.is_some();
-            let proposals = alternatives(backend, preedit, &self.context, years, policy);
+            let proposals =
+                alternatives(backend, preedit, &self.context, years, policy, || Some(()));
             self.inline = proposals
                 .and_then(|items| Scoring::new(items, self.started, &self.context, years))
                 .map(Box::new);

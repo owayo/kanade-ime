@@ -215,9 +215,12 @@ fn fragment<C: ConversionEngine>(
     probe: kanade_mozc::SessionId,
     kana: &str,
     context: &str,
+    check: &impl Fn() -> Option<()>,
 ) -> Option<Vec<String>> {
     backend.reset(probe).ok()?;
+    check()?;
     backend.restore(probe, kana).ok()?;
+    check()?;
     let snap = backend.key(probe, &key(SpecialKey::Space), context).ok()?;
     if !snap.converting
         || snap.commit.is_some()
@@ -251,11 +254,12 @@ pub(super) fn resegment<C: ConversionEngine>(
     parts: &[Segment],
     p: &mut Proposal,
     deadline: Instant,
+    check: &impl Fn() -> Option<()>,
 ) -> Vec<Split> {
     let cuts = cuts(parts);
     let mut splits = Vec::new();
     for (index, &(_, mut pos, offset)) in cuts.iter().enumerate() {
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || check().is_none() {
             break;
         }
         let (a, b) = parts[pos].reading.split_at(offset);
@@ -271,13 +275,13 @@ pub(super) fn resegment<C: ConversionEngine>(
                 end += 1;
             }
         }
-        let Some(left) = fragment(backend, probe, &first, &p.job.context) else {
+        let Some(left) = fragment(backend, probe, &first, &p.job.context, check) else {
             continue;
         };
-        if Instant::now() >= deadline {
+        if Instant::now() >= deadline || check().is_none() {
             break;
         }
-        let Some(right) = fragment(backend, probe, &second, "") else {
+        let Some(right) = fragment(backend, probe, &second, "", check) else {
             continue;
         };
         for (i, a) in left.iter().enumerate() {
