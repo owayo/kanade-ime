@@ -257,13 +257,11 @@ pub struct Record {
     #[serde(default)]
     pub last_selected: u64,
 }
-#[derive(Clone)]
 struct SelectionUndo {
     id: u64,
     version: u64,
     previous: Option<Record>,
 }
-#[derive(Clone)]
 enum Change {
     Correction(u64),
     Selection(SelectionUndo),
@@ -432,14 +430,8 @@ impl Store {
         selections: Vec<Word>,
         corrections: impl IntoIterator<Item = (Correction, bool)>,
         time: u64,
-        saved_len: Option<usize>,
+        mut bytes: Option<usize>,
     ) -> Vec<Change> {
-        // A legacy file need not be in the encoder's canonical form. Measure
-        // it once and use the actual byte count from subsequent saves.
-        let Some(mut bytes) = saved_len.or_else(|| serde_json::to_vec(self).ok().map(|v| v.len()))
-        else {
-            return vec![];
-        };
         let mut changes = vec![];
         let mut touched = BTreeMap::new();
         for word in selections {
@@ -511,6 +503,9 @@ impl Store {
                 changes.push(Change::Correction(id));
             }
         }
+        if changes.is_empty() {
+            return changes;
+        }
         for reading in touched.keys() {
             if let Some(entry) = self.index.get_mut(reading) {
                 Arc::make_mut(entry).refresh(&self.records);
@@ -522,8 +517,14 @@ impl Store {
         &mut self,
         record: Record,
         version: u64,
-        bytes: &mut usize,
+        bytes: &mut Option<usize>,
     ) -> io::Result<Option<Record>> {
+        // Measure legacy data in canonical form only on the first attempted
+        // insertion. A batch of invalid or blocked words needs no encoding.
+        let bytes = match bytes {
+            Some(len) => len,
+            None => bytes.insert(serde_json::to_vec(self)?.len()),
+        };
         // Even a choice rejected for size consumes its sequence number.
         *bytes += version.to_string().len() - self.next_id.to_string().len();
         self.next_id = version;
@@ -549,7 +550,7 @@ impl Store {
         }
         Ok(previous)
     }
-    fn undo_selection(&mut self, undo: SelectionUndo) {
+    fn undo_selection(&mut self, undo: &SelectionUndo) {
         let Some(current) = self.records.get_mut(&undo.id) else {
             return;
         };
@@ -560,8 +561,8 @@ impl Store {
             current.selection_count = current.selection_count.saturating_sub(1);
         } else {
             self.records.remove(&undo.id);
-            if let Some(record) = undo.previous {
-                self.records.insert(record.id, record);
+            if let Some(record) = &undo.previous {
+                self.records.insert(record.id, record.clone());
             }
         }
     }
@@ -984,8 +985,9 @@ mod tests {
             d.confirmed(1, 1, commit("構成"), Privacy::Normal, 0)
                 .is_empty()
         );
-        assert_eq!(d.deletion(1, 0, Evidence::Strong, 1), Some(1));
-        let learned = d.confirmed(2, 1, commit("校正"), Privacy::Normal, 2);
+        assert_eq!(d.deletion(1, 1, Evidence::Strong, 1), Some(1));
+        assert_eq!(d.deletion(1, 0, Evidence::Strong, 2), Some(1));
+        let learned = d.confirmed(2, 1, commit("校正"), Privacy::Normal, 3);
         assert_eq!(learned.len(), 1);
         assert_eq!(learned[0].rejected.as_deref(), Some("構成"));
     }
