@@ -1332,6 +1332,49 @@ mod tests {
         reload(true, "Second");
     }
     #[test]
+    fn project_monitoring_edit_keeps_candidates_until_a_successful_reload() {
+        use kanade_indexer::{Registry, directory_binding, write_json};
+        use manage::Action::{EditProject, ReloadProjects};
+        use serde_json::{Value, json};
+        let managed = Managed::new(&[]);
+        let folder = managed.approve_project();
+        let data = folder.parent().unwrap();
+        let mut registry = Registry::load(data).unwrap();
+        let project = &mut registry.projects[0];
+        project.directory_binding = Some(directory_binding(&project.root).unwrap());
+        // Windows permits disabling monitoring but not enabling it.
+        let enabled = !cfg!(windows);
+        project.monitoring = !enabled;
+        registry.save(data).unwrap();
+
+        let current = folder.join("current.json");
+        let reload = || managed.ask(ReloadProjects, Value::Null).unwrap();
+        let check = |reply: Value, reloaded: bool, expected: &str| {
+            assert_eq!(reply["reloaded"], reloaded);
+            let catalog = managed.projects.try_recv().unwrap();
+            assert_eq!(catalog.lookup("com.example.Editor", "サンプル"), [expected]);
+            assert!(catalog.lookup("com.example.Other", "サンプル").is_empty());
+        };
+        write_generation(&folder, 1, "First");
+        write_json(&current, &1u64).unwrap();
+        check(reload(), true, "First");
+
+        std::fs::remove_file(folder.join("generation-1.json")).unwrap();
+        let edit = json!({
+            "revision": registry.revision, "id": "sample", "approval": 91,
+            "operation": {"kind": "set_monitoring", "enabled": enabled}
+        });
+        let saved = managed.ask(EditProject, edit).unwrap();
+        assert_eq!(saved["result"], "applied");
+        assert_eq!(saved["listing"]["projects"][0]["monitoring"], enabled);
+        check(saved, false, "First");
+        check(reload(), false, "First");
+
+        write_generation(&folder, 2, "Second");
+        write_json(&current, &2u64).unwrap();
+        check(reload(), true, "Second");
+    }
+    #[test]
     fn project_edit_reports_a_saved_change_even_when_reload_needs_a_retry() {
         use kanade_indexer::write_json;
         use manage::Action::{EditProject, ListProjects, ReloadProjects};

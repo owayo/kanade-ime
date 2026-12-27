@@ -54,7 +54,6 @@ pub struct Generation {
 pub struct Catalog {
     projects: Vec<ProjectTerms>,
 }
-#[derive(Clone)]
 struct ProjectTerms {
     project: Project,
     terms: BTreeMap<String, Vec<String>>,
@@ -378,6 +377,28 @@ fn directory_matches(root: &Path, expected: &str) -> bool {
 pub fn directory_binding(root: &Path) -> Result<String> {
     Ok(RootIdentity::capture(root)?.binding)
 }
+impl Project {
+    fn can_reuse_terms_from(&self, previous: &Self) -> bool {
+        // Monitoring only schedules scans. Require an explicit choice for every new field.
+        let Self {
+            id,
+            approval,
+            root,
+            directory_binding,
+            monitoring: _,
+            apps,
+            enabled,
+            readings,
+        } = self;
+        id == &previous.id
+            && approval == &previous.approval
+            && root == &previous.root
+            && directory_binding == &previous.directory_binding
+            && apps == &previous.apps
+            && enabled == &previous.enabled
+            && readings == &previous.readings
+    }
+}
 impl Catalog {
     pub fn load(data: &Path) -> Result<Self> {
         Self::refresh(data, &Self::default()).map(|(catalog, _)| catalog)
@@ -394,18 +415,24 @@ impl Catalog {
             {
                 continue;
             }
-            match project_terms(data, project) {
-                Ok(terms) => catalog.projects.push(ProjectTerms {
-                    project: project.clone(),
-                    terms,
-                }),
+            let terms = match project_terms(data, project) {
+                Ok(terms) => terms,
                 Err(_) => {
                     retry = true;
-                    if let Some(old) = previous.projects.iter().find(|p| &p.project == project) {
-                        catalog.projects.push(old.clone());
-                    }
+                    let Some(old) = previous
+                        .projects
+                        .iter()
+                        .find(|p| project.can_reuse_terms_from(&p.project))
+                    else {
+                        continue;
+                    };
+                    old.terms.clone()
                 }
-            }
+            };
+            catalog.projects.push(ProjectTerms {
+                project: project.clone(),
+                terms,
+            });
         }
         ensure!(
             Registry::load(data)? == registry,
@@ -572,6 +599,90 @@ mod tests {
             std::os::unix::fs::symlink(temp.path().join("old"), &root).unwrap();
             assert!(!identity.matches(&root));
         }
+    }
+    #[test]
+    fn monitoring_changes_retain_terms_only_for_the_same_approval_until_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let root = dir.path().join("source");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let mut registry = Registry {
+            revision: 0,
+            projects: vec![Project {
+                id: "sample".into(),
+                approval: 7,
+                root: root.clone(),
+                directory_binding: Some(directory_binding(&root).unwrap()),
+                monitoring: false,
+                apps: vec!["editor".into()],
+                enabled: true,
+                readings: BTreeMap::new(),
+            }],
+        };
+        registry.save(&data).unwrap();
+        let folder = data.join("sample");
+        let publish = |generation, value: &str| {
+            let term = Term {
+                reading: "サンプル".into(),
+                value: value.into(),
+            };
+            write_json(
+                &folder.join(format!("generation-{generation}.json")),
+                &Generation {
+                    generation,
+                    approval: 7,
+                    files: [("source.rs".into(), vec![term])].into(),
+                },
+            )
+            .unwrap();
+            write_json(&folder.join("current.json"), &generation).unwrap();
+        };
+        publish(1, "First");
+        let mut catalog = Catalog::load(&data).unwrap();
+        assert_eq!(catalog.lookup("editor", "サンプル"), ["First"]);
+        std::fs::write(folder.join("generation-1.json"), "{").unwrap();
+        for monitoring in [true, false] {
+            registry.projects[0].monitoring = monitoring;
+            registry.save(&data).unwrap();
+            let (retained, retry) = Catalog::refresh(&data, &catalog).unwrap();
+            assert!(retry);
+            assert_eq!(retained.lookup("editor", "サンプル"), ["First"]);
+            assert_eq!(retained.projects[0].project.monitoring, monitoring);
+            catalog = retained;
+        }
+
+        publish(2, "Second");
+        let (recovered, retry) = Catalog::refresh(&data, &catalog).unwrap();
+        assert!(!retry);
+        assert_eq!(recovered.lookup("editor", "サンプル"), ["Second"]);
+
+        let approved = registry.projects[0].clone();
+        std::fs::remove_file(folder.join("generation-2.json")).unwrap();
+        registry.projects[0].enabled = false;
+        registry.save(&data).unwrap();
+        let (disabled, retry) = Catalog::refresh(&data, &recovered).unwrap();
+        assert!(!retry);
+        assert!(disabled.lookup("editor", "サンプル").is_empty());
+        registry.projects.clear();
+        registry.save(&data).unwrap();
+        let (revoked, retry) = Catalog::refresh(&data, &recovered).unwrap();
+        assert!(!retry);
+        assert!(revoked.lookup("editor", "サンプル").is_empty());
+
+        // A replacement directory at the same path cannot inherit the old terms.
+        registry.projects.push(approved);
+        registry.projects[0].monitoring = true;
+        registry.save(&data).unwrap();
+        std::fs::rename(&root, dir.path().join("previous")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let (replaced, _) = Catalog::refresh(&data, &recovered).unwrap();
+        assert!(replaced.lookup("editor", "サンプル").is_empty());
+        registry.projects[0].directory_binding = Some(directory_binding(&root).unwrap());
+        registry.save(&data).unwrap();
+        let (rebound, retry) = Catalog::refresh(&data, &recovered).unwrap();
+        assert!(retry);
+        assert!(rebound.lookup("editor", "サンプル").is_empty());
     }
     #[test]
     fn generations_are_scoped_to_approved_applications() {
