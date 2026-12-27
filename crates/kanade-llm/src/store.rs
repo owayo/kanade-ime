@@ -171,6 +171,8 @@ pub enum Reason {
     ModelUnsupported,
     /// The stored consent is not a consent to the current terms.
     ConsentChanged,
+    /// Removal left files behind, possibly without a readable install record.
+    RemovalFailed,
 }
 
 impl Evidence {
@@ -399,14 +401,13 @@ impl Store {
     }
     /// Deletes the model and every record. Missing files are not an error.
     pub fn remove(&self) -> io::Result<()> {
-        let model = self.model_path();
-        read_only(&model, false);
-        for path in [
-            self.dir.join(QUALIFICATION),
-            self.dir.join(INSTALL),
-            model,
-            self.dir.join("model.import"),
-        ] {
+        // Keep the install record discoverable across restarts until the
+        // last file it describes has been removed.
+        for name in [QUALIFICATION, "model.import", MODEL, INSTALL] {
+            let path = self.dir.join(name);
+            if name == MODEL {
+                read_only(&path, false);
+            }
             match fs::remove_file(path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}

@@ -81,7 +81,13 @@ impl Status {
                 .as_ref()
                 .is_some_and(|job| !matches!(job.phase.as_str(), "done" | "failed"))
     }
+    pub fn can_retry_removal(&self) -> bool {
+        self.reason == "removal_failed" && !self.busy()
+    }
     pub fn message(&self) -> &'static str {
+        if self.can_retry_removal() {
+            return "モデルの削除を完了できませんでした。ファイルへのアクセスを確認して、削除を再試行してください。";
+        }
         if self.state == "loading" {
             return "モデルの導入状態を確認しています。";
         }
@@ -473,6 +479,24 @@ mod tests {
         state.installed.as_mut().unwrap().consent_current = false;
         assert!(state.needs_import());
         assert!(!state.has_consent(&state.catalog[1]));
+    }
+    #[test]
+    fn removal_retry_does_not_require_a_readable_install_record_or_a_worker() {
+        let mut status = state();
+        assert!(!status.can_retry_removal());
+        status.state = "faulted".into();
+        status.reason = "removal_failed".into();
+        status.runtime = "missing".into();
+        assert!(status.can_retry_removal());
+        assert!(status.message().contains("削除を再試行"));
+        status.installed = Some(serde_json::from_str(r#"{"id":"fixture-a"}"#).unwrap());
+        assert!(status.can_retry_removal());
+        status.job = Some(Job {
+            phase: "queued".into(),
+            error: "none".into(),
+            copied: 0,
+        });
+        assert!(!status.can_retry_removal());
     }
     #[test]
     fn an_installed_file_is_named_only_as_the_model_it_is() {
