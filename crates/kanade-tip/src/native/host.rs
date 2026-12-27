@@ -4310,7 +4310,7 @@ fn check_imm_termination(
     finish(fresh)
 }
 
-fn hidden_desktop(check: impl FnOnce() -> Result<()> + Send + 'static) -> Result<()> {
+pub(super) fn hidden_desktop(check: impl FnOnce() -> Result<()> + Send + 'static) -> Result<()> {
     use windows::Win32::System::StationsAndDesktops::*;
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let name = windows::core::HSTRING::from(format!(
