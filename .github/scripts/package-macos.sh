@@ -7,7 +7,7 @@ esac
 test "$(uname -m)" = arm64
 : "${CODESIGN_IDENTITY:?A certificate identity is required}"
 test "$CODESIGN_IDENTITY" != -
-cargo xtask build-worker
+# Use the worker built by the calling workflow or Make target.
 cargo xtask bundle-macos
 # Remap build paths in the relocatable installer as in the native bundle.
 flags="${CARGO_ENCODED_RUSTFLAGS:-}"

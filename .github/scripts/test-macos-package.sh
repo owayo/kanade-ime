@@ -8,6 +8,25 @@ case "${1:-}" in
 esac
 folder=$(mktemp -d "${RUNNER_TEMP:?}/kanade-signing.XXXXXX")
 keychain="$folder/ci.keychain-db"
+trusted=false
+# Installation runs in the next step. Fail the build if the signer is still trusted.
+remove_ci_signer() {
+  local status=$?
+  if [ "$trusted" = true ]; then
+    sudo security remove-trusted-cert -d "$folder/cert.pem" || status=1
+  fi
+  if [ -f "$keychain" ]; then
+    security delete-keychain "$keychain" || status=1
+  fi
+  if [ "$trusted" = true ] && security verify-cert -q -L -p codeSign -c "$folder/cert.pem"; then
+    echo "::error::The temporary code signing certificate is still trusted"
+    status=1
+  fi
+  rm -rf "$folder"
+  exit "$status"
+}
+trap remove_ci_signer EXIT
+
 password=$(openssl rand -hex 24)
 identity='Kanade installer CI'
 # Downloads can outlive the runner and its signing key.
@@ -23,9 +42,12 @@ security unlock-keychain -p "$password" "$keychain"
 security import "$folder/ci.p12" -k "$keychain" -P "$password" -T /usr/bin/codesign
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
 security list-keychains -d user -s "$keychain" login.keychain-db
-sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$folder/cert.pem"
+# Register trust without copying the certificate into the system keychain.
+sudo security add-trusted-cert -d -r trustRoot -p codeSign "$folder/cert.pem"
+trusted=true
 if [ "${1:-}" = --pkg-only ]; then
-  CODESIGN_IDENTITY="$identity" KANADE_NOTARIZE=0 exec bash .github/scripts/package-macos.sh --preview-pkg
+  CODESIGN_IDENTITY="$identity" KANADE_NOTARIZE=0 bash .github/scripts/package-macos.sh --preview-pkg
+else
+  CODESIGN_IDENTITY="$identity" KANADE_NOTARIZE=0 bash .github/scripts/package-macos.sh
+  bash .github/scripts/package-macos-preview.sh artifacts/macos.noindex/Kanade.app
 fi
-CODESIGN_IDENTITY="$identity" KANADE_NOTARIZE=0 bash .github/scripts/package-macos.sh
-bash .github/scripts/package-macos-preview.sh artifacts/macos.noindex/Kanade.app
