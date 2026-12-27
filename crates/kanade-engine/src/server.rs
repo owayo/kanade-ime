@@ -343,6 +343,42 @@ fn contain(
         }
     }
 }
+/// Only the two immutable OnceLocks are independent of the worker's settings
+/// and profile. The scope joins the loader even on a failed start. If no
+/// thread is available, Engine::new still loads both before we bind.
+fn start_with_preload<T>(load: impl FnOnce() + Send, start: impl FnOnce() -> T) -> T {
+    std::thread::scope(|scope| {
+        let _ = std::thread::Builder::new().spawn_scoped(scope, load);
+        start()
+    })
+}
+
+fn start_worker(
+    worker: &Path,
+    profile: &Path,
+    input: kanade_mozc::InputSettings,
+) -> Result<Mozc, StartError> {
+    let started = Instant::now();
+    // The saved input settings are part of the configuration that makes the
+    // worker ready, within the budget of its start. It never serves with the
+    // defaults first, and nothing is written a second time for them.
+    let backend = Mozc::start_with(worker, profile, input).inspect_err(|failure| {
+        let stopped_at = Some((failure.stage, failure.outcome));
+        let detail = Detail::start(stopped_at, started.elapsed(), None)
+            .with_own_work(failure.own.verify, failure.own.spawn);
+        record_with(Event::FatalWorkerStart, detail);
+    })?;
+    // How long the first worker took is recorded as for a replacement. At
+    // sign-in it is most of the time before the engine serves anybody.
+    let own = backend.own_work();
+    let detail = Detail::start(None, started.elapsed(), None);
+    record_with(
+        Event::WorkerStarted,
+        detail.with_own_work(own.verify, own.spawn),
+    );
+    Ok(backend)
+}
+
 pub fn serve(path: &Path, worker: &Path, data: &Path) -> anyhow::Result<()> {
     #[cfg(unix)]
     let _lock = {
@@ -399,25 +435,14 @@ pub fn serve(path: &Path, worker: &Path, data: &Path) -> anyhow::Result<()> {
     let (settings, learning) = open_stores(data)?;
     let in_force = settings.clone().unwrap_or_else(config::Config::unreadable);
     let project_changes = kanade_indexer::watch::catalog_changes(&data.join("kanade/projects"));
-    let started = Instant::now();
-    // The saved input settings are part of the configuration that makes the
-    // worker ready, within the budget of its start. It never serves with the
-    // defaults first, and nothing is written a second time for them.
     let profile = data.join("mozc");
-    let backend = Mozc::start_with(worker, &profile, in_force.input()).inspect_err(|failure| {
-        let stopped_at = Some((failure.stage, failure.outcome));
-        let detail = Detail::start(stopped_at, started.elapsed(), None)
-            .with_own_work(failure.own.verify, failure.own.spawn);
-        record_with(Event::FatalWorkerStart, detail);
-    })?;
-    // How long the first worker took is recorded as for a replacement. At
-    // sign-in it is most of the time before the engine serves anybody.
-    let own = backend.own_work();
-    let detail = Detail::start(None, started.elapsed(), None);
-    record_with(
-        Event::WorkerStarted,
-        detail.with_own_work(own.verify, own.spawn),
-    );
+    let backend = start_with_preload(
+        || {
+            crate::english::Spellings::bundled();
+            kanade_emoji::Catalog::bundled();
+        },
+        || start_worker(worker, &profile, in_force.input()),
+    )?;
     let projects =
         Arc::new(kanade_indexer::Catalog::load(&data.join("kanade/projects")).unwrap_or_default());
     // Model records are read and the worker is started on background threads.
@@ -885,6 +910,44 @@ fn serve_management(
 mod tests {
     use super::*;
     use kanade_ipc::diagnostics::{Outcome, Step};
+    #[test]
+    fn dictionary_loading_overlaps_worker_start_and_finishes_even_if_it_fails() {
+        for outcome in [Ok(()), Err(Step::VerifyArtifact)] {
+            let (loading, entered) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            let (finished, completion) = mpsc::channel();
+            let limit = Duration::from_secs(5);
+            let result = start_with_preload(
+                move || {
+                    loading.send(()).unwrap();
+                    wait.recv_timeout(limit).unwrap();
+                    finished.send(()).unwrap();
+                },
+                || {
+                    entered.recv_timeout(limit).unwrap();
+                    release.send(()).unwrap();
+                    outcome
+                },
+            );
+            completion.try_recv().unwrap();
+            assert_eq!(result, outcome);
+        }
+    }
+    #[test]
+    fn unreadable_settings_do_not_bypass_worker_verification() {
+        let data = tempfile::tempdir().unwrap();
+        let settings = settings_file(data.path());
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        let broken = "learning = ";
+        std::fs::write(&settings, broken).unwrap();
+        let endpoint = data.path().join("run/engine.sock");
+        let missing = data.path().join("missing-worker");
+        let error = serve(&endpoint, &missing, data.path()).unwrap_err();
+        let failure = error.downcast_ref::<StartError>().unwrap();
+        assert_eq!(failure.stage, Step::VerifyArtifact);
+        assert!(!endpoint.exists());
+        assert_eq!(std::fs::read_to_string(settings).unwrap(), broken);
+    }
     #[test]
     #[ignore = "requires the locked Mozc worker"]
     fn an_abandoned_handshake_releases_its_session() {
