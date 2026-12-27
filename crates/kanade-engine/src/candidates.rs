@@ -746,7 +746,20 @@ impl<C: ConversionEngine> Engine<C> {
                 _ => return Ok(None),
             }
         };
-        let choice = session.choices.get(slot).cloned().ok_or(Code::Stale)?;
+        let choice = session.choices.get(slot).ok_or(Code::Stale)?;
+        if key.special == SpecialKey::Enter as i32
+            && key.text.is_empty()
+            && choice.source == CandidateSource::Mozc
+            && !choice.transliteration
+            && !session.snapshot.synthetic_preview
+        {
+            return self
+                .backend
+                .submit_selected(session.id, &session.snapshot, &choice.value)
+                .map(Some)
+                .map_err(|_| Code::Unavailable);
+        }
+        let choice = choice.clone();
         let result = self.choose(session, &choice, submit)?;
         // Enter は表示中の候補を確定するだけ。移動と数字で選んだ語は文書の反映通知まで保持する。
         if key.special != SpecialKey::Enter as i32 {

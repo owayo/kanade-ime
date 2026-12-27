@@ -8,6 +8,7 @@
 //! when a cold process under load answers late.
 use super::Step;
 use std::{
+    cell::Cell,
     io::Write,
     path::PathBuf,
     sync::atomic::{AtomicU32, Ordering},
@@ -32,6 +33,20 @@ pub(crate) fn hold_verification() {
     if let Some(delay) = planned.and_then(|delay| delay.parse().ok()) {
         std::thread::sleep(Duration::from_millis(delay));
     }
+}
+
+thread_local! {
+    static CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Successful synchronous exchanges on the calling test thread. This
+/// excludes parallel tests and never retains a request or reply.
+pub fn worker_calls() -> usize {
+    CALLS.get()
+}
+
+pub(super) fn count_call() {
+    CALLS.set(CALLS.get() + 1);
 }
 
 static LIVE_WORKERS: AtomicU32 = AtomicU32::new(0);

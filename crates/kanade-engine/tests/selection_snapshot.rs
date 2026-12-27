@@ -284,6 +284,28 @@ fn learned_commit(learning: &LearningService, anchor: &str) -> Editor {
 }
 
 #[test]
+fn enter_after_leaving_a_synthetic_preview_commits_the_restored_conversion() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = vocabulary(&temp);
+    let mut editor = editor(&learning, false, "こうせい");
+    editor.press("a", SpecialKey::None, "");
+    let page = editor.press("", SpecialKey::Space, "").candidates.unwrap();
+    let learned = page
+        .items
+        .iter()
+        .position(|c| c.source() == CandidateSource::Learned)
+        .unwrap();
+    assert!(learned > 0);
+    for _ in 0..learned {
+        editor.press("", SpecialKey::Down, "");
+    }
+    let restored = editor.press("", SpecialKey::Up, "").preedit.unwrap();
+    let commit = editor.press("", SpecialKey::Enter, "").commit.unwrap();
+    assert!(!commit.synthetic && commit.value == surface(&restored));
+    assert!(commit.value == page.items[learned - 1].value);
+}
+
+#[test]
 fn history_follows_an_acknowledged_commit_across_the_utf16_window_boundary() {
     let temp = tempfile::tempdir().unwrap();
     let learning = vocabulary(&temp);
