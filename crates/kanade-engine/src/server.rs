@@ -1389,8 +1389,12 @@ mod tests {
         write_generation(&folder, 1, "First");
         write_json(&current, &1u64).unwrap();
         reload(true, "First");
+        write_generation(&folder, 1, "Other");
+        reload(true, "Other");
+        std::fs::write(folder.join("generation-1.json"), "{").unwrap();
+        reload(false, "Other");
         write_json(&current, &2u64).unwrap();
-        reload(false, "First");
+        reload(false, "Other");
         write_generation(&folder, 2, "Second");
         reload(true, "Second");
     }
