@@ -329,7 +329,7 @@ fn immediate_and_delayed_scores_finish_both_windows_before_the_first_poll() {
             }
         }
         let session = &f.engine.sessions[&f.connection];
-        assert_eq!(session.last_seq, 1);
+        assert_eq!(session.last_seq(), 1);
         assert!(session.pending.is_none() && !session.snapshot.synthetic_preview);
         let Some(response::Body::Key(reply)) = f.send(f.poll.clone()) else {
             panic!("the first poll must carry the completed preview");

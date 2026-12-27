@@ -1544,20 +1544,16 @@ impl<C: ConversionEngine> Engine<C> {
         &mut self,
         session: &mut Session,
         poll: &CandidatePoll,
-    ) -> Result<Option<Response>, Code> {
+        seq: u64,
+    ) -> Result<response::Body, Code> {
         let revision = session.revision;
         let status = |pending, outcome| {
-            Ok(Some(Response {
-                body: Some(response::Body::Candidates(CandidateUpdate {
-                    revision: Some(revision),
-                    candidates: None,
-                    pending,
-                    refinement_outcome: outcome as i32,
-                })),
+            Ok(response::Body::Candidates(CandidateUpdate {
+                revision: Some(revision),
+                candidates: None,
+                pending,
+                refinement_outcome: outcome as i32,
             }))
-        };
-        let Some(seq) = poll.preview_event_seq else {
-            return self.poll(session, poll);
         };
         if poll.revision != Some(revision) || poll.candidate_revision != session.candidate_revision
         {
@@ -1566,7 +1562,7 @@ impl<C: ConversionEngine> Engine<C> {
         if session.pending.is_some() {
             return status(true, RefinementOutcome::Unspecified);
         }
-        check_revision(session, poll.revision.as_ref(), seq)?;
+        session.check_revision(poll.revision, seq)?;
         let mut pending = session.sentence.take().ok_or(Code::Invalid)?;
         let llm = self.llm.as_deref();
         if !pending.current(session, &self.settings) {
@@ -1626,17 +1622,17 @@ impl<C: ConversionEngine> Engine<C> {
         } else {
             CandidateSource::Llm
         };
-        self.apply_sentence(session, seq, poll, value, source)
+        self.apply_sentence(session, seq, value, source)
+            .map(response::Body::Key)
     }
 
     fn apply_sentence(
         &mut self,
         session: &mut Session,
         seq: u64,
-        poll: &CandidatePoll,
         value: String,
         source: CandidateSource,
-    ) -> Result<Option<Response>, Code> {
+    ) -> Result<KeyReply, Code> {
         refine::cancel(self.llm.as_deref(), session);
         let choice =
             candidates::Choice::sentence(value, reading(&session.snapshot.preedit), source);
@@ -1647,14 +1643,7 @@ impl<C: ConversionEngine> Engine<C> {
         choice.prepend_sentence(&session.snapshot, &mut session.choices);
         session.selected_choice = 0;
         session.automatic = true;
-        let mut reply = self.reply(
-            session,
-            seq,
-            preview,
-            session.preceding.clone(),
-            session.privacy,
-            true,
-        )?;
+        let mut reply = self.reply(session, seq, preview, true)?;
         if let Some(page) = &mut reply.candidates {
             page.refinement_outcome = if source == CandidateSource::Llm {
                 RefinementOutcome::Evaluated
@@ -1662,11 +1651,7 @@ impl<C: ConversionEngine> Engine<C> {
                 RefinementOutcome::Unspecified
             } as i32;
         }
-        session.last_request = Some(Request {
-            body: Some(request::Body::Poll(*poll)),
-        });
-        session.last_reply = Some(reply.clone());
-        Ok(Some(key_response(reply)))
+        Ok(reply)
     }
 }
 

@@ -163,31 +163,88 @@ pub(super) fn cancel(llm: Option<&(dyn Rerank + Sync)>, session: &mut Session) {
     session.applied = None;
 }
 
+impl Session {
+    /// A completed job may update the cached reply only for the displayed page.
+    fn cached_page_mut(&mut self, poll: &CandidatePoll) -> Option<&mut CandidatePage> {
+        let reply = &mut self.last_event.as_mut()?.reply;
+        if reply.revision != poll.revision {
+            return None;
+        }
+        reply
+            .candidates
+            .as_mut()
+            .filter(|page| page.candidate_revision == poll.candidate_revision)
+    }
+}
+
 impl<C: ConversionEngine> Engine<C> {
-    /// Queues a job for the list in `reply`, if every privacy and size gate
-    /// passes. Copies a few short strings; never waits.
-    pub(super) fn refine(
+    pub(super) fn schedule_refinement(
         &self,
         session: &mut Session,
         reply: &mut KeyReply,
-        privacy: Privacy,
+        was_converting: bool,
+    ) {
+        if !self.settings.llm || session.privacy != Privacy::Normal || session.manual {
+            return;
+        }
+        // Both jobs see the same checked suffix of the committed text.
+        let context = kanade_llm::context_window(&session.preceding);
+        let pending = if !was_converting && self.llm.is_some() {
+            sentence::Pending::prepare(session, context.clone(), self.settings.calculated_dates)
+        } else {
+            None
+        };
+        self.refine_segment(session, reply, &context, pending.is_some());
+        let (Some(pending), Some(llm), Some(page)) =
+            (pending, self.llm.as_deref(), &mut reply.candidates)
+        else {
+            return;
+        };
+
+        // A refused segment job also rules out a sentence search. When there
+        // was no segment job, check the service here. Calendar years need no model.
+        if pending.needs_model() {
+            if matches!(
+                page.refinement_outcome(),
+                RefinementOutcome::Unavailable | RefinementOutcome::SetupRequired
+            ) {
+                return;
+            }
+            if !page.refinement_pending {
+                if llm.setup_required() {
+                    page.refinement_outcome = RefinementOutcome::SetupRequired as i32;
+                    return;
+                }
+                if llm.paused() {
+                    page.refinement_outcome = RefinementOutcome::Unavailable as i32;
+                    return;
+                }
+            }
+        }
+        session.sentence = Some(pending);
+        page.refinement_pending = true;
+    }
+
+    /// Queues a job for the list in `reply`, if every privacy and size gate
+    /// passes. Copies a few short strings; never waits.
+    fn refine_segment(
+        &self,
+        session: &mut Session,
+        reply: &mut KeyReply,
         context: &str,
         fallback: bool,
     ) {
         let Some(page) = reply.candidates.as_mut() else {
             return;
         };
-        if !self.settings.llm
-            || !session.snapshot.converting
-            || session.selected_choice >= limits::CANDIDATES
-        {
+        if !session.snapshot.converting || session.selected_choice >= limits::CANDIDATES {
             return;
         }
         let preedit = &session.snapshot.preedit;
         let whole = reading(preedit);
         // Password input never reaches this point; private and unknown contexts
         // and excluded applications are not `Normal`.
-        if !kanade_llm::eligible(privacy, &whole, session.manual) {
+        if !kanade_llm::eligible(session.privacy, &whole, session.manual) {
             return;
         }
         // The focused segment is compared in its context. Where none may be
@@ -247,23 +304,60 @@ impl<C: ConversionEngine> Engine<C> {
         page.refinement_pending = true;
     }
 
-    /// Answers a candidate poll. A stale, early or unknown poll is not an
-    /// error: it simply reports that there is no update.
-    pub(super) fn poll(
+    /// A poll can produce a document edit or just update candidate ordering.
+    /// Only the former consumes the proposed event sequence.
+    pub(super) fn poll_candidates(
         &mut self,
         session: &mut Session,
         poll: &CandidatePoll,
-    ) -> Result<Option<Response>, Code> {
+    ) -> Result<response::Body, Code> {
+        let Some(seq) = poll.preview_event_seq else {
+            return self.poll_segment(session, poll);
+        };
+        if poll.revision == Some(session.revision)
+            && poll.candidate_revision == session.candidate_revision
+            && session.pending.is_none()
+            && session.live.due(Instant::now())
+        {
+            session.check_revision(poll.revision, seq)?;
+            return self.preview_live(session, seq).map(response::Body::Key);
+        }
+        if session.sentence.is_none() {
+            return self.poll_segment(session, poll);
+        }
+        let result = self.poll_sentence(session, poll, seq)?;
+        let response::Body::Candidates(update) = &result else {
+            return Ok(result);
+        };
+        // Fall back to the focused segment if the whole reading was unchanged.
+        if session.refinement.is_some() && session.sentence.is_none() {
+            return self.poll_segment(session, poll);
+        }
+        if !update.pending
+            && update.revision == poll.revision
+            && poll.revision == Some(session.revision)
+            && let Some(page) = session.cached_page_mut(poll)
+        {
+            page.refinement_pending = false;
+            page.refinement_outcome = update.refinement_outcome;
+        }
+        Ok(result)
+    }
+
+    /// Stale, early or unknown polls leave the current candidate list alone.
+    fn poll_segment(
+        &mut self,
+        session: &mut Session,
+        poll: &CandidatePoll,
+    ) -> Result<response::Body, Code> {
         let revision = poll.revision.ok_or(Code::Invalid)?;
         let answer =
             |candidates: Option<CandidatePage>, pending: bool, outcome: RefinementOutcome| {
-                Ok(Some(Response {
-                    body: Some(response::Body::Candidates(CandidateUpdate {
-                        revision: Some(revision),
-                        candidates,
-                        pending,
-                        refinement_outcome: outcome as i32,
-                    })),
+                Ok(response::Body::Candidates(CandidateUpdate {
+                    revision: Some(revision),
+                    candidates,
+                    pending,
+                    refinement_outcome: outcome as i32,
                 }))
             };
         if revision != session.revision {
@@ -293,10 +387,10 @@ impl<C: ConversionEngine> Engine<C> {
         }
         let Some(refinement) = session.refinement.as_ref() else {
             let outcome = session
-                .last_reply
+                .last_event
                 .as_ref()
-                .filter(|reply| reply.revision == Some(revision))
-                .and_then(|reply| reply.candidates.as_ref())
+                .filter(|last| last.reply.revision == Some(revision))
+                .and_then(|last| last.reply.candidates.as_ref())
                 .filter(|page| {
                     page.candidate_revision == poll.candidate_revision && !page.refinement_pending
                 })
@@ -342,11 +436,7 @@ impl<C: ConversionEngine> Engine<C> {
                 }
             }
         };
-        if let Some(last) = session.last_reply.as_mut()
-            && last.revision == Some(revision)
-            && let Some(displayed) = last.candidates.as_mut()
-            && displayed.candidate_revision == poll.candidate_revision
-        {
+        if let Some(displayed) = session.cached_page_mut(poll) {
             if let Some(updated) = &page {
                 *displayed = updated.clone();
             } else {

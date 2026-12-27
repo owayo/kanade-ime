@@ -151,7 +151,7 @@ impl LiveEditor {
         self.send(Request {
             body: Some(request::Body::Key(KeyRequest {
                 revision: Some(self.session().revision),
-                event_seq: self.session().last_seq + 1,
+                event_seq: self.session().last_seq() + 1,
                 key: Some(Key {
                     text: text.into(),
                     special: special as i32,
@@ -306,7 +306,13 @@ fn live_enter_retries_submit_once_and_editing_restores_the_reading() {
         if enter {
             let reply = editor.press("", SpecialKey::Enter);
             assert!(reply.commit.unwrap().value == preview);
-            let retry = editor.session().last_request.clone().unwrap();
+            let retry = editor
+                .session()
+                .last_event
+                .as_ref()
+                .unwrap()
+                .request
+                .clone();
             assert!(editor.send(retry).commit.unwrap().value == preview);
             assert_eq!(editor.engine.backend.submits, 1);
         } else {

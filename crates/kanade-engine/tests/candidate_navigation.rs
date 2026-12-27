@@ -233,10 +233,11 @@ fn a_move_renews_handles_and_a_click_refreshes_changed_annotations() {
         editor.engine.handle(editor.revision.connection, stale),
         Err(failure::Code::Stale)
     );
-    let page = editor
-        .send(editor.select(moved.items[2].handle))
-        .candidates
-        .unwrap();
+    let click = editor.select(moved.items[2].handle);
+    let selected = editor.send(click.clone());
+    // The click has been acknowledged and its handle has since expired.
+    assert_eq!(editor.send(click), selected);
+    let page = selected.candidates.unwrap();
     assert_eq!(page.items[5].annotation, "更新");
     assert_eq!(page.selected, 2);
     editor.send(editor.select(page.items[0].handle));

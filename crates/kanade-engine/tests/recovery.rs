@@ -241,6 +241,54 @@ fn count(calls: &Calls, prefix: &str) -> usize {
 }
 
 #[test]
+fn only_an_identical_edit_replays_the_reply_across_polls_and_acknowledgements() {
+    let (mut engine, calls) = engine();
+    let peer = open(&mut engine, CURRENT_VERSION);
+    let connection = peer.connection;
+    let first = key(peer.revision, 1, typed("か"), false);
+    let applied = reply(engine.handle(connection, first.clone()));
+    let revision = applied.revision.unwrap();
+    calls.lock().unwrap().clear();
+
+    // A read-only poll can carry the next sequence without using it.
+    let poll = Request {
+        body: Some(request::Body::Poll(CandidatePoll {
+            revision: Some(revision),
+            candidate_revision: 1,
+            preview_event_seq: Some(2),
+        })),
+    };
+    for acknowledged in [false, true] {
+        if acknowledged {
+            assert_eq!(engine.handle(connection, ack(&applied, true)), Ok(None));
+        }
+        let update = engine.handle(connection, poll.clone()).unwrap().unwrap();
+        assert!(matches!(update.body, Some(response::Body::Candidates(_))));
+        for conflict in [
+            key(peer.revision, 1, typed("き"), false),
+            restore(peer.revision, 1, "か", private()),
+            Request {
+                body: Some(request::Body::Select(SelectRequest {
+                    revision: Some(peer.revision),
+                    event_seq: 1,
+                    ..Default::default()
+                })),
+            },
+        ] {
+            assert_eq!(
+                engine.handle(connection, conflict),
+                Err(failure::Code::Sequence)
+            );
+        }
+        assert_eq!(reply(engine.handle(connection, first.clone())), applied);
+    }
+    assert!(calls.lock().unwrap().is_empty());
+    let next = reply(engine.handle(connection, key(revision, 2, enter(), false)));
+    assert_eq!(next.commit.unwrap().value, "か");
+    assert_eq!(count(&calls, "key"), 1);
+}
+
+#[test]
 fn restore_rebuilds_the_reading_without_a_commit_and_follows_event_rules() {
     let (mut engine, calls) = engine();
     let peer = open(&mut engine, CURRENT_VERSION);

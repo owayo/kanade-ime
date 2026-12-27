@@ -786,7 +786,6 @@ impl<C: ConversionEngine> Engine<C> {
         &mut self,
         session: &mut Session,
         key: &Key,
-        preceding: &str,
     ) -> Result<Option<Snapshot>, Code> {
         if !session.snapshot.converting || session.choices.is_empty() {
             return Ok(None);
@@ -796,7 +795,7 @@ impl<C: ConversionEngine> Engine<C> {
                 && !key.text.is_empty()
                 && key.modifiers & (MOD_CONTROL | MOD_ALT | MOD_META) == 0
             {
-                self.continue_preview(session, key, preceding).map(Some)
+                self.continue_preview(session, key).map(Some)
             } else {
                 Ok(None)
             };
@@ -814,9 +813,9 @@ impl<C: ConversionEngine> Engine<C> {
             .max(self.settings.page_size as usize);
         let (slot, submit) = if let Some(digit) = digit
             && let Some(page) = session
-                .last_reply
+                .last_event
                 .as_ref()
-                .and_then(|reply| reply.candidates.as_ref())
+                .and_then(|last| last.reply.candidates.as_ref())
             && page.candidate_revision == session.candidate_revision
             && digit <= page.items.len()
         {
@@ -834,7 +833,7 @@ impl<C: ConversionEngine> Engine<C> {
                 }
                 SpecialKey::Up => ((session.selected_choice + count - 1) % count, false),
                 _ if !key.text.is_empty() && session.snapshot.synthetic_preview => {
-                    return self.continue_preview(session, key, preceding).map(Some);
+                    return self.continue_preview(session, key).map(Some);
                 }
                 _ => return Ok(None),
             }
@@ -862,12 +861,7 @@ impl<C: ConversionEngine> Engine<C> {
         session.selected_choice = slot;
         Ok(Some(result))
     }
-    fn continue_preview(
-        &mut self,
-        session: &mut Session,
-        key: &Key,
-        preceding: &str,
-    ) -> Result<Snapshot, Code> {
+    fn continue_preview(&mut self, session: &mut Session, key: &Key) -> Result<Snapshot, Code> {
         let choice = session
             .choices
             .get(session.selected_choice)
@@ -894,7 +888,7 @@ impl<C: ConversionEngine> Engine<C> {
         }
         let mut context = String::new();
         if session.privacy == Privacy::Normal {
-            context.push_str(preceding);
+            context.push_str(&session.preceding);
             context.push_str(&committed.value);
             if context.len() > MAX_CONTEXT {
                 let mut start = context.len() - MAX_CONTEXT;
@@ -912,13 +906,12 @@ impl<C: ConversionEngine> Engine<C> {
     pub(super) fn delete_selected_history(
         &mut self,
         session: &mut Session,
-        privacy: Privacy,
         passed: bool,
     ) -> Result<Snapshot, Code> {
         let mut unchanged = session.snapshot.clone();
         unchanged.consumed = !passed;
         // 非表示・非公開・合成の候補や、アプリに渡したキーで Mozc の履歴を消さない。
-        if passed || privacy != Privacy::Normal || !session.snapshot.converting {
+        if passed || session.privacy != Privacy::Normal || !session.snapshot.converting {
             return Ok(unchanged);
         }
         let Some(choice) = session

@@ -89,9 +89,8 @@ impl<C: ConversionEngine> Engine<C> {
     pub(super) fn preview_live(
         &mut self,
         session: &mut Session,
-        request: &Request,
         seq: u64,
-    ) -> Result<Option<Response>, Code> {
+    ) -> Result<KeyReply, Code> {
         session.live = State::Idle;
         // Another session may have changed the worker's global privacy mode.
         self.backend
@@ -132,17 +131,7 @@ impl<C: ConversionEngine> Engine<C> {
         session.selected_choice = 0;
         session.suggestion_selected = false;
         session.live = State::Showing;
-        let reply = self.reply(
-            session,
-            seq,
-            snapshot,
-            session.preceding.clone(),
-            session.privacy,
-            true,
-        )?;
-        session.last_request = Some(request.clone());
-        session.last_reply = Some(reply.clone());
-        Ok(Some(key_response(reply)))
+        self.reply(session, seq, snapshot, true)
     }
 
     pub(super) fn edit_live(

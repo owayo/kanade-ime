@@ -10,6 +10,7 @@ mod candidates;
 pub mod config;
 pub mod dates;
 mod english;
+mod key;
 mod live;
 mod refine;
 mod sentence;
@@ -49,9 +50,7 @@ pub enum InputChange {
 type Code = failure::Code;
 impl Engine<kanade_mozc::Mozc> {
     pub fn clear_mozc_learning(&mut self, kind: kanade_mozc::LearningKind) -> Result<(), Code> {
-        if self.sessions.values().any(|session| {
-            session.pending.is_some() || !session.snapshot.preedit.segments.is_empty()
-        }) {
+        if self.composing() {
             return Err(Code::Sequence);
         }
         self.backend
@@ -131,6 +130,11 @@ impl VisibleCommit {
         (split != 0 && splits.next().is_none()).then(|| utf16_len(&preceding[split..]))
     }
 }
+struct CachedEvent {
+    request: Request,
+    reply: KeyReply,
+}
+
 struct Session {
     /// Protocol version negotiated for this connection.
     version: u32,
@@ -140,9 +144,7 @@ struct Session {
     date_candidates: Option<(String, dates::Date)>,
     id: SessionId,
     revision: Revision,
-    last_seq: u64,
-    last_request: Option<Request>,
-    last_reply: Option<KeyReply>,
+    last_event: Option<CachedEvent>,
     pending: Option<Pending>,
     snapshot: Snapshot,
     candidate_revision: u64,
@@ -382,9 +384,7 @@ impl<C: ConversionEngine> Engine<C> {
                     context: 1,
                     composition: 0,
                 },
-                last_seq: 0,
-                last_request: None,
-                last_reply: None,
+                last_event: None,
                 pending: None,
                 snapshot: Snapshot::default(),
                 candidate_revision: 0,
@@ -467,7 +467,7 @@ impl<C: ConversionEngine> Engine<C> {
         let mut session = self.sessions.remove(&connection).ok_or(Code::Stale)?;
         self.backend
             .set_deadline(Some(Instant::now() + WORKER_KEY_TIMEOUT));
-        let result = self.process(&mut session, &request);
+        let result = self.process(&mut session, request);
         self.backend.set_deadline(None);
         // The conversion state of this session is uncertain. End this
         // connection; a healthy worker keeps serving the others.
@@ -492,732 +492,309 @@ impl<C: ConversionEngine> Engine<C> {
             .key_with_suggestions(session.id, key, preceding, suggest)
             .map_err(|_| Code::Unavailable)
     }
+
+    /// Only a KeyReply advances the event sequence and requires an ACK. Cache
+    /// the complete reply, including timers and refinement state.
     fn process(
         &mut self,
         session: &mut Session,
-        request: &Request,
+        request: Request,
     ) -> Result<Option<Response>, Code> {
-        match request.body.as_ref().ok_or(Code::Invalid)? {
-            request::Body::Key(key) => {
-                validate_key(key)?;
-                if let Some(reply) = duplicate(session, request, key.event_seq)? {
-                    return Ok(Some(key_response(reply)));
-                }
-                check_revision(session, key.revision.as_ref(), key.event_seq)?;
-                if session.pending.is_some() {
-                    return Err(Code::Sequence);
-                }
-                // Any new event ends a background reordering of the old list.
-                refine::cancel(self.llm.as_deref(), session);
-                session.live.cancel_timer();
-                let context = key.context.as_ref().ok_or(Code::Invalid)?;
-                let mut privacy = Privacy::try_from(context.privacy).map_err(|_| Code::Privacy)?;
-                if privacy == Privacy::Normal && !self.settings.learning_allowed(&context.app) {
-                    privacy = Privacy::Unknown;
-                }
-                if privacy == Privacy::Password {
-                    session.choices.clear();
-                    session.suggestion_selected = false;
-                    session.literal_spelling = None;
-                    session.detector.cancel();
-                    session.visible = None;
-                    session.frozen = None;
-                    return Err(Code::Privacy);
-                }
-                self.last_activity = Instant::now();
-                // A global setting is switched before each session can send input.
-                self.backend
-                    .set_privacy(privacy)
-                    .map_err(|_| Code::Unavailable)?;
-                if privacy != Privacy::Normal
-                    || session.privacy != privacy
-                    || session.app != context.app
-                {
-                    session.selection_intents.clear();
-                    session.frozen = None;
-                }
-                let same_context = session.privacy == privacy && session.app == context.app;
-                if !same_context {
-                    session.literal_spelling = None;
-                    if session.snapshot.suggesting {
-                        session.choices.clear();
-                        session.suggestion_selected = false;
-                    }
-                }
-                session.privacy = privacy;
-                session.app.clone_from(&context.app);
-                let preceding = if privacy == Privacy::Normal {
-                    context.preceding_text.as_str()
-                } else {
-                    ""
-                };
-                session.preceding = preceding.to_owned();
-                let input = key.key.as_ref().ok_or(Code::Invalid)?;
-                if privacy == Privacy::Normal
-                    && self.input.suggestions.history
-                    && self.settings.use_history_suggest
-                    && context.surrounding_available
-                    && !input.text.is_empty()
-                    && session.snapshot.preedit.segments.is_empty()
-                    && let Some(visible) = session.visible.as_mut()
-                    && !visible.deleting
-                    && let Some(reading) = visible.history_reading.as_deref()
-                    && visible.remaining_in(preceding) == Some(visible.remaining)
-                {
-                    self.backend
-                        .add_history(reading, &visible.value)
-                        .map_err(|_| Code::Unavailable)?;
-                    visible.history_reading = None;
-                }
-                if context.surrounding_available {
-                    self.observe_deletion(session, input, preceding, privacy);
-                } else {
-                    self.observe_weak_deletion(session, input, privacy);
-                }
-                let was_composing = !session.snapshot.preedit.segments.is_empty();
-                // A passed keypad event is only an observation, even during a
-                // composition. Preserve the displayed selection and leave the
-                // one physical keystroke to the application. Resolve stale
-                // frontend ownership from the worker's applied settings.
-                let pass_keypad = frontend::is_keypad(input)
-                    && (key.passed_through
-                        || !self.key_policy(was_composing, false).would_consume(input));
-                let open_live = session.live == live::State::Showing
-                    && same_context
-                    && !key.passed_through
-                    && frontend::is_plain_space(input);
-                let handled = if open_live {
-                    session.live = live::State::Idle;
-                    None
-                } else if session.live == live::State::Showing {
-                    self.edit_live(
-                        session,
-                        input,
-                        same_context,
-                        key.passed_through || pass_keypad,
-                    )?
-                } else if pass_keypad
-                    || (same_context && key.passed_through && session.snapshot.synthetic_preview)
-                {
-                    // Only Kanade knows the preview. Asking Mozc about a shortcut
-                    // would restore the worker's underlying candidate instead.
-                    Some((
-                        Snapshot {
-                            consumed: false,
-                            ..session.snapshot.clone()
-                        },
-                        session.automatic,
-                    ))
-                } else if !key.passed_through
-                    && let Some(action) = suggestions::action(session, input)
-                {
-                    Some((self.apply_suggestion(session, action)?, false))
-                } else {
-                    None
-                };
-                if let Some((snapshot, automatic)) = handled {
-                    let reply = self.reply(
-                        session,
-                        key.event_seq,
-                        snapshot,
-                        preceding.to_owned(),
-                        privacy,
-                        automatic,
-                    )?;
-                    session.last_request = Some(request.clone());
-                    session.last_reply = Some(reply.clone());
-                    return Ok(Some(key_response(reply)));
-                }
-                let was_converting = session.snapshot.converting && !open_live;
-                let history_delete = kanade_ipc::frontend::is_history_delete(input);
-                let overlay = if history_delete {
-                    Some(self.delete_selected_history(session, privacy, key.passed_through)?)
-                } else if !key.passed_through {
-                    self.candidate_key(session, input, preceding)?
-                } else {
-                    None
-                };
-                let navigating = overlay.is_some()
-                    && same_context
-                    && !history_delete
-                    && matches!(
-                        input.special(),
-                        SpecialKey::Up | SpecialKey::Down | SpecialKey::Space
-                    );
-                // Candidate navigation, digits and Enter are manual choices.
-                session.manual |= overlay.is_some() && !history_delete;
-                let mut snapshot = match overlay {
-                    Some(snapshot) => snapshot,
-                    // The worker already holds this conversion. Open its first
-                    // page without advancing the candidate or converting twice.
-                    None if open_live => Snapshot {
-                        consumed: true,
-                        ..session.snapshot.clone()
-                    },
-                    // A native host delivering Space in one call lets the
-                    // current setting decide. The application inserts its
-                    // own halfwidth space. It needs no Mozc key dispatch.
-                    None if !was_composing
-                        && (key.passed_through
-                            || (frontend::is_plain_space(input)
-                                && !self.input.fullwidth_idle_space())) =>
-                    {
-                        Snapshot::default()
-                    }
-                    None => {
-                        let snapshot = self.dispatch_key(session, input, preceding)?;
-                        // Segment movement/resizing and cancellation operate on the
-                        // backend composition, ending an earlier synthetic preview.
-                        session.preview_base = None;
-                        snapshot
-                    }
-                };
-                if key.passed_through && (snapshot.consumed || snapshot.commit.is_some()) {
-                    return Err(Code::Unavailable);
-                }
-                if self.settings.punctuation_commit
-                    && !history_delete
-                    && !self.configured_keypad(input)
-                    && (snapshot.commit.is_none()
-                        || snapshot.commit.as_ref().is_some_and(|c| c.synthetic))
-                    && !snapshot.converting
-                {
-                    let value = snapshot
-                        .preedit
-                        .segments
-                        .iter()
-                        .map(|s| s.value.as_str())
-                        .collect::<String>();
-                    let mut chars = value.chars().rev();
-                    // The marks the worker types now. After a change that
-                    // still waits for input to end, these are the old ones.
-                    let marks = self.input.punctuation.marks();
-                    if chars
-                        .next()
-                        .is_some_and(|c| marks.contains(&c) || matches!(c, '？' | '！' | '?' | '!'))
-                        && !chars.next().is_some_and(char::is_numeric)
-                        && snapshot.preedit.cursor_utf16 == utf16_len(&value)
-                    {
-                        let prefix = snapshot.commit.take();
-                        snapshot = self
-                            .backend
-                            .submit(session.id)
-                            .map_err(|_| Code::Unavailable)?;
-                        if let Some(prefix) = prefix {
-                            snapshot.commit =
-                                Some(candidates::append_commit(prefix, snapshot.commit.take()));
-                        }
-                    }
-                }
-                if !was_converting && snapshot.converting && !open_live {
-                    session.automatic = false;
-                }
-                if was_converting
-                    && (input.special != SpecialKey::Enter as i32 || !input.text.is_empty())
-                {
-                    session.automatic = false;
-                }
-                let prefer_initial = self.settings.learning
-                    && privacy == Privacy::Normal
-                    && !was_converting
-                    && snapshot.converting
-                    && !key.passed_through
-                    && !history_delete
-                    && !kanade_ipc::frontend::is_conversion_control(input)
-                    && snapshot.commit.is_none();
-                english::update_literal(
-                    &mut session.literal_spelling,
-                    &session.snapshot,
-                    &snapshot,
-                    input,
-                );
-                let reused = navigating && self.can_reuse_choices(session, &snapshot);
-                if !snapshot.synthetic_preview && !reused {
-                    self.prepare_choices(session, &mut snapshot, prefer_initial)?;
-                }
-                if !snapshot.converting {
-                    session.manual = false;
-                }
-                let automatic = session.automatic;
-                let refinable = context.surrounding_available
-                    && !key.passed_through
-                    && snapshot.converting
-                    && !snapshot.synthetic_preview
-                    && snapshot.commit.is_none();
-                let mut reply = self.reply(
-                    session,
-                    key.event_seq,
-                    snapshot,
-                    preceding.to_owned(),
-                    privacy,
-                    automatic,
-                )?;
-                if !key.passed_through {
-                    live::schedule(&self.settings, session, input, &mut reply);
-                }
-                if refinable && self.settings.llm && privacy == Privacy::Normal && !session.manual {
-                    // Both jobs see the same checked suffix of the committed text.
-                    let context = kanade_llm::context_window(preceding);
-                    let pending = if !was_converting && self.llm.is_some() {
-                        sentence::Pending::prepare(
-                            session,
-                            context.clone(),
-                            self.settings.calculated_dates,
-                        )
-                    } else {
-                        None
-                    };
-                    self.refine(session, &mut reply, privacy, &context, pending.is_some());
-                    if let Some(pending) = pending
-                        && let Some(llm) = self.llm.as_deref()
-                        && let Some(page) = &mut reply.candidates
-                    {
-                        // What became of the focused segment's job. One that
-                        // was refused says that nothing is scored now. The
-                        // segment may also have had nothing to submit, as at
-                        // the beginning of a field: ask here as well whether
-                        // the model waits for the user, or the service for a
-                        // worker that failed. Nothing is searched or scored
-                        // for the text then, and the page says why. A
-                        // calendar year needs no model and is shown all the
-                        // same.
-                        let refused = matches!(
-                            page.refinement_outcome(),
-                            RefinementOutcome::Unavailable | RefinementOutcome::SetupRequired
-                        );
-                        let unserved = if !pending.needs_model() {
-                            None
-                        } else if refused {
-                            Some(page.refinement_outcome())
-                        } else if page.refinement_pending {
-                            None
-                        } else if llm.setup_required() {
-                            Some(RefinementOutcome::SetupRequired)
-                        } else if llm.paused() {
-                            Some(RefinementOutcome::Unavailable)
-                        } else {
-                            None
-                        };
-                        if let Some(outcome) = unserved {
-                            page.refinement_outcome = outcome as i32;
-                        } else {
-                            session.sentence = Some(pending);
-                            page.refinement_pending = true;
-                        }
-                    }
-                }
-                session.last_request = Some(request.clone());
-                session.last_reply = Some(reply.clone());
-                Ok(Some(key_response(reply)))
+        use request::Body;
+        if let Some(last) = &session.last_event
+            && last.request == request
+        {
+            return Ok(Some(Response {
+                body: Some(response::Body::Key(last.reply.clone())),
+            }));
+        }
+
+        let body = match request.body.as_ref().ok_or(Code::Invalid)? {
+            Body::Key(key) => response::Body::Key(self.process_key(session, key)?),
+            Body::Select(select) => response::Body::Key(self.select_candidate(session, select)?),
+            Body::Restore(restore) => response::Body::Key(self.restore_reading(session, restore)?),
+            Body::Poll(poll) => self.poll_candidates(session, poll)?,
+            Body::Ack(ack) => {
+                self.acknowledge(session, ack)?;
+                return Ok(None);
             }
-            request::Body::Select(select) => {
-                if let Some(reply) = duplicate(session, request, select.event_seq)? {
-                    return Ok(Some(key_response(reply)));
-                }
-                check_revision(session, select.revision.as_ref(), select.event_seq)?;
-                if session.pending.is_some() {
-                    return Err(Code::Sequence);
-                }
-                refine::cancel(self.llm.as_deref(), session);
-                let handle = select.handle.ok_or(Code::Invalid)?;
-                if handle.session_epoch != session.revision.connection
-                    || handle.candidate_revision != session.candidate_revision
-                {
-                    return Err(Code::Stale);
-                }
-                let slot = handle.slot as usize;
-                if slot >= session.choices.len() {
-                    return Err(Code::Stale);
-                }
-                session.live.cancel_timer();
-                self.last_activity = Instant::now();
-                if session.privacy == Privacy::Normal
-                    && !self.settings.learning_allowed(&session.app)
-                {
-                    session.privacy = Privacy::Unknown;
-                    session.selection_intents.clear();
-                    session.frozen = None;
-                }
-                self.backend
-                    .set_privacy(session.privacy)
-                    .map_err(|_| Code::Unavailable)?;
-                let snapshot = if session.snapshot.suggesting {
-                    let action = if select.submit {
-                        suggestions::Action::Submit(slot)
-                    } else {
-                        suggestions::Action::Highlight(slot)
-                    };
-                    self.apply_suggestion(session, action)?
-                } else {
-                    let choice = session.choices[slot].clone();
-                    let snapshot = self.choose(session, &choice, select.submit)?;
-                    candidates::remember_selection(session, &choice);
-                    session.selected_choice = slot;
-                    snapshot
-                };
-                session.automatic = false;
-                session.manual = snapshot.converting;
-                // A click can also change Mozc's list. Keep the next key's
-                // comparison anchored to the choices of this very snapshot.
-                if snapshot.converting
-                    && !snapshot.synthetic_preview
-                    && !self.can_reuse_choices(session, &snapshot)
-                {
-                    let _ = self.refresh_choices(session, &snapshot);
-                }
-                let reply = self.reply(
-                    session,
-                    select.event_seq,
-                    snapshot,
-                    session.preceding.clone(),
-                    session.privacy,
-                    false,
-                )?;
-                session.last_request = Some(request.clone());
-                session.last_reply = Some(reply.clone());
-                Ok(Some(key_response(reply)))
+            Body::Reset(reset) => {
+                self.reset_context(session, reset.context)?;
+                response::Body::Ack(true)
             }
-            request::Body::Ack(ack) => {
-                if ack.event_seq == session.last_seq && session.pending.is_none() {
-                    return if ack.revision == Some(session.revision) {
-                        Ok(None)
-                    } else {
-                        Err(Code::Stale)
-                    };
-                }
-                let pending = session.pending.as_ref().ok_or(Code::Sequence)?;
-                if pending.seq != ack.event_seq || ack.revision != Some(pending.revision) {
-                    return Err(Code::Stale);
-                }
-                if !ack.applied {
-                    session.detector.cancel();
-                    session.visible = None;
-                    self.revert_pending_commit(session)?;
-                    self.backend
-                        .reset(session.id)
-                        .map_err(|_| Code::Unavailable)?;
-                    return Err(Code::Unavailable);
-                }
-                let pending = session.pending.take().ok_or(Code::Sequence)?;
-                if let Some(commit) = pending.commit {
-                    self.next_receipt =
-                        self.next_receipt.checked_add(1).ok_or(Code::Unavailable)?;
-                    let receipt = self.next_receipt;
-                    let now = self.started.elapsed().as_millis() as u64;
-                    let allowed = self.settings.learning
-                        && pending.privacy == Privacy::Normal
-                        && self.settings.learning_allowed(&session.app);
-                    let corrections = session.detector.confirmed(
-                        receipt,
-                        session.revision.context,
-                        commit.clone(),
-                        if allowed {
-                            Privacy::Normal
-                        } else {
-                            Privacy::Unknown
-                        },
-                        now,
-                    );
-                    let corrections = if pending.automatic {
-                        vec![]
-                    } else {
-                        corrections
-                    };
-                    if allowed
-                        && (!corrections.is_empty() || !pending.selections.is_empty())
-                        && let Some(learning) = &self.learning
-                    {
-                        learning.learned(receipt, corrections, pending.selections, now);
-                    }
-                    session.visible = if allowed && !commit.transient {
-                        Some(VisibleCommit {
-                            receipt,
-                            value: commit.value.clone(),
-                            anchor: pending.preceding,
-                            remaining: utf16_len(&commit.value),
-                            deleting: false,
-                            history_reading: (commit.synthetic
-                                && self.input.suggestions.history
-                                && self.settings.use_history_suggest)
-                                .then_some(commit.reading.clone()),
-                        })
-                    } else {
-                        None
-                    };
-                }
-                self.start_sentence(session);
-                Ok(None)
-            }
-            request::Body::Reset(reset) => {
-                if reset.context <= session.revision.context {
-                    return Err(Code::Stale);
-                }
-                self.revert_pending_commit(session)?;
-                refine::cancel(self.llm.as_deref(), session);
-                session.manual = false;
-                session.frozen = None;
-                session.selection_intents.clear();
-                self.backend
-                    .reset(session.id)
-                    .map_err(|_| Code::Unavailable)?;
-                session.revision.context = reset.context;
-                session.revision.composition = 0;
-                session.last_seq = 0;
-                session.last_request = None;
-                session.last_reply = None;
-                session.displayed_page_size = 0;
-                session.pending = None;
-                session.detector.cancel();
-                session.visible = None;
-                session.snapshot = Snapshot::default();
-                session.live = live::State::Idle;
-                session.preview_base = None;
-                session.preceding.clear();
+            _ => return Err(Code::Invalid),
+        };
+        if let response::Body::Key(reply) = &body {
+            session.last_event = Some(CachedEvent {
+                request,
+                reply: reply.clone(),
+            });
+        }
+        Ok(Some(Response { body: Some(body) }))
+    }
+
+    /// Switch the worker's global privacy mode before sending a key or
+    /// restoring a reading. Only the same app and scope may keep a preview.
+    fn begin_input(&mut self, session: &mut Session, context: &Context) -> Result<bool, Code> {
+        let mut privacy = Privacy::try_from(context.privacy).map_err(|_| Code::Privacy)?;
+        if privacy == Privacy::Normal && !self.settings.learning_allowed(&context.app) {
+            privacy = Privacy::Unknown;
+        }
+        if privacy == Privacy::Password {
+            session.choices.clear();
+            session.suggestion_selected = false;
+            session.literal_spelling = None;
+            session.detector.cancel();
+            session.visible = None;
+            session.frozen = None;
+            return Err(Code::Privacy);
+        }
+        self.last_activity = Instant::now();
+        self.backend
+            .set_privacy(privacy)
+            .map_err(|_| Code::Unavailable)?;
+        let same_context = session.privacy == privacy && session.app == context.app;
+        if privacy != Privacy::Normal || !same_context {
+            session.selection_intents.clear();
+            session.frozen = None;
+        }
+        if !same_context {
+            session.literal_spelling = None;
+            if session.snapshot.suggesting {
                 session.choices.clear();
                 session.suggestion_selected = false;
-                session.date_candidates = None;
-                session.literal_spelling = None;
-                session.automatic = false;
-                Ok(Some(Response {
-                    body: Some(response::Body::Ack(true)),
-                }))
             }
-            request::Body::Restore(restore) => {
-                if session.version < RESTORE_VERSION
-                    || (session.version < RESTORE_CURSOR_VERSION && restore.cursor_utf16.is_some())
-                {
-                    return Err(Code::Invalid);
-                }
-                if let Some(reply) = duplicate(session, request, restore.event_seq)? {
-                    return Ok(Some(key_response(reply)));
-                }
-                check_revision(session, restore.revision.as_ref(), restore.event_seq)?;
-                // Only the first event of a connection may adopt a reading:
-                // the session has no composition, edit or history to disturb.
-                if session.last_seq != 0
-                    || session.pending.is_some()
-                    || !session.snapshot.preedit.segments.is_empty()
-                {
-                    return Err(Code::Sequence);
-                }
-                let context = restore.context.as_ref().ok_or(Code::Invalid)?;
-                if restore.reading.is_empty()
-                    || restore.reading.len() > MAX_PREEDIT
-                    || restore.reading.chars().any(char::is_control)
-                    || restore
-                        .cursor_utf16
-                        .is_some_and(|cursor| utf16_to_scalar(&restore.reading, cursor).is_none())
-                    || context.preceding_text.len() > MAX_CONTEXT
-                    || context.app.len() > MAX_APP_BYTES
-                {
-                    return Err(Code::Invalid);
-                }
-                let mut privacy = Privacy::try_from(context.privacy).map_err(|_| Code::Privacy)?;
-                if privacy == Privacy::Normal && !self.settings.learning_allowed(&context.app) {
-                    privacy = Privacy::Unknown;
-                }
-                if privacy == Privacy::Password {
-                    return Err(Code::Privacy);
-                }
-                self.last_activity = Instant::now();
-                // As for a key: learning is switched off before any text of a
-                // private or unknown context reaches the worker.
-                self.backend
-                    .set_privacy(privacy)
-                    .map_err(|_| Code::Unavailable)?;
-                session.privacy = privacy;
-                session.app.clone_from(&context.app);
-                let preceding = if privacy == Privacy::Normal {
-                    context.preceding_text.as_str()
-                } else {
-                    ""
-                };
-                session.preceding = preceding.to_owned();
-                session.literal_spelling = None;
-                let cursor = restore
-                    .cursor_utf16
-                    .unwrap_or_else(|| utf16_len(&restore.reading));
-                let mut snapshot =
-                    match self
-                        .backend
-                        .restore_at(session.id, &restore.reading, cursor)
-                    {
-                        Ok(snapshot) => snapshot,
-                        // The session is empty again; only this request failed.
-                        Err(kanade_mozc::Error::Unrestorable) => return Err(Code::Invalid),
-                        Err(_) => return Err(Code::Unavailable),
-                    };
-                if snapshot.commit.is_some()
-                    || snapshot.converting
-                    || !snapshot.preedit.matches_reading(&restore.reading, cursor)
-                {
-                    self.backend
-                        .reset(session.id)
-                        .map_err(|_| Code::Unavailable)?;
-                    return Err(Code::Invalid);
-                }
-                // Restore only the acknowledged reading. Mozc may suggest words
-                // for the replayed kana, but the next key gets fresh suggestions.
-                snapshot.suggesting = false;
-                snapshot.candidates.clear();
-                let _ = self.refresh_choices(session, &snapshot);
-                let reply = self.reply(
-                    session,
-                    restore.event_seq,
-                    snapshot,
-                    preceding.to_owned(),
-                    privacy,
-                    false,
-                )?;
-                session.last_request = Some(request.clone());
-                session.last_reply = Some(reply.clone());
-                Ok(Some(key_response(reply)))
-            }
-            request::Body::Poll(poll) => {
-                if let Some(seq) = poll.preview_event_seq
-                    && session.last_request.as_ref() == Some(request)
-                    && let Some(reply) = duplicate(session, request, seq)?
-                {
-                    return Ok(Some(key_response(reply)));
-                }
-                if let Some(seq) = poll.preview_event_seq
-                    && poll.revision == Some(session.revision)
-                    && poll.candidate_revision == session.candidate_revision
-                    && session.pending.is_none()
-                    && session.live.due(Instant::now())
-                {
-                    check_revision(session, poll.revision.as_ref(), seq)?;
-                    return self.preview_live(session, request, seq);
-                }
-                if session.sentence.is_none() || poll.preview_event_seq.is_none() {
-                    return self.poll(session, poll);
-                }
-                let result = self.poll_sentence(session, poll)?;
-                // Modern clients also get the normal candidate ordering when the
-                // whole-reading comparison has no confident correction.
-                if session.refinement.is_some()
-                    && session.sentence.is_none()
-                    && matches!(
-                        result.as_ref().and_then(|r| r.body.as_ref()),
-                        Some(response::Body::Candidates(_))
-                    )
-                {
-                    return self.poll(session, poll);
-                }
-                if let Some(response::Body::Candidates(update)) =
-                    result.as_ref().and_then(|r| r.body.as_ref())
-                    && !update.pending
-                    && update.revision == poll.revision
-                    && poll.revision == Some(session.revision)
-                    && let Some(page) = session
-                        .last_reply
-                        .as_mut()
-                        .and_then(|r| r.candidates.as_mut())
-                    && page.candidate_revision == poll.candidate_revision
-                {
-                    page.refinement_pending = false;
-                    page.refinement_outcome = update.refinement_outcome;
-                }
-                Ok(result)
-            }
-            _ => Err(Code::Invalid),
         }
+        session.privacy = privacy;
+        session.app.clone_from(&context.app);
+        session.preceding = if privacy == Privacy::Normal {
+            context.preceding_text.clone()
+        } else {
+            String::new()
+        };
+        Ok(same_context)
     }
-    fn observe_deletion(
-        &self,
+
+    fn select_candidate(
+        &mut self,
         session: &mut Session,
-        key: &Key,
-        preceding: &str,
-        privacy: Privacy,
-    ) {
-        if privacy != Privacy::Normal {
-            session.detector.cancel();
-            session.visible = None;
-            return;
+        select: &SelectRequest,
+    ) -> Result<KeyReply, Code> {
+        session.check_edit(select.revision, select.event_seq)?;
+        refine::cancel(self.llm.as_deref(), session);
+        let handle = select.handle.ok_or(Code::Invalid)?;
+        if handle.session_epoch != session.revision.connection
+            || handle.candidate_revision != session.candidate_revision
+        {
+            return Err(Code::Stale);
         }
-        let Some(visible) = session.visible.as_mut() else {
-            return;
-        };
-        let backspace = key.special == SpecialKey::Backspace as i32;
-        if visible.deleting || backspace {
-            // The first Backspace must still be at the acknowledged commit.
-            // Subsequent observations may keep or shorten it, never extend it.
-            let Some(remaining) = visible
-                .remaining_in(preceding)
-                .filter(|&n| n == visible.remaining || (visible.deleting && n < visible.remaining))
-            else {
-                session.detector.cancel();
-                session.visible = None;
-                return;
+        let slot = handle.slot as usize;
+        if slot >= session.choices.len() {
+            return Err(Code::Stale);
+        }
+        session.live.cancel_timer();
+        self.last_activity = Instant::now();
+        if session.privacy == Privacy::Normal && !self.settings.learning_allowed(&session.app) {
+            session.privacy = Privacy::Unknown;
+            session.selection_intents.clear();
+            session.frozen = None;
+        }
+        self.backend
+            .set_privacy(session.privacy)
+            .map_err(|_| Code::Unavailable)?;
+        let snapshot = if session.snapshot.suggesting {
+            let action = if select.submit {
+                suggestions::Action::Submit(slot)
+            } else {
+                suggestions::Action::Highlight(slot)
             };
-            if remaining < visible.remaining {
-                session.detector.deletion(
-                    session.revision.context,
-                    remaining,
-                    Evidence::Strong,
-                    self.started.elapsed().as_millis() as u64,
-                );
-                visible.remaining = remaining;
-                if let Some(learning) = &self.learning {
-                    learning.undo(visible.receipt);
-                }
-            }
-        }
-        if backspace {
-            visible.deleting = true;
-        } else if (key.text.is_empty() && session.snapshot.preedit.segments.is_empty())
-            || key.modifiers & (MOD_CONTROL | MOD_ALT | MOD_META) != 0
-        {
-            session.detector.cancel();
-            session.visible = None;
-        }
-    }
-    fn observe_weak_deletion(&self, session: &mut Session, key: &Key, privacy: Privacy) {
-        let composing = !session.snapshot.preedit.segments.is_empty();
-        if privacy != Privacy::Normal
-            || key.modifiers != 0
-            || (!composing && key.text.is_empty() && key.special != SpecialKey::Backspace as i32)
-        {
-            session.detector.cancel();
-            session.visible = None;
-            return;
-        }
-        let Some(visible) = session.visible.as_mut() else {
-            return;
+            self.apply_suggestion(session, action)?
+        } else {
+            let choice = session.choices[slot].clone();
+            let snapshot = self.choose(session, &choice, select.submit)?;
+            candidates::remember_selection(session, &choice);
+            session.selected_choice = slot;
+            snapshot
         };
-        if key.special == SpecialKey::Backspace as i32 && !composing {
-            if visible.remaining == 0
-                || !visible
-                    .value
-                    .chars()
-                    .all(|c| matches!(c,'ぁ'..='ゖ'|'ァ'..='ヶ'|'一'..='龯'))
-            {
-                session.detector.cancel();
-                session.visible = None;
-                return;
-            }
-            visible.remaining -= 1;
-            visible.deleting = true;
-            let receipt = session.detector.deletion(
+        session.automatic = false;
+        session.manual = snapshot.converting;
+        // A click can also change Mozc's list. Keep the next key's
+        // comparison anchored to the choices of this very snapshot.
+        if snapshot.converting
+            && !snapshot.synthetic_preview
+            && !self.can_reuse_choices(session, &snapshot)
+        {
+            let _ = self.refresh_choices(session, &snapshot);
+        }
+        self.reply(session, select.event_seq, snapshot, false)
+    }
+
+    fn restore_reading(
+        &mut self,
+        session: &mut Session,
+        restore: &RestoreRequest,
+    ) -> Result<KeyReply, Code> {
+        if session.version < RESTORE_VERSION
+            || (session.version < RESTORE_CURSOR_VERSION && restore.cursor_utf16.is_some())
+        {
+            return Err(Code::Invalid);
+        }
+        session.check_edit(restore.revision, restore.event_seq)?;
+        // Only the first event of a connection may adopt a reading:
+        // the session has no composition, edit or history to disturb.
+        if session.last_event.is_some() || !session.snapshot.preedit.segments.is_empty() {
+            return Err(Code::Sequence);
+        }
+        let context = restore.context.as_ref().ok_or(Code::Invalid)?;
+        if restore.reading.is_empty()
+            || restore.reading.len() > MAX_PREEDIT
+            || restore.reading.chars().any(char::is_control)
+            || restore
+                .cursor_utf16
+                .is_some_and(|cursor| utf16_to_scalar(&restore.reading, cursor).is_none())
+            || context.preceding_text.len() > MAX_CONTEXT
+            || context.app.len() > MAX_APP_BYTES
+        {
+            return Err(Code::Invalid);
+        }
+        self.begin_input(session, context)?;
+        session.literal_spelling = None;
+        let cursor = restore
+            .cursor_utf16
+            .unwrap_or_else(|| utf16_len(&restore.reading));
+        let mut snapshot = match self
+            .backend
+            .restore_at(session.id, &restore.reading, cursor)
+        {
+            Ok(snapshot) => snapshot,
+            // The session is empty again; only this request failed.
+            Err(kanade_mozc::Error::Unrestorable) => return Err(Code::Invalid),
+            Err(_) => return Err(Code::Unavailable),
+        };
+        if snapshot.commit.is_some()
+            || snapshot.converting
+            || !snapshot.preedit.matches_reading(&restore.reading, cursor)
+        {
+            self.backend
+                .reset(session.id)
+                .map_err(|_| Code::Unavailable)?;
+            return Err(Code::Invalid);
+        }
+        // Restore only the acknowledged reading. Mozc may suggest words
+        // for the replayed kana, but the next key gets fresh suggestions.
+        snapshot.suggesting = false;
+        snapshot.candidates.clear();
+        let _ = self.refresh_choices(session, &snapshot);
+        self.reply(session, restore.event_seq, snapshot, false)
+    }
+
+    fn acknowledge(&mut self, session: &mut Session, ack: &Ack) -> Result<(), Code> {
+        if ack.event_seq == session.last_seq() && session.pending.is_none() {
+            return if ack.revision == Some(session.revision) {
+                Ok(())
+            } else {
+                Err(Code::Stale)
+            };
+        }
+        let pending = session.pending.as_ref().ok_or(Code::Sequence)?;
+        if pending.seq != ack.event_seq || ack.revision != Some(pending.revision) {
+            return Err(Code::Stale);
+        }
+        if !ack.applied {
+            session.detector.cancel();
+            session.visible = None;
+            self.revert_pending_commit(session)?;
+            self.backend
+                .reset(session.id)
+                .map_err(|_| Code::Unavailable)?;
+            return Err(Code::Unavailable);
+        }
+        let pending = session.pending.take().ok_or(Code::Sequence)?;
+        if let Some(commit) = pending.commit {
+            self.next_receipt = self.next_receipt.checked_add(1).ok_or(Code::Unavailable)?;
+            let receipt = self.next_receipt;
+            let now = self.started.elapsed().as_millis() as u64;
+            let allowed = self.settings.learning
+                && pending.privacy == Privacy::Normal
+                && self.settings.learning_allowed(&session.app);
+            let corrections = session.detector.confirmed(
+                receipt,
                 session.revision.context,
-                visible.remaining,
-                Evidence::Weak,
-                self.started.elapsed().as_millis() as u64,
+                commit.clone(),
+                if allowed {
+                    Privacy::Normal
+                } else {
+                    Privacy::Unknown
+                },
+                now,
             );
-            if let Some(receipt) = receipt
+            let corrections = if pending.automatic {
+                vec![]
+            } else {
+                corrections
+            };
+            if allowed
+                && (!corrections.is_empty() || !pending.selections.is_empty())
                 && let Some(learning) = &self.learning
             {
-                learning.undo(receipt);
+                learning.learned(receipt, corrections, pending.selections, now);
             }
+            session.visible = if allowed && !commit.transient {
+                Some(VisibleCommit {
+                    receipt,
+                    anchor: pending.preceding,
+                    remaining: utf16_len(&commit.value),
+                    value: commit.value,
+                    deleting: false,
+                    history_reading: (commit.synthetic
+                        && self.input.suggestions.history
+                        && self.settings.use_history_suggest)
+                        .then_some(commit.reading),
+                })
+            } else {
+                None
+            };
         }
+        self.start_sentence(session);
+        Ok(())
     }
+
+    fn reset_context(&mut self, session: &mut Session, context: u64) -> Result<(), Code> {
+        if context <= session.revision.context {
+            return Err(Code::Stale);
+        }
+        self.revert_pending_commit(session)?;
+        refine::cancel(self.llm.as_deref(), session);
+        session.manual = false;
+        session.frozen = None;
+        session.selection_intents.clear();
+        self.backend
+            .reset(session.id)
+            .map_err(|_| Code::Unavailable)?;
+        session.revision.context = context;
+        session.revision.composition = 0;
+        session.last_event = None;
+        session.displayed_page_size = 0;
+        session.pending = None;
+        session.detector.cancel();
+        session.visible = None;
+        session.snapshot = Snapshot::default();
+        session.live = live::State::Idle;
+        session.preview_base = None;
+        session.preceding.clear();
+        session.choices.clear();
+        session.suggestion_selected = false;
+        session.date_candidates = None;
+        session.literal_spelling = None;
+        session.automatic = false;
+        Ok(())
+    }
+
     fn reply(
         &self,
         session: &mut Session,
         seq: u64,
         snapshot: Snapshot,
-        preceding: String,
-        privacy: Privacy,
         automatic: bool,
     ) -> Result<KeyReply, Code> {
         // Only explicitly chosen terms present in the actual commit are eligible.
@@ -1251,7 +828,6 @@ impl<C: ConversionEngine> Engine<C> {
             .candidate_revision
             .checked_add(1)
             .ok_or(Code::Unavailable)?;
-        session.last_seq = seq;
         let composing = !snapshot.preedit.segments.is_empty();
         if !composing {
             session.literal_spelling = None;
@@ -1276,9 +852,13 @@ impl<C: ConversionEngine> Engine<C> {
             undo_mozc_commit: snapshot.undo_mozc_commit,
             seq,
             revision: session.revision,
-            commit: snapshot.commit.clone(),
-            privacy,
-            preceding,
+            preceding: if snapshot.commit.is_some() {
+                session.preceding.clone()
+            } else {
+                String::new()
+            },
+            commit: snapshot.commit,
+            privacy: session.privacy,
             automatic,
             selections,
         });
@@ -1362,42 +942,34 @@ impl<C> Engine<C> {
         })
     }
 }
-fn check_revision(session: &Session, revision: Option<&Revision>, seq: u64) -> Result<(), Code> {
-    if revision != Some(&session.revision) {
-        return Err(Code::Stale);
+
+impl Session {
+    fn last_seq(&self) -> u64 {
+        self.last_event
+            .as_ref()
+            .map_or(0, |last| last.reply.event_seq)
     }
-    if seq != session.last_seq.checked_add(1).ok_or(Code::Sequence)? {
-        return Err(Code::Sequence);
+
+    /// Exact retries have already returned. Reusing the last sequence for
+    /// another edit is a conflict, even if it carries the old revision.
+    fn check_edit(&self, revision: Option<Revision>, seq: u64) -> Result<(), Code> {
+        if seq == self.last_seq() {
+            return Err(Code::Sequence);
+        }
+        self.check_revision(revision, seq)?;
+        if self.pending.is_some() {
+            return Err(Code::Sequence);
+        }
+        Ok(())
     }
-    Ok(())
-}
-fn duplicate(session: &Session, request: &Request, seq: u64) -> Result<Option<KeyReply>, Code> {
-    if seq != session.last_seq {
-        return Ok(None);
+
+    fn check_revision(&self, revision: Option<Revision>, seq: u64) -> Result<(), Code> {
+        if revision != Some(self.revision) {
+            return Err(Code::Stale);
+        }
+        if seq != self.last_seq().checked_add(1).ok_or(Code::Sequence)? {
+            return Err(Code::Sequence);
+        }
+        Ok(())
     }
-    if session.last_request.as_ref() != Some(request) {
-        return Err(Code::Sequence);
-    }
-    Ok(session.last_reply.clone())
-}
-fn key_response(reply: KeyReply) -> Response {
-    Response {
-        body: Some(response::Body::Key(reply)),
-    }
-}
-fn validate_key(request: &KeyRequest) -> Result<(), Code> {
-    let key = request.key.as_ref().ok_or(Code::Invalid)?;
-    let context = request.context.as_ref().ok_or(Code::Invalid)?;
-    if key.text.len() > 32
-        || key.text.contains('\0')
-        || context.preceding_text.len() > MAX_CONTEXT
-        || context.app.len() > MAX_APP_BYTES
-        || key.modifiers > 15
-        || SpecialKey::try_from(key.special).is_err()
-        || (key.special != SpecialKey::None as i32 && !key.text.is_empty())
-        || (key.special == SpecialKey::None as i32 && key.text.is_empty())
-    {
-        return Err(Code::Invalid);
-    }
-    Ok(())
 }
