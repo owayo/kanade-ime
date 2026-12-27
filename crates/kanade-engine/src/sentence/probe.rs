@@ -7,7 +7,7 @@ use kanade_mozc::{ConversionEngine, Mozc};
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc, Weak,
+        Arc, Mutex, Weak,
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
     },
     thread::JoinHandle,
@@ -37,7 +37,7 @@ struct Request {
 }
 
 pub(super) struct Ticket {
-    // Dropping a pending preview cancels work that hasn't started.
+    // Only the ticket and a running search hold this input.
     _input: Arc<Input>,
     // Disconnecting wakes a score wait, including when a session goes away.
     _cancel: SyncSender<()>,
@@ -55,6 +55,10 @@ impl Ticket {
 }
 
 impl Request {
+    fn cancelled(&self) -> bool {
+        matches!(self.cancelled.try_recv(), Err(TryRecvError::Disconnected))
+    }
+
     fn ready(&self) -> Option<Arc<Input>> {
         let input = self.input.upgrade()?;
         let outcome = if Instant::now() >= self.expires {
@@ -68,7 +72,7 @@ impl Request {
         None
     }
 
-    fn execute(self, search: impl FnOnce(&Input, Instant) -> Answer) {
+    fn execute(&self, search: impl FnOnce(&Input, Instant) -> Answer) {
         let Some(input) = self.ready() else {
             return;
         };
@@ -91,7 +95,7 @@ impl Request {
     // is pending and wake immediately on cancellation. Idle workers sleep
     // on the request channel with no timer.
     fn score(&self, mut scoring: Scoring, llm: &(dyn Rerank + Sync)) -> Scan {
-        let cancelled = || matches!(self.cancelled.try_recv(), Err(TryRecvError::Disconnected));
+        let cancelled = || self.cancelled();
         let mut delay = Duration::from_millis(1);
         loop {
             let previous = scoring.work.as_ref().map(|(id, _)| *id);
@@ -119,7 +123,7 @@ pub(crate) struct Worker {
     /// Where the profile of a search is created; the system's directory for
     /// temporary files when none is named.
     scratch: Option<PathBuf>,
-    jobs: Option<Arc<SyncSender<Request>>>,
+    jobs: Option<Arc<Queue>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -216,17 +220,50 @@ fn open(binary: &Path, scratch: Option<&Path>) -> kanade_mozc::Result<(Mozc, tem
     Ok((mozc, profile))
 }
 
+// Signal an occupied slot, not a particular request. Until the receiver
+// takes the slot we can replace an abandoned request without another wakeup.
+struct Queue {
+    ready: SyncSender<()>,
+    pending: Mutex<Option<Request>>,
+}
+
+impl Queue {
+    fn try_send(&self, request: Request) -> Result<(), TrySendError<()>> {
+        let mut slot = self
+            .pending
+            .lock()
+            .map_err(|_| TrySendError::Disconnected(()))?;
+        if let Some(old) = slot.as_ref() {
+            if old.input.strong_count() != 0 {
+                if Instant::now() < old.expires {
+                    return Err(TrySendError::Full(()));
+                }
+                let _ = old
+                    .reply
+                    .try_send(Scan::Finished(None, RefinementOutcome::TimedOut));
+            }
+        } else {
+            self.ready.try_send(())?;
+        }
+        *slot = Some(request);
+        Ok(())
+    }
+}
+
 struct Requests {
-    jobs: Receiver<Request>,
-    // A disconnected channel still yields queued requests. Do not restart
+    jobs: Receiver<()>,
+    // A disconnected channel still yields queued signals. Do not restart
     // the process for one of them after the owner has disabled searches.
-    owner: Weak<SyncSender<Request>>,
+    owner: Weak<Queue>,
 }
 
 impl Requests {
-    fn channel() -> (Arc<SyncSender<Request>>, Self) {
-        let (tx, jobs) = mpsc::sync_channel(1);
-        let tx = Arc::new(tx);
+    fn channel() -> (Arc<Queue>, Self) {
+        let (ready, jobs) = mpsc::sync_channel(1);
+        let tx = Arc::new(Queue {
+            ready,
+            pending: Mutex::new(None),
+        });
         let owner = Arc::downgrade(&tx);
         (tx, Self { jobs, owner })
     }
@@ -240,9 +277,9 @@ impl Requests {
         // must not keep a process alive. Once cold, sleep without a timer.
         let since = Instant::now();
         loop {
-            let request = if process.is_some() {
+            if process.is_some() {
                 match self.jobs.recv_timeout(idle.saturating_sub(since.elapsed())) {
-                    Ok(request) => request,
+                    Ok(()) => {}
                     Err(RecvTimeoutError::Timeout) => {
                         // Drop Mozc before its profile. Keep the receiver so
                         // a request arriving during cleanup is not lost.
@@ -252,8 +289,9 @@ impl Requests {
                     Err(RecvTimeoutError::Disconnected) => return None,
                 }
             } else {
-                self.jobs.recv().ok()?
-            };
+                self.jobs.recv().ok()?;
+            }
+            let request = self.owner.upgrade()?.pending.lock().ok()?.take()?;
             if self.stopped() {
                 return None;
             }
@@ -261,6 +299,32 @@ impl Requests {
                 return Some(request);
             }
         }
+    }
+
+    fn explore(&self, request: &Request, backend: &mut impl ConversionEngine) {
+        request.execute(|input, deadline| {
+            backend.set_deadline(Some(deadline));
+            let proposal = backend.set_privacy(Privacy::Normal).map(|()| {
+                alternatives(
+                    backend,
+                    &input.preedit,
+                    &input.context,
+                    input.years,
+                    &input.policy,
+                    || {
+                        (Instant::now() < deadline && !self.stopped() && !request.cancelled())
+                            .then_some(())
+                    },
+                )
+            });
+            if Instant::now() >= deadline {
+                Err(RefinementOutcome::TimedOut)
+            } else if !backend.healthy() || self.stopped() {
+                Err(RefinementOutcome::Unavailable)
+            } else {
+                proposal.map_err(|_| RefinementOutcome::Unavailable)
+            }
+        });
     }
 }
 
@@ -284,25 +348,7 @@ fn run(binary: &Path, scratch: Option<&Path>, requests: Requests, idle: Duration
         if requests.stopped() {
             break;
         }
-        request.execute(|input, deadline| {
-            backend.set_deadline(Some(deadline));
-            let proposal = backend.set_privacy(Privacy::Normal).map(|()| {
-                alternatives(
-                    backend,
-                    &input.preedit,
-                    &input.context,
-                    input.years,
-                    &input.policy,
-                )
-            });
-            if Instant::now() >= deadline {
-                Err(RefinementOutcome::TimedOut)
-            } else if !backend.healthy() {
-                Err(RefinementOutcome::Unavailable)
-            } else {
-                proposal.map_err(|_| RefinementOutcome::Unavailable)
-            }
-        });
+        requests.explore(&request, backend);
         if !backend.healthy() {
             process = None;
             retry_at = Instant::now() + RETRY_DELAY;
@@ -315,7 +361,10 @@ mod pipeline;
 
 #[cfg(test)]
 mod tests {
+    use super::super::{TEST_POLICY, search};
     use super::*;
+    use kanade_ipc::{self as ipc, Key, Segment, SpecialKey};
+    use kanade_mozc::{FocusCandidate, Result, SessionId, Snapshot};
 
     fn entries(directory: &Path) -> usize {
         std::fs::read_dir(directory).map_or(0, Iterator::count)
@@ -381,6 +430,278 @@ mod tests {
                 model(),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn a_live_request_keeps_its_slot_but_an_expired_one_can_be_replaced() {
+        let (tx, requests) = Requests::channel();
+        let mut worker = Worker::new(Path::new("unused"));
+        worker.jobs = Some(tx);
+        let expired = submit(&mut worker, Instant::now());
+        let latest = submit(&mut worker, Instant::now() + WAIT);
+        assert!(matches!(
+            expired.poll(),
+            Scan::Finished(None, RefinementOutcome::TimedOut)
+        ));
+        assert!(
+            worker
+                .submit(
+                    &Preedit::default(),
+                    &pending(Instant::now() + WAIT),
+                    TEST_POLICY,
+                    model()
+                )
+                .is_none()
+        );
+        let request = requests.next(&mut None::<()>, IDLE).unwrap();
+        assert!(
+            request
+                .reply
+                .send(Scan::Finished(None, RefinementOutcome::Unspecified))
+                .is_ok()
+        );
+        assert!(matches!(
+            latest.poll(),
+            Scan::Finished(None, RefinementOutcome::Unspecified)
+        ));
+    }
+
+    #[derive(Default)]
+    struct Script {
+        calls: usize,
+        deletes: usize,
+        pause_at: usize,
+        pause: Option<Box<dyn FnOnce()>>,
+        focused: usize,
+        fragment: bool,
+    }
+
+    impl Script {
+        fn call(&mut self) {
+            self.calls += 1;
+            if self.calls == self.pause_at {
+                self.pause.take().unwrap()();
+            }
+        }
+
+        fn snapshot(&self) -> Snapshot {
+            let count = if self.fragment { 1 } else { 3 };
+            let reading = if self.fragment { "あい" } else { "かな" };
+            Snapshot {
+                consumed: true,
+                converting: true,
+                focused_segment: self.focused,
+                preedit: Preedit {
+                    segments: (0..count)
+                        .map(|i| Segment {
+                            reading: reading.into(),
+                            value: "仮名".into(),
+                            focused: i == self.focused,
+                            value_utf16: 2,
+                        })
+                        .collect(),
+                    cursor_utf16: 2 * count as u32,
+                },
+                candidates: ["仮名", "かな"]
+                    .map(|value| FocusCandidate {
+                        reading: reading.into(),
+                        value: value.into(),
+                        annotation: String::new(),
+                        transliteration: false,
+                        history_deletable: false,
+                    })
+                    .into(),
+                ..Default::default()
+            }
+        }
+    }
+
+    impl ConversionEngine for Script {
+        fn create_session(&mut self) -> Result<SessionId> {
+            Ok(SessionId::scripted(1))
+        }
+        fn delete_session(&mut self, _: SessionId) -> Result<()> {
+            self.deletes += 1;
+            Ok(())
+        }
+        fn set_privacy(&mut self, _: Privacy) -> Result<()> {
+            Ok(())
+        }
+        fn restore(&mut self, _: SessionId, reading: &str) -> Result<Snapshot> {
+            self.call();
+            self.focused = 0;
+            self.fragment = reading == "あい";
+            Ok(Snapshot::default())
+        }
+        fn key(&mut self, _: SessionId, key: &Key, _: &str) -> Result<Snapshot> {
+            self.call();
+            self.focused += usize::from(key.special == SpecialKey::Right as i32);
+            Ok(self.snapshot())
+        }
+        fn reset(&mut self, _: SessionId) -> Result<()> {
+            self.call();
+            Ok(())
+        }
+        fn select(&mut self, _: SessionId, _: &str) -> Result<Snapshot> {
+            Ok(self.snapshot())
+        }
+        fn add_history(&mut self, _: &str, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn delete_candidate_history(&mut self, _: SessionId, _: &str) -> Result<Snapshot> {
+            unreachable!()
+        }
+        fn submit(&mut self, _: SessionId) -> Result<Snapshot> {
+            unreachable!()
+        }
+        fn undo_learning(&mut self, _: SessionId) -> Result<()> {
+            unreachable!()
+        }
+        fn sync(&mut self) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_key_repeated_conversion_or_focus_change_leaves_only_cleanup_before_the_latest_search() {
+        let typing = Key {
+            text: "あ".into(),
+            ..Default::default()
+        };
+        let space = super::super::key(SpecialKey::Space);
+        // Hold restore, conversion and the first segment move in turn.
+        for (pause_at, key) in [(1, None), (2, Some(typing)), (3, Some(space))] {
+            let (tx, requests) = Requests::channel();
+            let mut worker = Worker::new(Path::new("unused"));
+            worker.jobs = Some(tx);
+            let mut live = crate::Engine::new(Script::default(), None);
+            let id = live.open(&ipc::Hello::for_input()).unwrap().connection;
+            let mut session = live.sessions.remove(&id).unwrap();
+            let shown = live.backend.snapshot();
+            live.refresh_choices(&mut session, &shown);
+            session.snapshot = shown;
+            let revision = session.revision;
+            let preedit = &session.snapshot.preedit;
+            let mut pending = Pending::prepare(&session, "今日は".into(), false).unwrap();
+            pending.search = worker.submit(preedit, &pending, TEST_POLICY, model());
+            assert!(pending.search.is_some());
+            session.sentence = Some(pending);
+            live.sessions.insert(id, session);
+
+            let (ready, started) = mpsc::sync_channel(1);
+            let (resume, gate) = mpsc::sync_channel(1);
+            let thread = std::thread::spawn(move || {
+                let mut backend = Script {
+                    pause_at,
+                    pause: Some(Box::new(move || {
+                        ready.send(()).unwrap();
+                        gate.recv_timeout(WAIT).unwrap();
+                    })),
+                    ..Default::default()
+                };
+                let old = requests.next(&mut Some(()), IDLE).unwrap();
+                requests.explore(&old, &mut backend);
+                assert_eq!((backend.calls, backend.deletes), (pause_at, 1));
+                let latest = requests.next(&mut Some(()), IDLE).unwrap();
+                requests.explore(&latest, &mut backend);
+                // A complete search uses restore, conversion and two moves.
+                assert_eq!((backend.calls, backend.deletes), (pause_at + 4, 2));
+            });
+            started.recv_timeout(WAIT).unwrap();
+            let body = match key {
+                Some(key) => ipc::request::Body::Key(ipc::KeyRequest {
+                    revision: Some(revision),
+                    event_seq: 1,
+                    key: Some(key),
+                    context: Some(ipc::Context {
+                        privacy: Privacy::Normal as i32,
+                        ..Default::default()
+                    }),
+                    passed_through: false,
+                }),
+                None => ipc::request::Body::Reset(ipc::Reset { context: 2 }),
+            };
+            live.handle(id, ipc::Request { body: Some(body) }).unwrap();
+            assert!(live.sessions[&id].sentence.is_none());
+            assert_eq!(live.backend.deletes, 0);
+            for _ in 0..8 {
+                drop(submit(&mut worker, Instant::now() + WAIT));
+            }
+            let latest = worker
+                .submit(
+                    &live.backend.snapshot().preedit,
+                    &Pending {
+                        context: "今日は".into(),
+                        ..self::pending(Instant::now() + WAIT)
+                    },
+                    TEST_POLICY,
+                    model(),
+                )
+                .unwrap();
+            resume.send(()).unwrap();
+            assert!(matches!(
+                latest.result.recv_timeout(WAIT),
+                Ok(Scan::Finished(Some(_), _))
+            ));
+            thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn dropping_a_ticket_during_a_fragment_skips_the_remaining_calls_and_the_other_half() {
+        let (tx, requests) = Requests::channel();
+        let mut worker = Worker::new(Path::new("unused"));
+        worker.jobs = Some(tx);
+        let mut probe = Script::default();
+        let displayed = probe.snapshot().preedit;
+        let _initial = worker
+            .submit(
+                &displayed,
+                &Pending {
+                    context: "今日は".into(),
+                    ..self::pending(Instant::now() + WAIT)
+                },
+                TEST_POLICY,
+                model(),
+            )
+            .unwrap();
+        let initial = requests.next(&mut Some(()), IDLE).unwrap();
+        let input = initial.ready().unwrap();
+        let mut proposals = alternatives(
+            &mut probe,
+            &input.preedit,
+            &input.context,
+            input.years,
+            &input.policy,
+            || Some(()),
+        )
+        .unwrap();
+        let parts = [Segment {
+            reading: "あいあい".into(),
+            value: "仮名".into(),
+            ..Default::default()
+        }];
+        // There is a cut between the two pairs. Cancel during reset,
+        // restore or conversion of the first pair, without a wall-clock race.
+        for pause_at in 1..=3 {
+            let ticket = submit(&mut worker, Instant::now() + WAIT);
+            let request = requests.next(&mut Some(()), IDLE).unwrap();
+            let mut backend = Script {
+                pause_at,
+                pause: Some(Box::new(move || drop(ticket))),
+                ..Default::default()
+            };
+            let splits = search::resegment(
+                &mut backend,
+                SessionId::scripted(1),
+                &parts,
+                &mut proposals[0],
+                Instant::now() + WAIT,
+                &|| (request.input.strong_count() > 0).then_some(()),
+            );
+            assert!(splits.is_empty());
+            assert_eq!(backend.calls, pause_at);
+        }
     }
 
     #[test]
