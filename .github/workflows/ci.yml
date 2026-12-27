@@ -78,11 +78,7 @@ jobs:
       - name: Test installation from the checked-out commit
         run: python .github/scripts/test_install_head.py
   quality:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -99,7 +95,7 @@ jobs:
   build:
     needs: [windows-authoring, windows-bazel-paths, windows-registration]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 180 || 90 }}
     env:
       MISE_DISABLE_TOOLS: ""
     strategy:
@@ -124,6 +120,23 @@ jobs:
           cache: false
       - name: Add the Rust target
         run: rustup target add ${{ matrix.target }}
+      - name: Check and test on Apple Silicon
+        if: runner.os == 'macOS'
+        timeout-minutes: 30
+        run: |
+          make setup
+          make ci
+      # Make shares the worker prerequisite across all three targets. Package that same worker.
+      - name: Test the Mozc worker, project indexer and conversion quality
+        if: runner.os == 'macOS'
+        timeout-minutes: 90
+        run: make contract project-contract evaluate
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'macOS'
+        with:
+          name: worker-manifest
+          path: artifacts/mozc/manifest.json
+          if-no-files-found: error
       # The model is an asset of the release that carries it, found by its
       # SHA-256. Packaging checks the copy against locks/llm.lock.toml.
       - name: Fetch the bundled model
@@ -141,6 +154,22 @@ jobs:
       - name: Build and verify the macOS installer with a temporary CI identity
         if: runner.os == 'macOS'
         run: bash .github/scripts/test-macos-package.sh
+      - name: Install the PKG in the current user's home
+        if: runner.os == 'macOS'
+        timeout-minutes: 5
+        run: bash .github/scripts/test-macos-install.sh install
+      - name: Verify the installed signature, version and payload hashes
+        if: runner.os == 'macOS'
+        timeout-minutes: 2
+        run: bash .github/scripts/test-macos-install.sh verify
+      - name: Query settings through the installed client
+        if: runner.os == 'macOS'
+        timeout-minutes: 1
+        run: bash .github/scripts/test-macos-install.sh settings
+      - name: Verify optional model consent through the PKG
+        if: runner.os == 'macOS'
+        timeout-minutes: 5
+        run: bash .github/scripts/test-macos-install.sh consent
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: runner.os == 'macOS'
         with:
@@ -196,48 +225,3 @@ jobs:
             !artifacts/windows/payload/**/*.gguf
             artifacts/mozc/
           if-no-files-found: ignore
-  macos-preview-install:
-    needs: build
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/test-macos-pkg.yml
-    with:
-      revision: ${{ github.sha }}
-  project-indexer:
-    runs-on: macos-latest
-    timeout-minutes: 60
-    env:
-      MISE_DISABLE_TOOLS: ""
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: recursive
-          persist-credentials: false
-      - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
-        with:
-          minimum_release_age: 14d
-          cache: false
-          install_args: rust bazelisk make cargo:owayo/astro-sight
-      - run: mise run project-contract
-  real-worker:
-    runs-on: macos-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: recursive
-          persist-credentials: false
-      - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
-        with:
-          minimum_release_age: 14d
-          cache: false
-          install_args: rust bazelisk
-      - run: mise run prepare
-      - run: mise run build-worker
-      - run: mise run contract
-      - run: mise run evaluate
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: worker-manifest
-          path: artifacts/mozc/manifest.json

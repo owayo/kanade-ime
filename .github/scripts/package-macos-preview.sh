@@ -24,8 +24,7 @@ pkgbuild --nopayload --identifier dev.kanade.preview.tsumugi --version "$version
   --scripts "$stage/activation" "$stage/Tsumugi.pkg"
 productbuild --distribution "$stage/Distribution.xml" --resources "$stage/resources" \
   --package-path "$stage" "$stage/preview.pkg"
-# 署名した Mac ではインストーラーを起動せず、productbuild が埋め込んだ導入先を検査する。
-# CI では同じパッケージを新しい Mac にインストールする。
+# 導入テストの前に、productbuild が埋め込んだインストール先を検査する。
 (
   cd "$stage"
   /usr/bin/xar -xf preview.pkg Distribution

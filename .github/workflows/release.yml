@@ -196,7 +196,7 @@ jobs:
     needs: prepare-release
     if: ${{ !inputs.dry_run }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 105 || 90 }}
     outputs:
       assets: ${{ strategy.job-total }}
     strategy:
@@ -226,6 +226,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python .github/scripts/bundled_model.py --fetch
+      - name: Build the pinned Mozc worker
+        if: runner.os == 'macOS'
+        run: cargo xtask build-worker
       - name: Import macOS signing credentials
         if: runner.os == 'macOS' && inputs.macos_package == 'dmg'
         shell: bash
@@ -264,6 +267,22 @@ jobs:
       - name: Build the unnotarized current-user PKG
         if: runner.os == 'macOS' && inputs.macos_package == 'pkg'
         run: bash .github/scripts/test-macos-package.sh --pkg-only
+      - name: Install the PKG in the current user's home
+        if: runner.os == 'macOS' && inputs.macos_package == 'pkg'
+        timeout-minutes: 5
+        run: bash .github/scripts/test-macos-install.sh install
+      - name: Verify the installed signature, version and payload hashes
+        if: runner.os == 'macOS' && inputs.macos_package == 'pkg'
+        timeout-minutes: 2
+        run: bash .github/scripts/test-macos-install.sh verify
+      - name: Query settings through the installed client
+        if: runner.os == 'macOS' && inputs.macos_package == 'pkg'
+        timeout-minutes: 1
+        run: bash .github/scripts/test-macos-install.sh settings
+      - name: Verify optional model consent through the PKG
+        if: runner.os == 'macOS' && inputs.macos_package == 'pkg'
+        timeout-minutes: 5
+        run: bash .github/scripts/test-macos-install.sh consent
       - name: Import Windows signing credentials
         if: runner.os == 'Windows' && needs.prepare-release.outputs.sign_windows == 'true'
         shell: pwsh
@@ -306,18 +325,8 @@ jobs:
             Remove-Item "Cert:\CurrentUser\My\$env:WINDOWS_CERT_THUMBPRINT" -DeleteKey -Force
           }
           Remove-Item (Join-Path $env:RUNNER_TEMP signing.pfx) -Force -ErrorAction SilentlyContinue
-  test-pkg:
-    needs: [prepare-release, build]
-    if: inputs.macos_package == 'pkg'
-    permissions:
-      contents: read
-      actions: read
-    uses: ./.github/workflows/test-macos-pkg.yml
-    with:
-      revision: ${{ needs.prepare-release.outputs.tag }}
   release:
-    needs: [prepare-release, build, test-pkg]
-    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.test-pkg.result == 'success' || inputs.macos_package == 'dmg') }}
+    needs: [prepare-release, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
