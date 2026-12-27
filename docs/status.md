@@ -2,7 +2,7 @@
 
 This file records measured results and remaining release gates. Compilation alone does not establish correct behavior in an input method host.
 
-The actionable backlog is tracked in [TODO](todo.md).
+The actionable backlog is tracked in [TODO](todo.md). See the [input performance measurements](input-performance.md) for worker timings, native UI checks and outstanding measurements.
 
 Ordinary conversion, acknowledged candidate-selection and correction learning, synthetic candidates, native frontends, settings and project dictionaries are implemented. The sections below list the remaining optional features and native qualification work.
 
