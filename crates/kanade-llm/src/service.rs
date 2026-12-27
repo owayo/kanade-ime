@@ -9,7 +9,7 @@ use crate::{
     limits,
     process::{Failure, Worker},
     profile::Model,
-    store::Reason,
+    store::{self, Reason, Store},
 };
 use kanade_ipc::diagnostics::{self, Detail, Event};
 use sha2::{Digest, Sha256};
@@ -86,6 +86,12 @@ pub trait Spawner: Send + 'static {
     /// Starts a backend that serves the file at `path` as the registered
     /// `model`, under that model's profile and no other.
     fn start(&self, path: &Path, model: &'static Model) -> Result<Box<dyn Backend>, StartError>;
+
+    /// Can an answer from the last successful start still be used after
+    /// releasing the backend? By default only a new start can verify that.
+    fn validate_idle(&self, _path: &Path, _model: &'static Model) -> Result<bool, Reason> {
+        Ok(false)
+    }
 }
 
 impl Backend for Worker {
@@ -129,6 +135,39 @@ impl Spawner for ProcessSpawner {
                 _ => StartError::Failed,
             })?;
         Ok(Box::new(worker))
+    }
+
+    fn validate_idle(&self, path: &Path, model: &'static Model) -> Result<bool, Reason> {
+        // The manager withdraws an activation when its verdict changes. The
+        // files can also change while the worker is gone, before a refresh.
+        let store = Store::new(path.parent().ok_or(Reason::ModelMissing)?.to_owned());
+        let install = store.install().ok_or(Reason::ReportMissing)?;
+        if path != store.model_path() || !install.names(model) {
+            return Err(Reason::ModelChanged);
+        }
+        if !install.consents(model) {
+            return Err(Reason::ConsentChanged);
+        }
+        let reason = store.model_reason(&install);
+        if reason != Reason::None {
+            return Err(reason);
+        }
+        let report = match store.qualification() {
+            store::Recorded::Bound(report) => report,
+            store::Recorded::Unbound => return Err(Reason::ProfileChanged),
+            store::Recorded::Missing => return Err(Reason::ReportMissing),
+        };
+        let worker = store::sha256_file(&self.worker).map_err(|_| Reason::WorkerMissing)?;
+        let reason = report.verdict(&install, &worker);
+        if reason != Reason::None {
+            return Err(reason);
+        }
+        // As on a worker load, size and modification time alone are not
+        // proof that the file still holds the registered weights.
+        if store::sha256_file(path).map_err(|_| Reason::ModelMissing)? != model.sha256 {
+            return Err(Reason::ModelChanged);
+        }
+        Ok(true)
     }
 }
 
@@ -221,6 +260,12 @@ struct State {
     retry_at: Option<Instant>,
 }
 impl State {
+    fn publish(&mut self, id: u64, found: Outcome) {
+        self.results.push_back((id, found));
+        while self.results.len() > MAX_RESULTS {
+            self.results.pop_front();
+        }
+    }
     /// A worker failed and the wait that follows is not over.
     fn waiting(&self) -> bool {
         self.retry_at.is_some_and(|at| Instant::now() < at)
@@ -488,7 +533,7 @@ impl Rerank for Service {
 
 enum Action {
     Reset,
-    Start(Target),
+    Start(Target, Option<Queued>),
     Score(Queued),
     Sleep,
     Stop,
@@ -519,6 +564,12 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                     break Action::Reset;
                 }
                 let now = Instant::now();
+                if let Some(item) = state.queue.front()
+                    && now.saturating_duration_since(item.submitted) >= tuning.result_ttl
+                {
+                    state.queue.pop_front();
+                    continue;
+                }
                 let target = state.target.clone();
                 let wait = match (target, backend.is_some()) {
                     (None, _) => None,
@@ -527,8 +578,16 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                     (Some(target), false) => match state.retry_at {
                         Some(at) if now < at => Some(at - now),
                         _ => {
+                            if state.health == Health::Idle
+                                && !cache.is_empty()
+                                && let Some(queued) = state.queue.pop_front()
+                            {
+                                state.active = Some(queued.id);
+                                state.discard_active = false;
+                                break Action::Start(target, Some(queued));
+                            }
                             state.health = Health::Starting;
-                            break Action::Start(target);
+                            break Action::Start(target, None);
                         }
                     },
                     (Some(_), true) => {
@@ -581,12 +640,55 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                 backend = None;
                 on_demand = true;
             }
-            Action::Start(target) => {
+            Action::Start(target, probe) => {
+                if let Some(queued) = probe {
+                    // Only an orderly idle stop keeps a cache. Check it and
+                    // the qualification outside the lock used by the key loop.
+                    let key = digest(&identity, &queued.work);
+                    let cached = cache.iter().find(|(cached, _)| *cached == key);
+                    let checked = match cached {
+                        Some((_, found)) => spawner
+                            .validate_idle(&target.path, target.model)
+                            .map(|valid| valid.then(|| found.clone())),
+                        None => Ok(None),
+                    };
+                    let mut state = shared.lock();
+                    state.active = None;
+                    if state.stop || state.generation != generation {
+                        continue;
+                    }
+                    let found = match checked {
+                        Ok(found) => found,
+                        Err(reason) => {
+                            cache.clear();
+                            diagnostics::record(Event::InferenceStopped);
+                            fault(&mut state, reason);
+                            continue;
+                        }
+                    };
+                    if state.discard_active || queued.submitted.elapsed() >= tuning.result_ttl {
+                        continue;
+                    }
+                    if let Some(found) = found {
+                        state.publish(queued.id, found);
+                        continue;
+                    }
+                    // Keep a miss cancellable during startup. Newer jobs
+                    // may already have displaced it while we made its key.
+                    if state.queue.len() >= limits::QUEUE {
+                        continue;
+                    }
+                    state.queue.push_front(queued);
+                    state.health = Health::Starting;
+                }
                 on_demand = false;
                 identity = served(target.model);
                 let began = Instant::now();
                 let started = spawner.start(&target.path, target.model);
                 let took = began.elapsed();
+                if started.is_err() {
+                    cache.clear();
+                }
                 let mut state = shared.lock();
                 let current = state.generation == generation;
                 let outdated = match started {
@@ -667,6 +769,7 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                                 // Timeout, crash or malformed output: the
                                 // process is already stopped.
                                 backend = None;
+                                cache.clear();
                                 failures += 1;
                                 on_demand = true;
                             }
@@ -680,10 +783,7 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                         && state.active == Some(queued.id)
                         && !state.discard_active
                     {
-                        state.results.push_back((queued.id, found));
-                        while state.results.len() > MAX_RESULTS {
-                            state.results.pop_front();
-                        }
+                        state.publish(queued.id, found);
                     }
                     if backend.is_none() {
                         postpone(&mut state, tuning.wait(failures));
@@ -822,6 +922,8 @@ mod tests {
         reject: bool,
         delay: Duration,
         gate: Option<Arc<ScoreGate>>,
+        idle_gate: Option<Arc<ScoreGate>>,
+        revoked: Arc<Mutex<Option<Reason>>>,
         /// Scoring calls answered with a fatal failure.
         crashes: Arc<AtomicU32>,
         /// Scoring calls that the worker refuses and survives, and with what.
@@ -902,6 +1004,15 @@ mod tests {
                 return Err(StartError::Failed);
             }
             Ok(Box::new(Fake(self.clone(), model)))
+        }
+        fn validate_idle(&self, _: &Path, _: &'static Model) -> Result<bool, Reason> {
+            if let Some(gate) = &self.idle_gate {
+                gate.enter().map_err(|_| Reason::WorkerFailed)?;
+            }
+            match *self.revoked.lock().unwrap() {
+                Some(reason) => Err(reason),
+                None => Ok(true),
+            }
         }
     }
     fn tuning() -> Tuning {
@@ -1325,9 +1436,7 @@ mod tests {
         serving.activate("model".into(), tsumugi());
         assert!(!serving.setup_required());
     }
-    #[test]
-    fn an_idle_worker_is_stopped_and_started_again_on_demand() {
-        let script = Script::default();
+    fn idle_with_cached_score(script: &Script) -> Service {
         let service = Service::with(
             script.clone(),
             Tuning {
@@ -1348,9 +1457,154 @@ mod tests {
         assert_eq!(script.stops.load(Ordering::SeqCst), 1);
         assert_eq!(script.starts.load(Ordering::SeqCst), 1);
         assert_eq!(service.health(), Health::Idle);
+        assert_eq!(service.scored(), 1);
+        service
+    }
+    #[test]
+    fn an_idle_worker_is_stopped_and_started_again_on_demand() {
+        let script = Script::default();
+        let service = idle_with_cached_score(&script);
+        let again = service.submit(job("a")).unwrap();
+        assert_eq!(
+            wait(&service, again),
+            Poll::Ready(vec![Some(-257.0), Some(-258.0)])
+        );
+        assert_eq!(service.take(again), Poll::Gone);
+        assert_eq!(script.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(service.scored(), 1);
+        assert_eq!(service.health(), Health::Idle);
         let second = service.submit(job("b")).unwrap();
         assert!(matches!(wait(&service, second), Poll::Ready(_)));
         assert_eq!(script.starts.load(Ordering::SeqCst), 2);
+        assert_eq!(service.scored(), 2);
+    }
+    #[test]
+    fn cancelled_and_expired_jobs_do_not_wake_an_idle_worker() {
+        let gate = Arc::new(ScoreGate::default());
+        let script = Script {
+            idle_gate: Some(gate.clone()),
+            ..Default::default()
+        };
+        let service = idle_with_cached_score(&script);
+        // Hold a cache hit outside the state lock to control the queue.
+        let checking = service.submit(job("a")).unwrap();
+        gate.wait_entered(1);
+        service.cancel(checking);
+        let cancelled = service.submit(job("b")).unwrap();
+        service.cancel(cancelled);
+        let expired = service.submit(job("c")).unwrap();
+        service.0.lock().queue.front_mut().unwrap().submitted -= tuning().result_ttl;
+        let last = service.submit(job("a")).unwrap();
+        gate.release(2);
+        assert!(matches!(wait(&service, last), Poll::Ready(_)));
+        for id in [checking, cancelled, expired] {
+            assert_eq!(service.take(id), Poll::Gone);
+        }
+        assert_eq!(script.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(service.scored(), 1);
+        assert_eq!(service.health(), Health::Idle);
+    }
+    #[test]
+    fn switching_off_during_an_idle_check_discards_the_previous_generation() {
+        let gate = Arc::new(ScoreGate::default());
+        let script = Script {
+            idle_gate: Some(gate.clone()),
+            ..Default::default()
+        };
+        let service = idle_with_cached_score(&script);
+        let checking = service.submit(job("a")).unwrap();
+        gate.wait_entered(1);
+        service.deactivate();
+        service.activate("model".into(), tsumugi());
+        let fresh = service.submit(job("a")).unwrap();
+        gate.release(1);
+        assert!(matches!(wait(&service, fresh), Poll::Ready(_)));
+        assert_eq!(service.take(checking), Poll::Gone);
+        assert_eq!(script.starts.load(Ordering::SeqCst), 2);
+        assert_eq!(service.scored(), 2);
+    }
+    #[test]
+    fn an_idle_hit_requires_a_still_qualified_model_and_runtime() {
+        for reason in [
+            Reason::ReportMissing,
+            Reason::ConsentChanged,
+            Reason::ModelChanged,
+            Reason::RuntimeChanged,
+            Reason::ProfileChanged,
+        ] {
+            let script = Script::default();
+            let service = idle_with_cached_score(&script);
+            *script.revoked.lock().unwrap() = Some(reason);
+            let again = service.submit(job("a")).unwrap();
+            assert_eq!(wait(&service, again), Poll::Gone);
+            assert_eq!(service.health(), Health::Faulted(reason));
+            assert!(service.setup_required());
+            assert_eq!(service.submit(job("a")), None);
+            assert_eq!(script.starts.load(Ordering::SeqCst), 1);
+            assert_eq!(service.scored(), 1);
+        }
+    }
+    #[test]
+    fn an_idle_process_checks_the_records_and_both_files_before_reuse() {
+        use crate::{qualify, store::tests::legacy_install};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_owned());
+        let path = store.model_path();
+        let model = tsumugi();
+        let spawner = ProcessSpawner {
+            worker: dir.path().join("worker"),
+        };
+        let check = || spawner.validate_idle(&path, model);
+        std::fs::write(&path, b"stand-in").unwrap();
+        std::fs::write(&spawner.worker, b"worker").unwrap();
+        let record = legacy_install(model, store::Stamp::of(&path).unwrap());
+        std::fs::write(dir.path().join("install.json"), record).unwrap();
+        assert_eq!(check(), Err(Reason::ReportMissing));
+
+        let count = qualify::ranking_count(model.profile);
+        let report = store::Evidence::new(
+            model,
+            store::sha256_file(&spawner.worker).unwrap(),
+            qualify::Measurement {
+                tokenizer_cases: qualify::parity_count(model.profile),
+                tokenizer_mismatches: 0,
+                ranking_cases: count,
+                ranking_top1: count,
+                ranking_unscored: 0,
+                unstable: 0,
+                bound_failures: 0,
+                p50_ms: 20,
+                p95_ms: 40,
+                max_ms: 60,
+            },
+        );
+        store.save_qualification(&report.seal()).unwrap();
+        // The recorded stamp matches the stand-in, but its digest does not.
+        assert_eq!(check(), Err(Reason::ModelChanged));
+        std::fs::write(&spawner.worker, b"new worker").unwrap();
+        assert_eq!(check(), Err(Reason::RuntimeChanged));
+        let mut install = store.install().unwrap();
+        install.terms_sha256 = "0".repeat(64);
+        store.save_install(&install).unwrap();
+        assert_eq!(check(), Err(Reason::ConsentChanged));
+    }
+    #[test]
+    fn recovering_from_a_crash_drops_even_previously_cached_scores() {
+        let script = Script::default();
+        let service = Service::with(script.clone(), tuning());
+        service.activate("model".into(), tsumugi());
+        let first = service.submit(job("a")).unwrap();
+        assert!(matches!(wait(&service, first), Poll::Ready(_)));
+        script.crashes.store(1, Ordering::SeqCst);
+        let lost = service.submit(job("b")).unwrap();
+        assert_eq!(wait(&service, lost), Poll::Gone);
+        assert_eq!(service.health(), Health::Backoff);
+        end_wait(&service);
+        let again = service.submit(job("a")).unwrap();
+        assert!(matches!(wait(&service, again), Poll::Ready(_)));
+        assert_eq!(script.starts.load(Ordering::SeqCst), 2);
+        assert_eq!(service.scored(), 3);
     }
     #[test]
     fn the_selected_model_reaches_the_backend_and_scores_are_not_shared() {
