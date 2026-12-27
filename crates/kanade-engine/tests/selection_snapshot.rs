@@ -403,6 +403,36 @@ fn history_skips_rejected_edits_and_transient_commits() {
 }
 
 #[test]
+fn navigation_reflects_cleared_vocabulary_without_a_reading_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = vocabulary(&temp);
+    let mut editor = editor(&learning, false, "こうせい");
+    // This reading also has an emoji. Keep the last row a Mozc choice.
+    editor.engine.configure(Config {
+        emoji_dictionary: false,
+        ..Default::default()
+    });
+    editor.press("a", SpecialKey::None, "");
+    let page = editor.press("", SpecialKey::Space, "").candidates.unwrap();
+    assert!(
+        page.items
+            .iter()
+            .any(|c| c.source == CandidateSource::Learned as i32)
+    );
+    learning
+        .manage(kanade_learn::service::AdminAction::Clear)
+        .unwrap();
+    let moved = editor.press("", SpecialKey::Up, "").candidates.unwrap();
+    assert!(
+        moved
+            .items
+            .iter()
+            .all(|c| c.source != CandidateSource::Learned as i32)
+    );
+    assert_eq!(moved.items[moved.selected as usize].value, "公正");
+}
+
+#[test]
 fn one_key_uses_one_preference_snapshot_for_selection_and_order() {
     let temp = tempfile::tempdir().unwrap();
     let learning = LearningService::start(
