@@ -39,11 +39,17 @@ impl Transport for Script {
 #[derive(Default)]
 struct Doc {
     edits: usize,
+    shown: Option<CandidatePage>,
+    reject: bool,
     recovered: Vec<String>,
 }
 impl Document for Doc {
-    fn apply(&mut self, _: &KeyReply) -> bool {
+    fn apply(&mut self, reply: &KeyReply) -> bool {
         self.edits += 1;
+        if self.reject {
+            return false;
+        }
+        self.shown.clone_from(&reply.candidates);
         true
     }
     fn finish_reading(&mut self, reading: &str) -> bool {
@@ -166,11 +172,9 @@ fn suggestions_never_request_or_replace_a_refinement() {
     let mut forged = page(2);
     forged.suggestion = true;
     let (mut client, mut doc, calls) = prepared(vec![Ok(update(Some(forged), false, revision()))]);
-    assert!(
-        client
-            .poll_with_preview(&suggestion, &mut doc)
-            .unwrap()
-            .is_none()
+    assert_eq!(
+        client.poll_with_preview(&suggestion, &mut doc).unwrap(),
+        PreviewPoll::Ignored
     );
     assert_eq!(calls.borrow().exchanges.len(), 2);
     assert!(client.poll_candidates(&page(1)).is_err());
@@ -312,11 +316,9 @@ fn failed_preview_ack_reports_disconnect_and_holds_the_reading_without_replay() 
 
     // The native document may have shown these handles before the ACK failed.
     assert!(client.select(page(2).items[0].handle.unwrap(), &mut doc));
-    assert!(
-        client
-            .poll_with_preview(&page(1), &mut doc)
-            .unwrap()
-            .is_none()
+    assert_eq!(
+        client.poll_with_preview(&page(1), &mut doc).unwrap(),
+        PreviewPoll::Ignored
     );
     assert!(!client.finish(&mut doc));
     assert_eq!(doc.recovered, ["はる"]);
@@ -348,10 +350,11 @@ fn acknowledged_preview_allows_selection_at_the_new_revision() {
         })),
     };
     let (mut client, mut doc, calls) = prepared(vec![Ok(sentence_preview()), Ok(selection)]);
-    let next = client
-        .poll_with_preview(&page(1), &mut doc)
-        .unwrap()
-        .unwrap();
+    let result = client.poll_with_preview(&page(1), &mut doc).unwrap();
+    assert_eq!(result, PreviewPoll::Applied);
+    // Even on the final tick, use only the handles installed by Document::apply.
+    assert!(result.page_to_show(&page(1), true).is_none());
+    let next = doc.shown.as_ref().unwrap();
     assert_eq!(next.items[0].value, "晴");
     assert!(client.is_connected());
     assert!(!client.is_held());
@@ -373,11 +376,86 @@ fn preview_poll_does_not_acknowledge_a_ranking_update() {
     let (mut client, mut doc, calls) =
         prepared(vec![Ok(update(Some(next.clone()), false, revision()))]);
     assert_eq!(
-        client.poll_with_preview(&page(1), &mut doc).unwrap(),
+        client
+            .poll_with_preview(&page(1), &mut doc)
+            .unwrap()
+            .page_to_show(&page(1), true),
         Some(next)
     );
     assert_eq!(doc.edits, 1);
     assert_eq!(calls.borrow().notifications.len(), 1);
+}
+
+#[test]
+fn only_pending_polls_can_expire_the_visible_page() {
+    let current = page(1);
+    let stale = Revision {
+        context: 2,
+        ..revision()
+    };
+    let (mut client, mut doc, calls) = prepared(vec![
+        Ok(update(Some(page(2)), false, stale)),
+        Ok(update(None, true, revision())),
+        Ok(update(None, true, revision())),
+        Ok(update(None, false, revision())),
+    ]);
+    for (expired, expected) in [
+        (true, None),
+        (false, None),
+        (true, Some(RefinementOutcome::TimedOut)),
+        (true, Some(RefinementOutcome::Unspecified)),
+    ] {
+        let result = client.poll_with_preview(&current, &mut doc).unwrap();
+        let update = result.page_to_show(&current, expired);
+        assert_eq!(
+            update.as_ref().map(CandidatePage::refinement_outcome),
+            expected
+        );
+        if let Some(page) = update {
+            assert_eq!(page.items, current.items);
+            assert_eq!(page.candidate_revision, current.candidate_revision);
+            assert_eq!(page.poll_interval_ms(), None);
+        }
+    }
+    assert_eq!(doc.edits, 1);
+    assert_eq!(calls.borrow().notifications.len(), 1);
+}
+
+#[test]
+fn rejected_preview_never_returns_a_page_or_replays_the_edit() {
+    let (mut client, mut doc, calls) = prepared(vec![Ok(sentence_preview())]);
+    doc.reject = true;
+    assert!(client.poll_with_preview(&page(1), &mut doc).is_err());
+    assert!(client.edit_rejected());
+    assert_eq!(
+        client.poll_with_preview(&page(1), &mut doc).unwrap(),
+        PreviewPoll::Ignored
+    );
+    assert_eq!(doc.edits, 2);
+    assert_eq!(calls.borrow().notifications.len(), 2);
+    assert!(matches!(
+        &calls.borrow().notifications[1].body,
+        Some(request::Body::Ack(ack)) if ack.event_seq == 2 && !ack.applied
+    ));
+}
+
+#[test]
+fn live_preview_closes_suggestions_without_an_expired_timer_reopening_them() {
+    let timer = CandidatePage {
+        suggestion: true,
+        live_delay_ms: 300,
+        refinement_pending: false,
+        ..page(1)
+    };
+    let (mut client, mut doc, calls) = prepared(vec![Ok(Response {
+        body: Some(response::Body::Key(preview_reply("春"))),
+    })]);
+    let result = client.poll_with_preview(&timer, &mut doc).unwrap();
+    assert_eq!(result, PreviewPoll::Applied);
+    assert!(result.page_to_show(&timer, true).is_none());
+    assert!(doc.shown.is_none());
+    assert_eq!(doc.edits, 2);
+    assert_eq!(calls.borrow().notifications.len(), 2);
 }
 
 #[test]

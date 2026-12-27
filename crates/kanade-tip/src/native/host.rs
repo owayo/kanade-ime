@@ -3365,6 +3365,107 @@ fn replace_mark_tail(host: &Host) -> Result<()> {
     Ok(())
 }
 
+// Record calls at the TSF boundary, before the OS can coalesce updates.
+#[implement(ITfUIElementMgr)]
+struct PreviewNotifications {
+    owner: Weak<Shared>,
+    events: RefCell<Vec<(&'static str, Option<ipc::CandidateHandle>)>>,
+}
+
+impl PreviewNotifications {
+    fn record(&self, event: &'static str) -> Result<()> {
+        let owner = self.owner.upgrade().ok_or_else(failure)?;
+        let handle = owner.page.borrow().items.first().and_then(|row| row.handle);
+        self.events.borrow_mut().push((event, handle));
+        Ok(())
+    }
+}
+
+impl ITfUIElementMgr_Impl for PreviewNotifications_Impl {
+    fn BeginUIElement(&self, _: Ref<ITfUIElement>, _: *mut BOOL, id: *mut u32) -> Result<()> {
+        unsafe { *id = 1 };
+        self.record("begin")
+    }
+    fn UpdateUIElement(&self, _: u32) -> Result<()> {
+        self.record("update")?;
+        // A reentrant final tick must not redisplay the old page after the ACK.
+        self.owner
+            .upgrade()
+            .ok_or_else(failure)?
+            .poll_refinement(true);
+        Ok(())
+    }
+    fn EndUIElement(&self, _: u32) -> Result<()> {
+        self.record("end")
+    }
+    fn GetUIElement(&self, _: u32) -> Result<ITfUIElement> {
+        Err(E_NOTIMPL.into())
+    }
+    fn EnumUIElements(&self) -> Result<IEnumTfUIElements> {
+        Err(E_NOTIMPL.into())
+    }
+}
+
+#[test]
+fn model_preview_notifies_once_with_fresh_handles_unless_focus_left() -> Result<()> {
+    for leave in [false, true] {
+        with_host(|host| unsafe {
+            let manager: ITfThreadMgr =
+                CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+            manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+            let shared = &host.tip.shared;
+            shared.manager.replace(Some(manager));
+            let notifications = ComObject::new(PreviewNotifications {
+                owner: Rc::downgrade(shared),
+                events: RefCell::default(),
+            });
+            shared
+                .ui_manager
+                .replace(Some(notifications.to_interface()));
+            let server = serve(&[Reply::Candidates, Reply::ModelPreview])?;
+            press(&host.tip, &host.context, starter()?)?;
+            if leave {
+                let owner = shared.clone();
+                host.store.callback.set(Some((
+                    DuringEdit::AfterWriteLock,
+                    Box::new(move || {
+                        owner.reset();
+                        Ok(())
+                    }),
+                )));
+            }
+            shared.poll_refinement(true);
+            let first = ("begin", Some(test_candidate()));
+            if leave {
+                assert_eq!(*notifications.events.borrow(), [first, ("end", None)]);
+                assert!(shared.page.borrow().items.is_empty());
+            } else {
+                let handle = ipc::CandidateHandle {
+                    candidate_revision: 2,
+                    ..test_candidate()
+                };
+                assert_eq!(
+                    *notifications.events.borrow(),
+                    [first, ("update", Some(handle))]
+                );
+                assert_eq!(
+                    shared
+                        .page
+                        .borrow()
+                        .items
+                        .first()
+                        .and_then(|row| row.handle),
+                    Some(handle)
+                );
+                assert_eq!(shared.page.borrow().poll_interval_ms(), None);
+            }
+            shared.client.borrow_mut().take();
+            finish(server)
+        })?;
+    }
+    Ok(())
+}
+
 #[test]
 fn model_preview_replaces_only_the_owned_mark() -> Result<()> {
     for (replaced, refuse_first_read) in [(false, false), (true, false), (false, true)] {

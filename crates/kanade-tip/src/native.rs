@@ -1031,19 +1031,23 @@ impl Shared {
         }
         if self
             .with_client(&context, |client, doc| {
+                // Getting the document manager in with_client can reenter TSF.
+                if !current() || doc.editing.leaving.get() || doc.editing.terminated.get() {
+                    return;
+                }
                 doc.live_preview = page.live_delay_ms != 0;
                 match client.poll_with_preview(&page, doc) {
-                    Ok(Some(page)) => self.show(&page),
-                    Ok(None) if expired => {
-                        page.mark_refinement_timeout();
-                        self.show(&page);
+                    Ok(result) => {
+                        if let Some(update) = result.page_to_show(&page, expired) {
+                            self.show(&update);
+                        }
                     }
-                    Ok(None) => {}
                     Err(_) => self.hide(),
                 }
             })
             .is_none()
             && expired
+            && page.refinement_pending
         {
             page.mark_refinement_timeout();
             self.show(&page);

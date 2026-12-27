@@ -18,6 +18,7 @@ impl Drop for Polling {
 }
 struct TargetState {
     controller: Weak<Controller>,
+    in_tick: Cell<bool>,
 }
 define_class!(
     #[unsafe(super(NSObject))]
@@ -30,13 +31,17 @@ define_class!(
         fn tick(&self, timer: &NSTimer) {
             // Invalidation may release the timer's reference to this target.
             let _keep_alive = self.retain();
+            if self.ivars().in_tick.replace(true) {
+                return;
+            }
             guarded(|| {
                 if let Some(controller) = self.ivars().controller.load() {
-                    controller.poll_refinement();
+                    controller.poll_refinement(timer);
                 } else {
                     timer.invalidate();
                 }
             });
+            self.ivars().in_tick.set(false);
         }
     }
 );
@@ -61,6 +66,7 @@ impl Controller {
         self.ivars().refinement.attempts.set(0);
         let target = PollTarget::alloc(self.mtm()).set_ivars(TargetState {
             controller: Weak::new(self),
+            in_tick: Cell::new(false),
         });
         // SAFETY: NSObject's designated initializer; the target and timer are
         // created on the controller's main thread and use that run loop only.
@@ -80,7 +86,20 @@ impl Controller {
             timer.invalidate();
         }
     }
-    fn poll_refinement(&self) {
+    fn poll_refinement(&self, timer: &NSTimer) {
+        let current = || {
+            self.ivars()
+                .refinement
+                .timer
+                .try_borrow()
+                .is_ok_and(|slot| {
+                    slot.as_deref()
+                        .is_some_and(|active| std::ptr::eq(active, timer))
+                })
+        };
+        if !current() {
+            return;
+        }
         if unsafe { IsSecureEventInputEnabled() } {
             self.clear_context();
             return;
@@ -110,9 +129,17 @@ impl Controller {
         let front = NSWorkspace::sharedWorkspace()
             .frontmostApplication()
             .and_then(|a| a.bundleIdentifier());
+        // bundleIdentifier can reenter and invalidate or replace this timer.
+        if !current() {
+            return;
+        }
         if app.is_none() || app.as_deref() != front.as_deref() {
             self.hide();
             return;
+        }
+        // A stale response on the final tick has no page to replace the timer.
+        if expired {
+            self.stop_refinement();
         }
         let client = self
             .ivars()
@@ -121,12 +148,13 @@ impl Controller {
             .ok()
             .and_then(|mut c| c.take());
         let Some(mut client) = client else {
-            if expired {
+            if expired && page.refinement_pending {
                 page.mark_refinement_timeout();
                 self.show(&page, &sender);
             }
             return;
         };
+        let epoch = self.ivars().context_epoch.get();
         let result = client.poll_with_preview(
             &page,
             &mut NativeDocument {
@@ -134,16 +162,22 @@ impl Controller {
                 sender: &sender,
             },
         );
-        if let Ok(mut stored) = self.ivars().engine.try_borrow_mut() {
+        if self.ivars().context_epoch.get() != epoch {
+            return;
+        }
+        if let Ok(mut stored) = self.ivars().engine.try_borrow_mut()
+            && stored.is_none()
+        {
             *stored = Some(client);
+        } else {
+            return;
         }
         match result {
-            Ok(Some(update)) => self.show(&update, &sender),
-            Ok(None) if expired => {
-                page.mark_refinement_timeout();
-                self.show(&page, &sender);
+            Ok(result) => {
+                if let Some(update) = result.page_to_show(&page, expired) {
+                    self.show(&update, &sender);
+                }
             }
-            Ok(None) => {}
             Err(_) => self.hide(),
         }
     }

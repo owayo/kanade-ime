@@ -105,6 +105,8 @@ fn retained_settings_menu(
 }
 #[derive(Default)]
 struct State {
+    // The host can reactivate this same controller and sender during a callback.
+    context_epoch: Cell<u64>,
     refinement: refinement::Polling,
     settings_menu: OnceCell<SettingsMenu>,
     selecting_source: Cell<bool>,
@@ -373,6 +375,8 @@ impl Controller {
         open_settings_application();
     }
     fn clear_context(&self) {
+        let epoch = &self.ivars().context_epoch;
+        epoch.set(epoch.get().wrapping_add(1));
         self.hide();
         if let Ok(mut engine) = self.ivars().engine.try_borrow_mut() {
             engine.take();
@@ -490,9 +494,10 @@ impl Controller {
         }
     }
     fn show(&self, page: &CandidatePage, sender: &AnyObject) {
+        let epoch = self.ivars().context_epoch.get();
         if page.items.is_empty() {
             self.hide();
-            if page.live_delay_ms != 0 {
+            if page.live_delay_ms != 0 && self.ivars().context_epoch.get() == epoch {
                 self.track_page(page, sender);
             }
             return;
@@ -556,9 +561,18 @@ impl Controller {
                 .y
                 .min((frame.origin.y + frame.size.height - height).max(frame.origin.y));
         }
+        // Looking up the caret and window level calls back into the host.
+        if self.ivars().context_epoch.get() != epoch {
+            panel.orderOut(None);
+            return;
+        }
         panel.setFrame_display(NSRect::new(origin, size), true);
         panel.orderFrontRegardless();
-        self.track_page(page, sender);
+        if self.ivars().context_epoch.get() == epoch {
+            self.track_page(page, sender);
+        } else {
+            panel.orderOut(None);
+        }
     }
     fn track_page(&self, page: &CandidatePage, sender: &AnyObject) {
         if let Ok(mut stored) = self.ivars().page.try_borrow_mut() {
@@ -593,6 +607,7 @@ impl Document for NativeDocument<'_> {
         {
             return true;
         }
+        let epoch = self.controller.ivars().context_epoch.get();
         let result = catch_unwind(AssertUnwindSafe(|| {
             objc2::exception::catch(AssertUnwindSafe(|| unsafe {
                 if let Some(commit) = &reply.commit {
@@ -609,6 +624,10 @@ impl Document for NativeDocument<'_> {
         }));
         if !matches!(result, Ok(Ok(()))) {
             return false;
+        }
+        // The old document accepted the edit, but its page must stay closed.
+        if self.controller.ivars().context_epoch.get() != epoch {
+            return true;
         }
         if let Ok(mut preedit) = self.controller.ivars().preedit.try_borrow_mut() {
             *preedit = reply.preedit.clone().unwrap_or_default();
