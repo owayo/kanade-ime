@@ -132,4 +132,5 @@ mise exec -- cargo test --locked --release -p kanade-engine --lib measure_senten
 | [操作ガイド](usage.md) | 個別の操作例と開発用コマンド |
 | [ローカル AI](llm.md) | モデルのビルドと検証 |
 | [変換精度と応答時間](accuracy.md) | Windows での採点結果と測定条件 |
+| [入力と常駐負荷](input-performance.md) | 予測、学習、候補窓、辞書の計測結果と再現手順 |
 | [配布とインストール](distribution.md) | 対象OS、署名、インストーラーの検証 |

@@ -1042,7 +1042,8 @@ impl Mozc {
             deadline: None,
             identity,
             request_timeout: ipc::WORKER_TIMEOUT,
-            suggestions: true,
+            // Sentence searches immediately convert the restored reading.
+            suggestions: !probe,
             start_budget: budget,
             own: OwnWork::default(),
         };
@@ -1240,6 +1241,7 @@ impl Mozc {
                 id: candidate,
                 ..Default::default()
             },
+            self.suggestion_sources(),
         )
     }
     fn send_command(
@@ -1247,6 +1249,7 @@ impl Mozc {
         step: Step,
         id: SessionId,
         command: pb::SessionCommand,
+        sources: Option<SuggestionSettings>,
     ) -> Result<Snapshot> {
         let output = self.call(
             step,
@@ -1254,10 +1257,11 @@ impl Mozc {
                 r#type: Op::SendCommand as i32,
                 id: Some(id.0),
                 command: Some(command),
+                request_suggestion: sources.is_none().then_some(false),
                 ..Default::default()
             },
         )?;
-        self.snapshot(id, output, self.suggestion_sources())
+        self.snapshot(id, output, sources)
     }
     fn send_key(
         &mut self,
@@ -1706,6 +1710,20 @@ impl ConversionEngine for Mozc {
         self.restore_at(id, reading, ipc::utf16_len(reading))
     }
     fn restore_at(&mut self, id: SessionId, reading: &str, cursor_utf16: u32) -> Result<Snapshot> {
+        // The frontend only acknowledges the restored reading. Suppress prediction
+        // for every step without changing the policy for the next key or other sessions.
+        self.restore_reading(id, reading, cursor_utf16, None)
+    }
+}
+
+impl Mozc {
+    fn restore_reading(
+        &mut self,
+        id: SessionId,
+        reading: &str,
+        cursor_utf16: u32,
+        sources: Option<SuggestionSettings>,
+    ) -> Result<Snapshot> {
         if reading.is_empty()
             || self
                 .sessions
@@ -1746,7 +1764,7 @@ impl ConversionEngine for Mozc {
                     pb::Input {
                         r#type: Op::SendKey as i32,
                         id: Some(id.0),
-                        request_suggestion: self.suggestion_sources().is_none().then_some(false),
+                        request_suggestion: sources.is_none().then_some(false),
                         key: Some(pb::KeyEvent {
                             key_string: Some(kana.to_owned()),
                             activated: Some(true),
@@ -1756,7 +1774,7 @@ impl ConversionEngine for Mozc {
                         ..Default::default()
                     },
                 )
-                .and_then(|out| self.snapshot(id, out, self.suggestion_sources()));
+                .and_then(|out| self.snapshot(id, out, sources));
         }
         for letter in letters.chars() {
             if restored.is_err() {
@@ -1772,7 +1790,7 @@ impl ConversionEngine for Mozc {
                     ..Default::default()
                 },
                 "",
-                self.suggestion_sources(),
+                sources,
             );
         }
         // One absolute move keeps restoration bounded even for a long reading.
@@ -1791,6 +1809,7 @@ impl ConversionEngine for Mozc {
                     cursor_position: Some(cursor),
                     ..Default::default()
                 },
+                sources,
             );
         }
         match restored {
@@ -2789,6 +2808,7 @@ mod deadline_tests {
         let binary = scripted(temp.path(), &[version(), session(7)], "answer 1");
         let mut probe = Mozc::start_probe(&binary, &temp.path().join("search")).unwrap();
         assert_eq!(requests(temp.path()), kinds(&[Op::GetServerVersion]));
+        assert!(probe.suggestion_sources().is_none());
         // It sets its own privacy when it is first used.
         probe.set_request_timeout(PATIENT);
         assert_eq!(probe.create_session().unwrap(), SessionId(7));
@@ -2902,6 +2922,9 @@ mod deadline_tests {
         assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
     }
 }
+
+#[cfg(test)]
+mod restore_tests;
 
 #[cfg(test)]
 mod evaluation_settings_tests {
