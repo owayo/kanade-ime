@@ -187,7 +187,7 @@ pub struct Engine<C> {
     last_activity: Instant,
     learning: Option<LearningService>,
     date: Option<dates::Calendar>,
-    llm: Option<Box<dyn kanade_llm::Rerank>>,
+    llm: Option<std::sync::Arc<dyn kanade_llm::Rerank + Sync>>,
     /// Score leads that change a displayed conversion, registered with the model.
     preview: kanade_llm::profile::Preview,
 }
@@ -195,15 +195,20 @@ impl<C: ConversionEngine> Engine<C> {
     /// Uses the thresholds of another model file. A new engine starts with
     /// those of the registered model.
     pub fn set_preview(&mut self, preview: kanade_llm::profile::Preview) {
+        for session in self.sessions.values_mut() {
+            if session.sentence.is_some() {
+                refine::cancel(self.llm.as_deref(), session);
+            }
+        }
         self.preview = preview;
     }
 
     /// Installs the background reranker. It is used only while `llm` is enabled.
-    pub fn set_reranker(&mut self, llm: Option<Box<dyn kanade_llm::Rerank>>) {
+    pub fn set_reranker(&mut self, llm: Option<Box<dyn kanade_llm::Rerank + Sync>>) {
         for session in self.sessions.values_mut() {
             refine::cancel(self.llm.as_deref(), session);
         }
-        self.llm = llm;
+        self.llm = llm.map(std::sync::Arc::from);
         if self.llm.is_none()
             && let Some(probe) = &mut self.probe
         {
@@ -234,6 +239,11 @@ impl<C: ConversionEngine> Engine<C> {
         for session in self.sessions.values_mut() {
             // A displayed preview still needs to be unwound on the next edit.
             session.live.cancel_timer();
+            if !settings.calculated_dates
+                && session.sentence.as_ref().is_some_and(|p| !p.needs_model())
+            {
+                refine::cancel(self.llm.as_deref(), session);
+            }
             if session.snapshot.suggesting
                 && (settings.input().suggestions != self.input.suggestions
                     || !settings.learning_allowed(&session.app))
@@ -935,6 +945,7 @@ impl<C: ConversionEngine> Engine<C> {
                         None
                     };
                 }
+                self.start_sentence(session);
                 Ok(None)
             }
             request::Body::Reset(reset) => {

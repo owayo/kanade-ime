@@ -106,6 +106,18 @@ mise exec -- cargo test --locked --release -p kanade-engine --lib benchmark_froz
 mise exec -- cargo test --locked --release -p kanade-engine --lib benchmark_live_preview -- --ignored --nocapture --test-threads 1
 ```
 
+### 全文の探索と採点にかかる時間を測る
+
+合成応答で 2 範囲を採点し、文書反映の ACK から探索開始、探索完了から採点開始、最終採点完了から表示、ACK から表示までの時間を単位付きで出力します。1 範囲の採点時間は 0、85、240、360 ms です。探索時間は採点が即時の場合だけ 0 ms、それ以外は 20 ms です。
+
+フロントエンド役が 60 ms ごとに照会し、仮表示を受信した時点を表示とします。照会回数（`polls`）、推論サービスに結果を確認した回数（`takes`）、期限内に採点を終えた範囲数（`windows`）も確認できます。実際のモデルの推論や画面描画は含みません。
+
+照会が遅れて有効期限を過ぎた場合は、表示時間を出さずに `expired=true` と記録します。最後に有効期限より 1 ms 長い採点時間でも測り、期限切れの結果が表示されないことを確認します。
+
+```bash
+mise exec -- cargo test --locked --release -p kanade-engine --lib measure_sentence_pipeline -- --ignored --nocapture --test-threads 1
+```
+
 ## バージョンの管理
 
 `make version` で版の整合性を確認し、`make bump-version` で日本時間の年月とカウンターに基づいて一括更新します。通常のビルドでは版を変更しません。
