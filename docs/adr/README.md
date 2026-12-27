@@ -8,8 +8,9 @@
 | 0004 | [文全体を先に評価し、文節の採点は候補順の照会まで保留する](0004-segment-fallback.md) | 採用 |
 | 0005 | [再接続時に未変換の読みとカーソル位置を復元する](0005-restore-cursor.md) | 採用 |
 | 0006 | [mise のロック対象を開発と CI で使う 4 環境に固定する](0006-mise-lock-platforms.md) | 採用 |
-| 0007 | [macOS のビルドと導入テストを同じランナーで実行する](0007-macos-runner.md) | 採用 |
+| 0007 | [macOS のビルドと導入テストを同じランナーで実行する](0007-macos-runner.md) | 導入テストは [0012](0012-pkg-install-runner.md) で変更 |
 | 0008 | [サジェストを表示できる打鍵だけで予測を求める](0008-prediction-requests.md) | 採用 |
 | 0009 | [監視中の辞書の差分解析を既知のファイルに限る](0009-monitored-index.md) | 採用 |
 | 0010 | [文書の反映を確認したら全文探索と採点を続けて進める](0010-ack-sentence-search.md) | 採用 |
 | 0011 | [全文探索用の Mozc を休止時に解放する](0011-probe-lifetime.md) | 採用 |
+| 0012 | [PKG の導入を署名に使っていない Mac で検証する](0012-pkg-install-runner.md) | 採用 |

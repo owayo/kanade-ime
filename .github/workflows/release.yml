@@ -267,22 +267,6 @@ jobs:
       - name: Build the unnotarized current-user PKG
         if: runner.os == 'macOS' && inputs.macos_package == 'pkg'
         run: bash .github/scripts/test-macos-package.sh --pkg-only
-      - name: Install the PKG in the current user's home
-        if: runner.os == 'macOS' && inputs.macos_package == 'pkg'
-        timeout-minutes: 5
-        run: bash .github/scripts/test-macos-install.sh install
-      - name: Verify the installed signature, version and payload hashes
-        if: runner.os == 'macOS' && inputs.macos_package == 'pkg'
-        timeout-minutes: 2
-        run: bash .github/scripts/test-macos-install.sh verify
-      - name: Query settings through the installed client
-        if: runner.os == 'macOS' && inputs.macos_package == 'pkg'
-        timeout-minutes: 1
-        run: bash .github/scripts/test-macos-install.sh settings
-      - name: Verify optional model consent through the PKG
-        if: runner.os == 'macOS' && inputs.macos_package == 'pkg'
-        timeout-minutes: 5
-        run: bash .github/scripts/test-macos-install.sh consent
       - name: Import Windows signing credentials
         if: runner.os == 'Windows' && needs.prepare-release.outputs.sign_windows == 'true'
         shell: pwsh
@@ -325,8 +309,20 @@ jobs:
             Remove-Item "Cert:\CurrentUser\My\$env:WINDOWS_CERT_THUMBPRINT" -DeleteKey -Force
           }
           Remove-Item (Join-Path $env:RUNNER_TEMP signing.pfx) -Force -ErrorAction SilentlyContinue
-  release:
+  test-pkg:
     needs: [prepare-release, build]
+    if: inputs.macos_package == 'pkg'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/test-macos-pkg.yml
+    with:
+      revision: ${{ needs.prepare-release.outputs.tag }}
+  release:
+    needs: [prepare-release, build, test-pkg]
+    if: >-
+      !cancelled() && needs.prepare-release.result == 'success' && needs.build.result == 'success' &&
+      (inputs.macos_package == 'dmg' || needs.test-pkg.result == 'success')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -394,7 +390,7 @@ jobs:
         run: python3 .github/scripts/release-assets.py prune --tag "$TAG" --repo "$GITHUB_REPOSITORY"
   release-summary:
     if: ${{ !cancelled() }}
-    needs: [prepare-release, build, release, preview]
+    needs: [prepare-release, build, test-pkg, release, preview]
     runs-on: ubuntu-latest
     steps:
       - name: Summarize results
@@ -402,6 +398,7 @@ jobs:
           TAG: ${{ needs.prepare-release.outputs.tag }}
           PREPARE: ${{ needs.prepare-release.result }}
           BUILD: ${{ needs.build.result }}
+          TEST_PKG: ${{ needs.test-pkg.result }}
           RELEASE: ${{ needs.release.result }}
           DRY_RUN: ${{ inputs.dry_run }}
           PREVIEW: ${{ needs.preview.result }}
@@ -411,6 +408,7 @@ jobs:
             echo "Dry run: $DRY_RUN"
             echo "Prepare: $PREPARE"
             echo "Build: $BUILD"
+            echo "PKG install: $TEST_PKG"
             echo "Release: $RELEASE"
             echo "Preview: $PREVIEW"
             echo 'Platforms: Windows x64; macOS Apple Silicon'

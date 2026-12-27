@@ -8,19 +8,12 @@ case "${1:-}" in
 esac
 folder=$(mktemp -d "${RUNNER_TEMP:?}/kanade-signing.XXXXXX")
 keychain="$folder/ci.keychain-db"
-trusted=false
-# Installation runs in the next step. Fail the build if the signer is still trusted.
+# The hosted signing VM is discarded. A fresh VM tests the PKG without this trust.
 remove_ci_signer() {
   local status=$?
-  if [ "$trusted" = true ]; then
-    sudo security remove-trusted-cert -d "$folder/cert.pem" || status=1
-  fi
   if [ -f "$keychain" ]; then
+    echo "Removing the temporary signing keychain"
     security delete-keychain "$keychain" || status=1
-  fi
-  if [ "$trusted" = true ] && security verify-cert -q -L -p codeSign -c "$folder/cert.pem"; then
-    echo "::error::The temporary code signing certificate is still trusted"
-    status=1
   fi
   rm -rf "$folder"
   exit "$status"
@@ -44,7 +37,6 @@ security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password
 security list-keychains -d user -s "$keychain" login.keychain-db
 # Register trust without copying the certificate into the system keychain.
 sudo security add-trusted-cert -d -r trustRoot -p codeSign "$folder/cert.pem"
-trusted=true
 if [ "${1:-}" = --pkg-only ]; then
   CODESIGN_IDENTITY="$identity" KANADE_NOTARIZE=0 bash .github/scripts/package-macos.sh --preview-pkg
 else

@@ -136,7 +136,7 @@ These are not implemented or advertised as working:
 
 ## Native release gates
 
-On macOS 27.2.1, the CI-signed DMG from `v26.11.119-preview.11` could launch the outer installer after user approval. macOS refused to start the copied input method when the installer checked input-source status. The system reported an unknown certificate chain and the installer restored the existing bundle. CI and stable builds remove the temporary keychain and certificate trust before installing the PKG on the build Mac. This checks installation after trust removal. It does not reproduce a Mac that has never trusted the certificate. The combined job still needs a hosted macOS run. Stable DMGs require Developer ID signing and notarization.
+On macOS 27.2.1, the CI-signed DMG from `v26.11.119-preview.11` could launch the outer installer after user approval. macOS refused to start the copied input method when the installer checked input-source status. The system reported an unknown certificate chain and the installer restored the existing bundle. CI and stable releases now test PKG installation on a separate hosted Mac that has never trusted the temporary signing certificate. Stable DMGs require Developer ID signing and notarization.
 
 Test IMK input, candidate clicks, focus, client exceptions and sleep recovery in TextEdit, browsers and editors. Verify secure input without fetching surrounding text. Some macOS system surfaces reject third-party IMK input sources.
 
