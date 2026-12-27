@@ -1,6 +1,8 @@
 use super::*;
 use kanade_mozc::FocusCandidate;
 
+mod live_preview;
+
 fn conversion(parts: &[(&str, &str)], values: &[&str]) -> Snapshot {
     let focused_segment = parts.len() - 1;
     Snapshot {

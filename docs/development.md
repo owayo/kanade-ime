@@ -100,6 +100,12 @@ mise exec -- cargo test --locked --release -p kanade-engine --lib benchmark_emoj
 mise exec -- cargo test --locked --release -p kanade-engine --lib benchmark_frozen_order -- --ignored --nocapture --test-threads 1
 ```
 
+ライブ変換では、候補が 9 件と 128 件の合成応答で、仮表示まで（`preview`）、続けて 1 文字入力するまで（`edit`）、Space で一覧を開くまで（`open`）を測れます。いずれも文書反映の ACK を含み、タイマーの待機と Mozc との通信は含みません。各条件を 500 回ずつ 8 組実行し、最初の組を除いた 7 組の平均時間の中央値をナノ秒で表示します。
+
+```bash
+mise exec -- cargo test --locked --release -p kanade-engine --lib benchmark_live_preview -- --ignored --nocapture --test-threads 1
+```
+
 ## バージョンの管理
 
 `make version` で版の整合性を確認し、`make bump-version` で日本時間の年月とカウンターに基づいて一括更新します。通常のビルドでは版を変更しません。

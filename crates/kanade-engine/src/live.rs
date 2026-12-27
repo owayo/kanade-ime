@@ -107,7 +107,7 @@ impl<C: ConversionEngine> Engine<C> {
             s.commit.is_none() && s.consumed && s.converting && reading(&s.preedit) == original
         };
         if self.learning.is_some() && valid(&snapshot) {
-            self.prepare_choices(session, &mut snapshot, true)?;
+            self.prepare_live(session, &mut snapshot, &original)?;
         }
         // A timer may never insert text, even if a backend violates the
         // conversion contract. Hold the last acknowledged reading on failure.
@@ -117,8 +117,14 @@ impl<C: ConversionEngine> Engine<C> {
             }
             return Err(Code::Unavailable);
         }
-        snapshot.preedit.cursor_utf16 = utf16_len(&surface(&snapshot.preedit));
+        snapshot.preedit.cursor_utf16 = snapshot
+            .preedit
+            .segments
+            .iter()
+            .map(|s| utf16_len(&s.value))
+            .sum();
         session.choices.clear();
+        session.selected_choice = 0;
         session.suggestion_selected = false;
         session.live = State::Showing;
         let reply = self.reply(

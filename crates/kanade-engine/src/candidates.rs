@@ -1,4 +1,36 @@
 use super::*;
+use std::sync::Arc;
+
+/// Inputs to the supplemental rows. The project catalogue is immutable and
+/// date formatting and dictionary lookups can wait for an actual page.
+struct ChoiceSources {
+    vocabulary: Vec<String>,
+    projects: Option<Arc<kanade_indexer::Catalog>>,
+    date: Option<dates::Date>,
+    emoji: bool,
+}
+
+impl ChoiceSources {
+    fn same_as(&self, other: &Self) -> bool {
+        self.vocabulary == other.vocabulary
+            && self.date == other.date
+            && self.emoji == other.emoji
+            && match (&self.projects, &other.projects) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+/// A live spelling freezes a whole composition without exposing any rows.
+/// Keep the bounded learning order, including an empty one. A later
+/// publication must not change it unless the set of surfaces changed.
+pub(super) struct LiveOrder {
+    preferences: Vec<String>,
+    sources: ChoiceSources,
+    before_selection: Option<Snapshot>,
+}
 
 #[derive(Clone)]
 pub(super) struct Choice {
@@ -59,11 +91,21 @@ impl Choice {
     }
 }
 fn mozc_choices(snapshot: &Snapshot, limit: usize) -> Vec<Choice> {
+    matching_choices(snapshot, limit, |_, _| true)
+}
+
+fn matching_choices(
+    snapshot: &Snapshot,
+    limit: usize,
+    include: impl Fn(usize, &str) -> bool,
+) -> Vec<Choice> {
     let mut surfaces = std::collections::BTreeSet::new();
     snapshot
         .candidates
         .iter()
-        .filter(|c| surfaces.insert(c.value.as_str()))
+        .enumerate()
+        .filter(|(index, c)| include(*index, &c.value) && surfaces.insert(c.value.as_str()))
+        .map(|(_, c)| c)
         .take(limit)
         .map(|c| Choice {
             value: c.value.clone(),
@@ -207,7 +249,207 @@ pub(super) fn remember_selection(session: &mut Session, choice: &Choice) {
         });
     }
 }
+fn apply_preferences(choices: &mut [Choice], preferences: &[String]) -> Option<String> {
+    // Stable promotion within the ordinary slots only. Each preferred surface
+    // occurs at most once after deduplication. Leave all other sources in place.
+    let mut next = 0;
+    let mut preferred = None;
+    for value in preferences {
+        let ordinary = |c: &Choice| c.source == CandidateSource::Mozc && !c.transliteration;
+        let Some(offset) = choices[next..]
+            .iter()
+            .position(|c| ordinary(c) && c.value == *value)
+        else {
+            continue;
+        };
+        preferred.get_or_insert_with(|| value.clone());
+        let mut slot = next + offset;
+        for i in (next..slot).rev() {
+            if ordinary(&choices[i]) {
+                choices.swap(i, slot);
+                slot = i;
+            }
+        }
+        next = slot + 1;
+    }
+    preferred
+}
+
 impl<C: ConversionEngine> Engine<C> {
+    fn choice_sources(&self, vocabulary: Vec<String>, date: Option<dates::Date>) -> ChoiceSources {
+        ChoiceSources {
+            vocabulary,
+            projects: self
+                .settings
+                .project_dictionary
+                .then(|| self.projects.clone()),
+            date: if self.settings.calculated_dates {
+                date.or_else(|| self.date.as_ref().and_then(dates::Calendar::current))
+            } else {
+                None
+            },
+            emoji: self.settings.emoji_dictionary,
+        }
+    }
+
+    fn add_spellings(
+        &self,
+        session: &Session,
+        snapshot: &Snapshot,
+        whole: &str,
+        choices: &mut Vec<Choice>,
+    ) {
+        let Some(segment) = snapshot.preedit.segments.get(snapshot.focused_segment) else {
+            return;
+        };
+        let multi = snapshot.preedit.segments.len() > 1;
+        if let Some(words) = self.spellings.lookup(whole) {
+            Choice::insert_spellings(choices, whole, words, multi);
+        } else if multi && let Some(words) = self.spellings.lookup(&segment.reading) {
+            Choice::insert_spellings(choices, &segment.reading, words, false);
+        }
+        if let Some(word) = session
+            .literal_spelling
+            .as_deref()
+            .and_then(|s| self.spellings.literal(s))
+        {
+            Choice::insert_spellings(choices, whole, word, multi);
+        }
+    }
+
+    /// 英字と絵文字だけが同じ表記の Mozc 候補を置き換え得る。
+    /// 英字が先頭を上書きしない規則を保つため、先頭と学習済み表記だけを残す。
+    fn live_preferred(
+        &self,
+        session: &Session,
+        snapshot: &Snapshot,
+        whole: &str,
+        preferences: &[String],
+    ) -> Option<String> {
+        if preferences.is_empty() {
+            return None;
+        }
+        let mut choices = matching_choices(snapshot, usize::MAX, |index, value| {
+            index == 0 || preferences.iter().any(|p| p == value)
+        });
+        self.add_spellings(session, snapshot, whole, &mut choices);
+        if self.settings.emoji_dictionary {
+            insert_emoji(&mut choices, self.emoji, snapshot, whole);
+        }
+        apply_preferences(&mut choices, preferences)
+    }
+
+    pub(super) fn prepare_live(
+        &mut self,
+        session: &mut Session,
+        snapshot: &mut Snapshot,
+        whole: &str,
+    ) -> Result<(), Code> {
+        session.frozen = None;
+        let Some(learning) = &self.learning else {
+            return Ok(());
+        };
+        if session.privacy != Privacy::Normal || !self.settings.learning_allowed(&session.app) {
+            return Ok(());
+        }
+        let Some(focused) = snapshot.preedit.segments.get(snapshot.focused_segment) else {
+            return Ok(());
+        };
+        let (preferences, vocabulary) = learning
+            .read(|store| {
+                (
+                    store.preferences(&focused.reading),
+                    store.vocabulary(&focused.reading),
+                )
+            })
+            .unwrap_or_default();
+        let sources = self.choice_sources(vocabulary, None);
+        let mut before_selection = None;
+        if let Some(value) = self.live_preferred(session, snapshot, whole, &preferences) {
+            if focused.value != value {
+                let selected = self
+                    .backend
+                    .select(session.id, &value)
+                    .map_err(|_| Code::Unavailable)?;
+                // 選択で文節や候補が変わることがある。元の応答を複製せず移して
+                // Space を受けた場合だけ、選択前の一覧と照合する。
+                before_selection = Some(std::mem::replace(snapshot, selected));
+            }
+            session.automatic = true;
+        }
+        if let Some(mut frozen) = refine::Frozen::capture(snapshot, &[]) {
+            frozen.live = Some(Box::new(LiveOrder {
+                preferences,
+                sources,
+                before_selection,
+            }));
+            session.frozen = Some(frozen);
+        }
+        Ok(())
+    }
+
+    fn build_choices(
+        &self,
+        session: &mut Session,
+        snapshot: &Snapshot,
+        sources: ChoiceSources,
+    ) -> Vec<Choice> {
+        let focused = snapshot.preedit.segments.get(snapshot.focused_segment);
+        let mut choices = mozc_choices(snapshot, usize::MAX);
+        let whole = reading(&snapshot.preedit);
+        if let Some(segment) = focused {
+            let multi = snapshot.preedit.segments.len() > 1;
+            self.add_spellings(session, snapshot, &whole, &mut choices);
+            if !sources.vocabulary.is_empty() {
+                insert_terms(
+                    &mut choices,
+                    sources.vocabulary.into_iter().take(16),
+                    &segment.reading,
+                    "学習した語",
+                    CandidateSource::Learned,
+                    false,
+                );
+            }
+            if let Some(projects) = sources.projects {
+                let mut values = projects.lookup(&session.app, &whole);
+                let whole_reading = !values.is_empty();
+                if !whole_reading && multi {
+                    values = projects.lookup(&session.app, &segment.reading);
+                }
+                insert_terms(
+                    &mut choices,
+                    values.into_iter(),
+                    if whole_reading {
+                        &whole
+                    } else {
+                        &segment.reading
+                    },
+                    "プロジェクトの語",
+                    CandidateSource::Project,
+                    whole_reading,
+                );
+            }
+        }
+        if let Some(date) = sources.date {
+            let values = date.candidates(&whole);
+            session.date_candidates = (!values.is_empty()).then(|| (whole.clone(), date));
+            insert_terms(
+                &mut choices,
+                values.into_iter(),
+                &whole,
+                "日付",
+                CandidateSource::Date,
+                true,
+            );
+        } else {
+            session.date_candidates = None;
+        }
+        if sources.emoji {
+            insert_emoji(&mut choices, self.emoji, snapshot, &whole);
+        }
+        choices
+    }
+
     /// Live and explicit conversion share the same first choice. Freeze the
     /// preference snapshot before selecting it so opening the page cannot
     /// replace the spelling the user just saw.
@@ -259,81 +501,45 @@ impl<C: ConversionEngine> Engine<C> {
         let mut preferred = None;
         let focused = snapshot.preedit.segments.get(snapshot.focused_segment);
         let selected = focused.map(|s| s.value.as_str()).unwrap_or("");
-        let mut choices = mozc_choices(snapshot, usize::MAX);
-        let whole = reading(&snapshot.preedit);
-        if let Some(segment) = focused {
-            let multi = snapshot.preedit.segments.len() > 1;
-            if let Some(words) = self.spellings.lookup(&whole) {
-                Choice::insert_spellings(&mut choices, &whole, words, multi);
-            } else if multi && let Some(words) = self.spellings.lookup(&segment.reading) {
-                Choice::insert_spellings(&mut choices, &segment.reading, words, false);
-            }
-            if let Some(word) = session
-                .literal_spelling
-                .as_deref()
-                .and_then(|s| self.spellings.literal(s))
-            {
-                Choice::insert_spellings(&mut choices, &whole, word, multi);
-            }
-            if self.settings.learning && session.privacy == Privacy::Normal {
-                let terms = self
-                    .learning
+        let live = session.frozen.as_mut().and_then(|f| f.live.take());
+        let vocabulary = focused
+            .filter(|_| self.settings.learning && session.privacy == Privacy::Normal)
+            .and_then(|segment| {
+                self.learning
+                    .as_ref()?
+                    .read(|s| s.vocabulary(&segment.reading))
+            })
+            .unwrap_or_default();
+        let date = live
+            .as_ref()
+            .and_then(|order| order.sources.date)
+            .or_else(|| {
+                session
+                    .date_candidates
                     .as_ref()
-                    .and_then(|l| l.read(|s| s.vocabulary(&segment.reading)))
-                    .unwrap_or_default();
-                insert_terms(
-                    &mut choices,
-                    terms.into_iter().take(16),
-                    &segment.reading,
-                    "学習した語",
-                    CandidateSource::Learned,
-                    false,
-                );
-            }
-            if self.settings.project_dictionary {
-                let mut values = self.projects.lookup(&session.app, &whole);
-                let whole_reading = !values.is_empty();
-                if !whole_reading && multi {
-                    values = self.projects.lookup(&session.app, &segment.reading);
-                }
-                insert_terms(
-                    &mut choices,
-                    values.into_iter(),
-                    if whole_reading {
-                        &whole
-                    } else {
-                        &segment.reading
-                    },
-                    "プロジェクトの語",
-                    CandidateSource::Project,
-                    whole_reading,
-                );
+                    .filter(|(old, _)| *old == reading(&snapshot.preedit))
+                    .map(|(_, date)| *date)
+            });
+        let sources = self.choice_sources(vocabulary, date);
+        let mut deferred = None;
+        if let Some(order) = live {
+            session.frozen = None;
+            if order.before_selection.is_none() && order.sources.same_as(&sources) {
+                // Same list: materialize it once with the original preferences.
+                deferred = Some(order.preferences);
+            } else {
+                // A settings change need not change the set of surfaces.
+                // Compare through the same all-or-nothing restore as navigation.
+                let before = order.before_selection.as_ref().unwrap_or(snapshot);
+                let mut old = self.build_choices(session, before, order.sources);
+                apply_preferences(&mut old, &order.preferences);
+                session.frozen = refine::Frozen::capture(before, &old);
             }
         }
-        if self.settings.calculated_dates {
-            let date = session
-                .date_candidates
-                .as_ref()
-                .filter(|(old, _)| old == &whole)
-                .map(|(_, date)| *date)
-                .or_else(|| self.date.as_ref().and_then(dates::Calendar::current));
-            let values = date.map(|date| date.candidates(&whole)).unwrap_or_default();
-            session.date_candidates = date
-                .filter(|_| !values.is_empty())
-                .map(|date| (whole.clone(), date));
-            insert_terms(
-                &mut choices,
-                values.into_iter(),
-                &whole,
-                "日付",
-                CandidateSource::Date,
-                true,
-            );
-        } else {
-            session.date_candidates = None;
-        }
-        if self.settings.emoji_dictionary {
-            insert_emoji(&mut choices, self.emoji, snapshot, &whole);
+        let mut choices = self.build_choices(session, snapshot, sources);
+        if let Some(preferences) = deferred {
+            apply_preferences(&mut choices, &preferences);
+            session.frozen = refine::Frozen::capture(snapshot, &choices);
         }
         // 同じ一覧を表示している間は、バックグラウンドで決めた順序を保つ。
         let restored = session
@@ -359,34 +565,7 @@ impl<C: ConversionEngine> Engine<C> {
                     .as_ref()
                     .and_then(|l| l.read(|s| s.preferences(&segment.reading)))
                     .unwrap_or_default();
-                if !preferences.is_empty() {
-                    preferred = preferences
-                        .iter()
-                        .find(|value| {
-                            choices.iter().any(|c| {
-                                c.source == CandidateSource::Mozc
-                                    && !c.transliteration
-                                    && c.value == **value
-                            })
-                        })
-                        .cloned();
-                    let slots: Vec<_> = choices
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, c)| c.source == CandidateSource::Mozc && !c.transliteration)
-                        .map(|(i, _)| i)
-                        .collect();
-                    let mut ranked: Vec<_> = slots.iter().map(|i| choices[*i].clone()).collect();
-                    ranked.sort_by_key(|c| {
-                        preferences
-                            .iter()
-                            .position(|v| *v == c.value)
-                            .unwrap_or(usize::MAX)
-                    });
-                    for (slot, choice) in slots.into_iter().zip(ranked) {
-                        choices[slot] = choice;
-                    }
-                }
+                preferred = apply_preferences(&mut choices, &preferences);
                 session.frozen = super::refine::Frozen::capture(snapshot, &choices);
             }
         }
