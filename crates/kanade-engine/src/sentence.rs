@@ -686,13 +686,24 @@ fn contextual_digits(surface: &str, committed: &str) -> Option<String> {
 }
 
 pub(super) struct Pending {
+    revision: Revision,
+    candidate_revision: u64,
     started: Instant,
     context: String,
     year: Option<String>,
     search: Option<probe::Ticket>,
+    // In-process converters have no independent worker to own their session.
+    inline: Option<Box<Scoring>>,
+}
+
+struct Scoring {
+    started: Instant,
+    years: bool,
+    context: String,
     work: Option<(u64, Proposal)>,
-    /// Windows not yet scored, the next one last. `None` until the search answers.
-    queue: Option<Vec<Proposal>>,
+    /// Windows not yet scored, the next one last.
+    queue: Vec<Proposal>,
+    submitted: bool,
     /// The displayed text when the search answered.
     base: String,
     /// Byte ranges of `base` and the spelling chosen for each.
@@ -734,15 +745,13 @@ impl Pending {
             }
         }
         Some(Self {
+            revision: session.revision,
+            candidate_revision: session.candidate_revision,
             started: Instant::now(),
             context,
             year,
             search: None,
-            work: None,
-            queue: None,
-            base: String::new(),
-            edits: Vec::new(),
-            evaluated: false,
+            inline: None,
         })
     }
 
@@ -752,14 +761,25 @@ impl Pending {
         self.year.is_none()
     }
 
-    // Past this point, changes already chosen are shown without further scoring.
-    fn late(&self) -> bool {
-        self.started.elapsed() > Duration::from_millis(SCAN_APPLY_MS)
+    fn current(&self, session: &Session, settings: &config::Config) -> bool {
+        self.revision == session.revision
+            && self.candidate_revision == session.candidate_revision
+            && !session.manual
+            && session.snapshot.converting
+            && session.privacy == Privacy::Normal
+            && settings.llm
+            && settings.learning_allowed(&session.app)
+            && (self.year.is_none() || settings.calculated_dates)
     }
 
-    pub(super) fn cancel(self, llm: Option<&dyn Rerank>) {
-        if let (Some((ticket, _)), Some(llm)) = (self.work, llm) {
-            llm.cancel(ticket);
+    fn expired(&self) -> bool {
+        self.started.elapsed() >= Duration::from_millis(limits::RESULT_TTL_MS)
+    }
+
+    pub(super) fn cancel(self, llm: Option<&(dyn Rerank + Sync)>) {
+        // Dropping the ticket also wakes the worker if it is awaiting a score.
+        if let (Some(inline), Some(llm)) = (self.inline, llm) {
+            inline.cancel(llm);
         }
     }
 }
@@ -1490,6 +1510,28 @@ fn alternatives<C: ConversionEngine>(
 }
 
 impl<C: ConversionEngine> Engine<C> {
+    /// Only the first successful ACK can enqueue work. Never wait for a
+    /// search, a free queue slot or a model answer on the input connection.
+    pub(super) fn start_sentence(&mut self, session: &mut Session) {
+        let (Some(worker), Some(llm), Some(pending)) =
+            (&mut self.probe, &self.llm, session.sentence.as_ref())
+        else {
+            return;
+        };
+        if !pending.current(session, &self.settings) || pending.expired() {
+            return;
+        }
+        let ticket = worker.submit(
+            &session.snapshot.preedit,
+            pending,
+            self.preview,
+            llm.clone(),
+        );
+        if let Some(pending) = &mut session.sentence {
+            pending.search = ticket;
+        }
+    }
+
     pub(super) fn poll_sentence(
         &mut self,
         session: &mut Session,
@@ -1519,34 +1561,43 @@ impl<C: ConversionEngine> Engine<C> {
         check_revision(session, poll.revision.as_ref(), seq)?;
         let mut pending = session.sentence.take().ok_or(Code::Invalid)?;
         let llm = self.llm.as_deref();
-        if session.manual
-            || !session.snapshot.converting
-            || !self.settings.llm
-            || session.privacy != Privacy::Normal
-            || !self.settings.learning_allowed(&session.app)
-        {
+        if !pending.current(session, &self.settings) {
             pending.cancel(llm);
             return status(false, RefinementOutcome::Unspecified);
         }
-        if pending.started.elapsed() > Duration::from_millis(limits::RESULT_TTL_MS) {
+        if pending.expired() {
             pending.cancel(llm);
             return status(false, RefinementOutcome::TimedOut);
         }
         let Some(llm) = llm else {
             return status(false, RefinementOutcome::Unavailable);
         };
-        if pending.year.is_some() && !self.settings.calculated_dates {
-            return status(false, RefinementOutcome::Unspecified);
+        let scan = if self.probe.is_some() {
+            match &pending.search {
+                Some(ticket) => ticket.poll(),
+                None => Scan::Finished(None, RefinementOutcome::Unavailable),
+            }
+        } else {
+            // An in-process converter can only be borrowed by its owner.
+            pending.inline_scan(
+                &mut self.backend,
+                &session.snapshot.preedit,
+                &self.preview,
+                llm,
+            )
+        };
+        if pending.expired() {
+            pending.cancel(Some(llm));
+            return status(false, RefinementOutcome::TimedOut);
         }
-        let scan = Self::scan(
-            &mut self.probe,
-            &mut self.backend,
-            &self.preview,
-            llm,
-            &session.snapshot.preedit,
-            &mut pending,
-        );
         let (scored, outcome) = match scan {
+            Scan::Waiting
+                if pending.year.is_some()
+                    && pending.started.elapsed() >= Duration::from_millis(SCAN_APPLY_MS) =>
+            {
+                pending.search = None;
+                (None, RefinementOutcome::TimedOut)
+            }
             Scan::Waiting => {
                 session.sentence = Some(pending);
                 return status(true, RefinementOutcome::Unspecified);
@@ -1568,158 +1619,6 @@ impl<C: ConversionEngine> Engine<C> {
             CandidateSource::Llm
         };
         self.apply_sentence(session, seq, poll, value, source)
-    }
-
-    // Score one window at a time. Each keeps the text displayed around it, so
-    // the accepted changes are independent and are shown together.
-    fn scan(
-        probe: &mut Option<probe::Worker>,
-        backend: &mut C,
-        policy: &Preview,
-        llm: &dyn Rerank,
-        preedit: &Preedit,
-        pending: &mut Pending,
-    ) -> Scan {
-        if pending.queue.is_none() {
-            // A service that takes no job is not searched for: the search
-            // would end in a job that is refused. This is asked here, where
-            // a search begins, because the service can have stopped since
-            // the key that reserved this comparison.
-            if llm.setup_required() || llm.paused() {
-                pending.search = None;
-                return Scan::Finished(None, refine::unscored(Some(llm)));
-            }
-            let years = pending.year.is_some();
-            let proposals = if let Some(worker) = probe {
-                if pending.search.is_none() {
-                    let expires = pending.started + Duration::from_millis(limits::RESULT_TTL_MS);
-                    pending.search =
-                        worker.submit(preedit, &pending.context, years, policy, expires);
-                }
-                let Some(ticket) = pending.search.as_ref() else {
-                    return Scan::Finished(None, RefinementOutcome::Unavailable);
-                };
-                match ticket.poll() {
-                    // A calendar year is not held back by a slow search.
-                    std::task::Poll::Pending if years && pending.late() => {
-                        return Scan::Finished(None, RefinementOutcome::TimedOut);
-                    }
-                    std::task::Poll::Pending => return Scan::Waiting,
-                    std::task::Poll::Ready(Ok(proposals)) => proposals,
-                    std::task::Poll::Ready(Err(outcome)) => return Scan::Finished(None, outcome),
-                }
-            } else {
-                alternatives(backend, preedit, &pending.context, years, policy)
-            };
-            let Some(mut proposals) = proposals.filter(|found| !found.is_empty()) else {
-                return Scan::Finished(None, RefinementOutcome::Unspecified);
-            };
-            pending.search = None;
-            pending.base = proposals[0].render(0);
-            proposals.reverse();
-            // Searched windows are taken from the left, so that each one
-            // follows the text as the windows before it have settled it.
-            if proposals.iter().all(|proposal| proposal.search.is_some()) {
-                proposals.sort_by_key(|proposal| std::cmp::Reverse(proposal.before.len()));
-            }
-            pending.queue = Some(proposals);
-        }
-        loop {
-            let (ticket, proposal) = match pending.work.take() {
-                Some(work) => work,
-                None => {
-                    let early = pending.started.elapsed() <= Duration::from_millis(SCAN_START_MS);
-                    let next = if early || !pending.evaluated {
-                        pending.queue.as_mut().and_then(Vec::pop)
-                    } else {
-                        None
-                    };
-                    let Some(mut proposal) = next else {
-                        break;
-                    };
-                    proposal.follow(&pending.context, &pending.base, &pending.edits);
-                    // Where the worker searches the window itself, the texts
-                    // listed in the job are not scored.
-                    let searched = proposal
-                        .search
-                        .as_ref()
-                        .and_then(|search| llm.submit_search(search.lattice.clone()));
-                    let ticket = if searched.is_some() {
-                        searched
-                    } else if proposal.job.context.is_empty() {
-                        llm.submit(proposal.job.clone())
-                    } else {
-                        llm.submit_sentence(proposal.job.clone())
-                    };
-                    let Some(ticket) = ticket else {
-                        break;
-                    };
-                    (ticket, proposal)
-                }
-            };
-            match llm.take(ticket) {
-                Poll::Pending => {
-                    // Show what is already decided rather than lose it to a slow job.
-                    if (!pending.edits.is_empty() || pending.year.is_some()) && pending.late() {
-                        llm.cancel(ticket);
-                        break;
-                    }
-                    pending.work = Some((ticket, proposal));
-                    return Scan::Waiting;
-                }
-                Poll::Gone => break,
-                Poll::Found(paths) => {
-                    let winner = proposal.found(&paths);
-                    let Some(chosen) = paths.get(winner) else {
-                        continue;
-                    };
-                    pending.evaluated = true;
-                    let start = proposal.before.len();
-                    let end = pending.base.len() - proposal.after.len();
-                    if winner != 0 {
-                        pending.edits.retain(|edit| edit.0 != start);
-                        pending.edits.push((start, end, chosen.text.clone()));
-                    }
-                    // The search settled the words of this window; its numbers follow.
-                    if let Some(next) = proposal.found_notation(chosen, &pending.context)
-                        && let Some(queue) = pending.queue.as_mut()
-                    {
-                        queue.push(next);
-                    }
-                }
-                Poll::Ready(scores) => {
-                    let Some(winner) = proposal.winner(&scores, &pending.context) else {
-                        continue;
-                    };
-                    pending.evaluated = true;
-                    let start = proposal.before.len();
-                    let end = pending.base.len() - proposal.after.len();
-                    if winner != 0 {
-                        // The numeral choice replaces the spelling chosen for its window.
-                        pending.edits.retain(|edit| edit.0 != start);
-                        let value =
-                            format!("{}{}", proposal.job.prefix, proposal.job.candidates[winner]);
-                        pending.edits.push((start, end, value));
-                    }
-                    // Settle the words of this window first, then its numbers.
-                    let next = proposal
-                        .next_round(winner)
-                        .or_else(|| proposal.numeral_choice(winner, &pending.context));
-                    if let Some(next) = next
-                        && let Some(queue) = pending.queue.as_mut()
-                    {
-                        queue.push(next);
-                    }
-                }
-            }
-        }
-        if !pending.evaluated {
-            return Scan::Finished(None, refine::unscored(Some(llm)));
-        }
-        Scan::Finished(
-            Some(compose(&pending.base, &pending.edits)),
-            RefinementOutcome::Evaluated,
-        )
     }
 
     fn apply_sentence(
@@ -1760,6 +1659,177 @@ impl<C: ConversionEngine> Engine<C> {
         });
         session.last_reply = Some(reply.clone());
         Ok(Some(key_response(reply)))
+    }
+}
+
+impl Pending {
+    fn inline_scan(
+        &mut self,
+        backend: &mut impl ConversionEngine,
+        preedit: &Preedit,
+        policy: &Preview,
+        llm: &(dyn Rerank + Sync),
+    ) -> Scan {
+        if self.inline.is_none() {
+            if llm.setup_required() || llm.paused() {
+                return Scan::Finished(None, refine::unscored(Some(llm)));
+            }
+            let years = self.year.is_some();
+            let proposals = alternatives(backend, preedit, &self.context, years, policy);
+            self.inline = proposals
+                .and_then(|items| Scoring::new(items, self.started, &self.context, years))
+                .map(Box::new);
+        }
+        match &mut self.inline {
+            Some(scoring) => scoring.advance(llm, || false),
+            None => Scan::Finished(None, RefinementOutcome::Unspecified),
+        }
+    }
+}
+
+impl Scoring {
+    fn new(
+        mut proposals: Vec<Proposal>,
+        started: Instant,
+        context: &str,
+        years: bool,
+    ) -> Option<Self> {
+        let base = proposals.first()?.render(0);
+        proposals.reverse();
+        // Searched windows follow the text as the windows before them settled it.
+        if proposals.iter().all(|proposal| proposal.search.is_some()) {
+            proposals.sort_by_key(|proposal| std::cmp::Reverse(proposal.before.len()));
+        }
+        Some(Self {
+            started,
+            years,
+            context: context.to_owned(),
+            work: None,
+            queue: proposals,
+            submitted: false,
+            base,
+            edits: Vec::new(),
+            evaluated: false,
+        })
+    }
+
+    fn deadline(&self) -> Instant {
+        let ms = if self.years || !self.edits.is_empty() {
+            SCAN_APPLY_MS
+        } else {
+            limits::RESULT_TTL_MS
+        };
+        self.started + Duration::from_millis(ms)
+    }
+
+    fn cancel(&self, llm: &dyn Rerank) {
+        if let Some((ticket, _)) = self.work {
+            llm.cancel(ticket);
+        }
+    }
+
+    // Each window keeps the displayed text around it. Only accepted changes
+    // are combined, and only the frontend can request the resulting preview.
+    fn advance(&mut self, llm: &(dyn Rerank + Sync), cancelled: impl Fn() -> bool) -> Scan {
+        loop {
+            if cancelled() || Instant::now() >= self.deadline() {
+                self.cancel(llm);
+                break;
+            }
+            let (ticket, proposal) = match self.work.take() {
+                Some(work) => work,
+                None => {
+                    let Some(mut proposal) = self.queue.pop() else {
+                        break;
+                    };
+                    proposal.follow(&self.context, &self.base, &self.edits);
+                    if (self.submitted
+                        && self.started.elapsed() > Duration::from_millis(SCAN_START_MS))
+                        || cancelled()
+                        || Instant::now() >= self.deadline()
+                        || llm.setup_required()
+                        || llm.paused()
+                    {
+                        break;
+                    }
+                    // Where the worker searches the window itself, the texts
+                    // listed in the job are not scored.
+                    let searched = proposal
+                        .search
+                        .as_ref()
+                        .and_then(|search| llm.submit_search(search.lattice.clone()));
+                    let ticket = if searched.is_some() {
+                        searched
+                    } else if proposal.job.context.is_empty() {
+                        llm.submit(proposal.job.clone())
+                    } else {
+                        llm.submit_sentence(proposal.job.clone())
+                    };
+                    let Some(ticket) = ticket else {
+                        break;
+                    };
+                    self.submitted = true;
+                    if cancelled() {
+                        llm.cancel(ticket);
+                        break;
+                    }
+                    (ticket, proposal)
+                }
+            };
+            match llm.take(ticket) {
+                Poll::Pending => {
+                    self.work = Some((ticket, proposal));
+                    return Scan::Waiting;
+                }
+                Poll::Gone => break,
+                Poll::Found(paths) => {
+                    let winner = proposal.found(&paths);
+                    let Some(chosen) = paths.get(winner) else {
+                        continue;
+                    };
+                    self.evaluated = true;
+                    let start = proposal.before.len();
+                    let end = self.base.len() - proposal.after.len();
+                    if winner != 0 {
+                        self.edits.retain(|edit| edit.0 != start);
+                        self.edits.push((start, end, chosen.text.clone()));
+                    }
+                    // The search settled the words of this window; its numbers follow.
+                    if let Some(next) = proposal.found_notation(chosen, &self.context) {
+                        self.queue.push(next);
+                    }
+                }
+                Poll::Ready(scores) => {
+                    let Some(winner) = proposal.winner(&scores, &self.context) else {
+                        continue;
+                    };
+                    self.evaluated = true;
+                    let start = proposal.before.len();
+                    let end = self.base.len() - proposal.after.len();
+                    if winner != 0 {
+                        // The numeral choice replaces the spelling chosen for its window.
+                        self.edits.retain(|edit| edit.0 != start);
+                        let value =
+                            format!("{}{}", proposal.job.prefix, proposal.job.candidates[winner]);
+                        self.edits.push((start, end, value));
+                    }
+                    // Settle the words of this window first, then its numbers.
+                    let next = proposal
+                        .next_round(winner)
+                        .or_else(|| proposal.numeral_choice(winner, &self.context));
+                    if let Some(next) = next {
+                        self.queue.push(next);
+                    }
+                }
+            }
+        }
+        if !self.evaluated {
+            return Scan::Finished(None, refine::unscored(Some(llm)));
+        }
+        Scan::Finished(
+            Some(compose(&self.base, &self.edits)),
+            RefinementOutcome::Evaluated,
+        )
     }
 }
 

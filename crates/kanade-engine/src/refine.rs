@@ -142,7 +142,7 @@ impl Frozen {
 /// Why nothing was scored. A model that waits for the user in the settings,
 /// as after an update that changed the bundled model, is told apart from one
 /// that is merely unavailable: the candidate window asks for the settings.
-pub(super) fn unscored(llm: Option<&dyn Rerank>) -> RefinementOutcome {
+pub(super) fn unscored(llm: Option<&(dyn Rerank + Sync)>) -> RefinementOutcome {
     if llm.is_some_and(|llm| llm.setup_required()) {
         RefinementOutcome::SetupRequired
     } else {
@@ -151,7 +151,7 @@ pub(super) fn unscored(llm: Option<&dyn Rerank>) -> RefinementOutcome {
 }
 
 /// Drops a queued or running job and forgets a delivered update.
-pub(super) fn cancel(llm: Option<&dyn Rerank>, session: &mut Session) {
+pub(super) fn cancel(llm: Option<&(dyn Rerank + Sync)>, session: &mut Session) {
     if let Some(sentence) = session.sentence.take() {
         sentence.cancel(llm);
     }
@@ -282,6 +282,14 @@ impl<C: ConversionEngine> Engine<C> {
         }
         if poll.candidate_revision != session.candidate_revision {
             return answer(None, false, RefinementOutcome::Unspecified);
+        }
+        // A client asking only for the segment order has no preview event.
+        // Retire the sentence before a new order can replace its handles.
+        if poll.preview_event_seq.is_none()
+            && session.pending.is_none()
+            && let Some(sentence) = session.sentence.take()
+        {
+            sentence.cancel(self.llm.as_deref());
         }
         let Some(refinement) = session.refinement.as_ref() else {
             let outcome = session

@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: MIT
 //! Explore candidate boundaries without borrowing the live input process or its profile.
-use super::{Proposal, alternatives};
+use super::{Pending, Proposal, Scan, Scoring, alternatives};
 use kanade_ipc::{Preedit, Privacy, RefinementOutcome, WORKER_KEY_TIMEOUT, diagnostics};
-use kanade_llm::profile::Preview;
+use kanade_llm::{Rerank, limits, profile::Preview};
 use kanade_mozc::{ConversionEngine, Mozc};
 use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Weak,
-        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
     },
-    task::Poll,
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -21,26 +21,91 @@ struct Input {
     context: String,
     years: bool,
     policy: Preview,
+    started: Instant,
+    llm: Arc<dyn Rerank + Sync>,
 }
 
 struct Request {
     input: Weak<Input>,
     expires: Instant,
-    reply: SyncSender<Answer>,
+    reply: SyncSender<Scan>,
+    cancelled: Receiver<()>,
 }
 
 pub(super) struct Ticket {
     // Dropping a pending preview cancels work that hasn't started.
     _input: Arc<Input>,
-    result: Receiver<Answer>,
+    // Disconnecting wakes a score wait, including when a session goes away.
+    _cancel: SyncSender<()>,
+    result: Receiver<Scan>,
 }
 
 impl Ticket {
-    pub(super) fn poll(&self) -> Poll<Answer> {
+    pub(super) fn poll(&self) -> Scan {
         match self.result.try_recv() {
-            Ok(result) => Poll::Ready(result),
-            Err(TryRecvError::Empty) => Poll::Pending,
-            Err(TryRecvError::Disconnected) => Poll::Ready(Err(RefinementOutcome::Unavailable)),
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => Scan::Waiting,
+            Err(TryRecvError::Disconnected) => Scan::Finished(None, RefinementOutcome::Unavailable),
+        }
+    }
+}
+
+impl Request {
+    fn ready(&self) -> Option<Arc<Input>> {
+        let input = self.input.upgrade()?;
+        let outcome = if Instant::now() >= self.expires {
+            RefinementOutcome::TimedOut
+        } else if input.llm.setup_required() || input.llm.paused() {
+            crate::refine::unscored(Some(input.llm.as_ref()))
+        } else {
+            return Some(input);
+        };
+        let _ = self.reply.try_send(Scan::Finished(None, outcome));
+        None
+    }
+
+    fn execute(self, search: impl FnOnce(&Input, Instant) -> Answer) {
+        let Some(input) = self.ready() else {
+            return;
+        };
+        let deadline = self.expires.min(Instant::now() + WORKER_KEY_TIMEOUT);
+        let result = match search(&input, deadline) {
+            Err(outcome) => Scan::Finished(None, outcome),
+            Ok(items) => {
+                match items.and_then(|items| {
+                    Scoring::new(items, input.started, &input.context, input.years)
+                }) {
+                    Some(scoring) => self.score(scoring, input.llm.as_ref()),
+                    None => Scan::Finished(None, RefinementOutcome::Unspecified),
+                }
+            }
+        };
+        let _ = self.reply.try_send(result);
+    }
+
+    // Rerank exposes only a nonblocking take. Back off while that one job
+    // is pending and wake immediately on cancellation. Idle workers sleep
+    // on the request channel with no timer.
+    fn score(&self, mut scoring: Scoring, llm: &(dyn Rerank + Sync)) -> Scan {
+        let cancelled = || matches!(self.cancelled.try_recv(), Err(TryRecvError::Disconnected));
+        let mut delay = Duration::from_millis(1);
+        loop {
+            let previous = scoring.work.as_ref().map(|(id, _)| *id);
+            match scoring.advance(llm, cancelled) {
+                Scan::Waiting => {
+                    if previous != scoring.work.as_ref().map(|(id, _)| *id) {
+                        delay = Duration::from_millis(1);
+                    }
+                    let wait =
+                        delay.min(scoring.deadline().saturating_duration_since(Instant::now()));
+                    if self.cancelled.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
+                        scoring.cancel(llm);
+                        return Scan::Finished(None, RefinementOutcome::Unspecified);
+                    }
+                    delay = (delay * 2).min(Duration::from_millis(8));
+                }
+                finished => return finished,
+            }
         }
     }
 }
@@ -51,6 +116,7 @@ pub(crate) struct Worker {
     /// temporary files when none is named.
     scratch: Option<PathBuf>,
     jobs: Option<SyncSender<Request>>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Worker {
@@ -59,6 +125,7 @@ impl Worker {
             binary: binary.to_owned(),
             scratch: None,
             jobs: None,
+            thread: None,
         }
     }
 
@@ -75,36 +142,50 @@ impl Worker {
     pub(super) fn submit(
         &mut self,
         preedit: &Preedit,
-        context: &str,
-        years: bool,
-        policy: &Preview,
-        expires: Instant,
+        pending: &Pending,
+        policy: Preview,
+        llm: Arc<dyn Rerank + Sync>,
     ) -> Option<Ticket> {
         if self.jobs.is_none() {
+            // A previous probe may still be starting up after a settings
+            // change. Do not join it or start a second thread beside it.
+            if self
+                .thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
+            {
+                return None;
+            }
             let (tx, rx) = mpsc::sync_channel(1);
             let binary = self.binary.clone();
             let scratch = self.scratch.clone();
-            std::thread::Builder::new()
+            let thread = std::thread::Builder::new()
                 .name(diagnostics::Thread::SENTENCE_SEARCH.into())
                 .spawn(move || run(&binary, scratch.as_deref(), rx))
                 .ok()?;
+            self.thread = Some(thread);
             self.jobs = Some(tx);
         }
         let input = Arc::new(Input {
             preedit: preedit.clone(),
-            context: context.to_owned(),
-            years,
-            policy: *policy,
+            context: pending.context.clone(),
+            years: pending.year.is_some(),
+            policy,
+            started: pending.started,
+            llm,
         });
         let (reply, result) = mpsc::sync_channel(1);
+        let (cancel, cancelled) = mpsc::sync_channel(0);
         let request = Request {
             input: Arc::downgrade(&input),
-            expires,
+            expires: pending.started + Duration::from_millis(limits::RESULT_TTL_MS),
             reply,
+            cancelled,
         };
         match self.jobs.as_ref()?.try_send(request) {
             Ok(()) => Some(Ticket {
                 _input: input,
+                _cancel: cancel,
                 result,
             }),
             Err(TrySendError::Full(_)) => None,
@@ -135,11 +216,8 @@ fn run(binary: &Path, scratch: Option<&Path>, jobs: Receiver<Request>) {
     let mut process = None;
     let mut retry_at = Instant::now();
     for request in jobs {
-        if request.input.strong_count() == 0 {
-            continue;
-        }
-        if Instant::now() >= request.expires {
-            let _ = request.reply.send(Err(RefinementOutcome::TimedOut));
+        // Do not retain the input while the disposable worker starts.
+        if request.ready().is_none() {
             continue;
         }
         if process.is_none() && Instant::now() >= retry_at {
@@ -150,16 +228,12 @@ fn run(binary: &Path, scratch: Option<&Path>, jobs: Receiver<Request>) {
             }
         }
         let Some((backend, _profile)) = &mut process else {
-            let _ = request.reply.send(Err(RefinementOutcome::Unavailable));
+            let _ = request
+                .reply
+                .try_send(Scan::Finished(None, RefinementOutcome::Unavailable));
             continue;
         };
-        let Some(input) = request.input.upgrade() else {
-            continue;
-        };
-        let deadline = request.expires.min(Instant::now() + WORKER_KEY_TIMEOUT);
-        let result = if Instant::now() >= deadline {
-            Err(RefinementOutcome::TimedOut)
-        } else {
+        request.execute(|input, deadline| {
             backend.set_deadline(Some(deadline));
             let proposal = backend.set_privacy(Privacy::Normal).map(|()| {
                 alternatives(
@@ -177,14 +251,16 @@ fn run(binary: &Path, scratch: Option<&Path>, jobs: Receiver<Request>) {
             } else {
                 proposal.map_err(|_| RefinementOutcome::Unavailable)
             }
-        };
+        });
         if !backend.healthy() {
             process = None;
             retry_at = Instant::now() + Duration::from_secs(1);
         }
-        let _ = request.reply.send(result);
     }
 }
+
+#[cfg(test)]
+mod pipeline;
 
 #[cfg(test)]
 mod tests {
