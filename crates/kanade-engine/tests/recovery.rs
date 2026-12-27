@@ -64,6 +64,16 @@ impl ConversionEngine for Backend {
         self.log(format!("privacy:{privacy:?}"));
         Ok(())
     }
+    fn key_with_suggestions(
+        &mut self,
+        id: SessionId,
+        key: &Key,
+        preceding: &str,
+        request_suggestion: bool,
+    ) -> Result<Snapshot> {
+        self.log(format!("suggest:{request_suggestion}"));
+        self.key(id, key, preceding)
+    }
     fn key(&mut self, id: SessionId, key: &Key, _: &str) -> Result<Snapshot> {
         self.log("key");
         let reading = self.readings.get_mut(&id).ok_or(Error::Protocol)?;
@@ -686,6 +696,70 @@ fn a_failure_in_one_session_keeps_the_worker_and_other_compositions() {
         engine.handle(first.connection, key(first.revision, 2, typed("a"), false)),
         Err(failure::Code::Stale)
     );
+}
+
+#[test]
+fn suggestion_requests_follow_each_peer_after_applying_privacy() {
+    const EXCLUDED: &str = "org.example.excluded";
+    let (mut engine, calls) = engine();
+    let config = kanade_engine::config::Config {
+        learning_excluded_apps: vec![EXCLUDED.into()],
+        ..Default::default()
+    };
+    engine.configure(config.clone());
+    let mut normal = open(&mut engine, SUGGESTION_VERSION);
+    let context = |privacy: Privacy, app: &str| Context {
+        app: app.into(),
+        privacy: privacy as i32,
+        ..Default::default()
+    };
+    let mut seq = 0;
+    let mut type_normal = |engine: &mut Engine<Backend>, expected: &str| {
+        calls.lock().unwrap().clear();
+        seq += 1;
+        let request = key_in(
+            normal.revision,
+            seq,
+            typed("i"),
+            false,
+            context(Privacy::Normal, ALLOWED),
+        );
+        let edit = reply(engine.handle(normal.connection, request.clone()));
+        assert_eq!(reply(engine.handle(normal.connection, request)), edit);
+        assert_eq!(*calls.lock().unwrap(), ["privacy:Normal", expected, "key"]);
+        engine.handle(normal.connection, ack(&edit, true)).unwrap();
+        normal.revision = edit.revision.unwrap();
+    };
+    use Privacy::{Normal, Password, Private, Unknown};
+    for (version, privacy, app, applied) in [
+        (CURRENT_VERSION, Private, ALLOWED, "privacy:Private"),
+        (CURRENT_VERSION, Unknown, ALLOWED, "privacy:Unknown"),
+        (CURRENT_VERSION, Normal, EXCLUDED, "privacy:Unknown"),
+        (RESTORE_VERSION, Normal, ALLOWED, "privacy:Normal"),
+        (CURRENT_VERSION, Password, ALLOWED, ""),
+    ] {
+        let other = open(&mut engine, version);
+        calls.lock().unwrap().clear();
+        let request = key_in(other.revision, 1, typed("a"), false, context(privacy, app));
+        let result = engine.handle(other.connection, request);
+        if privacy == Privacy::Password {
+            assert_eq!(result, Err(failure::Code::Privacy));
+            assert!(calls.lock().unwrap().is_empty());
+        } else {
+            let edit = reply(result);
+            assert_eq!(*calls.lock().unwrap(), [applied, "suggest:false", "key"]);
+            engine.handle(other.connection, ack(&edit, true)).unwrap();
+        }
+        type_normal(&mut engine, "suggest:true");
+    }
+
+    // The new sources wait for the compositions to end. An old source list
+    // cannot be shown, even on the same normal connection.
+    engine.configure(kanade_engine::config::Config {
+        use_dictionary_suggest: false,
+        ..config
+    });
+    type_normal(&mut engine, "suggest:false");
 }
 
 #[test]

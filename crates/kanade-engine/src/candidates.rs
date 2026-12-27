@@ -798,10 +798,7 @@ impl<C: ConversionEngine> Engine<C> {
                 context.drain(..start);
             }
         }
-        let mut next = self
-            .backend
-            .key(session.id, key, &context)
-            .map_err(|_| Code::Unavailable)?;
+        let mut next = self.dispatch_key(session, key, &context)?;
         next.commit = Some(append_commit(committed, next.commit.take()));
         session.automatic = false;
         Ok(next)

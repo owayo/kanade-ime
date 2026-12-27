@@ -471,6 +471,17 @@ impl<C: ConversionEngine> Engine<C> {
         }
         result
     }
+    fn dispatch_key(
+        &mut self,
+        session: &Session,
+        key: &Key,
+        preceding: &str,
+    ) -> Result<Snapshot, Code> {
+        let suggest = self.suggestions_enabled(session);
+        self.backend
+            .key_with_suggestions(session.id, key, preceding, suggest)
+            .map_err(|_| Code::Unavailable)
+    }
     fn process(
         &mut self,
         session: &mut Session,
@@ -637,10 +648,7 @@ impl<C: ConversionEngine> Engine<C> {
                         Snapshot::default()
                     }
                     None => {
-                        let snapshot = self
-                            .backend
-                            .key(session.id, input, preceding)
-                            .map_err(|_| Code::Unavailable)?;
+                        let snapshot = self.dispatch_key(session, input, preceding)?;
                         // Segment movement/resizing and cancellation operate on the
                         // backend composition, ending an earlier synthetic preview.
                         session.preview_base = None;

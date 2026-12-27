@@ -198,6 +198,17 @@ pub trait ConversionEngine {
         InputSettings::default()
     }
     fn key(&mut self, session: SessionId, key: &Key, preceding: &str) -> Result<Snapshot>;
+    /// A frontend that cannot show suggestions can skip them for this key.
+    /// Backends without suggestions can use their ordinary key handling.
+    fn key_with_suggestions(
+        &mut self,
+        session: SessionId,
+        key: &Key,
+        preceding: &str,
+        _request_suggestion: bool,
+    ) -> Result<Snapshot> {
+        self.key(session, key, preceding)
+    }
     fn select(&mut self, session: SessionId, value: &str) -> Result<Snapshot>;
     /// Commit the displayed suggestion using its ID from this composition.
     fn submit_suggestion(&mut self, _session: SessionId, _value: &str) -> Result<Snapshot> {
@@ -996,7 +1007,7 @@ impl Mozc {
     /// Each suggestion reads the whole composition, so typing a long reading
     /// costs far more than its length. Offline evaluation, which only
     /// converts, turns them off: neither the composition nor its conversion
-    /// uses them. Interactive input keeps the default.
+    /// uses them. Interactive input uses `key_with_suggestions` per request.
     pub fn set_suggestions(&mut self, enabled: bool) {
         self.suggestions = enabled;
     }
@@ -1179,7 +1190,7 @@ impl Mozc {
                 ..Default::default()
             },
         )?;
-        self.snapshot(id, output)
+        self.snapshot(id, output, self.suggestion_sources())
     }
     fn send_key(
         &mut self,
@@ -1187,6 +1198,7 @@ impl Mozc {
         id: SessionId,
         key: &Key,
         preceding: &str,
+        sources: Option<SuggestionSettings>,
     ) -> Result<Snapshot> {
         let platform_text = self.input.numpad == NumpadCharacterForm::PlatformDefault
             && key.keypad() == ipc::KeypadFallback::AsText;
@@ -1200,7 +1212,6 @@ impl Mozc {
         if left_to_the_system(key) || pass_keypad {
             // System chords and keypad events owned by the application
             // cannot edit or disturb the worker's current composition.
-            let sources = self.suggestion_sources();
             let session = self.sessions.get_mut(&id).ok_or(Error::Protocol)?;
             if session.last.suggesting && session.suggestion_sources != sources {
                 session.last.suggesting = false;
@@ -1296,11 +1307,11 @@ impl Mozc {
                     preceding_text: Some(preceding.to_owned()),
                     ..Default::default()
                 }),
-                request_suggestion: self.suggestion_sources().is_none().then_some(false),
+                request_suggestion: sources.is_none().then_some(false),
                 ..Default::default()
             },
         )?;
-        let snapshot = self.snapshot(id, out)?;
+        let snapshot = self.snapshot(id, out, sources)?;
         if self.input.numpad == NumpadCharacterForm::DirectInput
             && ipc::frontend::is_keypad(key)
             && snapshot.consumed
@@ -1314,8 +1325,12 @@ impl Mozc {
         }
         Ok(snapshot)
     }
-    fn snapshot(&mut self, id: SessionId, output: pb::Output) -> Result<Snapshot> {
-        let sources = self.suggestion_sources();
+    fn snapshot(
+        &mut self,
+        id: SessionId,
+        output: pb::Output,
+        sources: Option<SuggestionSettings>,
+    ) -> Result<Snapshot> {
         let session = self.sessions.get_mut(&id).ok_or(Error::Protocol)?;
         let words = output.all_candidate_words.unwrap_or_default();
         let selected = output
@@ -1515,7 +1530,17 @@ impl ConversionEngine for Mozc {
         self.input
     }
     fn key(&mut self, id: SessionId, key: &Key, preceding: &str) -> Result<Snapshot> {
-        self.send_key(Step::SendKey, id, key, preceding)
+        self.key_with_suggestions(id, key, preceding, true)
+    }
+    fn key_with_suggestions(
+        &mut self,
+        id: SessionId,
+        key: &Key,
+        preceding: &str,
+        request_suggestion: bool,
+    ) -> Result<Snapshot> {
+        let sources = self.suggestion_sources().filter(|_| request_suggestion);
+        self.send_key(Step::SendKey, id, key, preceding, sources)
     }
     fn select(&mut self, id: SessionId, value: &str) -> Result<Snapshot> {
         let candidate = self
@@ -1660,7 +1685,7 @@ impl ConversionEngine for Mozc {
                         ..Default::default()
                     },
                 )
-                .and_then(|out| self.snapshot(id, out));
+                .and_then(|out| self.snapshot(id, out, self.suggestion_sources()));
         }
         for letter in letters.chars() {
             if restored.is_err() {
@@ -1676,6 +1701,7 @@ impl ConversionEngine for Mozc {
                     ..Default::default()
                 },
                 "",
+                self.suggestion_sources(),
             );
         }
         // One absolute move keeps restoration bounded even for a long reading.
@@ -2753,6 +2779,7 @@ mod evaluation_settings_tests {
         )
         .unwrap();
         let id = mozc.create_session().unwrap();
+        let legacy = mozc.create_session().unwrap();
         for ch in "nihongo".chars() {
             mozc.key(
                 id,
@@ -2778,6 +2805,20 @@ mod evaluation_settings_tests {
         assert_eq!(prefix.preedit.cursor_utf16, 3);
         assert!(prefix.suggesting && !prefix.converting);
         let value = &prefix.candidates[0].value;
+        // An older peer cannot display suggestions. Its key must leave this
+        // session's selected prefix available for submission.
+        let hidden = mozc
+            .key_with_suggestions(
+                legacy,
+                &Key {
+                    text: "a".into(),
+                    ..Default::default()
+                },
+                "",
+                false,
+            )
+            .unwrap();
+        assert!(hidden.consumed && !hidden.suggesting && hidden.candidates.is_empty());
         let partial = mozc.submit_suggestion(id, value).unwrap();
         assert!(partial.consumed && partial.undo_mozc_commit);
         assert_eq!(&partial.commit.unwrap().value, value);
