@@ -184,28 +184,101 @@ fn bench() -> Result<()> {
     let mut mozc = fresh(temp.path())?;
     mozc.set_privacy(Privacy::Private)?;
     let id = mozc.create_session()?;
+    // Keep the original benchmark comparable with earlier private-profile runs.
+    let request_suggestion = true;
     let mut times = vec![];
     for _ in 0..100 {
         for c in "nihongo".chars() {
             let start = Instant::now();
-            mozc.key(id, &key(c), "")?;
+            mozc.key_with_suggestions(id, &key(c), "", request_suggestion)?;
             times.push(start.elapsed().as_micros() as u64);
         }
         let start = Instant::now();
-        mozc.key(id, &special(SpecialKey::Space), "")?;
+        mozc.key_with_suggestions(id, &special(SpecialKey::Space), "", request_suggestion)?;
         times.push(start.elapsed().as_micros() as u64);
         mozc.reset(id)?;
     }
-    times.sort_unstable();
-    let n = times.len();
-    println!(
-        "{}",
-        serde_json::json!({"metric":"worker_round_trip_us","samples":n,"p50":times[n/2],"p95":times[n*95/100],"p99":times[n*99/100],"max":times[n-1],"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"profile":"private, warm"})
-    );
+    println!("{}", worker_timings(&mut times, request_suggestion));
     mozc.delete_session(id)?;
     mozc.shutdown()?;
     Ok(())
 }
+fn worker_timings(times: &mut [u64], request_suggestion: bool) -> serde_json::Value {
+    times.sort_unstable();
+    let n = times.len();
+    serde_json::json!({
+        "metric": "worker_round_trip_us",
+        "samples": n,
+        "p50": times[n / 2],
+        "p95": times[n * 95 / 100],
+        "p99": times[n * 99 / 100],
+        "max": times[n - 1],
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "profile": "private, warm",
+        "request_suggestion": request_suggestion,
+    })
+}
+
+#[test]
+#[ignore = "requires the locked Mozc artifact, run in release mode with --nocapture"]
+fn private_key_suggestions() -> Result<()> {
+    const WARMUP: usize = 10;
+    const PAIRS: usize = 100;
+    let temp = tempfile::tempdir()?;
+    let mut mozc = fresh(temp.path())?;
+    mozc.set_privacy(Privacy::Private)?;
+    let id = mozc.create_session()?;
+    let space = special(SpecialKey::Space);
+    for text in ["nihongo", "kyouhaiitenkinanodedenshaninottekouenniikimasu"] {
+        let keys: Vec<_> = text.chars().map(key).collect();
+        let mut times = [Vec::new(), Vec::new()];
+        let mut suggestions = [0usize; 2];
+        for pair in 0..WARMUP + PAIRS {
+            let mut first = None;
+            // Alternate which run comes first. Only the romaji keys are timed.
+            for request in [pair % 2 == 0, pair % 2 != 0] {
+                let slot = usize::from(request);
+                for input in &keys {
+                    let start = Instant::now();
+                    let typed = mozc.key_with_suggestions(id, input, "", request)?;
+                    let elapsed = start.elapsed();
+                    ensure!(typed.consumed && typed.commit.is_none(), "unexpected edit");
+                    if pair >= WARMUP {
+                        times[slot].push(elapsed.as_micros() as u64);
+                        suggestions[slot] += usize::from(typed.suggesting);
+                    }
+                }
+                let converted = mozc.key_with_suggestions(id, &space, "", request)?;
+                ensure!(
+                    converted.converting && !converted.candidates.is_empty(),
+                    "conversion failed"
+                );
+                if let Some(previous) = &first {
+                    ensure!(&converted == previous, "conversion changed with prediction");
+                } else {
+                    first = Some(converted);
+                }
+                mozc.reset(id)?;
+            }
+        }
+        ensure!(
+            suggestions[0] == 0 && suggestions[1] > 0,
+            "unexpected suggestion counts"
+        );
+        for (slot, samples) in times.iter_mut().enumerate() {
+            let mut report = worker_timings(samples, slot == 1);
+            report["keys_per_sequence"] = keys.len().into();
+            report["matched_conversions"] = PAIRS.into();
+            report["suggestion_replies"] = suggestions[slot].into();
+            println!("{report}");
+        }
+    }
+    mozc.delete_session(id)?;
+    mozc.shutdown()?;
+    Ok(())
+}
+
 fn convert(romaji: &str) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut mozc = fresh(temp.path())?;

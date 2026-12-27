@@ -9,11 +9,6 @@ enum Job {
     Undo(u64),
     Flush(SyncSender<io::Result<()>>),
 }
-#[derive(Clone)]
-enum Change {
-    Correction(u64),
-    Selection(SelectionUndo),
-}
 fn publish(shared: &RwLock<Store>, store: &Store) {
     let next = store.clone();
     if let Ok(mut current) = shared.write() {
@@ -45,6 +40,13 @@ impl LearningService {
     }
     /// 読み込み済みのストアを受け取り、以降の変更を同じパスに保存する。
     pub fn with_store(store: Store, path: PathBuf, dict: PathBuf) -> io::Result<Self> {
+        Self::start_worker(store, dict, move |store| store.save_with_len(&path))
+    }
+    fn start_worker(
+        store: Store,
+        dict: PathBuf,
+        save: impl Fn(&Store) -> io::Result<usize> + Send + 'static,
+    ) -> io::Result<Self> {
         let snapshot = Arc::new(RwLock::new(store.clone()));
         let shared = snapshot.clone();
         let (tx, rx) = mpsc::sync_channel::<Job>(64);
@@ -53,22 +55,30 @@ impl LearningService {
             .spawn(move || {
                 let mut store = store;
                 let mut analyzer = None;
+                let mut saved_len = None;
                 let mut source_ids = BTreeMap::<u64, Vec<Change>>::new();
+                // The published snapshot is the last committed store. Only a
+                // failed write needs a copy of it for rollback.
+                let persist =
+                    |store: &mut Store, saved_len: &mut Option<usize>| -> io::Result<()> {
+                        let len = save(store).inspect_err(|_| {
+                            *store = shared.read().unwrap_or_else(|e| e.into_inner()).clone();
+                        })?;
+                        *saved_len = Some(len);
+                        publish(&shared, store);
+                        Ok(())
+                    };
                 while let Ok(job) = rx.recv() {
-                    let previous = store.clone();
-                    let previous_sources = source_ids.clone();
                     match job {
                         Job::Manage(action, reply) => {
+                            let clear = matches!(action, AdminAction::Clear);
                             let mut removed = std::collections::BTreeSet::new();
                             match action {
                                 AdminAction::Delete(id) => {
                                     removed.insert(id);
                                     store.undo(id);
                                 }
-                                AdminAction::Clear => {
-                                    store.clear();
-                                    source_ids.clear();
-                                }
+                                AdminAction::Clear => store.clear(),
                                 AdminAction::Block(reading) => {
                                     let key = reading_key(&reading);
                                     removed.extend(
@@ -83,6 +93,13 @@ impl LearningService {
                                     }
                                 }
                             }
+                            if let Err(error) = persist(&mut store, &mut saved_len) {
+                                let _ = reply.send(Err(error));
+                                continue;
+                            }
+                            if clear {
+                                source_ids.clear();
+                            }
                             source_ids.retain(|_, changes| {
                                 changes.retain(|change| {
                                     !removed.contains(&match change {
@@ -92,36 +109,23 @@ impl LearningService {
                                 });
                                 !changes.is_empty()
                             });
-                            let result = store.save(&path);
-                            if result.is_ok() {
-                                publish(&shared, &store);
-                            } else {
-                                store = previous;
-                                source_ids = previous_sources;
-                            }
-                            let _ = reply.send(result);
-                            continue;
+                            let _ = reply.send(Ok(()));
                         }
                         Job::Learned(source, corrections, selections, time) => {
-                            let mut ids = vec![];
-                            for word in selections {
-                                if let Some(undo) = store.record_selection(word, time) {
-                                    ids.push(Change::Selection(undo));
-                                }
-                            }
                             if !corrections.is_empty() && analyzer.is_none() {
                                 analyzer = Analyzer::load(&dict).ok();
                             }
-                            if let Some(ref mut analyzer) = analyzer {
-                                for correction in corrections {
-                                    if let Some(vocabulary) = classify(analyzer, &correction)
-                                        && let Some(id) = store.apply(correction, time, vocabulary)
-                                    {
-                                        ids.push(Change::Correction(id));
-                                    }
-                                }
+                            let corrections = corrections.into_iter().filter_map(|correction| {
+                                let vocabulary = classify(analyzer.as_mut()?, &correction)?;
+                                Some((correction, vocabulary))
+                            });
+                            let previous_id = store.next_id;
+                            let ids = store.learn(selections, corrections, time, saved_len);
+                            // A size rejection may still advance the sequence.
+                            if ids.is_empty() && store.next_id == previous_id {
+                                continue;
                             }
-                            if !ids.is_empty() {
+                            if persist(&mut store, &mut saved_len).is_ok() && !ids.is_empty() {
                                 source_ids.insert(source, ids);
                                 while source_ids.len() > 1024 {
                                     source_ids.pop_first();
@@ -129,40 +133,39 @@ impl LearningService {
                             }
                         }
                         Job::Undo(source) => {
-                            if let Some(ids) = source_ids.remove(&source) {
-                                for change in ids.into_iter().rev() {
-                                    match change {
-                                        Change::Correction(id) => {
-                                            store.undo(id);
-                                        }
-                                        Change::Selection(undo) => {
-                                            for changes in source_ids.values_mut() {
-                                                for change in changes {
-                                                    if let Change::Selection(later) = change {
-                                                        later.forget(&undo);
-                                                    }
-                                                }
-                                            }
-                                            store.undo_selection(undo);
+                            let Some(ids) = source_ids.remove(&source) else {
+                                continue;
+                            };
+                            for change in ids.iter().rev() {
+                                match change {
+                                    Change::Correction(id) => {
+                                        store.records.remove(id);
+                                    }
+                                    Change::Selection(undo) => store.undo_selection(undo),
+                                }
+                            }
+                            store.rebuild_index();
+                            if persist(&mut store, &mut saved_len).is_err() {
+                                source_ids.insert(source, ids);
+                                continue;
+                            }
+                            // Rebase later receipts only once the undo is durable.
+                            for change in ids.into_iter().rev() {
+                                if let Change::Selection(undo) = change {
+                                    for later in source_ids.values_mut().flatten() {
+                                        if let Change::Selection(later) = later {
+                                            later.forget(&undo);
                                         }
                                     }
                                 }
                             }
                         }
                         Job::Flush(reply) => {
-                            let _ = reply.send(store.save(&path));
-                            continue;
+                            let _ = reply.send(save(&store).map(|len| saved_len = Some(len)));
                         }
                     }
-                    // ディスク操作と形態素解析はキー処理のスレッドから切り離す。
-                    if store.save(&path).is_ok() {
-                        publish(&shared, &store);
-                    } else {
-                        store = previous;
-                        source_ids = previous_sources;
-                    }
                 }
-                let _ = store.save(&path);
+                let _ = save(&store);
             })?;
         Ok(Self {
             worker: Arc::new(Worker {
@@ -210,6 +213,9 @@ impl LearningService {
             .is_some_and(|tx| tx.try_send(Job::Undo(source)).is_ok())
     }
     pub fn flush(&self) -> io::Result<()> {
+        self.flush_with_timeout(std::time::Duration::from_secs(5))
+    }
+    fn flush_with_timeout(&self, timeout: std::time::Duration) -> io::Result<()> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.worker
             .tx
@@ -217,7 +223,7 @@ impl LearningService {
             .ok_or(io::ErrorKind::BrokenPipe)?
             .try_send(Job::Flush(tx))
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
-        rx.recv_timeout(std::time::Duration::from_secs(5))
+        rx.recv_timeout(timeout)
             .map_err(|_| io::ErrorKind::TimedOut)?
     }
 }
@@ -230,6 +236,227 @@ pub enum AdminAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn counting_worker(
+        store: Store,
+        fail_on: Option<usize>,
+    ) -> (LearningService, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let service = LearningService::start_worker(store, PathBuf::new(), move |store| {
+            let call = count.fetch_add(1, Ordering::Relaxed) + 1;
+            if Some(call) == fail_on {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            store.encode().map(|bytes| bytes.len())
+        })
+        .unwrap();
+        (service, calls)
+    }
+
+    #[test]
+    fn unknown_receipts_and_rejected_batches_do_not_write() {
+        let mut store = Store::default();
+        store.block_reading(&term().reading).unwrap();
+        let (learning, calls) = counting_worker(store, None);
+        assert!(learning.undo(1));
+        assert!(learning.learned(2, vec![], vec![], 0));
+        let invalid = Word {
+            reading: String::new(),
+            value: "語".into(),
+        };
+        assert!(learning.learned(3, vec![], vec![term(), invalid], 0));
+        assert!(learning.undo(3));
+        assert!(learning.undo(3));
+        learning.flush().unwrap();
+        // Only the explicit flush writes.
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(learning.read(|s| s.next_id), Some(0));
+    }
+
+    #[test]
+    fn a_failed_undo_can_be_retried_without_rebasing_other_receipts_early() {
+        for order in [[1, 2], [2, 1]] {
+            let (learning, calls) = counting_worker(Store::default(), Some(3));
+            for source in 1..=2 {
+                assert!(learning.learned(source, vec![], vec![term()], 0));
+            }
+            assert!(learning.undo(1)); // third save fails
+            learning.flush().unwrap();
+            assert_eq!(calls.load(Ordering::Relaxed), 4);
+            assert_eq!(learning.read(|s| s.records[&1].selection_count), Some(2));
+
+            assert!(learning.undo(order[0]));
+            assert!(learning.undo(order[0]));
+            learning.flush().unwrap();
+            assert_eq!(calls.load(Ordering::Relaxed), 6);
+            assert_eq!(learning.read(|s| s.records[&1].selection_count), Some(1));
+            assert_eq!(
+                learning.read(|s| s.records[&1].last_selected),
+                Some(order[1])
+            );
+
+            assert!(learning.undo(order[1]));
+            assert!(learning.undo(order[1]));
+            learning.flush().unwrap();
+            assert_eq!(calls.load(Ordering::Relaxed), 8);
+            assert_eq!(learning.read(|s| s.records.len()), Some(0));
+            assert_eq!(learning.read(|s| s.rebuilds), Some(2));
+        }
+    }
+
+    #[test]
+    fn a_size_rejection_saves_the_advanced_sequence_without_an_undo_receipt() {
+        let mut store = Store {
+            next_id: 9,
+            blocked: vec![String::new()],
+            ..Store::default()
+        };
+        let padding = MAX_STORE_BYTES - store.encode().unwrap().len() - 1;
+        store.blocked[0] = "x".repeat(padding);
+        let (learning, calls) = counting_worker(store, None);
+        assert!(learning.learned(1, vec![], vec![term()], 0));
+        assert!(learning.undo(1));
+        learning.flush().unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(learning.read(|s| s.next_id), Some(10));
+        assert_eq!(learning.read(|s| s.records.len()), Some(0));
+    }
+
+    fn fixture(count: usize) -> (Store, Vec<Word>) {
+        let mut store = Store::default();
+        let mut words = Vec::new();
+        let kana = ['あ', 'い', 'う', 'え', 'お', 'か', 'き', 'く', 'け', 'こ'];
+        for i in 0..count {
+            let id = i as u64 + 1;
+            let word = Word {
+                reading: [1000, 100, 10, 1]
+                    .map(|d| kana[i / d % 10])
+                    .into_iter()
+                    .collect(),
+                value: format!("語{i}"),
+            };
+            store.records.insert(
+                id,
+                Record {
+                    id,
+                    correction: Correction {
+                        reading: reading_key(&word.reading),
+                        accepted: word.value.clone(),
+                        rejected: None,
+                        evidence: Evidence::Weak,
+                    },
+                    time: 0,
+                    vocabulary: false,
+                    selection_count: 1,
+                    last_selected: id,
+                },
+            );
+            words.push(word);
+        }
+        store.next_id = count as u64;
+        store.rebuild_index();
+        (store, words)
+    }
+
+    #[test]
+    fn a_full_batch_still_accepts_repeats_and_undo_restores_the_previous_counts() {
+        // Large debug fixtures can exceed the client deadline on loaded CI hosts.
+        let wait = std::time::Duration::from_secs(60);
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("learning.json");
+        let (base, words) = fixture(MAX_RECORDS - 1);
+        let learning =
+            LearningService::with_store(base, path.clone(), temp.path().join("absent.hsd"))
+                .unwrap();
+        let other = Word {
+            reading: term().reading,
+            value: "構成".into(),
+        };
+        for source in 1..=2 {
+            assert!(learning.learned(
+                source,
+                vec![],
+                vec![term(), other.clone(), words[0].clone(), term()],
+                1
+            ));
+        }
+        learning.flush_with_timeout(wait).unwrap();
+        let saved = Store::load(&path).unwrap();
+        assert_eq!(saved.records.len(), MAX_RECORDS);
+        assert_eq!(saved.next_id, MAX_RECORDS as u64 + 5);
+        assert_eq!(saved.records[&1].selection_count, 3);
+        assert_eq!(saved.records[&(MAX_RECORDS as u64)].selection_count, 4);
+        assert_eq!(saved.preferences("こうせい"), ["校正"]);
+        assert!(learning.undo(1));
+        learning.flush_with_timeout(wait).unwrap();
+        assert_eq!(
+            learning.read(|s| s.records[&(MAX_RECORDS as u64)].selection_count),
+            Some(2)
+        );
+        assert!(learning.undo(2));
+        learning.flush_with_timeout(wait).unwrap();
+        let restored = Store::load(&path).unwrap();
+        assert_eq!(restored.records.len(), MAX_RECORDS - 1);
+        assert_eq!(restored.records[&1].selection_count, 1);
+        assert_eq!(restored.records[&1].last_selected, 1);
+        assert!(restored.preferences("こうせい").is_empty());
+    }
+
+    #[test]
+    #[ignore = "release measurement of synthetic learning jobs, including flush"]
+    fn measure_selection_batches() {
+        use std::time::Instant;
+        for count in [1000, 10_000] {
+            for width in [1, 8, 32] {
+                let temp = tempfile::tempdir().unwrap();
+                let path = temp.path().join("learning.json");
+                let (base, words) = fixture(count);
+                base.save(&path).unwrap();
+                let learning =
+                    LearningService::start(path.clone(), temp.path().join("absent.hsd")).unwrap();
+                let mut samples = vec![];
+                let initial = learning.read(|s| s.rebuilds).unwrap();
+                for source in 1..=6 {
+                    let batch = words[..width].to_vec();
+                    let start = Instant::now();
+                    assert!(learning.learned(source, vec![], batch, 1));
+                    learning.flush().unwrap();
+                    if source > 1 {
+                        samples.push(start.elapsed());
+                    }
+                    assert_eq!(
+                        learning.read(|s| s
+                            .records()
+                            .take(width)
+                            .all(|r| u64::from(r.selection_count) == source + 1)),
+                        Some(true)
+                    );
+                }
+                samples.sort_unstable();
+                let start = Instant::now();
+                for source in 7..=10 {
+                    assert!(learning.learned(source, vec![], words[..width].to_vec(), 1));
+                }
+                learning.flush().unwrap();
+                let elapsed = start.elapsed();
+                let rebuilds = learning.read(|s| s.rebuilds).unwrap() - initial;
+                assert!(
+                    Store::load(&path)
+                        .unwrap()
+                        .records()
+                        .take(width)
+                        .all(|r| r.selection_count == 11)
+                );
+                eprintln!(
+                    "records={count} width={width} median={:?} burst4={elapsed:?} rebuilds_for_10_jobs={rebuilds}",
+                    samples[2]
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_failed_choice_save_does_not_publish_or_keep_the_increment() {
         let temp = tempfile::tempdir().unwrap();
@@ -241,14 +468,24 @@ mod tests {
         learning.flush().unwrap();
         std::fs::remove_dir_all(&folder).unwrap();
         std::fs::write(&folder, b"blocked directory").unwrap();
-        learning.learned(2, vec![], vec![term()], 0);
+        let other = Word {
+            reading: term().reading,
+            value: "構成".into(),
+        };
+        assert!(learning.learned(2, vec![], vec![term(), other, term()], 0));
         assert!(learning.flush().is_err());
+        assert_eq!(
+            learning.read(|s| s.preferences("こうせい")),
+            Some(vec!["校正".into()])
+        );
         assert_eq!(
             learning.read(|s| s.records().next().unwrap().selection_count),
             Some(1)
         );
         std::fs::remove_file(&folder).unwrap();
+        assert!(learning.undo(2));
         learning.flush().unwrap();
+        assert_eq!(learning.read(|s| s.next_id), Some(1));
         assert_eq!(
             Store::load(&path)
                 .unwrap()

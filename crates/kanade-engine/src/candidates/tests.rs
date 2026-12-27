@@ -212,6 +212,39 @@ fn a_frozen_sentence_requires_the_same_reading_and_segment_boundaries() {
 }
 
 #[test]
+fn reuse_requires_the_original_boundaries_and_all_candidate_metadata() {
+    let mut first = conversion(
+        &[("かめら", "カメラ"), ("で", "で"), ("とります", "取ります")],
+        &["取ります", "撮ります", "撮ります"],
+    );
+    first.consumed = true;
+    let mut moved = first.clone();
+    moved.preedit.segments[2].value = "撮ります".into();
+    moved.selected = 1;
+    assert!(same_conversion(&first, &moved));
+    let changed = |edit: fn(&mut Snapshot)| {
+        let mut other = moved.clone();
+        edit(&mut other);
+        assert!(!same_conversion(&first, &other));
+    };
+    changed(|s| {
+        s.preedit.segments[0].reading = "かめ".into();
+        s.preedit.segments[1].reading = "らで".into();
+    });
+    changed(|s| s.focused_segment = 0);
+    changed(|s| s.preedit.segments[0].value = "亀ら".into());
+    changed(|s| s.candidates[2].annotation = "辞書".into());
+    changed(|s| s.candidates[2].reading = "とる".into());
+    changed(|s| s.candidates[2].value = "録ります".into());
+    changed(|s| s.candidates[2].transliteration = true);
+    changed(|s| s.candidates[2].history_deletable = true);
+    changed(|s| s.candidates.swap(0, 1));
+    changed(|s| s.synthetic_preview = true);
+    first.synthetic_preview = true;
+    assert!(!same_conversion(&first, &moved));
+}
+
+#[test]
 #[ignore = "表示済みの候補順の復元を release で計測する"]
 fn benchmark_frozen_order() {
     use std::{hint::black_box, time::Instant};

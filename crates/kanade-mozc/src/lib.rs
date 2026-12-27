@@ -198,7 +198,29 @@ pub trait ConversionEngine {
         InputSettings::default()
     }
     fn key(&mut self, session: SessionId, key: &Key, preceding: &str) -> Result<Snapshot>;
+    /// A frontend that cannot show suggestions can skip them for this key.
+    /// Backends without suggestions can use their ordinary key handling.
+    fn key_with_suggestions(
+        &mut self,
+        session: SessionId,
+        key: &Key,
+        preceding: &str,
+        _request_suggestion: bool,
+    ) -> Result<Snapshot> {
+        self.key(session, key, preceding)
+    }
     fn select(&mut self, session: SessionId, value: &str) -> Result<Snapshot>;
+    /// Accept an ordinary conversion with Enter. Only a backend that can
+    /// verify the focused segment and candidate ID may omit the selection.
+    fn submit_selected(
+        &mut self,
+        session: SessionId,
+        _displayed: &Snapshot,
+        value: &str,
+    ) -> Result<Snapshot> {
+        self.select(session, value)?;
+        self.submit(session)
+    }
     /// Commit the displayed suggestion using its ID from this composition.
     fn submit_suggestion(&mut self, _session: SessionId, _value: &str) -> Result<Snapshot> {
         Err(Error::StaleCandidate)
@@ -453,6 +475,8 @@ impl Process {
                 error: Error::Protocol,
             })?;
         self.answered(step, waited, limit);
+        #[cfg(feature = "fault-injection")]
+        fault::count_call();
         Ok(output)
     }
     /// Notes an answer that passed the checks of a reply. One that took
@@ -744,7 +768,61 @@ pub fn default_worker() -> PathBuf {
 struct Session {
     last: Snapshot,
     candidates: Vec<pb::CandidateWord>,
+    focused_id: Option<i32>,
     suggestion_sources: Option<SuggestionSettings>,
+}
+impl Session {
+    fn focused_conversion_id(words: &pb::CandidateList) -> Option<i32> {
+        // Only this index addresses the flattened list. The candidate
+        // window may group rows, and the display default of zero does
+        // not establish which ID the worker actually focused.
+        if words.category() != pb::Category::Conversion {
+            return None;
+        }
+        words
+            .candidates
+            .get(words.focused_index? as usize)?
+            .id
+            .filter(|&id| id >= 0)
+    }
+
+    fn conversion_id(&self, value: &str) -> Option<i32> {
+        if !self.last.converting {
+            return None;
+        }
+        // The engine keeps the first occurrence of each spelling, even
+        // when preferences or the model change the displayed row order.
+        self.candidates
+            .iter()
+            .find(|c| c.value.as_deref() == Some(value))?
+            .id
+    }
+
+    fn is_selected(&self, displayed: &Snapshot, value: &str) -> bool {
+        let Some(id) = self.focused_id else {
+            return false;
+        };
+        let index = self.last.focused_segment;
+        displayed.converting
+            && !displayed.synthetic_preview
+            && displayed.focused_segment == index
+            && displayed.preedit == self.last.preedit
+            && self
+                .last
+                .preedit
+                .segments
+                .get(index)
+                .is_some_and(|segment| segment.focused && segment.value == value)
+            && self
+                .last
+                .preedit
+                .segments
+                .iter()
+                .filter(|s| s.focused)
+                .count()
+                == 1
+            && self.conversion_id(value) == Some(id)
+    }
 }
 /// A live worker is ready once its artifact matched the lock, it reported the
 /// locked version and it holds the configuration of an unknown input context.
@@ -996,7 +1074,7 @@ impl Mozc {
     /// Each suggestion reads the whole composition, so typing a long reading
     /// costs far more than its length. Offline evaluation, which only
     /// converts, turns them off: neither the composition nor its conversion
-    /// uses them. Interactive input keeps the default.
+    /// uses them. Interactive input uses `key_with_suggestions` per request.
     pub fn set_suggestions(&mut self, enabled: bool) {
         self.suggestions = enabled;
     }
@@ -1179,7 +1257,7 @@ impl Mozc {
                 ..Default::default()
             },
         )?;
-        self.snapshot(id, output)
+        self.snapshot(id, output, self.suggestion_sources())
     }
     fn send_key(
         &mut self,
@@ -1187,6 +1265,7 @@ impl Mozc {
         id: SessionId,
         key: &Key,
         preceding: &str,
+        sources: Option<SuggestionSettings>,
     ) -> Result<Snapshot> {
         let platform_text = self.input.numpad == NumpadCharacterForm::PlatformDefault
             && key.keypad() == ipc::KeypadFallback::AsText;
@@ -1200,7 +1279,6 @@ impl Mozc {
         if left_to_the_system(key) || pass_keypad {
             // System chords and keypad events owned by the application
             // cannot edit or disturb the worker's current composition.
-            let sources = self.suggestion_sources();
             let session = self.sessions.get_mut(&id).ok_or(Error::Protocol)?;
             if session.last.suggesting && session.suggestion_sources != sources {
                 session.last.suggesting = false;
@@ -1296,11 +1374,11 @@ impl Mozc {
                     preceding_text: Some(preceding.to_owned()),
                     ..Default::default()
                 }),
-                request_suggestion: self.suggestion_sources().is_none().then_some(false),
+                request_suggestion: sources.is_none().then_some(false),
                 ..Default::default()
             },
         )?;
-        let snapshot = self.snapshot(id, out)?;
+        let snapshot = self.snapshot(id, out, sources)?;
         if self.input.numpad == NumpadCharacterForm::DirectInput
             && ipc::frontend::is_keypad(key)
             && snapshot.consumed
@@ -1314,8 +1392,12 @@ impl Mozc {
         }
         Ok(snapshot)
     }
-    fn snapshot(&mut self, id: SessionId, output: pb::Output) -> Result<Snapshot> {
-        let sources = self.suggestion_sources();
+    fn snapshot(
+        &mut self,
+        id: SessionId,
+        output: pb::Output,
+        sources: Option<SuggestionSettings>,
+    ) -> Result<Snapshot> {
         let session = self.sessions.get_mut(&id).ok_or(Error::Protocol)?;
         let words = output.all_candidate_words.unwrap_or_default();
         let selected = output
@@ -1324,6 +1406,7 @@ impl Mozc {
             .and_then(|window| window.focused_index)
             .or(words.focused_index)
             .unwrap_or(0) as usize;
+        session.focused_id = Session::focused_conversion_id(&words);
         let suggestion_list = words.category() == pb::Category::Suggestion;
         // The worker emits all_candidate_words for every active conversion or
         // suggestion. IDs from an older reply cannot identify a current row.
@@ -1515,19 +1598,23 @@ impl ConversionEngine for Mozc {
         self.input
     }
     fn key(&mut self, id: SessionId, key: &Key, preceding: &str) -> Result<Snapshot> {
-        self.send_key(Step::SendKey, id, key, preceding)
+        self.key_with_suggestions(id, key, preceding, true)
+    }
+    fn key_with_suggestions(
+        &mut self,
+        id: SessionId,
+        key: &Key,
+        preceding: &str,
+        request_suggestion: bool,
+    ) -> Result<Snapshot> {
+        let sources = self.suggestion_sources().filter(|_| request_suggestion);
+        self.send_key(Step::SendKey, id, key, preceding, sources)
     }
     fn select(&mut self, id: SessionId, value: &str) -> Result<Snapshot> {
         let candidate = self
             .sessions
             .get(&id)
-            .filter(|s| s.last.converting)
-            .and_then(|s| {
-                s.candidates
-                    .iter()
-                    .find(|c| c.value.as_deref() == Some(value))
-            })
-            .and_then(|c| c.id)
+            .and_then(|s| s.conversion_id(value))
             .ok_or(Error::StaleCandidate)?;
         self.command(
             Step::SelectCandidate,
@@ -1535,6 +1622,21 @@ impl ConversionEngine for Mozc {
             SessionOp::SelectCandidate,
             Some(candidate),
         )
+    }
+    fn submit_selected(
+        &mut self,
+        id: SessionId,
+        displayed: &Snapshot,
+        value: &str,
+    ) -> Result<Snapshot> {
+        if !self
+            .sessions
+            .get(&id)
+            .is_some_and(|s| s.is_selected(displayed, value))
+        {
+            self.select(id, value)?;
+        }
+        self.submit(id)
     }
     fn submit_suggestion(&mut self, id: SessionId, value: &str) -> Result<Snapshot> {
         let sources = self.suggestion_sources();
@@ -1563,13 +1665,7 @@ impl ConversionEngine for Mozc {
         let candidate = self
             .sessions
             .get(&id)
-            .filter(|s| s.last.converting)
-            .and_then(|s| {
-                s.candidates
-                    .iter()
-                    .find(|c| c.value.as_deref() == Some(value))
-            })
-            .and_then(|c| c.id)
+            .and_then(|s| s.conversion_id(value))
             // The upstream segment-history rewriter ignores candidate_index and
             // reads segment.candidate(0). Reject other IDs rather than erasing a
             // different word's history while processing the requested candidate.
@@ -1660,7 +1756,7 @@ impl ConversionEngine for Mozc {
                         ..Default::default()
                     },
                 )
-                .and_then(|out| self.snapshot(id, out));
+                .and_then(|out| self.snapshot(id, out, self.suggestion_sources()));
         }
         for letter in letters.chars() {
             if restored.is_err() {
@@ -1676,6 +1772,7 @@ impl ConversionEngine for Mozc {
                     ..Default::default()
                 },
                 "",
+                self.suggestion_sources(),
             );
         }
         // One absolute move keeps restoration bounded even for a long reading.
@@ -1758,6 +1855,84 @@ fn worker_modifiers(key: &Key) -> u32 {
         0
     } else {
         key.modifiers
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    fn word(id: i32, value: &str) -> pb::CandidateWord {
+        pb::CandidateWord {
+            id: Some(id),
+            value: Some(value.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn focus_requires_an_explicit_index_and_an_ordinary_id() {
+        let mut words = pb::CandidateList {
+            candidates: vec![word(0, "甲"), word(7, "乙"), word(-1, "キノエ")],
+            ..Default::default()
+        };
+        for (index, expected) in [
+            (None, None),
+            (Some(0), Some(0)),
+            (Some(1), Some(7)),
+            (Some(2), None),
+            (Some(3), None),
+        ] {
+            words.focused_index = index;
+            assert_eq!(Session::focused_conversion_id(&words), expected);
+        }
+        words.focused_index = Some(0);
+        words.candidates[0].id = None;
+        assert_eq!(Session::focused_conversion_id(&words), None);
+        words.focused_index = Some(1);
+        words.category = Some(pb::Category::Suggestion as i32);
+        assert_eq!(Session::focused_conversion_id(&words), None);
+    }
+
+    #[test]
+    fn enter_requires_the_same_segment_and_the_first_id_for_the_spelling() {
+        let mut current = Session {
+            candidates: vec![word(4, "構成"), word(7, "校正"), word(9, "校正")],
+            focused_id: Some(7),
+            last: Snapshot {
+                converting: true,
+                focused_segment: 1,
+                preedit: Preedit {
+                    segments: [false, true]
+                        .map(|focused| Segment {
+                            focused,
+                            value: "校正".into(),
+                            reading: "こうせい".into(),
+                            value_utf16: 2,
+                        })
+                        .into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let displayed = current.last.clone();
+        assert!(current.is_selected(&displayed, "校正"));
+        assert!(!current.is_selected(&displayed, "構成"));
+        current.focused_id = Some(9);
+        assert!(!current.is_selected(&displayed, "校正"));
+        current.focused_id = None;
+        assert!(!current.is_selected(&displayed, "校正"));
+        current.focused_id = Some(7);
+        let mut changed = displayed.clone();
+        changed.focused_segment = 0;
+        assert!(!current.is_selected(&changed, "校正"));
+        changed = displayed.clone();
+        changed.synthetic_preview = true;
+        assert!(!current.is_selected(&changed, "校正"));
+        current.last.preedit.segments[1].reading = "こうしょう".into();
+        assert!(!current.is_selected(&displayed, "校正"));
     }
 }
 
@@ -2753,6 +2928,7 @@ mod evaluation_settings_tests {
         )
         .unwrap();
         let id = mozc.create_session().unwrap();
+        let legacy = mozc.create_session().unwrap();
         for ch in "nihongo".chars() {
             mozc.key(
                 id,
@@ -2778,6 +2954,20 @@ mod evaluation_settings_tests {
         assert_eq!(prefix.preedit.cursor_utf16, 3);
         assert!(prefix.suggesting && !prefix.converting);
         let value = &prefix.candidates[0].value;
+        // An older peer cannot display suggestions. Its key must leave this
+        // session's selected prefix available for submission.
+        let hidden = mozc
+            .key_with_suggestions(
+                legacy,
+                &Key {
+                    text: "a".into(),
+                    ..Default::default()
+                },
+                "",
+                false,
+            )
+            .unwrap();
+        assert!(hidden.consumed && !hidden.suggesting && hidden.candidates.is_empty());
         let partial = mozc.submit_suggestion(id, value).unwrap();
         assert!(partial.consumed && partial.undo_mozc_commit);
         assert_eq!(&partial.commit.unwrap().value, value);

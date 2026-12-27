@@ -2,7 +2,8 @@
 use kanade_engine::Engine;
 use kanade_ipc::*;
 use kanade_learn::service::LearningService;
-use kanade_mozc::Mozc;
+use kanade_mozc::{Mozc, fault::worker_calls};
+use std::time::{Duration, Instant};
 
 struct Editor {
     engine: Engine<Mozc>,
@@ -43,6 +44,9 @@ impl Editor {
     }
     fn response(&mut self, request: Request) -> KeyReply {
         let response = self.engine.handle(self.id, request).unwrap().unwrap();
+        self.receive(response)
+    }
+    fn receive(&mut self, response: Response) -> KeyReply {
         let Some(response::Body::Key(reply)) = response.body else {
             panic!("key reply required")
         };
@@ -71,12 +75,11 @@ impl Editor {
             ..Default::default()
         });
     }
-    fn key_event(&mut self, key: Key) {
-        self.seq += 1;
-        self.response(Request {
+    fn key_request(&self, key: Key) -> Request {
+        Request {
             body: Some(request::Body::Key(KeyRequest {
                 revision: Some(self.revision),
-                event_seq: self.seq,
+                event_seq: self.seq + 1,
                 key: Some(key),
                 context: Some(Context {
                     privacy: self.privacy as i32,
@@ -85,8 +88,31 @@ impl Editor {
                 }),
                 passed_through: false,
             })),
-        });
+        }
+    }
+    fn key_event(&mut self, key: Key) {
+        let request = self.key_request(key);
+        self.seq += 1;
+        self.response(request);
         self.acknowledge(true);
+    }
+    fn enter(&mut self) -> (Request, Duration) {
+        let displayed = surface(self.last.preedit.as_ref().unwrap());
+        let request = self.key_request(Key {
+            special: SpecialKey::Enter as i32,
+            ..Default::default()
+        });
+        let retry = request.clone();
+        self.seq += 1;
+        let before = worker_calls();
+        let start = Instant::now();
+        let response = self.engine.handle(self.id, request).unwrap().unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(worker_calls() - before, 1);
+        let reply = self.receive(response);
+        let commit = reply.commit.unwrap();
+        assert!(!commit.synthetic && commit.value == displayed);
+        (retry, elapsed)
     }
     fn convert(&mut self) {
         for ch in "kousei".chars() {
@@ -240,7 +266,8 @@ fn third_choice_is_acknowledged_once_and_becomes_first_with_a_fresh_worker() {
     assert_eq!(page.selected, 0);
     assert_eq!(surface(editor.last.preedit.as_ref().unwrap()), chosen);
     // Accepting the default must not reinforce an automatic preference.
-    editor.key("", SpecialKey::Enter);
+    editor.enter();
+    editor.acknowledge(true);
     learning.flush().unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(1));
     assert_eq!(
@@ -473,6 +500,123 @@ fn suggestions_editor(dir: &std::path::Path, version: u32) -> (Editor, LearningS
         Editor::with_version(&dir.join("mozc"), learning.clone(), version),
         learning,
     )
+}
+
+#[test]
+#[ignore = "requires the locked worker; run in release with --nocapture --test-threads=1"]
+fn enter_worker_calls_and_latency() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut editor, _) = suggestions_editor(temp.path(), 2);
+    let readings = ["kami", "kousei", "kouen", "nihongo", "nihongonyuuryoku"];
+    let mut times = Vec::with_capacity(500);
+    for index in 0..550 {
+        for ch in readings[index % readings.len()].chars() {
+            editor.key(&ch.to_string(), SpecialKey::None);
+        }
+        editor.key("", SpecialKey::Space);
+        if index % readings.len() == 4 {
+            assert!(editor.last.preedit.as_ref().unwrap().segments.len() >= 2);
+            editor.key("", SpecialKey::Right);
+        }
+        let (_, elapsed) = editor.enter();
+        editor.acknowledge(true);
+        if index >= 50 {
+            times.push(elapsed);
+        }
+    }
+    times.sort_unstable();
+    let p95 = times[(times.len() * 95).div_ceil(100) - 1];
+    eprintln!(
+        "Enter samples={} calls/event=1 p95_us={:.1}",
+        times.len(),
+        p95.as_secs_f64() * 1e6
+    );
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn enter_after_navigation_retries_once_and_rolls_back_a_rejected_edit() {
+    for applied in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut editor, learning) = suggestions_editor(temp.path(), SUGGESTION_VERSION);
+        let history_only = kanade_engine::config::Config {
+            use_history_suggest: true,
+            use_dictionary_suggest: false,
+            ..Default::default()
+        };
+        editor.engine.configure(history_only.clone());
+        for ch in "kami".chars() {
+            editor.key(&ch.to_string(), SpecialKey::None);
+        }
+        assert!(editor.last.candidates.is_none());
+        editor.key("", SpecialKey::Space);
+        editor.key("", SpecialKey::Down);
+        let (retry, _) = editor.enter();
+        let committed = editor.last.clone();
+        let chosen = committed.commit.as_ref().unwrap().value.clone();
+        let before = worker_calls();
+        assert!(editor.response(retry.clone()) == committed);
+        assert_eq!(worker_calls(), before);
+        if applied {
+            editor.acknowledge(true);
+            assert!(editor.response(retry) == committed);
+            assert_eq!(worker_calls(), before);
+        } else {
+            let reject = Request {
+                body: Some(request::Body::Ack(Ack {
+                    revision: committed.revision,
+                    event_seq: committed.event_seq,
+                    applied: false,
+                })),
+            };
+            assert_eq!(
+                editor.engine.handle(editor.id, reject),
+                Err(failure::Code::Unavailable)
+            );
+            // Revert, ResetContext and DeleteSession.
+            assert_eq!(worker_calls() - before, 3);
+        }
+        learning.flush().unwrap();
+        assert_eq!(
+            learning.read(|store| store.records().count()),
+            Some(usize::from(applied))
+        );
+        editor.engine.sync().unwrap();
+        drop(editor);
+
+        let mut reopened =
+            Editor::with_version(&temp.path().join("mozc"), learning, SUGGESTION_VERSION);
+        reopened.engine.configure(history_only);
+        for ch in "kami".chars() {
+            reopened.key(&ch.to_string(), SpecialKey::None);
+        }
+        let recorded = reopened.last.candidates.as_ref().is_some_and(|page| {
+            page.suggestion && page.items.iter().any(|item| item.value == chosen)
+        });
+        assert_eq!(recorded, applied);
+    }
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn enter_optimization_does_not_change_explicit_clicks_or_digits() {
+    for click in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut editor, _) = suggestions_editor(temp.path(), 2);
+        editor.convert();
+        let first = editor.last.candidates.as_ref().unwrap().items[0].clone();
+        let before = worker_calls();
+        if click {
+            let request = editor.selection_request(first.handle.unwrap(), true);
+            editor.seq += 1;
+            editor.response(request);
+            editor.acknowledge(true);
+        } else {
+            editor.key("1", SpecialKey::None);
+        }
+        assert_eq!(worker_calls() - before, 2);
+        assert!(editor.last.commit.as_ref().unwrap().value == first.value);
+    }
 }
 
 fn live_settings() -> kanade_engine::config::Config {

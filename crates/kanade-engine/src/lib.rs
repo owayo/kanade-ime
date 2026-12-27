@@ -471,6 +471,17 @@ impl<C: ConversionEngine> Engine<C> {
         }
         result
     }
+    fn dispatch_key(
+        &mut self,
+        session: &Session,
+        key: &Key,
+        preceding: &str,
+    ) -> Result<Snapshot, Code> {
+        let suggest = self.suggestions_enabled(session);
+        self.backend
+            .key_with_suggestions(session.id, key, preceding, suggest)
+            .map_err(|_| Code::Unavailable)
+    }
     fn process(
         &mut self,
         session: &mut Session,
@@ -616,6 +627,13 @@ impl<C: ConversionEngine> Engine<C> {
                 } else {
                     None
                 };
+                let navigating = overlay.is_some()
+                    && same_context
+                    && !history_delete
+                    && matches!(
+                        input.special(),
+                        SpecialKey::Up | SpecialKey::Down | SpecialKey::Space
+                    );
                 // Candidate navigation, digits and Enter are manual choices.
                 session.manual |= overlay.is_some() && !history_delete;
                 let mut snapshot = match overlay {
@@ -637,10 +655,7 @@ impl<C: ConversionEngine> Engine<C> {
                         Snapshot::default()
                     }
                     None => {
-                        let snapshot = self
-                            .backend
-                            .key(session.id, input, preceding)
-                            .map_err(|_| Code::Unavailable)?;
+                        let snapshot = self.dispatch_key(session, input, preceding)?;
                         // Segment movement/resizing and cancellation operate on the
                         // backend composition, ending an earlier synthetic preview.
                         session.preview_base = None;
@@ -706,7 +721,8 @@ impl<C: ConversionEngine> Engine<C> {
                     &snapshot,
                     input,
                 );
-                if !snapshot.synthetic_preview {
+                let reused = navigating && self.can_reuse_choices(session, &snapshot);
+                if !snapshot.synthetic_preview && !reused {
                     self.prepare_choices(session, &mut snapshot, prefer_initial)?;
                 }
                 if !snapshot.converting {
@@ -831,6 +847,14 @@ impl<C: ConversionEngine> Engine<C> {
                 };
                 session.automatic = false;
                 session.manual = snapshot.converting;
+                // A click can also change Mozc's list. Keep the next key's
+                // comparison anchored to the choices of this very snapshot.
+                if snapshot.converting
+                    && !snapshot.synthetic_preview
+                    && !self.can_reuse_choices(session, &snapshot)
+                {
+                    let _ = self.refresh_choices(session, &snapshot);
+                }
                 let reply = self.reply(
                     session,
                     select.event_seq,

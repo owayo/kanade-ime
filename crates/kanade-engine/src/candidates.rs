@@ -158,33 +158,37 @@ fn emoji_matches<'a>(
     hits
 }
 
+fn emoji_terms<'a, 'b>(
+    catalog: &'a kanade_emoji::Catalog,
+    snapshot: &'b Snapshot,
+    whole: &'b str,
+) -> Option<(Vec<&'a str>, &'b str, bool)> {
+    let segments = &snapshot.preedit.segments;
+    let values = match segments.as_slice() {
+        [only] => emoji_matches(catalog, whole, &only.value),
+        _ => emoji_matches(catalog, whole, &surface(&snapshot.preedit)),
+    };
+    if !values.is_empty() {
+        return Some((values, whole, true));
+    }
+    // 1 文節なら全体と同じ検索になる。短い文節は意味を絞り込めない。
+    let segment = segments.get(snapshot.focused_segment)?;
+    if segments.len() == 1 || segment.reading.chars().nth(2).is_none() {
+        return None;
+    }
+    let values = emoji_matches(catalog, &segment.reading, &segment.value);
+    (!values.is_empty()).then_some((values, &segment.reading, false))
+}
+
 fn insert_emoji(
     choices: &mut Vec<Choice>,
     catalog: &kanade_emoji::Catalog,
     snapshot: &Snapshot,
     whole: &str,
 ) {
-    let segments = &snapshot.preedit.segments;
-    let mut values = match segments.as_slice() {
-        [only] => emoji_matches(catalog, whole, &only.value),
-        _ => emoji_matches(catalog, whole, &surface(&snapshot.preedit)),
-    };
-    let whole_reading = !values.is_empty();
-    let choice_reading = if whole_reading {
-        whole
-    } else {
-        // 1 文節なら全体と同じ検索になる。短い文節は意味を絞り込めない。
-        let Some(segment) = segments.get(snapshot.focused_segment) else {
-            return;
-        };
-        if segments.len() == 1 || segment.reading.chars().nth(2).is_none() {
-            return;
-        }
-        values = emoji_matches(catalog, &segment.reading, &segment.value);
-        if values.is_empty() {
-            return;
-        }
-        &segment.reading
+    let Some((values, choice_reading, whole_reading)) = emoji_terms(catalog, snapshot, whole)
+    else {
+        return;
     };
 
     // 辞書の順序は保ち、照合用の索引は最大 32 件の絵文字だけに作る。
@@ -230,6 +234,33 @@ fn insert_emoji(
     }
     let position = choices.len().min(6);
     choices.splice(position..position, extra.into_iter().flatten());
+}
+
+// Only the focused spelling (and therefore the cursor) may have moved.
+// FocusCandidate equality includes order, annotations, the reading and both
+// transliteration and history-deletion flags, including off-page duplicates.
+fn same_conversion(before: &Snapshot, after: &Snapshot) -> bool {
+    let ordinary =
+        |s: &Snapshot| s.converting && !s.suggesting && !s.synthetic_preview && s.commit.is_none();
+    ordinary(before)
+        && ordinary(after)
+        && after.consumed
+        && before.focused_segment == after.focused_segment
+        && before.preedit.segments.len() == after.preedit.segments.len()
+        && before
+            .preedit
+            .segments
+            .iter()
+            .zip(&after.preedit.segments)
+            .enumerate()
+            .all(|(i, (old, new))| {
+                if i == after.focused_segment {
+                    old.focused == new.focused && old.reading == new.reading
+                } else {
+                    old == new
+                }
+            })
+        && before.candidates == after.candidates
 }
 
 pub(super) fn remember_selection(session: &mut Session, choice: &Choice) {
@@ -448,6 +479,68 @@ impl<C: ConversionEngine> Engine<C> {
             insert_emoji(&mut choices, self.emoji, snapshot, &whole);
         }
         choices
+    }
+
+    /// A successful Mozc selection already moved selected_choice. Keep the
+    /// displayed order only when rebuilding would produce exactly these rows.
+    /// A change of app or permissions drops frozen before dispatch.
+    pub(super) fn can_reuse_choices(&self, session: &Session, snapshot: &Snapshot) -> bool {
+        let Some(segment) = snapshot.preedit.segments.get(snapshot.focused_segment) else {
+            return false;
+        };
+        if session.privacy != Privacy::Normal
+            || session
+                .frozen
+                .as_ref()
+                .is_none_or(|f| f.live.is_some() || f.sentence().is_some())
+            || session.date_candidates.is_some()
+            || session
+                .choices
+                .get(session.selected_choice)
+                .is_none_or(|c| c.source != CandidateSource::Mozc || c.value != segment.value)
+            || !same_conversion(&session.snapshot, snapshot)
+            || session
+                .choices
+                .iter()
+                .any(|c| !matches!(c.source, CandidateSource::Mozc | CandidateSource::English))
+        {
+            return false;
+        }
+
+        // English spellings depend only on unchanged readings and literal
+        // typing, which a consumed conversion key preserves. Vocabulary and
+        // project permissions, by contrast, can change between two keys.
+        if self.learning.as_ref().is_some_and(|learning| {
+            learning.read(|s| s.vocabulary(&segment.reading).is_empty()) != Some(true)
+        }) {
+            return false;
+        }
+        let whole = match snapshot.preedit.segments.as_slice() {
+            [only] => std::borrow::Cow::Borrowed(only.reading.as_str()),
+            _ => std::borrow::Cow::Owned(reading(&snapshot.preedit)),
+        };
+        if self.settings.project_dictionary
+            && (!self.projects.lookup(&session.app, &whole).is_empty()
+                || (snapshot.preedit.segments.len() > 1
+                    && !self
+                        .projects
+                        .lookup(&session.app, &segment.reading)
+                        .is_empty()))
+        {
+            return false;
+        }
+        if self.settings.calculated_dates
+            && self
+                .date
+                .as_ref()
+                .and_then(dates::Calendar::current)
+                .is_some_and(|date| !date.candidates(&whole).is_empty())
+        {
+            return false;
+        }
+        // Enabling emoji can introduce a reading hit even if the previous
+        // page had none. The new spelling can also introduce a surface hit.
+        !self.settings.emoji_dictionary || emoji_terms(self.emoji, snapshot, &whole).is_none()
     }
 
     /// Live and explicit conversion share the same first choice. Freeze the
@@ -746,7 +839,20 @@ impl<C: ConversionEngine> Engine<C> {
                 _ => return Ok(None),
             }
         };
-        let choice = session.choices.get(slot).cloned().ok_or(Code::Stale)?;
+        let choice = session.choices.get(slot).ok_or(Code::Stale)?;
+        if key.special == SpecialKey::Enter as i32
+            && key.text.is_empty()
+            && choice.source == CandidateSource::Mozc
+            && !choice.transliteration
+            && !session.snapshot.synthetic_preview
+        {
+            return self
+                .backend
+                .submit_selected(session.id, &session.snapshot, &choice.value)
+                .map(Some)
+                .map_err(|_| Code::Unavailable);
+        }
+        let choice = choice.clone();
         let result = self.choose(session, &choice, submit)?;
         // Enter は表示中の候補を確定するだけ。移動と数字で選んだ語は文書の反映通知まで保持する。
         if key.special != SpecialKey::Enter as i32 {
@@ -798,10 +904,7 @@ impl<C: ConversionEngine> Engine<C> {
                 context.drain(..start);
             }
         }
-        let mut next = self
-            .backend
-            .key(session.id, key, &context)
-            .map_err(|_| Code::Unavailable)?;
+        let mut next = self.dispatch_key(session, key, &context)?;
         next.commit = Some(append_commit(committed, next.commit.take()));
         session.automatic = false;
         Ok(next)

@@ -539,8 +539,37 @@ fn verify(pipe: Handle, server: bool, expected: Option<&Program>) -> io::Result<
     }
     Ok(())
 }
+// Each pipe end acquires its own manual-reset event on first I/O. The
+// listener's ConnectNamedPipe event belongs to the accept call alone.
+#[derive(Default)]
+struct Completion {
+    event: Option<Owned>,
+    #[cfg(test)]
+    created: usize,
+    #[cfg(test)]
+    per_operation: bool,
+}
+
+impl Completion {
+    fn prepare(&mut self) -> io::Result<Handle> {
+        if let Some(event) = &self.event {
+            if unsafe { ResetEvent(event.0) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok(event.0);
+        }
+        let event = owned(unsafe { CreateEventW(null(), 1, 0, null()) })?;
+        #[cfg(test)]
+        {
+            self.created += 1;
+        }
+        Ok(self.event.insert(event).0)
+    }
+}
+
 pub struct Pipe {
     handle: Owned,
+    completion: Completion,
     deadline: Option<Instant>,
 }
 impl Pipe {
@@ -599,6 +628,7 @@ impl Pipe {
         verify(handle.0, true, Some(expected_server))?;
         Ok(Self {
             handle,
+            completion: Completion::default(),
             deadline: Some(Instant::now() + crate::KEY_TIMEOUT),
         })
     }
@@ -642,6 +672,8 @@ impl Pipe {
             .unwrap_or(u32::MAX);
         if pending && unsafe { WaitForSingleObject(overlap.event, timeout) } != 0 {
             unsafe {
+                // Cancellation can race successful completion. Drain either
+                // result before releasing the buffer or reusing the event.
                 CancelIoEx(self.handle.0, overlap);
                 let mut ignored = 0;
                 GetOverlappedResult(self.handle.0, overlap, &mut ignored, 1);
@@ -654,15 +686,23 @@ impl Pipe {
         }
         Ok(transferred as usize)
     }
-    fn operation(&self, read: Option<&mut [u8]>, write: Option<&[u8]>) -> io::Result<usize> {
-        let event = owned(unsafe { CreateEventW(null(), 1, 0, null()) })?;
+    // Both directions require exclusive access through completion, including
+    // cancellation. Only the event survives, never the OVERLAPPED or buffer.
+    fn operation(&mut self, read: Option<&mut [u8]>, write: Option<&[u8]>) -> io::Result<usize> {
         let mut overlap = Overlapped {
             internal: 0,
             internal_high: 0,
             offset: 0,
             offset_high: 0,
-            event: event.0,
+            event: self.completion.prepare()?,
         };
+        // For the comparison only, keep the event on the stack until return,
+        // exactly as before reuse was introduced.
+        #[cfg(test)]
+        let _temporary = self
+            .completion
+            .event
+            .take_if(|_| self.completion.per_operation);
         let ok = unsafe {
             if let Some(buffer) = read {
                 ReadFile(
@@ -775,6 +815,7 @@ impl Listener {
         verify(connected.0, false, None).map_err(Refusal::Peer)?;
         Ok(Pipe {
             handle: connected,
+            completion: Completion::default(),
             deadline: None,
         })
     }
@@ -878,6 +919,216 @@ mod tests {
     }
     fn this_process() -> Program {
         Program::Win32(std::env::current_exe().unwrap())
+    }
+
+    fn pipe_pair() -> (Pipe, Pipe) {
+        let name = private_endpoint();
+        let mut listener = Listener::bind_to(&name).unwrap();
+        let client = Pipe::connect_to(&name, &this_process()).unwrap();
+        (client, listener.accept().unwrap())
+    }
+
+    #[test]
+    fn immediate_and_partial_transfers_share_one_event_per_pipe_end() {
+        let (mut client, mut server) = pipe_pair();
+        let mut buffer = [0; 4];
+        for byte in 1..=8 {
+            // The bytes are already queued, but the read can return fewer
+            // than requested. Alternate directions on the same two handles.
+            client.write_all(&[byte; 2]).unwrap();
+            assert_eq!(server.read(&mut buffer).unwrap(), 2);
+            assert_eq!(&buffer[..2], &[byte; 2]);
+            server.write_all(&[byte]).unwrap();
+            client.read_exact(&mut buffer[..1]).unwrap();
+            assert_eq!(buffer[0], byte);
+        }
+        assert_eq!(client.completion.created, 1);
+        assert_eq!(server.completion.created, 1);
+        assert_ne!(
+            client.completion.event.as_ref().unwrap().0,
+            server.completion.event.as_ref().unwrap().0
+        );
+    }
+
+    #[test]
+    fn a_previous_signal_is_cleared_before_submitting_the_next_io() {
+        let mut completion = Completion::default();
+        let event = completion.prepare().unwrap();
+        assert_ne!(unsafe { SetEvent(event) }, 0);
+        assert_eq!(unsafe { WaitForSingleObject(event, 0) }, 0);
+        assert_eq!(completion.prepare().unwrap(), event);
+        assert_eq!(unsafe { WaitForSingleObject(event, 0) }, 258);
+    }
+
+    #[test]
+    fn cancelled_reads_are_drained_before_a_quiet_pipe_resumes() {
+        let (mut client, mut server) = pipe_pair();
+        // A stalled body leaves a pending read after several immediate ones.
+        client.write_all(&[2, 0, 0, 0, 1]).unwrap();
+        assert_eq!(
+            server
+                .read_idle_frame(Duration::from_millis(20))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        let event = server.completion.event.as_ref().unwrap().0;
+        for _ in 0..3 {
+            server.begin(Duration::ZERO);
+            assert_eq!(
+                server.read(&mut [0]).unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+            // Cancellation has finished even though the deadline expired.
+            assert_eq!(unsafe { WaitForSingleObject(event, 0) }, 0);
+        }
+
+        // The expired deadline must not apply to the next wait for a first
+        // byte. A cancelled read must not consume that byte either.
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            crate::write_frame(&mut client, &[3, 4]).unwrap();
+            client
+        });
+        let frame = server
+            .read_idle_frame(crate::FRAME_TIMEOUT)
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame, [3, 4]);
+        assert_eq!(server.completion.created, 1);
+        drop(writer.join().unwrap());
+        assert!(!server.peer_open());
+        assert!(server.read(&mut [0]).is_err());
+    }
+
+    // cargo test --locked --release -p kanade-ipc --lib compare_pipe_completion_events
+    //     -- --ignored --nocapture --test-threads=1
+    // Counts exclude the listener event. Each sample ends at the one-way ACK
+    // write, with no additional reply to synchronize the measurement.
+    #[test]
+    #[ignore = "isolated Windows pipe latency and process handle measurement"]
+    fn compare_pipe_completion_events() {
+        use crate::{Request, Response, frontend::Transport, request, response};
+
+        fn handles() -> u32 {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetProcessHandleCount(process: Handle, count: *mut u32) -> i32;
+            }
+            let mut count = 0;
+            assert_ne!(
+                unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) },
+                0
+            );
+            count
+        }
+
+        fn receive(pipe: &mut Pipe) -> request::Body {
+            let frame = pipe.read_idle_frame(crate::FRAME_TIMEOUT).unwrap().unwrap();
+            crate::decode::<Request>(&frame).unwrap().body.unwrap()
+        }
+
+        fn batch(
+            client: &mut Pipe,
+            mut server: Pipe,
+            first: u64,
+            count: u64,
+        ) -> (Pipe, Vec<Duration>) {
+            let revision = Some(crate::Revision {
+                connection: 1,
+                context: 1,
+                composition: 1,
+            });
+            let peer = std::thread::spawn(move || {
+                for seq in first..first + count {
+                    assert!(
+                        matches!(receive(&mut server), request::Body::Key(k) if k.event_seq == seq)
+                    );
+                    crate::send(
+                        &mut server,
+                        &Response {
+                            body: Some(response::Body::Key(crate::KeyReply {
+                                revision,
+                                event_seq: seq,
+                                consumed: true,
+                                ..Default::default()
+                            })),
+                        },
+                    )
+                    .unwrap();
+                    assert!(
+                        matches!(receive(&mut server), request::Body::Ack(a) if a.applied && a.event_seq == seq)
+                    );
+                }
+                server
+            });
+            let mut samples = Vec::with_capacity(count as usize);
+            for event_seq in first..first + count {
+                let key = Request {
+                    body: Some(request::Body::Key(crate::KeyRequest {
+                        revision,
+                        event_seq,
+                        key: Some(crate::Key {
+                            special: crate::SpecialKey::Space as i32,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })),
+                };
+                let ack = Request {
+                    body: Some(request::Body::Ack(crate::Ack {
+                        revision,
+                        event_seq,
+                        applied: true,
+                    })),
+                };
+                let start = Instant::now();
+                let reply = client.exchange(&key).unwrap();
+                client.notify(&ack).unwrap();
+                samples.push(start.elapsed());
+                assert!(
+                    matches!(reply.body, Some(response::Body::Key(k)) if k.event_seq == event_seq)
+                );
+            }
+            (peer.join().unwrap(), samples)
+        }
+
+        const WARMUP: u64 = 500;
+        const N: u64 = 10_000;
+        for per_operation in [true, false] {
+            let before = handles();
+            let (mut client, mut server) = pipe_pair();
+            client.completion.per_operation = per_operation;
+            server.completion.per_operation = per_operation;
+            let (server, _) = batch(&mut client, server, 1, WARMUP);
+            let warm = handles();
+            let initial = client.completion.created + server.completion.created;
+            let (server, mut samples) = batch(&mut client, server, WARMUP + 1, N);
+            let active = handles();
+            let total = client.completion.created + server.completion.created;
+            drop((client, server));
+            let closed = handles();
+            samples.sort_unstable();
+            let ns = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1].as_nanos();
+            let mode = if per_operation {
+                "per-operation"
+            } else {
+                "reused"
+            };
+            println!(
+                "{mode} warmup={WARMUP} n={N} events_warmup={initial} events_measured={} handles_before={before} handles_warm={warm} handles_active={active} handles_closed={closed} p50_ns={} p95_ns={} p99_ns={}",
+                total - initial,
+                ns(50),
+                ns(95),
+                ns(99)
+            );
+            if per_operation {
+                assert!(total - initial >= 14 * N as usize);
+            } else {
+                assert_eq!(initial, 2);
+                assert_eq!(total, initial);
+            }
+        }
     }
 
     #[test]

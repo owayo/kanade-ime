@@ -284,6 +284,28 @@ fn learned_commit(learning: &LearningService, anchor: &str) -> Editor {
 }
 
 #[test]
+fn enter_after_leaving_a_synthetic_preview_commits_the_restored_conversion() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = vocabulary(&temp);
+    let mut editor = editor(&learning, false, "こうせい");
+    editor.press("a", SpecialKey::None, "");
+    let page = editor.press("", SpecialKey::Space, "").candidates.unwrap();
+    let learned = page
+        .items
+        .iter()
+        .position(|c| c.source() == CandidateSource::Learned)
+        .unwrap();
+    assert!(learned > 0);
+    for _ in 0..learned {
+        editor.press("", SpecialKey::Down, "");
+    }
+    let restored = editor.press("", SpecialKey::Up, "").preedit.unwrap();
+    let commit = editor.press("", SpecialKey::Enter, "").commit.unwrap();
+    assert!(!commit.synthetic && commit.value == surface(&restored));
+    assert!(commit.value == page.items[learned - 1].value);
+}
+
+#[test]
 fn history_follows_an_acknowledged_commit_across_the_utf16_window_boundary() {
     let temp = tempfile::tempdir().unwrap();
     let learning = vocabulary(&temp);
@@ -378,6 +400,36 @@ fn history_skips_rejected_edits_and_transient_commits() {
     date.ack(true).unwrap();
     date.press("a", SpecialKey::None, &format!("{anchor}{}", commit.value));
     assert_eq!(date.history_calls.get(), 0);
+}
+
+#[test]
+fn navigation_reflects_cleared_vocabulary_without_a_reading_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = vocabulary(&temp);
+    let mut editor = editor(&learning, false, "こうせい");
+    // This reading also has an emoji. Keep the last row a Mozc choice.
+    editor.engine.configure(Config {
+        emoji_dictionary: false,
+        ..Default::default()
+    });
+    editor.press("a", SpecialKey::None, "");
+    let page = editor.press("", SpecialKey::Space, "").candidates.unwrap();
+    assert!(
+        page.items
+            .iter()
+            .any(|c| c.source == CandidateSource::Learned as i32)
+    );
+    learning
+        .manage(kanade_learn::service::AdminAction::Clear)
+        .unwrap();
+    let moved = editor.press("", SpecialKey::Up, "").candidates.unwrap();
+    assert!(
+        moved
+            .items
+            .iter()
+            .all(|c| c.source != CandidateSource::Learned as i32)
+    );
+    assert_eq!(moved.items[moved.selected as usize].value, "公正");
 }
 
 #[test]

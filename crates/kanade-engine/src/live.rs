@@ -99,7 +99,12 @@ impl<C: ConversionEngine> Engine<C> {
             .map_err(|_| Code::Unavailable)?;
         let mut snapshot = self
             .backend
-            .key(session.id, &special(SpecialKey::Space), &session.preceding)
+            .key_with_suggestions(
+                session.id,
+                &special(SpecialKey::Space),
+                &session.preceding,
+                false,
+            )
             .map_err(|_| Code::Unavailable)?;
         session.automatic = false;
         let original = reading(&session.snapshot.preedit);
@@ -187,7 +192,7 @@ impl<C: ConversionEngine> Engine<C> {
         // prevents digits or subsequent typing from submitting a hidden row.
         let mut base = self
             .backend
-            .key(session.id, &special(SpecialKey::Escape), "")
+            .key_with_suggestions(session.id, &special(SpecialKey::Escape), "", false)
             .map_err(|_| Code::Unavailable)?;
         let original = reading(&session.snapshot.preedit);
         if !base.consumed
