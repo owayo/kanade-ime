@@ -2,6 +2,7 @@ use kanade_ipc::{
     CandidateHandle, Context, Key,
     frontend::{Client, Document, Transport},
 };
+use std::cell::RefCell;
 
 pub(super) enum Input {
     Key(Key, Context),
@@ -10,6 +11,34 @@ pub(super) enum Input {
 
 pub(super) trait CandidateDocument: Document + Sized {
     fn hide_candidates(&mut self);
+    fn is_current(&self) -> bool;
+    fn discard_mark(&mut self);
+
+    /// IMK can reactivate a controller from inside a document callback.
+    /// Never replace a newer connection or clear its UI on the way out.
+    fn return_client<T: Transport>(
+        &mut self,
+        slot: &RefCell<Option<Client<T>>>,
+        client: Client<T>,
+    ) -> bool {
+        if !self.is_current() {
+            return false;
+        }
+        let Ok(mut stored) = slot.try_borrow_mut() else {
+            return false;
+        };
+        if stored.is_some() {
+            return false;
+        }
+        if client.edit_rejected() {
+            drop(stored);
+            self.discard_mark();
+            self.hide_candidates();
+            return false;
+        }
+        *stored = Some(client);
+        true
+    }
 
     fn dispatch(&mut self, client: &mut Client<impl Transport>, input: Input) -> bool {
         let consumed = match input {
@@ -18,7 +47,7 @@ pub(super) trait CandidateDocument: Document + Sized {
         };
         // A held reading survives a disconnect, but its candidate handles do not.
         // Otherwise apply() already displayed the page for any remaining reading.
-        if client.is_held() {
+        if client.is_held() && self.is_current() {
             self.hide_candidates();
         }
         consumed
@@ -105,10 +134,20 @@ mod tests {
     struct View {
         row: Option<CandidateHandle>,
         commits: Vec<String>,
+        reject_once: bool,
+        reactivate_on_edit: bool,
+        reactivated: bool,
+        discarded: bool,
     }
 
     impl Document for View {
         fn apply(&mut self, reply: &KeyReply) -> bool {
+            if self.reactivate_on_edit {
+                self.reactivated = true;
+            }
+            if std::mem::take(&mut self.reject_once) {
+                return false;
+            }
             self.row = reply
                 .candidates
                 .as_ref()
@@ -126,6 +165,14 @@ mod tests {
     }
 
     impl CandidateDocument for View {
+        fn is_current(&self) -> bool {
+            !self.reactivated
+        }
+
+        fn discard_mark(&mut self) {
+            self.discarded = true;
+        }
+
         fn hide_candidates(&mut self) {
             self.row = None;
         }
@@ -141,6 +188,76 @@ mod tests {
         assert!(view.dispatch(&mut client, Input::Key(key, Context::default())));
         assert_eq!(view.row.unwrap().candidate_revision, 1);
         (client, view)
+    }
+
+    #[test]
+    fn rejected_edit_drops_the_client_and_the_next_key_starts_fresh() {
+        for click in [false, true] {
+            let slot = RefCell::new(None);
+            let mut view = View {
+                reject_once: true,
+                ..View::default()
+            };
+            let mut client = Client::connect(Peer {
+                selection: Some(reply(2, "", Some("仮名"))),
+            })
+            .unwrap();
+            let key = || {
+                Input::Key(
+                    Key {
+                        text: "k".into(),
+                        ..Default::default()
+                    },
+                    Context::default(),
+                )
+            };
+            if click {
+                view.reject_once = false;
+                assert!(view.dispatch(&mut client, key()));
+                view.reject_once = true;
+                assert!(view.dispatch(&mut client, Input::Select(view.row.unwrap())));
+            } else {
+                assert!(view.dispatch(&mut client, key()));
+            }
+            assert!(client.edit_rejected());
+            assert!(!view.return_client(&slot, client));
+            assert!(slot.borrow().is_none() && view.discarded && view.row.is_none());
+            let mut fresh = Client::connect(Peer { selection: None }).unwrap();
+            assert!(view.dispatch(&mut fresh, key()));
+            assert!(view.return_client(&slot, fresh));
+            assert_eq!(view.row.unwrap().candidate_revision, 1);
+            assert!(view.commits.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_old_client_cannot_replace_a_reentrant_connection_or_clear_its_page() {
+        for reactivated in [false, true] {
+            let (mut old, mut view) = open_page(Some(reply(2, "", Some("仮名"))));
+            view.reject_once = true;
+            view.reactivate_on_edit = reactivated;
+            assert!(view.dispatch(&mut old, Input::Select(view.row.unwrap())));
+            let slot = RefCell::new(Some(Client::connect(Peer { selection: None }).unwrap()));
+            assert!(!view.return_client(&slot, old));
+            assert!(slot.borrow().as_ref().unwrap().is_connected());
+            assert!(!view.discarded && view.row.is_some());
+            let mut fresh = slot.borrow_mut().take().unwrap();
+            let mut next = View::default();
+            assert!(next.dispatch(
+                &mut fresh,
+                Input::Key(
+                    Key {
+                        text: "k".into(),
+                        ..Default::default()
+                    },
+                    Context::default()
+                )
+            ));
+            assert_eq!(next.row.unwrap().candidate_revision, 1);
+
+            let (old, _) = open_page(None);
+            assert_eq!(view.return_client(&slot, old), !reactivated);
+        }
     }
 
     #[test]
