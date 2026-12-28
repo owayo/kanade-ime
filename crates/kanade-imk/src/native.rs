@@ -204,10 +204,7 @@ define_class!(
                 if let (Some(sender), Some(mut client)) = (sender, client) {
                     let context = self.context(sender, &client);
                     let mut document = NativeDocument { controller:self, sender };
-                    client.key(Key { special: SpecialKey::Enter as i32, ..Default::default() }, context, false, &mut document);
-                    // The focus is leaving. A composition the engine could not
-                    // commit ends as its reading instead of staying marked.
-                    if client.is_held() { client.finish(&mut document); }
+                    client.commit_for_source_change(context, &mut document);
                 }
                 self.clear_context();
             });
@@ -277,9 +274,7 @@ define_class!(
                 if let Some(mut client) = client {
                     let context = self.context(sender, &client);
                     let mut document = NativeDocument { controller:self, sender };
-                    client.key(Key { special: SpecialKey::Enter as i32, ..Default::default() }, context, false, &mut document);
-                    // The host asked for the composition to end now.
-                    if client.is_held() { client.finish(&mut document); }
+                    client.commit_for_source_change(context, &mut document);
                     if let Ok(mut stored) = self.ivars().engine.try_borrow_mut() { *stored = Some(client); }
                 }
                 self.hide();

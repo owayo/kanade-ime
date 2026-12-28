@@ -583,9 +583,10 @@ impl<T: Transport> Client<T> {
             false,
             document,
         );
-        // Leaving the source is the user's request to end the composition.
-        // If the engine could not commit it, its reading is inserted.
-        if self.held {
+        // Enter can accept a prefix suggestion and leave a new marked suffix.
+        // Finish only the acknowledged remainder, also covering a lost session.
+        // A rejected edit is uncertain and must never be followed by another write.
+        if !self.blocked && !self.last_reading.is_empty() {
             self.finish(document);
         }
         !self.blocked && self.last_reading.is_empty() && !self.policy.composing
