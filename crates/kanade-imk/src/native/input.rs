@@ -56,6 +56,7 @@ pub(super) trait CandidateDocument: Document + Sized {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{NSNotFound, NSRange, mark_matches};
     use super::*;
     use kanade_ipc::*;
     use std::io;
@@ -75,7 +76,9 @@ mod tests {
                 request::Body::Key(key) if key.event_seq == 1 => {
                     response::Body::Key(reply(1, "かな", None))
                 }
-                request::Body::Key(_) => return Err(io::ErrorKind::BrokenPipe.into()),
+                request::Body::Key(_) | request::Body::Poll(_) | request::Body::Restore(_) => {
+                    response::Body::Key(self.selection.take().ok_or(io::ErrorKind::BrokenPipe)?)
+                }
                 request::Body::Select(select) => {
                     assert_eq!(select.handle.unwrap().candidate_revision, 1);
                     response::Body::Key(self.selection.take().ok_or(io::ErrorKind::BrokenPipe)?)
@@ -100,13 +103,18 @@ mod tests {
             }),
             event_seq: seq,
             consumed: true,
+            key_policy: Some(KeyPolicySummary {
+                enabled: true,
+                composing: !reading.is_empty(),
+                ..Default::default()
+            }),
             preedit: (!reading.is_empty()).then(|| Preedit {
                 segments: vec![Segment {
                     reading: reading.into(),
                     value: reading.into(),
                     ..Default::default()
                 }],
-                ..Default::default()
+                cursor_utf16: utf16_len(reading),
             }),
             candidates: (!reading.is_empty()).then(|| CandidatePage {
                 candidate_revision: seq,
@@ -138,6 +146,20 @@ mod tests {
         reactivate_on_edit: bool,
         reactivated: bool,
         discarded: bool,
+        shown: String,
+        marked: String,
+        unreadable: bool,
+    }
+
+    impl View {
+        fn can_write(&self) -> bool {
+            self.shown.is_empty()
+                || mark_matches(
+                    &self.shown,
+                    Some(NSRange::new(10, utf16_len(&self.marked) as usize)),
+                    |_| (!self.unreadable).then(|| self.marked.clone()),
+                )
+        }
     }
 
     impl Document for View {
@@ -145,9 +167,11 @@ mod tests {
             if self.reactivate_on_edit {
                 self.reactivated = true;
             }
-            if std::mem::take(&mut self.reject_once) {
+            if std::mem::take(&mut self.reject_once) || !self.can_write() {
                 return false;
             }
+            self.shown = reply.preedit.as_ref().map(surface).unwrap_or_default();
+            self.marked.clone_from(&self.shown);
             self.row = reply
                 .candidates
                 .as_ref()
@@ -159,6 +183,9 @@ mod tests {
         }
 
         fn finish_reading(&mut self, reading: &str) -> bool {
+            if !self.can_write() {
+                return false;
+            }
             self.commits.push(reading.into());
             true
         }
@@ -171,6 +198,7 @@ mod tests {
 
         fn discard_mark(&mut self) {
             self.discarded = true;
+            self.shown.clear();
         }
 
         fn hide_candidates(&mut self) {
@@ -188,6 +216,100 @@ mod tests {
         assert!(view.dispatch(&mut client, Input::Key(key, Context::default())));
         assert_eq!(view.row.unwrap().candidate_revision, 1);
         (client, view)
+    }
+
+    #[test]
+    fn host_edits_survive_keys_live_and_sentence_previews_restore_and_held_enter() {
+        enum Edit {
+            Key,
+            Live,
+            Sentence,
+            Restore,
+            Enter,
+        }
+        for edit in [
+            Edit::Key,
+            Edit::Live,
+            Edit::Sentence,
+            Edit::Restore,
+            Edit::Enter,
+        ] {
+            let mut next = reply(2, "かな", None);
+            next.preedit.as_mut().unwrap().segments[0].value = "仮名".into();
+            if matches!(edit, Edit::Live) {
+                next.candidates = None;
+            }
+            let held = matches!(edit, Edit::Restore | Edit::Enter);
+            let (mut client, mut view) = open_page((!held).then_some(next));
+            view.marked = "かに".into();
+            let key = |special: SpecialKey| {
+                Input::Key(
+                    Key {
+                        special: special as i32,
+                        ..Default::default()
+                    },
+                    Context::default(),
+                )
+            };
+            match edit {
+                Edit::Key => assert!(view.dispatch(&mut client, key(SpecialKey::Space))),
+                Edit::Live | Edit::Sentence => {
+                    let page = CandidatePage {
+                        candidate_revision: 1,
+                        live_delay_ms: if matches!(edit, Edit::Live) { 100 } else { 0 },
+                        refinement_pending: matches!(edit, Edit::Sentence),
+                        ..Default::default()
+                    };
+                    assert!(client.poll_with_preview(&page, &mut view).is_err());
+                }
+                Edit::Restore | Edit::Enter => {
+                    assert!(view.dispatch(&mut client, key(SpecialKey::Down)));
+                    assert!(client.is_held());
+                    if matches!(edit, Edit::Restore) {
+                        let mut restore = reply(1, "かな", None);
+                        restore.candidates = None;
+                        client
+                            .reattach(Peer {
+                                selection: Some(restore),
+                            })
+                            .unwrap();
+                        assert!(view.dispatch(&mut client, key(SpecialKey::Space)));
+                    } else {
+                        assert!(view.dispatch(&mut client, key(SpecialKey::Enter)));
+                    }
+                }
+            }
+            assert!(client.edit_rejected());
+            assert!(!view.return_client(&RefCell::new(None), client));
+            assert!(view.discarded && view.row.is_none() && view.commits.is_empty());
+            assert_eq!(view.marked, "かに");
+        }
+    }
+
+    #[test]
+    fn unreadable_and_matching_marks_allow_input_but_missing_or_resized_marks_do_not() {
+        for unreadable in [true, false] {
+            let (mut client, mut view) = open_page(Some(reply(2, "かなで", None)));
+            view.unreadable = unreadable;
+            assert!(view.dispatch(
+                &mut client,
+                Input::Key(
+                    Key {
+                        text: "d".into(),
+                        ..Default::default()
+                    },
+                    Context::default()
+                )
+            ));
+            assert_eq!(view.marked, "かなで");
+        }
+        assert!(mark_matches("𠮷", None, |_| unreachable!()));
+        assert!(mark_matches("𠮷", Some(NSRange::new(1, 2)), |_| Some(
+            "𠮷".into()
+        )));
+        for range in [NSRange::new(NSNotFound as usize, 0), NSRange::new(1, 1)] {
+            assert!(!mark_matches("𠮷", Some(range), |_| unreachable!()));
+        }
     }
 
     #[test]

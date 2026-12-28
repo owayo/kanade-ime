@@ -620,6 +620,53 @@ struct NativeDocument<'a> {
     sender: &'a AnyObject,
     epoch: u64,
 }
+
+// Some clients don't implement one or both read operations. Preserve input
+// there, but never replace a mark the host has removed or changed.
+fn mark_matches(
+    expected: &str,
+    range: Option<NSRange>,
+    read: impl FnOnce(NSRange) -> Option<String>,
+) -> bool {
+    let Some(range) = range else {
+        return true;
+    };
+    range.location != NSNotFound as usize
+        && range.length == ipc::utf16_len(expected) as usize
+        && range.location.checked_add(range.length).is_some()
+        && read(range).is_none_or(|actual| actual == expected)
+}
+
+impl NativeDocument<'_> {
+    fn can_write(&self) -> bool {
+        let active = || self.is_current() && !unsafe { IsSecureEventInputEnabled() };
+        if !active() {
+            return false;
+        }
+        let expected = {
+            let Ok(preedit) = self.controller.ivars().preedit.try_borrow() else {
+                return false;
+            };
+            ipc::surface(&preedit)
+        };
+        if expected.is_empty() {
+            return true;
+        }
+        // Neither borrow the preedit across host callbacks nor read beyond
+        // our own marked text. Each callback can transfer focus.
+        let range = guarded(|| unsafe { Some(msg_send![self.sender, markedRange]) });
+        active()
+            && mark_matches(&expected, range, |range| {
+                guarded(|| unsafe {
+                    let text: Option<Retained<NSAttributedString>> =
+                        msg_send![self.sender, attributedSubstringFromRange:range];
+                    Some(text?.string().to_string())
+                })
+            })
+            && active()
+    }
+}
+
 impl CandidateDocument for NativeDocument<'_> {
     fn is_current(&self) -> bool {
         self.controller.ivars().context_epoch.get() == self.epoch
@@ -635,7 +682,7 @@ impl CandidateDocument for NativeDocument<'_> {
 }
 impl Document for NativeDocument<'_> {
     fn apply(&mut self, reply: &KeyReply) -> bool {
-        if !self.is_current() || unsafe { IsSecureEventInputEnabled() } {
+        if !self.can_write() {
             return false;
         }
         // An unhandled idle key has no edit to apply. Setting an empty
@@ -654,7 +701,7 @@ impl Document for NativeDocument<'_> {
                     let _: () = msg_send![self.sender,insertText:&*text,replacementRange:NSRange::new(NSNotFound as usize,0)];
                 }
                 if let Some(preedit) = &reply.preedit {
-                    if !self.is_current() {
+                    if !self.is_current() || IsSecureEventInputEnabled() {
                         return;
                     }
                     let text = NSString::from_str(&ipc::surface(preedit));
@@ -684,7 +731,7 @@ impl Document for NativeDocument<'_> {
         true
     }
     fn finish_reading(&mut self, reading: &str) -> bool {
-        if !self.is_current() || unsafe { IsSecureEventInputEnabled() } {
+        if !self.can_write() {
             return false;
         }
         let result = catch_unwind(AssertUnwindSafe(|| {
