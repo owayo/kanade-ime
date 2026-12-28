@@ -253,6 +253,62 @@ fn button(
         .hover(|style| style.bg(rgb(HOVER)))
         .child(label.into())
 }
+fn radio_button(
+    id: impl Into<gpui::SharedString>,
+    label: &'static str,
+    name: impl Into<gpui::SharedString>,
+    chosen: bool,
+) -> control::Control {
+    let name = name.into();
+    let button = id.into();
+    control::Control::new(button.clone(), div().id(button))
+        .role(gpui::Role::RadioButton)
+        .aria_label(format!("{label}：{name}"))
+        .aria_toggled(if chosen {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        })
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_1()
+        .rounded_md()
+        .bg(rgb(CARD))
+        .border_1()
+        .border_color(rgb(LINE))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(HOVER)))
+        // The mark and the border keep showing the choice while
+        // the focus colours the button.
+        .when(chosen, |button| {
+            button
+                .bg(rgb(HOVER))
+                .text_color(rgb(ACCENT))
+                .border_color(rgb(ACCENT))
+        })
+        .child(
+            div()
+                .flex_none()
+                .size(px(10.0))
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(if chosen { ACCENT } else { MUTED }))
+                .when(chosen, |mark| mark.bg(rgb(ACCENT))),
+        )
+        .child(name)
+}
+fn radio_group(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .role(gpui::Role::RadioGroup)
+        .aria_label(label)
+        .flex()
+        .flex_wrap()
+        .gap_2()
+}
 fn section(title: &'static str) -> gpui::Div {
     div()
         .flex()
@@ -419,50 +475,12 @@ impl Settings {
             .enumerate()
             .map(|(index, (name, value))| {
                 let chosen = loaded && value == current;
-                let button = gpui::SharedString::from(format!("{id}-{index}"));
-                control::Control::new(button.clone(), div().id(button))
-                    .role(gpui::Role::RadioButton)
-                    .aria_label(format!("{label}：{name}"))
-                    .aria_toggled(if chosen {
-                        gpui::Toggled::True
-                    } else {
-                        gpui::Toggled::False
-                    })
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_1()
-                    .rounded_md()
-                    .bg(rgb(CARD))
-                    .border_1()
-                    .border_color(rgb(LINE))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(HOVER)))
-                    // The mark and the border keep showing the choice while
-                    // the focus colours the button.
-                    .when(chosen, |button| {
-                        button
-                            .bg(rgb(HOVER))
-                            .text_color(rgb(ACCENT))
-                            .border_color(rgb(ACCENT))
-                    })
+                radio_button(format!("{id}-{index}"), label, name, chosen)
                     .inactive(!ready)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.update(|config| change(config, value));
                         cx.notify();
                     }))
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(px(10.0))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(rgb(if chosen { ACCENT } else { MUTED }))
-                            .when(chosen, |mark| mark.bg(rgb(ACCENT))),
-                    )
-                    .child(name)
             });
         div()
             .flex()
@@ -471,16 +489,7 @@ impl Settings {
             .p_3()
             .when(!ready, |row| row.opacity(0.5))
             .child(caption(label, detail))
-            .child(
-                div()
-                    .id(id)
-                    .role(gpui::Role::RadioGroup)
-                    .aria_label(label)
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .children(buttons),
-            )
+            .child(radio_group(id, label).children(buttons))
     }
     fn stepper(
         &self,
@@ -679,6 +688,7 @@ impl Settings {
                         )),
                 ),
             )
+            .children(self.model_management(cx))
     }
 
     fn live_section(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {

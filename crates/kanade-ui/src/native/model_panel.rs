@@ -1,9 +1,69 @@
 use super::*;
 use crate::models::{self, CatalogEntry, Status};
-use std::{
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::{path::PathBuf, time::Duration};
+
+const CONSENT: &str = "「有効にする」を選ぶと、モデルのライセンスと端末内での処理に同意します。";
+
+enum ModelChoice<'a> {
+    Selected,
+    Unavailable,
+    Set(bool),
+    Import {
+        model: &'a CatalogEntry,
+        consent: bool,
+    },
+    Qualify,
+}
+
+fn model_choice(state: Option<&Status>, enable: bool) -> ModelChoice<'_> {
+    let Some(state) = state.filter(|s| !s.busy() && !s.can_retry_removal()) else {
+        return ModelChoice::Unavailable;
+    };
+    // The engine can save the preference before qualification finishes.
+    // After a failure, allow either retrying or turning the preference off.
+    if !enable || state.ready {
+        return if state.enabled == enable {
+            ModelChoice::Selected
+        } else {
+            ModelChoice::Set(enable)
+        };
+    }
+    if state.runtime != "available" {
+        return ModelChoice::Unavailable;
+    }
+    if state.needs_import() {
+        return match state.catalog_entry() {
+            Some(model) => ModelChoice::Import {
+                model,
+                consent: state.has_consent(model),
+            },
+            None => ModelChoice::Unavailable,
+        };
+    }
+    ModelChoice::Qualify
+}
+
+fn model_hint(state: &Status, learning_off: bool) -> Option<String> {
+    if state.busy() {
+        // A routine read at startup has no job and needs no prompt.
+        let job = state.job.as_ref()?;
+        let progress = if job.phase == "copying" {
+            format!("モデルを取り込んでいます（{}%）。", job.copied)
+        } else {
+            "AI変換を準備しています。".into()
+        };
+        return Some(format!("{progress}設定を閉じても準備は続きます。"));
+    }
+    if state.ready {
+        return (state.enabled && learning_off)
+            .then(|| "学習がオフの間は、通常の変換候補が表示されます。".into());
+    }
+    if state.can_retry_removal() {
+        return Some("ページ下部の「AIモデル」で削除を再試行してください。".into());
+    }
+    let failed = state.job.as_ref().is_some_and(|job| job.phase == "failed");
+    (state.enabled || state.runtime != "available" || failed).then(|| state.message().into())
+}
 
 pub(super) fn bundled_model() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -23,33 +83,28 @@ impl Settings {
         self.model_busy = true;
         self.model_notice = None;
         cx.spawn(async move |view, cx| {
-            let deadline = Instant::now() + Duration::from_secs(180);
             loop {
-                let result = cx
-                    .background_executor()
-                    .spawn(async { models::status() })
-                    .await;
-                let keep = view.update(cx, |this, cx| {
+                let result = cx.background_spawn(async { models::status() }).await;
+                let delay = view.update(cx, |this, cx| {
+                    // Only repeat reads. Never replay an operation after a lost reply.
+                    let delay = match &result {
+                        _ if this.page != SettingsPage::Conversion => None,
+                        Ok(state) if state.busy() => Some(Duration::from_millis(500)),
+                        Err(_) => Some(Duration::from_secs(5)),
+                        _ => None,
+                    };
+                    this.model_notice = result
+                        .is_err()
+                        .then_some("AI変換の設定を読み込めませんでした。自動で再接続します。");
                     this.models = result.ok();
-                    this.model_busy = this.models.as_ref().is_some_and(Status::busy);
+                    this.model_busy = delay.is_some();
                     cx.notify();
-                    this.model_busy
+                    delay
                 });
-                if !matches!(keep, Ok(true)) {
+                let Ok(Some(delay)) = delay else {
                     break;
-                }
-                if Instant::now() >= deadline {
-                    let _ = view.update(cx, |this, cx| {
-                        this.model_busy = false;
-                        this.model_notice =
-                            Some("モデルの準備が続いています。「状態を更新」で確認できます。");
-                        cx.notify();
-                    });
-                    break;
-                }
-                cx.background_executor()
-                    .timer(Duration::from_millis(500))
-                    .await;
+                };
+                cx.background_executor().timer(delay).await;
             }
         })
         .detach();
@@ -61,7 +116,7 @@ impl Settings {
         operation: impl FnOnce() -> Result<serde_json::Value> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        if self.model_busy {
+        if self.model_busy || !self.ready() {
             return;
         }
         self.model_busy = true;
@@ -77,7 +132,7 @@ impl Settings {
             let _ = view.update(cx, |this, cx| {
                 this.model_busy = false;
                 this.models = status;
-                if this.models.as_ref().is_some_and(Status::busy) {
+                if this.models.as_ref().is_none_or(Status::busy) {
                     this.monitor_models(cx);
                 } else {
                     this.model_notice = match result.as_ref() {
@@ -91,7 +146,7 @@ impl Settings {
                         Ok(value) if value["result"] == "failed" => {
                             Some("モデルの削除を完了できませんでした。ファイルへのアクセスを確認してください。")
                         }
-                        _ => Some("操作の完了を確認できませんでした。表示されている状態を確認してください。"),
+                        _ => Some("変更を確認できませんでした。もう一度お試しください。"),
                     };
                 }
                 cx.notify();
@@ -144,219 +199,227 @@ impl Settings {
     }
 
     pub(super) fn model_section(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let status = self.models.as_ref();
-        let busy = self.model_busy || status.is_some_and(Status::busy);
-        let editable = !busy && self.ready();
-        let label = match status {
-            _ if busy => "準備中",
-            None => "状態未取得",
-            Some(state) if state.can_retry_removal() => "削除失敗",
-            Some(state) if state.ready && state.enabled => "オン",
-            Some(state) if state.ready => "オフ",
-            Some(state) if state.installed.is_some() => "要確認",
-            _ => "未設定",
-        };
-        let active = !busy && status.is_some_and(|state| state.ready && state.enabled);
-        let message = status.map(Status::message).unwrap_or(if self.model_busy {
-            "モデルの状態を確認しています。"
-        } else {
-            "モデルの状態を取得できませんでした。"
-        });
-        let mut body = card().p_4().gap_3()
-            .child(div().flex().items_center().justify_between().gap_3()
-                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("AI変換"))
-                .child(div().flex_none().rounded_full().px_3().py_1().text_sm()
-                    .bg(rgb(if active { ACCENT } else { HOVER }))
-                    .text_color(rgb(if active { CARD } else { MUTED }))
-                    .child(label)))
-            .child(div().text_sm().text_color(rgb(MUTED)).child(
-                "入力の文脈に合わせて変換候補を調整します。学習を許可したアプリで動作し、入力内容は端末内で処理します。",
-            ))
-            .child(div().text_sm().child(message))
-            .when_some(self.model_notice, |view, notice| view.child(
-                div().text_sm().text_color(rgb(DANGER)).child(notice),
-            ));
-        if busy {
-            if status
-                .and_then(|status| status.job.as_ref())
-                .is_some_and(|job| !matches!(job.phase.as_str(), "done" | "failed"))
-            {
-                body = body.child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(MUTED))
-                        .child("設定ウインドウを閉じても準備は続きます。"),
-                );
-            }
-            if let Some(job) = status.and_then(|status| status.job.as_ref())
-                && job.phase == "copying"
-            {
-                body = body.child(div().text_sm().child(format!("取り込み {}%", job.copied)));
-            }
-            if !self.model_busy {
-                body = body.child(self.model_refresh_button(cx));
-            }
-            return body;
+        let state = self.models.as_ref();
+        let editable = self.ready() && !self.model_busy;
+        let mut terms = None;
+        let mut choices = radio_group("ai-conversion", "AI変換");
+        for (enable, id, title) in [
+            (true, "llm-enabled", "有効にする"),
+            (false, "llm-disabled", "無効にする"),
+        ] {
+            let action = model_choice(state, enable);
+            let choice = radio_button(id, "AI変換", title, matches!(action, ModelChoice::Selected))
+                .inactive(!editable || matches!(action, ModelChoice::Unavailable));
+            choices = choices.child(match action {
+                ModelChoice::Set(enabled) => choice.on_click(cx.listener(move |this, _, _, cx| {
+                    this.model_operation(move || models::set_enabled(enabled), cx);
+                })),
+                ModelChoice::Qualify => choice.on_click(cx.listener(|this, _, _, cx| {
+                    this.model_operation(models::qualify_and_activate, cx);
+                })),
+                ModelChoice::Import { model, consent } => {
+                    terms = Some(self.model_terms(model, consent));
+                    let model = model.clone();
+                    choice
+                        .when(!consent, |choice| choice.aria_description(CONSENT))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.choose_model(model.clone(), cx);
+                        }))
+                }
+                ModelChoice::Selected | ModelChoice::Unavailable => choice,
+            });
         }
-        let Some(state) = status else {
-            return body.child(self.model_refresh_button(cx));
-        };
+        let learning_off = self.settings_loaded && !self.config.learning;
+        section("AI変換").child(
+            card()
+                .p_3()
+                .gap_2()
+                .child(div().text_sm().text_color(rgb(MUTED)).child(
+                    "学習を許可したアプリで、文脈に合う候補を優先します。処理は端末内で行います。",
+                ))
+                .child(choices)
+                .children(terms)
+                .when_some(
+                    state.and_then(|s| model_hint(s, learning_off)),
+                    |view, hint| view.child(div().text_sm().child(hint)),
+                )
+                .when_some(self.model_notice, |view, notice| {
+                    view.child(div().text_sm().text_color(rgb(DANGER)).child(notice))
+                }),
+        )
+    }
+
+    fn model_terms(&self, model: &CatalogEntry, consent: bool) -> gpui::Div {
+        let source = model.source_url.clone();
+        let license = model.license_url.clone();
+        div().flex().flex_col().gap_1().text_sm()
+            .when(!consent, |view| view
+                .child(CONSENT)
+                .child("カーソル直前の最大40文字・読み・候補を使います。AI変換では外部送信・保存・ログ記録を行いません。"))
+            .when(self.bundled_model.is_none(), |view| view.child(
+                "「有効にする」を選んだ後、配布元から入手した GGUF ファイルを選んでください。",
+            ))
+            .child(div().flex().flex_wrap().gap_2().items_center()
+                .child(format!("{}（約 {} MB） · {}", model.name, model.size.div_ceil(1_000_000), model.attribution))
+                .child(button("model-license", format!("ライセンス（{}）", model.license), "モデルのライセンスを開く")
+                    .border_0().px_1().text_color(rgb(ACCENT)).underline()
+                    .on_click(move |_, _, cx| cx.open_url(&license)))
+                .child(button("model-source", "配布元", "モデルの配布元を開く")
+                    .border_0().px_1().text_color(rgb(ACCENT)).underline()
+                    .on_click(move |_, _, cx| cx.open_url(&source))))
+    }
+
+    pub(super) fn model_management(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let state = self.models.as_ref()?;
+        let editable = !self.model_busy && self.ready();
         if state.can_retry_removal() {
-            return body.child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(self.model_refresh_button(cx))
+            return Some(
+                section("AIモデル")
                     .child(
-                        button(
-                            "retry-remove-model",
-                            "削除を再試行",
-                            "残ったモデルと記録を削除する",
-                        )
-                        .text_color(rgb(DANGER))
-                        .inactive(!editable)
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.model_operation(models::remove, cx)),
+                        div()
+                            .text_sm()
+                            .text_color(rgb(DANGER))
+                            .child(state.message()),
+                    )
+                    .child(
+                        div().flex().child(
+                            button(
+                                "retry-remove-model",
+                                "削除を再試行",
+                                "残ったモデルと記録を削除する",
+                            )
+                            .text_color(rgb(DANGER))
+                            .inactive(!editable)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.model_operation(models::remove, cx)
+                            })),
                         ),
                     ),
             );
         }
-        if state.ready {
-            let label = if state.enabled {
-                "AI変換をオフ"
-            } else {
-                "AI変換をオン"
-            };
-            let enable = !state.enabled;
-            body = body.child(
-                button("llm-enabled", label, label)
-                    .inactive(!editable)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.model_operation(move || models::set_enabled(enable), cx);
-                    })),
-            );
-            if state.enabled && self.settings_loaded && !self.config.learning {
-                body = body.child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(MUTED))
-                        .child("学習がオフの間は、通常の変換候補が表示されます。"),
-                );
-            }
-        } else if state.runtime == "available" {
-            if state.needs_import() {
-                if let Some(model) = state.catalog_entry() {
-                    body =
-                        body.child(self.model_setup(model, state.has_consent(model), editable, cx));
-                }
-            } else {
-                body = body.child(
-                    button(
-                        "qualify-model",
-                        "再検証して使う",
-                        "モデルを再検証してAI変換をオンにする",
-                    )
-                    .inactive(!editable)
+        let installed = state.installed.as_ref()?;
+        let body = card().p_3().gap_2().child(
+            div().flex().items_center().justify_between().gap_2().flex_wrap()
+                .child(div().text_sm().text_color(rgb(MUTED)).child(if installed.consent_current {
+                    format!("{} · 利用条件に同意済み", installed.label())
+                } else {
+                    installed.label()
+                }))
+                .child(button("model-details", if self.model_remove_confirm { "閉じる" } else { "モデルの管理…" }, "取り込んだモデルを管理する")
+                    .text_sm()
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.model_operation(models::qualify_and_activate, cx);
-                    })),
-                );
-            }
-        }
-        if !state.ready && state.enabled {
-            body = body.child(
-                button("llm-enabled", "AI変換をオフ", "AI変換をオフにする")
+                        this.model_remove_confirm = !this.model_remove_confirm;
+                        cx.notify();
+                    }))),
+        ).when(self.model_remove_confirm, |view| view.child(
+            div().flex().flex_col().gap_2().p_3().rounded_md().bg(rgb(HOVER))
+                .child(div().text_sm().child("モデルを削除するとAI変換が無効になり、同意と検証の記録も消去されます。取り込み元のファイルは保持します。"))
+                .child(div().flex().child(button("confirm-remove-model", "モデルを削除する", "取り込んだモデルと同意記録を削除する")
+                    .text_color(rgb(DANGER))
                     .inactive(!editable)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.model_operation(|| models::set_enabled(false), cx);
-                    })),
-            );
-        }
-        if let Some(installed) = &state.installed {
-            body = body.child(separator()).child(
-                div().flex().items_center().justify_between().gap_2().flex_wrap()
-                    .child(div().text_sm().text_color(rgb(MUTED)).child(if installed.consent_current {
-                        format!("{} · 利用条件に同意済み", installed.label())
-                    } else {
-                        installed.label()
-                    }))
-                    .child(button("model-details", if self.model_remove_confirm { "閉じる" } else { "モデルの管理…" }, "取り込んだモデルを管理する")
-                        .text_sm()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.model_remove_confirm = !this.model_remove_confirm;
-                            cx.notify();
-                        }))),
-            ).when(self.model_remove_confirm, |view| view.child(
-                div().flex().flex_col().gap_2().p_3().rounded_md().bg(rgb(HOVER))
-                    .child(div().text_sm().child("モデルを削除するとAI変換がオフになり、同意と検証の記録も消去されます。取り込み元のファイルは保持します。"))
-                    .child(div().flex().gap_2().flex_wrap()
-                        .child(self.model_refresh_button(cx))
-                        .child(button("confirm-remove-model", "モデルを削除する", "取り込んだモデルと同意記録を削除する")
-                            .text_color(rgb(DANGER))
-                            .inactive(!editable)
-                            .on_click(cx.listener(|this, _, _, cx| this.model_operation(models::remove, cx))))),
-            ));
-        }
-        if self.model_notice.is_some() && !self.model_remove_confirm {
-            body = body.child(self.model_refresh_button(cx));
-        }
-        body
+                    .on_click(cx.listener(|this, _, _, cx| this.model_operation(models::remove, cx))))),
+        ));
+        Some(section("AIモデル").child(body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ModelChoice::*;
+
+    fn installed() -> Status {
+        serde_json::from_value(serde_json::json!({
+            "ready": true, "enabled": false, "state": "qualified",
+            "runtime": "available", "reason": "none",
+            "catalog": [{
+                "id": "fixture", "name": "Fixture", "size": 1,
+                "license": "fixture", "license_url": "https://example.com/license",
+                "source_url": "https://example.com/model", "attribution": "Example",
+                "terms_sha256": "fixture-terms"
+            }],
+            "installed": {"id": "fixture", "consent_current": true}
+        }))
+        .unwrap()
     }
 
-    fn model_setup(
-        &self,
-        model: &CatalogEntry,
-        consent: bool,
-        editable: bool,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let bundled = self.bundled_model.is_some();
-        let source = model.source_url.clone();
-        let license = model.license_url.clone();
-        let title = match (consent, bundled) {
-            (true, true) => "モデルを準備する",
-            (true, false) => "モデルファイルを選択…",
-            (false, true) => "同意して使う",
-            (false, false) => "同意してファイルを選ぶ…",
-        };
-        let model_choice = model.clone();
-        div().flex().flex_col().gap_3().p_3().rounded_md().bg(rgb(HOVER))
-            .child(div().text_sm().child(format!(
-                "{}（約 {} MB） · {}",
-                model.name, model.size.div_ceil(1_000_000), model.attribution,
-            )))
-            .when(!consent, |view| view.child(div().text_sm().child(
-                "ライセンスと、カーソル直前の最大40文字・読み・変換候補を端末内で処理することへの同意が必要です。AI処理に使う内容の送信・保存・ログ記録は行いません。"
-            )))
-            .child(div().text_sm().text_color(rgb(MUTED)).child(if bundled {
-                "同梱モデルを検証し、完了すると自動でオンになります。"
-            } else {
-                "配布元から GGUF ファイルを入手してください。選んだファイルは検証後に自動で使えるようになります。"
-            }))
-            .child(div().flex().flex_wrap().gap_2()
-                .child(button("model-license", format!("ライセンス（{}）", model.license), "モデルのライセンスを開く")
-                    .on_click(move |_, _, cx| cx.open_url(&license)))
-                .child(button("model-source", "配布元", "モデルの配布元を開く")
-                    .on_click(move |_, _, cx| cx.open_url(&source))))
-            .child(div().flex().child(
-                button("enable-model", title, title)
-                    .when(!consent, |button| button.aria_description(
-                        "モデルのライセンスと、入力の文脈を端末内で処理することに同意します。",
-                    ))
-                    .bg(rgb(ACCENT)).border_color(rgb(ACCENT)).text_color(rgb(CARD))
-                    .hover(|style| style.bg(rgb(0x294c82)))
-                    .when(!editable, |button| button.opacity(0.55))
-                    .inactive(!editable)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.choose_model(model_choice.clone(), cx);
-                    })),
-            ))
+    #[test]
+    fn routine_reads_are_silent_and_only_preparation_shows_progress() {
+        let mut state = installed();
+        assert!(model_hint(&state, false).is_none());
+        state.enabled = true;
+        assert!(model_hint(&state, false).is_none());
+        assert!(model_hint(&state, true).unwrap().contains("学習"));
+        state.ready = false;
+        state.state = "loading".into();
+        assert!(model_hint(&state, false).is_none());
+        assert!(matches!(model_choice(Some(&state), true), Unavailable));
+        state.state = "qualifying".into();
+        state.job = Some(models::Job {
+            phase: "copying".into(),
+            error: "none".into(),
+            copied: 35,
+        });
+        assert!(model_hint(&state, false).unwrap().contains("35%"));
     }
 
-    fn model_refresh_button(&self, cx: &mut Context<Self>) -> control::Control {
-        button("refresh-model", "状態を更新", "AI変換の状態を更新する")
-            .inactive(self.model_busy)
-            .on_click(cx.listener(|this, _, _, cx| this.monitor_models(cx)))
+    #[test]
+    fn switching_a_qualified_model_only_changes_the_preference() {
+        let mut state = installed();
+        assert!(matches!(model_choice(Some(&state), false), Selected));
+        assert!(matches!(model_choice(Some(&state), true), Set(true)));
+        state.enabled = true;
+        assert!(matches!(model_choice(Some(&state), true), Selected));
+        assert!(matches!(model_choice(Some(&state), false), Set(false)));
+    }
+
+    #[test]
+    fn enabling_reuses_consent_only_for_the_current_model_and_terms() {
+        let mut state = installed();
+        state.ready = false;
+        state.reason = "runtime_changed".into();
+        assert!(matches!(model_choice(Some(&state), true), Qualify));
+        state.reason = "model_missing".into();
+        assert!(matches!(
+            model_choice(Some(&state), true),
+            Import { consent: true, .. }
+        ));
+        state.installed.as_mut().unwrap().consent_current = false;
+        state.reason = "consent_changed".into();
+        assert!(matches!(
+            model_choice(Some(&state), true),
+            Import { consent: false, .. }
+        ));
+        state.installed = None;
+        state.state = "not_installed".into();
+        state.reason = "none".into();
+        assert!(matches!(
+            model_choice(Some(&state), true),
+            Import { consent: false, .. }
+        ));
+    }
+
+    #[test]
+    fn pending_activation_cannot_be_repeated_and_failure_allows_retry_or_disable() {
+        let mut state = installed();
+        state.ready = false;
+        state.enabled = true;
+        state.state = "qualifying".into();
+        state.job = Some(models::Job {
+            phase: "ranking".into(),
+            error: "none".into(),
+            copied: 0,
+        });
+        for enable in [true, false] {
+            assert!(matches!(model_choice(None, enable), Unavailable));
+            assert!(matches!(model_choice(Some(&state), enable), Unavailable));
+        }
+        state.job.as_mut().unwrap().phase = "failed".into();
+        state.state = "faulted".into();
+        assert!(matches!(model_choice(Some(&state), true), Qualify));
+        assert!(matches!(model_choice(Some(&state), false), Set(false)));
+        state.runtime = "missing".into();
+        assert!(matches!(model_choice(Some(&state), true), Unavailable));
+        assert!(matches!(model_choice(Some(&state), false), Set(false)));
     }
 }
