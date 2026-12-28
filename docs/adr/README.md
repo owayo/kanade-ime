@@ -14,3 +14,4 @@
 | 0010 | [文書の反映を確認したら全文探索と採点を続けて進める](0010-ack-sentence-search.md) | 採用 |
 | 0011 | [全文探索用の Mozc を休止時に解放する](0011-probe-lifetime.md) | 採用 |
 | 0012 | [PKG の導入を署名に使っていない Mac で検証する](0012-pkg-install-runner.md) | 採用 |
+| 0013 | [Windows の更新時に実行中のエンジンが使うファイルを照合する](0013-windows-engine-image.md) | 採用 |

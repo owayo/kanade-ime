@@ -24,7 +24,8 @@ function Invoke-Launcher {
 function Wait-Fixture([int]$Count) {
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
     do {
-        $found = Get-Fixture
+        # A single CIM instance has no Count in Windows PowerShell 5.1.
+        $found = @(Get-Fixture)
         if ($found.Count -eq $Count) { return $found }
         Start-Sleep -Milliseconds 100
     } until ([DateTime]::UtcNow -gt $deadline)
@@ -35,7 +36,7 @@ try {
     Copy-Item (Join-Path $PSScriptRoot '../../packaging/windows/start-engine.ps1') $launcher
     # Without an image there is nothing to start, and that is not an error.
     Invoke-Launcher
-    if ((Get-Fixture).Count) { throw 'Something was started without an image.' }
+    if (@(Get-Fixture).Count) { throw 'Something was started without an image.' }
 
     # Compile the fixture with Windows PowerShell's .NET Framework compiler.
     Set-Content -LiteralPath $cs -Value 'class Fixture { static void Main() { System.Threading.Thread.Sleep(-1); } }'
@@ -57,16 +58,28 @@ try {
     $both = Wait-Fixture 2
     if ($first[0].ProcessId -notin $both.ProcessId) { throw 'A current engine was stopped.' }
 
-    # After an update the image is newer than the processes started from it.
-    (Get-Item -LiteralPath $image).LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(5)
+    # MSI can install a build made before the user signed in. Replace the
+    # file while the previous image remains mapped, in both timestamp orders.
+    $previous = $both
+    foreach ($minutes in -60, 5) {
+        $oldName = "previous-$minutes.exe"
+        Rename-Item -LiteralPath $image -NewName $oldName
+        Copy-Item -LiteralPath (Join-Path $scratch $oldName) -Destination $image
+        (Get-Item -LiteralPath $image).LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes($minutes)
+        Invoke-Launcher
+        $next = Wait-Fixture 1
+        if ($next[0].ProcessId -in $previous.ProcessId) { throw 'An engine of the previous image kept running.' }
+        if ($next[0].CommandLine -notmatch '--supervise\s*$') { throw 'The updated engine was not started as its supervisor.' }
+        $previous = $next
+    }
+    # Even a future build timestamp must not force a second restart.
     Invoke-Launcher
-    $next = Wait-Fixture 1
-    if ($next[0].ProcessId -in $both.ProcessId) { throw 'An engine of the previous image kept running.' }
-    if ($next[0].CommandLine -notmatch '--supervise\s*$') { throw 'The updated engine was not started as its supervisor.' }
-    Write-Output 'Started the supervisor, kept a current engine and replaced one older than its image.'
+    $current = Wait-Fixture 2
+    if ($previous[0].ProcessId -notin $current.ProcessId) { throw 'The updated engine was stopped on relaunch.' }
+    Write-Output 'Kept the current supervisor and replaced previous images regardless of build time.'
 } finally {
     foreach ($process in Get-Fixture) { Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue }
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
-    while ((Get-Fixture).Count -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
+    while (@(Get-Fixture).Count -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
     Remove-Item -LiteralPath $scratch -Recurse -Force
 }
