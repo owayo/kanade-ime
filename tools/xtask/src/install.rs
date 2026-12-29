@@ -418,9 +418,9 @@ pub fn macos(root: &Path) -> Result<()> {
         let layout = bundles::Layout::new(&methods, bundle_identifier);
         let target = &layout.target;
         if uninstall {
-            if !target.exists() {
-                println!("Kanade is not installed in this directory");
-                return Ok(());
+            if !target.try_exists()? {
+                println!("Kanade.app is absent; checking leftover copies");
+                return layout.remove_copies(dry_run);
             }
             let bundle_id = bundle_identifier(target)?;
             ensure!(
@@ -440,6 +440,7 @@ pub fn macos(root: &Path) -> Result<()> {
                 );
             }
             if dry_run {
+                layout.remove_copies(true)?;
                 println!(
                     "uninstall preflight passed; no application or input-source state was changed"
                 );
@@ -467,7 +468,6 @@ pub fn macos(root: &Path) -> Result<()> {
                 if agent.exists() {
                     fs::remove_file(&agent)?;
                 }
-                println!("removed Kanade; personal data was retained");
                 Ok(())
             });
             // Restore only an agent this attempt actually unloaded.
@@ -475,7 +475,10 @@ pub fn macos(root: &Path) -> Result<()> {
                 restart_agent(&domain, &service, &agent)
                     .context("failed to restore the engine after uninstall failure")?;
             }
-            return result;
+            result?;
+            layout.remove_copies(false)?;
+            println!("removed Kanade; personal data was retained");
+            return Ok(());
         }
         let source = match bundle {
             Some(path) => path.canonicalize()?,

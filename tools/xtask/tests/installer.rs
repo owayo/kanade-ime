@@ -174,6 +174,26 @@ fn input_source_helper_refuses_a_lease_that_does_not_leave_kanade() {
 }
 
 #[test]
+fn uninstall_without_an_app_reports_unknown_copies_and_preserves_data() {
+    let fixture = Fixture::new();
+    let previous = fixture.0.join("methods/.Kanade.previous");
+    let next = fixture.0.join("methods/.Kanade.next");
+    fs::rename(fixture.bundle("dev.kanade.inputmethod.Kanade"), &previous).unwrap();
+    fs::rename(fixture.bundle("com.example.Other"), &next).unwrap();
+    fs::write(fixture.0.join("data"), "personal").unwrap();
+    let preview = fixture.command().arg("--uninstall").output().unwrap();
+    assert!(preview.status.success() && previous.is_dir() && next.is_dir());
+    let result = fixture.installer().arg("--uninstall").output().unwrap();
+    assert!(result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains(".Kanade.next"));
+    assert!(!previous.exists() && next.is_dir());
+    assert_eq!(
+        fs::read_to_string(fixture.0.join("data")).unwrap(),
+        "personal"
+    );
+}
+
+#[test]
 fn uninstall_refuses_an_agent_bound_to_another_installation() {
     let fixture = Fixture::new();
     let bundle = fixture.bundle("dev.kanade.inputmethod.Kanade");
