@@ -14,6 +14,11 @@ mod input_source;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[path = "install/subprocess.rs"]
 mod subprocess;
+#[cfg(target_os = "macos")]
+#[path = "install/update.rs"]
+mod update;
+#[cfg(target_os = "macos")]
+use update::Agent;
 
 fn kanade_bundle_id(id: &str) -> bool {
     matches!(
@@ -232,7 +237,12 @@ fn stop_previous_frontends(source: &Path, target: &Path, previous: &Path) -> Res
 }
 
 #[cfg(target_os = "macos")]
-fn inspect_input_source(path: &Path, register: bool, enable: bool) -> Result<serde_json::Value> {
+fn inspect_input_source(
+    path: &Path,
+    register: bool,
+    enable: bool,
+    package: bool,
+) -> Result<update::Registration> {
     let metadata: serde_json::Value = serde_json::from_slice(
         &fs::read(path.join("Contents/Resources/kanade-build.json"))
             .context("update the installed bundle before checking its registration")?,
@@ -250,13 +260,9 @@ fn inspect_input_source(path: &Path, register: bool, enable: bool) -> Result<ser
     if enable {
         command.arg("--enable");
     }
-    let result = command.output()?;
-    ensure!(
-        result.status.success(),
-        "input-source helper failed: {}",
-        String::from_utf8_lossy(&result.stderr).trim()
-    );
-    Ok(serde_json::from_slice(&result.stdout)?)
+    let output = subprocess::Running::start(&mut command)
+        .and_then(|mut child| child.wait(std::time::Duration::from_secs(15)));
+    update::registration(output, register && package)
 }
 #[cfg(target_os = "macos")]
 fn xml(value: &str) -> String {
@@ -267,27 +273,44 @@ fn xml(value: &str) -> String {
         .replace('"', "&quot;")
 }
 #[cfg(target_os = "macos")]
-fn restart_agent(domain: &str, service: &str, path: &Path) -> Result<()> {
-    use std::time::{Duration, Instant};
-    let _ = Command::new("launchctl")
-        .args(["bootout", service])
-        .output()?;
-    let started = Instant::now();
-    loop {
-        let result = Command::new("launchctl")
-            .args(["bootstrap", domain])
-            .arg(path)
-            .output()?;
-        if result.status.success() {
-            return Ok(());
+struct LaunchAgent<'a> {
+    domain: &'a str,
+    service: &'a str,
+}
+
+#[cfg(target_os = "macos")]
+impl Agent for LaunchAgent<'_> {
+    fn loaded(&self) -> Result<bool> {
+        Ok(Command::new("launchctl")
+            .args(["print", self.service])
+            .output()?
+            .status
+            .success())
+    }
+    fn stop(&self) -> Result<()> {
+        run(Command::new("launchctl").args(["bootout", self.service]))
+            .context("could not unload engine LaunchAgent")
+    }
+    fn start(&self, path: &Path) -> Result<()> {
+        use std::time::{Duration, Instant};
+        let domain = self.domain;
+        let started = Instant::now();
+        loop {
+            let result = Command::new("launchctl")
+                .args(["bootstrap", domain])
+                .arg(path)
+                .output()?;
+            if result.status.success() {
+                return Ok(());
+            }
+            ensure!(
+                started.elapsed() < Duration::from_secs(5),
+                "engine LaunchAgent could not restart: {}",
+                String::from_utf8_lossy(&result.stderr).trim()
+            );
+            // launchd may still be removing the old service after bootout returns.
+            std::thread::sleep(Duration::from_millis(100));
         }
-        ensure!(
-            started.elapsed() < Duration::from_secs(5),
-            "engine LaunchAgent could not restart: {}",
-            String::from_utf8_lossy(&result.stderr).trim()
-        );
-        // launchd may still be removing the old service after bootout returns.
-        std::thread::sleep(Duration::from_millis(100));
     }
 }
 #[cfg(target_os = "macos")]
@@ -514,8 +537,12 @@ pub fn macos(root: &Path) -> Result<()> {
             });
             // Restore only an agent this attempt actually unloaded.
             if result.is_err() && agent_stopped && target.is_dir() && agent.is_file() {
-                restart_agent(&domain, &service, &agent)
-                    .context("failed to restore the engine after uninstall failure")?;
+                LaunchAgent {
+                    domain: &domain,
+                    service: &service,
+                }
+                .start(&agent)
+                .context("failed to restore the engine after uninstall failure")?;
             }
             result?;
             layout.remove_copies(false)?;
@@ -563,13 +590,6 @@ pub fn macos(root: &Path) -> Result<()> {
             // First, so that the handoff's last reading immediately precedes
             // the request to quit.
             stop_previous_frontends(&source, target, &layout.previous)?;
-            // Only now does the backup of the earlier version go: an attempt
-            // that ended before this point has kept it.
-            layout.swap()?;
-            if let Err(error) = inspect_input_source(target, false, false) {
-                layout.roll_back()?;
-                return Err(error);
-            }
             let agents = home.join("Library/LaunchAgents");
             fs::create_dir_all(&agents)?;
             let path = agents.join("dev.kanade.engine.plist");
@@ -595,20 +615,28 @@ pub fn macos(root: &Path) -> Result<()> {
 <key>ThrottleInterval</key><integer>10</integer>
 </dict></plist>"#
             );
-            fs::write(&path, plist)?;
             let uid = output(Command::new("id").arg("-u"))?;
             let domain = format!("gui/{uid}");
             let service = format!("{domain}/dev.kanade.engine");
-            restart_agent(&domain, &service, &path)?;
-            verify_engine(target)?;
-            if let Err(error) = inspect_input_source(target, true, enable) {
-                if preview_package {
-                    println!(
-                        "Kanade was installed; log in again and add Kanade in System Settings"
-                    );
-                    return Ok(());
-                }
-                return Err(error);
+            update::replace(
+                &LaunchAgent {
+                    domain: &domain,
+                    service: &service,
+                },
+                &path,
+                plist.as_bytes(),
+                || layout.swap(),
+                || inspect_input_source(target, false, false, false).map(|_| ()),
+                || layout.roll_back(),
+                || verify_engine(target),
+            )?;
+            if let update::Registration::SignIn(code) =
+                inspect_input_source(target, true, enable, preview_package)?
+            {
+                println!(
+                    "Kanade was installed; log in again and add Kanade in System Settings (registration error {code})"
+                );
+                return Ok(());
             }
             let started = std::time::Instant::now();
             let global = loop {

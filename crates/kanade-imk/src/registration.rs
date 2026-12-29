@@ -90,6 +90,18 @@ fn current_source() -> Result<String> {
     Ok(id)
 }
 
+/// Launch Services succeeded but Text Input Sources could not register
+/// the verified application in the current login session.
+#[derive(Debug)]
+pub struct RegistrationPending(pub i32);
+
+impl std::fmt::Display for RegistrationPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "input-source registration failed ({})", self.0)
+    }
+}
+impl std::error::Error for RegistrationPending {}
+
 /// A status-only call never registers or enables an input source.
 pub fn inspect(register: bool, enable: bool) -> Result<Status> {
     objc2::rc::autoreleasepool(|_| {
@@ -110,10 +122,14 @@ pub fn inspect(register: bool, enable: bool) -> Result<Status> {
         if register {
             let launch = unsafe { LSRegisterURL(raw_url, 1) };
             let tis = unsafe { TISRegisterInputSource(raw_url) };
-            ensure!(
-                launch == 0 && tis == 0,
-                "input-source registration failed ({launch}, {tis})"
-            );
+            ensure!(launch == 0, "application registration failed ({launch})");
+            if tis != 0 {
+                ensure!(
+                    before == current_source()?,
+                    "the selected input source changed during registration"
+                );
+                return Err(RegistrationPending(tis).into());
+            }
         }
         let keys = [unsafe { kTISPropertyBundleID }];
         let values = [(&*id as *const NSString).cast::<c_void>()];

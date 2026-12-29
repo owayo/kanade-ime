@@ -211,3 +211,117 @@ fn uninstall_refuses_an_agent_bound_to_another_installation() {
     assert!(bundle.is_dir());
     assert_eq!(fs::read(path).unwrap(), metadata);
 }
+
+#[path = "../src/install/update.rs"]
+mod update;
+
+struct Service {
+    loaded: std::cell::Cell<bool>,
+    fail_new: bool,
+    fail_restore: bool,
+    app: PathBuf,
+}
+
+impl update::Agent for Service {
+    fn loaded(&self) -> anyhow::Result<bool> {
+        Ok(self.loaded.get())
+    }
+    fn stop(&self) -> anyhow::Result<()> {
+        assert!(self.loaded.replace(false));
+        Ok(())
+    }
+    fn start(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        assert!(!self.loaded.get());
+        let plist = fs::read(path)?;
+        assert_eq!(
+            fs::read(&self.app)?,
+            plist,
+            "application and plist must match"
+        );
+        if plist == b"old" {
+            anyhow::ensure!(!self.fail_restore, "old service failed");
+        } else {
+            anyhow::ensure!(!self.fail_new, "new service failed");
+        }
+        self.loaded.set(true);
+        Ok(())
+    }
+}
+
+#[test]
+fn update_restores_the_old_version_plist_and_only_a_previously_loaded_service() {
+    for (loaded, configured) in [(true, true), (false, true), (false, false)] {
+        for (fail_new, fail_restore) in [(true, false), (false, false), (true, true)] {
+            let fixture = Fixture::new();
+            let path = fixture.0.join("agent.plist");
+            let service = Service {
+                loaded: std::cell::Cell::new(loaded),
+                fail_new,
+                fail_restore,
+                app: fixture.0.join("app"),
+            };
+            fs::write(&service.app, b"old").unwrap();
+            if configured {
+                fs::write(&path, b"old").unwrap();
+            }
+            let error = update::replace(
+                &service,
+                &path,
+                b"new",
+                || Ok(fs::write(&service.app, b"new")?),
+                || Ok(()),
+                || Ok(fs::write(&service.app, b"old")?),
+                || anyhow::bail!("connection timed out"),
+            )
+            .unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains(if fail_new {
+                "new service failed"
+            } else {
+                "connection timed out"
+            }));
+            assert_eq!(
+                message.contains("old service failed"),
+                loaded && fail_restore
+            );
+            assert_eq!(service.loaded.get(), loaded && !fail_restore);
+            assert_eq!(fs::read(&service.app).unwrap(), b"old");
+            assert_eq!(path.exists(), configured);
+            if configured {
+                assert_eq!(fs::read(&path).unwrap(), b"old");
+            }
+        }
+    }
+}
+
+#[test]
+fn only_a_reported_registration_failure_allows_package_sign_in_guidance() {
+    use update::{Registration, registration};
+    let run = |script: &str| -> anyhow::Result<_> {
+        Ok(Command::new("/bin/sh").args(["-c", script]).output()?)
+    };
+    let unavailable = Command::new(Fixture::new().0.join("absent")).output();
+    assert!(registration(unavailable.map_err(Into::into), true).is_err());
+    for script in [
+        "exit 1",
+        "kill -TERM $$",
+        "echo broken",
+        "echo '{}'",
+        "echo broken; exit 75",
+        r#"echo '{"registration_error":0}'; exit 75"#,
+        r#"echo '{"registration_error":-1}'; exit 1"#,
+    ] {
+        assert!(registration(run(script), true).is_err(), "{script}");
+    }
+    let pending = r#"echo '{"registration_error":-1}'; exit 75"#;
+    assert!(registration(run(pending), false).is_err());
+    assert_eq!(
+        registration(run(pending), true).unwrap(),
+        Registration::SignIn(-1)
+    );
+    let success = r#"echo '{"installed":1,"enabled":0,"enabled_modes":[],"current":"example","icon_files":[]}'"#;
+    assert_eq!(
+        registration(run(success), true).unwrap(),
+        Registration::Complete
+    );
+}

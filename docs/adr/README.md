@@ -16,3 +16,4 @@
 | 0012 | [PKG の導入を署名に使っていない Mac で検証する](0012-pkg-install-runner.md) | 採用 |
 | 0013 | [Windows の更新時に実行中のエンジンが使うファイルを照合する](0013-windows-engine-image.md) | 採用 |
 | 0014 | [導入時の初回接続を両 OS で最大90秒待つ](0014-engine-startup.md) | 採用 |
+| 0015 | [macOS の更新はエンジンの応答を確認するまで復元可能にする](0015-macos-update.md) | 採用 |
