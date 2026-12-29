@@ -18,6 +18,32 @@ fn vowel() -> Key {
 
 #[test]
 #[ignore = "requires the locked worker; make contract"]
+fn shift_enter_cannot_commit_an_unseen_suggestion_after_restore() {
+    let profile = tempfile::tempdir().unwrap();
+    let mut worker = Mozc::start(&default_worker(), profile.path()).unwrap();
+    worker.set_privacy(Privacy::Normal).unwrap();
+    let id = worker.create_session().unwrap();
+    let shift_enter = Key {
+        modifiers: ipc::MOD_SHIFT,
+        ..special(SpecialKey::Enter)
+    };
+
+    let reading = "にほんご";
+    for cursor in 0..=ipc::utf16_len(reading) {
+        let restored = worker.restore_at(id, reading, cursor).unwrap();
+        assert!(!restored.suggesting);
+        // Shift+Enter accepts the first suggestion if Mozc still has one.
+        let after = worker.key(id, &shift_enter, "").unwrap();
+        assert!(after.commit.is_none());
+        assert!(after.preedit.matches_reading(reading, cursor));
+        let resumed = worker.key(id, &vowel(), "").unwrap();
+        assert!(resumed.suggesting);
+        worker.reset(id).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
 fn restoring_without_prediction_preserves_the_composer_and_conversion() {
     let profile = tempfile::tempdir().unwrap();
     let mut worker = Mozc::start(&default_worker(), profile.path()).unwrap();

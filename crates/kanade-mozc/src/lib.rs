@@ -1307,7 +1307,12 @@ impl Mozc {
                 r#type: Op::SendCommand as i32,
                 id: Some(id.0),
                 command: Some(command),
-                request_suggestion: sources.is_none().then_some(false),
+                // Mozc checks request_suggestion only for keys. MOVE_CURSOR
+                // must not leave an unseen suggestion active after restore.
+                context: sources.is_none().then(|| pb::Context {
+                    suppress_suggestion: Some(true),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         )?;
