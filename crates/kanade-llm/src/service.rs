@@ -391,14 +391,26 @@ impl Shared {
     }
 }
 
+// Only clients own this handle. The scoring thread keeps Shared alive while
+// it runs, but must never count as a client waiting for its own shutdown.
+struct Clients {
+    shared: Arc<Shared>,
+}
+impl Drop for Clients {
+    fn drop(&mut self) {
+        self.shared.lock().stop = true;
+        self.shared.wake.notify_all();
+    }
+}
+
 #[derive(Clone)]
-pub struct Service(Arc<Shared>);
+pub struct Service(Arc<Clients>);
 impl Service {
     pub fn new(spawner: impl Spawner) -> Self {
         Self::with(spawner, Tuning::default())
     }
     pub fn with(spawner: impl Spawner, tuning: Tuning) -> Self {
-        Self(Arc::new(Shared {
+        let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 target: None,
                 runtime_changed: None,
@@ -419,7 +431,8 @@ impl Service {
             }),
             wake: Condvar::new(),
             tuning,
-        }))
+        });
+        Self(Arc::new(Clients { shared }))
     }
     /// Binds every start to the worker that qualified this model. The
     /// callback identifies the activation that found a changed runtime.
@@ -431,7 +444,7 @@ impl Service {
         worker_sha256: &str,
         runtime_changed: impl FnOnce(u64) + Send + 'static,
     ) {
-        let mut state = self.0.lock();
+        let mut state = self.0.shared.lock();
         reset(&mut state);
         state.target = Some(Target {
             path,
@@ -443,7 +456,7 @@ impl Service {
         // A model that is served does not wait for the user.
         state.setup_required = false;
         if !state.running && state.spawner.is_some() {
-            let shared = self.0.clone();
+            let shared = self.0.shared.clone();
             state.running = std::thread::Builder::new()
                 .name("kanade-llm".into())
                 .spawn(move || {
@@ -463,39 +476,44 @@ impl Service {
             }
         }
         drop(state);
-        self.0.wake.notify_all();
+        self.0.shared.wake.notify_all();
     }
     /// Stops the worker and forgets every job, result and cached answer.
     pub fn deactivate(&self) {
-        let mut state = self.0.lock();
+        let mut state = self.0.shared.lock();
         reset(&mut state);
         state.target = None;
         state.health = Health::Inactive;
         drop(state);
-        self.0.wake.notify_all();
+        self.0.shared.wake.notify_all();
     }
     pub fn health(&self) -> Health {
-        self.0.lock().health
+        self.0.shared.lock().health
     }
     pub fn active(&self) -> bool {
-        self.0.lock().target.is_some()
+        self.0.shared.lock().target.is_some()
     }
     /// ID of the registered model being served, if any.
     pub fn serving(&self) -> Option<&'static str> {
-        self.0.lock().target.as_ref().map(|target| target.model.id)
+        self.0
+            .shared
+            .lock()
+            .target
+            .as_ref()
+            .map(|target| target.model.id)
     }
     /// Number of scoring requests that reached a backend.
     pub fn scored(&self) -> u64 {
-        self.0.lock().scored
+        self.0.shared.lock().scored
     }
     /// Set by the manager, which knows why nothing is served. A service that
     /// stopped by itself needs no such word: see `Rerank::setup_required`.
     pub fn set_setup_required(&self, required: bool) {
-        self.0.lock().setup_required = required;
+        self.0.shared.lock().setup_required = required;
     }
     /// Changes whenever serving starts or stops.
     pub(crate) fn generation(&self) -> u64 {
-        self.0.lock().generation
+        self.0.shared.lock().generation
     }
 }
 fn reset(state: &mut State) {
@@ -519,7 +537,7 @@ impl Service {
         // The profile check runs outside the lock; the generation tells
         // whether the model changed meanwhile.
         let (model, generation) = {
-            let state = self.0.lock();
+            let state = self.0.shared.lock();
             match (&state.target, state.health) {
                 (Some(_), Health::Faulted(_)) | (None, _) => return None,
                 // No job is kept for a worker that will not be started
@@ -539,7 +557,7 @@ impl Service {
         if !admitted {
             return None;
         }
-        let mut state = self.0.lock();
+        let mut state = self.0.shared.lock();
         if state.generation != generation
             || state.target.is_none()
             || matches!(state.health, Health::Faulted(_))
@@ -564,7 +582,7 @@ impl Service {
             submitted: Instant::now(),
         });
         drop(state);
-        self.0.wake.notify_all();
+        self.0.shared.wake.notify_all();
         Some(id)
     }
 }
@@ -600,18 +618,18 @@ impl Rerank for Service {
         self.enqueue(Work::Search(lattice), false)
     }
     fn take(&self, id: u64) -> Poll {
-        let mut state = self.0.lock();
+        let mut state = self.0.shared.lock();
         if let Some(index) = state.reserved.iter().position(|item| item.id == id)
             && let Some(item) = state.reserved.remove(index)
         {
-            if item.submitted.elapsed() >= self.0.tuning.result_ttl
+            if item.submitted.elapsed() >= self.0.shared.tuning.result_ttl
                 || state.queue.len() >= limits::QUEUE
             {
                 return Poll::Gone;
             }
             state.queue.push_back(item);
             drop(state);
-            self.0.wake.notify_all();
+            self.0.shared.wake.notify_all();
             return Poll::Pending;
         }
         if let Some(index) = state.results.iter().position(|(done, _)| *done == id) {
@@ -630,7 +648,7 @@ impl Rerank for Service {
         }
     }
     fn cancel(&self, id: u64) {
-        let mut state = self.0.lock();
+        let mut state = self.0.shared.lock();
         state.queue.retain(|queued| queued.id != id);
         state.reserved.retain(|queued| queued.id != id);
         state.results.retain(|(done, _)| *done != id);
@@ -639,7 +657,7 @@ impl Rerank for Service {
         }
     }
     fn setup_required(&self) -> bool {
-        let state = self.0.lock();
+        let state = self.0.shared.lock();
         // A service that stopped because its worker is not the registered
         // one refuses every job and is not started again from here. One that
         // waits after a failure starts a worker by itself: nothing is asked
@@ -647,7 +665,7 @@ impl Rerank for Service {
         state.setup_required || matches!(state.health, Health::Faulted(_))
     }
     fn paused(&self) -> bool {
-        self.0.lock().waiting()
+        self.0.shared.lock().waiting()
     }
 }
 
@@ -1178,13 +1196,14 @@ mod tests {
     }
     /// Lets the wait after a failure be over, as if its time had passed.
     fn end_wait(service: &Service) {
-        service.0.lock().retry_at = Some(Instant::now());
-        service.0.wake.notify_all();
+        service.0.shared.lock().retry_at = Some(Instant::now());
+        service.0.shared.wake.notify_all();
     }
     /// How long the service waits from now before it starts a worker again.
     fn waits(service: &Service) -> Duration {
         let at = service
             .0
+            .shared
             .lock()
             .retry_at
             .expect("the service does not wait");
@@ -1212,6 +1231,30 @@ mod tests {
         while !health(service.health()) {
             assert!(Instant::now() < deadline, "health {:?}", service.health());
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn only_the_last_client_releases_the_scoring_thread() {
+        for deactivate in [false, true] {
+            let script = Script::default();
+            let starts = Arc::downgrade(&script.starts);
+            let service = Service::with(script, tuning());
+            let client = service.clone();
+            service.activate("model".into(), tsumugi());
+            until(&service, |h| h == Health::Running);
+            drop(service);
+            let id = client.submit(job("a")).unwrap();
+            assert!(matches!(wait(&client, id), Poll::Ready(_)));
+            if deactivate {
+                client.deactivate();
+            }
+            drop(client);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while starts.upgrade().is_some() {
+                assert!(Instant::now() < deadline, "spawner was not released");
+                std::thread::sleep(Duration::from_millis(2));
+            }
         }
     }
 
@@ -1270,7 +1313,14 @@ mod tests {
         assert_eq!(service.take(cancelled), Poll::Gone);
 
         let expired = service.reserve(job("b")).unwrap();
-        service.0.lock().reserved.front_mut().unwrap().submitted -= tuning().result_ttl;
+        service
+            .0
+            .shared
+            .lock()
+            .reserved
+            .front_mut()
+            .unwrap()
+            .submitted -= tuning().result_ttl;
         assert_eq!(service.take(expired), Poll::Gone);
 
         let oldest = service.reserve(job("c")).unwrap();
@@ -1349,7 +1399,7 @@ mod tests {
         gate.wait_entered(1);
         // Keep the first score blocked while making the queued request stale.
         let expired = service.submit(job("b")).unwrap();
-        service.0.lock().queue.front_mut().unwrap().submitted =
+        service.0.shared.lock().queue.front_mut().unwrap().submitted =
             Instant::now() - Duration::from_secs(60);
         service.cancel(running);
         assert_eq!(service.take(running), Poll::Gone);
@@ -1644,7 +1694,7 @@ mod tests {
         let cancelled = service.submit(job("b")).unwrap();
         service.cancel(cancelled);
         let expired = service.submit(job("c")).unwrap();
-        service.0.lock().queue.front_mut().unwrap().submitted -= tuning().result_ttl;
+        service.0.shared.lock().queue.front_mut().unwrap().submitted -= tuning().result_ttl;
         let last = service.submit(job("a")).unwrap();
         gate.release(2);
         assert!(matches!(wait(&service, last), Poll::Ready(_)));
