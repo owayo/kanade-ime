@@ -17,6 +17,7 @@ use std::{
 // Match the inference service's ten-minute grace period between bursts of input.
 const IDLE: Duration = Duration::from_secs(600);
 const RETRY_DELAY: Duration = Duration::from_secs(1);
+const CLEANUP_TIMEOUT: Duration = Duration::from_millis(100);
 
 type Answer = Result<Option<Vec<Proposal>>, RefinementOutcome>;
 
@@ -154,14 +155,16 @@ impl Worker {
         policy: Preview,
         llm: Arc<dyn Rerank + Sync>,
     ) -> Option<Ticket> {
+        // Replacing a waiting request does not send another wakeup, so it
+        // cannot detect a receiver lost while the slot was occupied.
+        if self.thread.as_ref().is_some_and(JoinHandle::is_finished) {
+            self.jobs = None;
+            self.thread = None;
+        }
         if self.jobs.is_none() {
             // A previous probe may still be starting up after a settings
             // change. Do not join it or start a second thread beside it.
-            if self
-                .thread
-                .as_ref()
-                .is_some_and(|thread| !thread.is_finished())
-            {
+            if self.thread.is_some() {
                 return None;
             }
             let (tx, requests) = Requests::channel();
@@ -311,12 +314,14 @@ impl Requests {
                     &input.context,
                     input.years,
                     &input.policy,
+                    Some(CLEANUP_TIMEOUT),
                     || {
                         (Instant::now() < deadline && !self.stopped() && !request.cancelled())
                             .then_some(())
                     },
                 )
             });
+            backend.set_deadline(None);
             if Instant::now() >= deadline {
                 Err(RefinementOutcome::TimedOut)
             } else if !backend.healthy() || self.stopped() {
@@ -466,8 +471,68 @@ mod tests {
         ));
     }
 
+    fn lose_receiver(worker: &mut Worker) -> Ticket {
+        let (tx, requests) = Requests::channel();
+        worker.jobs = Some(tx);
+        let queued = submit(worker, Instant::now() + WAIT);
+        let thread = std::thread::spawn(move || drop(requests));
+        let until = Instant::now() + WAIT;
+        while !thread.is_finished() {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        worker.thread = Some(thread);
+        queued
+    }
+
+    #[test]
+    fn losing_the_receiver_with_a_request_waiting_does_not_strand_the_next_search() {
+        let temp = tempfile::tempdir().unwrap();
+        let scratch = temp.path().join("probe");
+        let mut worker = Worker::new(&temp.path().join("absent-worker"));
+        worker.keep_profiles_in(scratch.clone());
+        // The waiting conversion has been abandoned, so replacing the slot
+        // alone would succeed even though nobody will take it.
+        drop(lose_receiver(&mut worker));
+        let next = submit(&mut worker, Instant::now() + WAIT);
+        assert!(matches!(
+            next.result.recv_timeout(WAIT),
+            Ok(Scan::Finished(None, RefinementOutcome::Unavailable))
+        ));
+        // The replacement thread tried to start its worker.
+        assert!(scratch.is_dir());
+        worker.stop();
+        worker.thread.take().unwrap().join().unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires the locked Mozc worker"]
+    fn a_replacement_answers_even_when_the_lost_receiver_had_a_live_request() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut worker = Worker::new(&kanade_mozc::default_worker());
+        worker.keep_profiles_in(scratch.path().to_owned());
+        let queued = lose_receiver(&mut worker);
+        let next = submit(&mut worker, Instant::now() + WAIT);
+        assert!(matches!(
+            queued.poll(),
+            Scan::Finished(None, RefinementOutcome::Unavailable)
+        ));
+        assert!(matches!(
+            next.result.recv_timeout(WAIT),
+            Ok(Scan::Finished(
+                _,
+                RefinementOutcome::Unspecified | RefinementOutcome::Evaluated
+            ))
+        ));
+        worker.stop();
+        worker.thread.take().unwrap().join().unwrap();
+        assert_eq!(entries(scratch.path()), 0);
+    }
+
     #[derive(Default)]
     struct Script {
+        deadline: Option<Instant>,
+        cleanup_deadline: Option<Instant>,
         calls: usize,
         deletes: usize,
         pause_at: usize,
@@ -517,10 +582,14 @@ mod tests {
     }
 
     impl ConversionEngine for Script {
+        fn set_deadline(&mut self, deadline: Option<Instant>) {
+            self.deadline = deadline;
+        }
         fn create_session(&mut self) -> Result<SessionId> {
             Ok(SessionId::scripted(1))
         }
         fn delete_session(&mut self, _: SessionId) -> Result<()> {
+            self.cleanup_deadline = self.deadline;
             self.deletes += 1;
             Ok(())
         }
@@ -560,6 +629,45 @@ mod tests {
         fn sync(&mut self) -> Result<()> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn a_reply_at_the_search_deadline_leaves_time_only_to_delete_the_session() {
+        let (tx, requests) = Requests::channel();
+        let mut worker = Worker::new(Path::new("unused"));
+        worker.jobs = Some(tx);
+        let ticket = submit(&mut worker, Instant::now() + WAIT);
+        let mut request = requests.next(&mut Some(()), IDLE).unwrap();
+        let expires = Instant::now() + Duration::from_millis(100);
+        request.expires = expires;
+        // Restore answered, but by the next cancellation check the search
+        // deadline has passed. No conversion should be sent after it.
+        let mut backend = Script {
+            pause_at: 1,
+            pause: Some(Box::new(move || {
+                std::thread::sleep(expires.saturating_duration_since(Instant::now()));
+            })),
+            ..Default::default()
+        };
+        requests.explore(&request, &mut backend);
+        assert!(matches!(
+            ticket.poll(),
+            Scan::Finished(None, RefinementOutcome::TimedOut)
+        ));
+        assert_eq!((backend.calls, backend.deletes), (1, 1));
+        let cleanup = backend.cleanup_deadline.unwrap();
+        assert!(
+            cleanup >= expires + CLEANUP_TIMEOUT && cleanup <= Instant::now() + CLEANUP_TIMEOUT
+        );
+        assert_eq!(backend.deadline, None);
+        let next = submit(&mut worker, Instant::now() + WAIT);
+        let request = requests.next(&mut Some(()), IDLE).unwrap();
+        requests.explore(&request, &mut backend);
+        assert_eq!((backend.calls, backend.deletes), (3, 2));
+        assert!(matches!(
+            next.poll(),
+            Scan::Finished(None, RefinementOutcome::Unspecified)
+        ));
     }
 
     #[test]
@@ -673,6 +781,7 @@ mod tests {
             &input.context,
             input.years,
             &input.policy,
+            None,
             || Some(()),
         )
         .unwrap();
@@ -800,11 +909,28 @@ mod tests {
         let thread = std::thread::spawn(move || {
             run(&binary, Some(&root), requests, Duration::from_secs(1));
         });
+        // A single segment needs preceding text to be eligible for scoring.
+        let preedit = Preedit {
+            segments: vec![Segment {
+                reading: "こうえん".into(),
+                value: "公園".into(),
+                focused: true,
+                value_utf16: 2,
+            }],
+            cursor_utf16: 2,
+        };
         let search = |worker: &mut Worker| {
-            let ticket = submit(worker, Instant::now() + WAIT);
-            assert!(
-                matches!(ticket.result.recv_timeout(WAIT).unwrap(), Scan::Finished(_, outcome) if !matches!(outcome, RefinementOutcome::TimedOut | RefinementOutcome::Unavailable))
-            );
+            let request = Pending {
+                context: "明日は市民ホールで".into(),
+                ..pending(Instant::now() + WAIT)
+            };
+            let ticket = worker
+                .submit(&preedit, &request, TEST_POLICY, model())
+                .unwrap();
+            assert!(matches!(
+                ticket.result.recv_timeout(WAIT),
+                Ok(Scan::Finished(Some(_), RefinementOutcome::Evaluated))
+            ));
             std::fs::read_dir(&scratch)
                 .unwrap()
                 .next()

@@ -1,6 +1,11 @@
 use kanade_engine::Engine;
 use kanade_ipc::*;
+use kanade_llm::{Job, Lattice, Path, Poll, Rerank};
 use kanade_mozc::Mozc;
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 fn engine() -> (tempfile::TempDir, Engine<Mozc>, u64, Revision) {
     let temp = tempfile::tempdir().unwrap();
     let backend = Mozc::start(&kanade_mozc::default_worker(), temp.path()).unwrap();
@@ -452,6 +457,180 @@ impl Editor {
         self.revision = response.revision.unwrap();
         self.engine.handle(self.id, ack(&response, true)).unwrap();
         self.last = response;
+    }
+}
+
+enum Scored {
+    List(Job),
+    Search(Lattice),
+}
+
+/// Keep the displayed spelling and record what reached the scorer. The focused
+/// segment alone can also produce Evaluated, even when the probe found nothing.
+#[derive(Clone, Default)]
+struct SentenceScorer(Arc<Mutex<Vec<Scored>>>);
+
+impl Rerank for SentenceScorer {
+    fn submit(&self, job: Job) -> Option<u64> {
+        let mut requests = self.0.lock().unwrap();
+        requests.push(Scored::List(job));
+        Some(requests.len() as u64)
+    }
+    fn submit_search(&self, lattice: Lattice) -> Option<u64> {
+        let mut requests = self.0.lock().unwrap();
+        requests.push(Scored::Search(lattice));
+        Some(requests.len() as u64)
+    }
+    fn take(&self, id: u64) -> Poll {
+        match &self.0.lock().unwrap()[id as usize - 1] {
+            Scored::List(job) => Poll::Ready(vec![Some(0.0); job.candidates.len()]),
+            Scored::Search(lattice) => Poll::Found(vec![Path {
+                score: 0.0,
+                text: lattice.shown(),
+                steps: vec![0; lattice.segments.len()],
+            }]),
+        }
+    }
+    fn cancel(&self, _: u64) {}
+}
+
+fn wait_for_sentence(editor: &mut Editor) -> RefinementOutcome {
+    let page = editor.last.candidates.as_ref().unwrap();
+    assert!(page.refinement_pending);
+    let poll = CandidatePoll {
+        revision: Some(editor.revision),
+        candidate_revision: page.candidate_revision,
+        preview_event_seq: Some(editor.seq + 1),
+    };
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let request = Request {
+            body: Some(request::Body::Poll(poll)),
+        };
+        let response = editor.engine.handle(editor.id, request).unwrap().unwrap();
+        let Some(response::Body::Candidates(update)) = response.body else {
+            panic!("the scorer keeps the displayed text");
+        };
+        if !update.pending {
+            return update.refinement_outcome();
+        }
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn sentence_probe_scores_the_segments_displayed_by_the_live_worker() {
+    let temp = tempfile::tempdir().unwrap();
+    let backend = Mozc::start(&kanade_mozc::default_worker(), temp.path()).unwrap();
+    let mut engine = Engine::new(backend, None);
+    engine.configure(kanade_engine::config::Config {
+        llm: true,
+        ..Default::default()
+    });
+    let mut cold = true;
+    for (keys, kana, context, minimum) in [
+        ("kurumaninorimasu.", "くるまにのります。", "", 2),
+        (
+            "kouennwokiku",
+            "こうえんをきく",
+            "明日は市民ホールに行く。",
+            2,
+        ),
+        ("amegafuru,hanagasaku", "あめがふる、はながさく", "", 2),
+        (
+            "kyouhatomodachitokouenndeasobu",
+            "きょうはともだちとこうえんであそぶ",
+            "",
+            4,
+        ),
+    ] {
+        let scorer = SentenceScorer::default();
+        engine.set_reranker(Some(Box::new(scorer.clone())));
+        let id = engine.open(&Hello::for_input()).unwrap().connection;
+        let mut editor = Editor {
+            engine,
+            id,
+            revision: Revision {
+                connection: id,
+                context: 1,
+                composition: 0,
+            },
+            seq: 0,
+            document: context.into(),
+            last: Default::default(),
+        };
+        for ch in keys.chars() {
+            editor.key(&ch.to_string(), SpecialKey::None);
+        }
+        // Verifying the worker binary in a debug build can outlast the first
+        // preview. Request a fresh conversion only while the probe starts.
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            editor.key("", SpecialKey::Space);
+            let outcome = wait_for_sentence(&mut editor);
+            if cold
+                && outcome == RefinementOutcome::TimedOut
+                && Instant::now() < until
+                && scorer.0.lock().unwrap().is_empty()
+            {
+                editor.key("", SpecialKey::Escape);
+                continue;
+            }
+            assert_eq!(outcome, RefinementOutcome::Evaluated);
+            cold = false;
+            break;
+        }
+        let preedit = editor.last.preedit.as_ref().unwrap();
+        assert_eq!(reading(preedit), kana);
+        assert!(preedit.segments.len() >= minimum);
+        let requests = scorer.0.lock().unwrap();
+        if kana.ends_with('。') {
+            // In an empty field only the verb is compared. The prefix stays
+            // fixed and the engine restores the final mark after scoring.
+            let [Scored::List(job)] = requests.as_slice() else {
+                panic!("expected a verb comparison");
+            };
+            assert!(job.context.is_empty());
+            assert_eq!(
+                job.reading,
+                kanade_llm::katakana(kana.trim_end_matches('。'))
+            );
+            assert!(job.candidates.len() >= 2);
+            assert_eq!(
+                format!("{}{}。", job.prefix, job.candidates[0]),
+                surface(preedit)
+            );
+        } else {
+            let windows: Vec<_> = requests
+                .iter()
+                .filter_map(|request| match request {
+                    Scored::Search(lattice) => Some(lattice),
+                    Scored::List(_) => None,
+                })
+                .collect();
+            assert_eq!(windows.len(), kana.split('、').count());
+            assert_eq!(windows[0].context, context);
+            let mut displayed = preedit
+                .segments
+                .iter()
+                .flat_map(|segment| segment.value.split('、'))
+                .filter(|part| !part.is_empty());
+            let mut shown = Vec::new();
+            for (window, clause) in windows.iter().zip(kana.split('、')) {
+                assert_eq!(window.reading, kanade_llm::katakana(clause));
+                for choices in &window.segments {
+                    assert!(choices.len() >= 2);
+                    assert_eq!(Some(choices[0].as_str()), displayed.next());
+                }
+                shown.push(window.shown());
+            }
+            assert_eq!(displayed.next(), None);
+            assert_eq!(shown.join("、"), surface(preedit));
+        }
+        engine = editor.engine;
+        engine.close(id);
     }
 }
 

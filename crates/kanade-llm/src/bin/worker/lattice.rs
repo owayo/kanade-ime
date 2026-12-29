@@ -120,7 +120,12 @@ fn trie(edges: &[Edge]) -> Vec<Node> {
     for (index, edge) in edges.iter().enumerate() {
         let mut at = 0;
         for &(token, character) in &edge.tokens {
-            let known = nodes[at].children.iter().find(|child| child.0 == token);
+            // Different characters can share their first token. This branch
+            // also writes the original character into the path.
+            let known = nodes[at]
+                .children
+                .iter()
+                .find(|child| child.0 == token && child.1 == character);
             at = match known {
                 Some(child) => child.2,
                 None => {
@@ -620,6 +625,35 @@ mod tests {
             "{} {separately}",
             toy.extended
         );
+    }
+
+    #[test]
+    fn characters_sharing_a_first_token_keep_their_spelling_and_score() {
+        let spelling = |step, tokens| Edge {
+            to: 1,
+            step,
+            tokens,
+        };
+        let graph = [vec![
+            spelling(0, vec![(30, Some('一')), (31, Some('番'))]),
+            spelling(1, vec![(32, Some('①')), (33, None), (31, Some('番'))]),
+            spelling(2, vec![(32, Some('Ⅰ')), (34, None), (31, Some('番'))]),
+            spelling(3, vec![(32, Some('Ⅰ')), (34, None), (35, Some('号'))]),
+        ]];
+        let mut toy = Toy::new(Vec::new());
+        let first = toy.following(&[]);
+        let (found, decoded) = search(&mut toy, first, None, &graph, &bounds(8, 8)).unwrap();
+        assert_eq!(found.len(), graph[0].len());
+        for edge in &graph[0] {
+            let path = found.iter().find(|path| path.steps == [edge.step]).unwrap();
+            let text: String = edge.tokens.iter().filter_map(|t| t.1).collect();
+            let tokens: Vec<_> = edge.tokens.iter().map(|t| t.0).collect();
+            assert_eq!(path.text, text);
+            assert!((path.neural - toy.likelihood(&tokens)).abs() < 1e-3);
+        }
+        // Both spellings beginning with Ⅰ share its two tokens.
+        assert_eq!(decoded, 9);
+        assert!(toy.texts.is_empty());
     }
 
     #[test]
