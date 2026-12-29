@@ -370,9 +370,14 @@ impl Settings {
                 .dictionary
                 .page
                 .as_ref()
-                .and_then(|p| p.dictionaries.iter().find(|d| Some(d.index) == selected))
-                .map(|d| d.name.as_str())
-                .unwrap_or("Kanade 手動登録（自動作成）");
+                .and_then(|page| {
+                    let info = page
+                        .dictionaries
+                        .iter()
+                        .find(|d| Some(d.index) == selected)?;
+                    Some(dictionary::dictionary_label(page, info))
+                })
+                .unwrap_or_else(|| "Kanade 手動登録（自動作成）".into());
             form = form.child(
                 button(
                     "dictionary-target",
@@ -714,9 +719,10 @@ impl Settings {
             if !page.dictionaries.is_empty() {
                 body=body.child(section("辞書").child(div().id("dictionary-names").max_h(px(140.)).overflow_y_scroll().flex().flex_col().gap_2().children(page.dictionaries.iter().map(|d|{
                 let info=d.clone(); let deletion=Edit::DeleteDictionary{revision:revision.clone(),dictionary_index:d.index};
-                let message=format!("「{}」と、その中の{}件の単語を削除します。この操作は取り消せません。",d.name,d.entries);
+                let name = dictionary::dictionary_label(page, d);
+                let message=format!("「{name}」と、その中の{}件の単語を削除します。この操作は取り消せません。",d.entries);
                 card().p_3().flex_row().flex_wrap().gap_2().items_center()
-                    .child(div().flex_1().min_w_0().child(format!("{}（{}件）",d.name,d.entries)))
+                    .child(div().flex_1().min_w_0().child(format!("{name}（{}件）",d.entries)))
                     .child(button(("dictionary-rename",d.index as u64),"名前を変更…","辞書名を変更する").inactive(!available || !no_draft).on_click(cx.listener(move |this,_,window,cx| {if let Some(page)=&this.dictionary.page {this.edit_dictionary_draft(Draft::dictionary(page,Some(&info)),window,cx);}})))
                     .child(button(("dictionary-delete",d.index as u64),"削除…","辞書の削除を確認する").inactive(!available || !no_draft).on_click(cx.listener(move |this,_,_,cx|{if this.dictionary.available() && this.dictionary.editor.as_ref().is_none_or(|e|e.frozen) {this.dictionary.confirm_delete=Some((deletion.clone(),message.clone()));cx.notify();}})))
             }))));
@@ -743,16 +749,16 @@ impl Settings {
                             dictionary_index: entry.dictionary_index,
                             entry_index: entry.entry_index,
                         };
-                        let message = format!(
-                            "「{} → {}」を辞書から削除します。この操作は取り消せません。",
-                            entry.reading, entry.value
-                        );
                         let dict = page
                             .dictionaries
                             .iter()
                             .find(|d| d.index == entry.dictionary_index)
-                            .map(|d| d.name.clone())
+                            .map(|d| dictionary::dictionary_label(page, d))
                             .unwrap_or_default();
+                        let message = format!(
+                            "「{dict}」から「{} → {}」を削除します。この操作は取り消せません。",
+                            entry.reading, entry.value
+                        );
                         card()
                             .p_3()
                             .gap_2()

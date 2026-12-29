@@ -206,7 +206,55 @@ fn text(value: &str, required: bool) -> Result<(), Error> {
     }
     Ok(())
 }
-fn value(entry: NewEntry, target: &mut pb::user_dictionary::Entry) -> Result<(), Error> {
+// Mozc's UserDictionary::AddEntry applies NormalizeReading and then
+// NormalizeVoicedSoundMark. Only comparisons use this form, never storage.
+fn normalized_reading(reading: &str) -> impl Iterator<Item = char> {
+    // U+FF61..=U+FF9F, with the katakana-to-hiragana step folded in.
+    const KANA: [char; 63] = [
+        '。', '「', '」', '、', '・', 'を', 'ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ', 'ゃ', 'ゅ', 'ょ', 'っ',
+        'ー', 'あ', 'い', 'う', 'え', 'お', 'か', 'き', 'く', 'け', 'こ', 'さ', 'し', 'す', 'せ',
+        'そ', 'た', 'ち', 'つ', 'て', 'と', 'な', 'に', 'ぬ', 'ね', 'の', 'は', 'ひ', 'ふ', 'へ',
+        'ほ', 'ま', 'み', 'む', 'め', 'も', 'や', 'ゆ', 'よ', 'ら', 'り', 'る', 'れ', 'ろ', 'わ',
+        'ん', '゛', '゜',
+    ];
+    let mut chars = reading.chars().peekable();
+    std::iter::from_fn(move || {
+        let c = chars.next()?;
+        Some(match c {
+            'う' | 'ウ' | 'ｳ' if chars.next_if(|&mark| matches!(mark, '゛' | 'ﾞ')).is_some() => {
+                'ゔ'
+            }
+            '｡'..='ﾟ' => {
+                let kana = KANA[c as usize - '｡' as usize];
+                match c {
+                    'ｶ'..='ﾄ' | 'ﾊ'..='ﾎ' if chars.next_if_eq(&'ﾞ').is_some() => {
+                        char::from_u32(kana as u32 + 1).unwrap()
+                    }
+                    'ﾊ'..='ﾎ' if chars.next_if_eq(&'ﾟ').is_some() => {
+                        char::from_u32(kana as u32 + 2).unwrap()
+                    }
+                    _ => kana,
+                }
+            }
+            'ァ'..='ヴ' => char::from_u32(c as u32 - 0x60).unwrap(),
+            // fullwidthascii-halfwidthascii.tsv uses these punctuation variants.
+            '　' => ' ',
+            '”' => '"',
+            '’' => '\'',
+            '−' => '-',
+            '￥' => '\\',
+            '〜' => '~',
+            '＂' | '＇' | '－' | '＼' | '～' => c,
+            '！'..='～' => char::from_u32(c as u32 - 0xfee0).unwrap(),
+            _ => c,
+        })
+    })
+}
+fn upsert_entry(
+    dictionary: &mut pb::UserDictionary,
+    entry_index: Option<u32>,
+    entry: NewEntry,
+) -> Result<(), Error> {
     text(&entry.reading, true)?;
     text(&entry.value, true)?;
     text(&entry.comment, false)?;
@@ -219,14 +267,45 @@ fn value(entry: NewEntry, target: &mut pb::user_dictionary::Entry) -> Result<(),
     if pos == pb::user_dictionary::PosType::NoPos {
         return Err(Error::Invalid);
     }
+    let same_word = |old: &pb::user_dictionary::Entry| {
+        old.pos == Some(pos as i32)
+            && old.value() == entry.value
+            && normalized_reading(old.key()).eq(normalized_reading(&entry.reading))
+    };
+    let entries = &mut dictionary.entries;
+    let target = if let Some(index) = entry_index {
+        let index = index as usize;
+        let current = entries.get(index).ok_or(Error::Invalid)?;
+        // An existing duplicate can still change its comment or reading style.
+        if !same_word(current) && entries.iter().any(same_word) {
+            return Err(Error::Invalid);
+        }
+        &mut entries[index]
+    } else if let Some(old) = entries.iter_mut().find(|old| same_word(old)) {
+        old.comment = Some(entry.comment);
+        return Ok(());
+    } else {
+        entries.push_mut(Default::default())
+    };
     target.key = Some(entry.reading);
     target.value = Some(entry.value);
     target.pos = Some(pos as i32);
     target.comment = Some(entry.comment);
     Ok(())
 }
+fn check_name(
+    storage: &pb::UserDictionaryStorage,
+    name: &str,
+    current: Option<&str>,
+) -> Result<(), Error> {
+    text(name, true)?;
+    if current != Some(name) && storage.dictionaries.iter().any(|d| d.name() == name) {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
 fn create(storage: &mut pb::UserDictionaryStorage, name: String) -> Result<usize, Error> {
-    text(&name, true)?;
+    check_name(storage, &name, None)?;
     if storage.dictionaries.len() >= 100 {
         return Err(Error::Invalid);
     }
@@ -266,27 +345,7 @@ fn apply(storage: &mut pb::UserDictionaryStorage, edit: Edit) -> Result<(), Erro
                 },
             };
             let dictionary = storage.dictionaries.get_mut(index).ok_or(Error::Invalid)?;
-            if let Some(index) = entry_index {
-                value(
-                    entry,
-                    dictionary
-                        .entries
-                        .get_mut(index as usize)
-                        .ok_or(Error::Invalid)?,
-                )?;
-            } else {
-                let mut new = pb::user_dictionary::Entry::default();
-                value(entry, &mut new)?;
-                if let Some(old) = dictionary
-                    .entries
-                    .iter_mut()
-                    .find(|old| old.key == new.key && old.value == new.value && old.pos == new.pos)
-                {
-                    old.comment = new.comment;
-                } else {
-                    dictionary.entries.push(new);
-                }
-            }
+            upsert_entry(dictionary, entry_index, entry)?;
         }
         Edit::Delete {
             dictionary_index,
@@ -310,12 +369,10 @@ fn apply(storage: &mut pb::UserDictionaryStorage, edit: Edit) -> Result<(), Erro
             name,
             ..
         } => {
-            text(&name, true)?;
-            storage
-                .dictionaries
-                .get_mut(dictionary_index as usize)
-                .ok_or(Error::Invalid)?
-                .name = Some(name);
+            let index = dictionary_index as usize;
+            let current = storage.dictionaries.get(index).ok_or(Error::Invalid)?;
+            check_name(storage, &name, current.name.as_deref())?;
+            storage.dictionaries[index].name = Some(name);
         }
         Edit::DeleteDictionary {
             dictionary_index, ..
@@ -356,6 +413,159 @@ mod tests {
         let result = read(profile, 0).unwrap();
         assert_eq!(result.revision, prepared.revision());
         result
+    }
+    fn word(page: &Page, index: Option<u32>, reading: &str, comment: &str) -> Edit {
+        Edit::Upsert {
+            revision: page.revision.clone(),
+            dictionary_index: Some(0),
+            entry_index: index,
+            entry: NewEntry {
+                reading: reading.into(),
+                comment: comment.into(),
+                ..entry()
+            },
+        }
+    }
+    fn assert_rejected(profile: &Path, edit: Edit) {
+        let path = profile.join("user_dictionary.db");
+        let original = std::fs::read(&path).unwrap();
+        assert!(matches!(prepare(profile, edit), Err(Error::Invalid)));
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+    #[test]
+    fn equivalent_readings_update_only_the_first_comment_and_keep_the_stored_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        let mut page = commit(profile, upsert(read(profile, 0).unwrap().revision));
+        for (reading, comment) in [("カナデ", "first"), ("ｶﾅﾃﾞ", "second")] {
+            page = commit(profile, word(&page, None, reading, comment));
+            assert_eq!(page.total, 1);
+            assert_eq!(page.entries[0].reading, "かなで");
+            assert_eq!(page.entries[0].comment, comment);
+        }
+
+        let mixed = "ｳﾞｧﾝﾊﾟｲｱ･Ａ１〜";
+        page = commit(profile, word(&page, None, mixed, ""));
+        page = commit(profile, word(&page, None, "う゛ぁんぱいあ・A1~", "updated"));
+        assert_eq!(page.total, 2);
+        assert_eq!(page.entries[1].reading, mixed);
+        assert_eq!(page.entries[1].comment, "updated");
+        assert_rejected(profile, word(&page, Some(1), "ｶﾅﾃﾞ", "collision"));
+    }
+    #[test]
+    fn reading_comparisons_follow_mozc_punctuation_and_voicing_rules() {
+        for (input, expected) in [
+            ("｡｢｣､･ｰｦﾞﾜﾞ", "。「」、・ーを゛わ゛"),
+            ("ｶﾞｻﾞﾁﾞﾂﾞﾎﾞﾍﾟｳﾞヴう゛", "がざぢづぼぺゔゔゔ"),
+            ("Ａａ０１＠＆＝｜”’−￥〜", "Aa01@&=|\"'-\\~"),
+            ("＂＇－＼～ヵヶか゛", "＂＇－＼～ヵヶか゛"),
+        ] {
+            assert_eq!(normalized_reading(input).collect::<String>(), expected);
+        }
+    }
+    #[test]
+    fn equivalent_readings_with_distinct_spellings_or_parts_of_speech_are_kept() {
+        let mut dictionary = pb::UserDictionary::default();
+        upsert_entry(&mut dictionary, None, entry()).unwrap();
+        let mut other = entry();
+        other.reading = "カナデ".into();
+        other.value = "Other".into();
+        upsert_entry(&mut dictionary, None, other).unwrap();
+        let mut proper = entry();
+        proper.reading = "ｶﾅﾃﾞ".into();
+        proper.pos = "proper_noun".into();
+        upsert_entry(&mut dictionary, None, proper).unwrap();
+        assert_eq!(dictionary.entries.len(), 3);
+    }
+    #[test]
+    fn dictionary_names_must_be_unique_on_creation_and_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        let first = commit(profile, upsert(read(profile, 0).unwrap().revision));
+        let create = |revision| Edit::CreateDictionary {
+            revision,
+            name: "Second".into(),
+        };
+        let page = commit(profile, create(first.revision));
+        assert_rejected(profile, create(page.revision.clone()));
+        assert_rejected(
+            profile,
+            Edit::RenameDictionary {
+                revision: page.revision.clone(),
+                dictionary_index: 0,
+                name: "Second".into(),
+            },
+        );
+        let unchanged = commit(
+            profile,
+            Edit::RenameDictionary {
+                revision: page.revision.clone(),
+                dictionary_index: 1,
+                name: "Second".into(),
+            },
+        );
+        assert_eq!(unchanged, page);
+    }
+    #[test]
+    fn legacy_duplicates_remain_individually_editable_and_deletable() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path();
+        commit(profile, upsert(read(profile, 0).unwrap().revision));
+        let (_, mut storage) = load(profile).unwrap();
+        let mut duplicate = storage.dictionaries[0].entries[0].clone();
+        duplicate.key = Some("カナデ".into());
+        storage.dictionaries[0].entries.push(duplicate);
+        for id in [2, 3] {
+            storage.dictionaries.push(pb::UserDictionary {
+                id: Some(id),
+                name: storage.dictionaries[0].name.clone(),
+                entries: vec![],
+            });
+        }
+        std::fs::write(profile.join("user_dictionary.db"), storage.encode_to_vec()).unwrap();
+        let page = read(profile, 0).unwrap();
+        let page = commit(profile, word(&page, None, "ｶﾅﾃﾞ", "first"));
+        let page = commit(profile, word(&page, Some(1), "ｶﾅﾃﾞ", "second"));
+        assert_eq!(page.total, 2);
+        assert_eq!(page.entries[0].comment, "first");
+        assert_eq!(page.entries[1].comment, "second");
+        assert_eq!(page.entries[1].reading, "ｶﾅﾃﾞ");
+        let page = commit(
+            profile,
+            Edit::Delete {
+                revision: page.revision,
+                dictionary_index: 0,
+                entry_index: 0,
+            },
+        );
+        assert_eq!(page.total, 1);
+        assert_eq!(page.entries[0].comment, "second");
+        let page = commit(
+            profile,
+            Edit::RenameDictionary {
+                revision: page.revision,
+                dictionary_index: 1,
+                name: page.dictionaries[1].name.clone(),
+            },
+        );
+        let page = commit(
+            profile,
+            Edit::RenameDictionary {
+                revision: page.revision,
+                dictionary_index: 2,
+                name: "Renamed".into(),
+            },
+        );
+        let page = commit(
+            profile,
+            Edit::DeleteDictionary {
+                revision: page.revision,
+                dictionary_index: 1,
+            },
+        );
+        assert_eq!(page.dictionaries.len(), 2);
+        assert_eq!(page.dictionaries[1].name, "Renamed");
+        assert_eq!(page.total, 1);
     }
     #[test]
     fn cancellation_conflicts_and_writer_lock_leave_the_published_file_unchanged() {

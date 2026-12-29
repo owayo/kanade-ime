@@ -5,6 +5,20 @@ pub use kanade_mozc::dictionary::{DictionaryInfo, Edit, Entry, NewEntry, Page};
 use serde::Deserialize;
 
 pub const PAGE_SIZE: u32 = 50;
+
+/// The index belongs to this revision. Never include it in a rename request.
+pub fn dictionary_label(page: &Page, info: &DictionaryInfo) -> String {
+    if page
+        .dictionaries
+        .iter()
+        .any(|d| d.index != info.index && d.name == info.name)
+    {
+        format!("{}（辞書 {}）", info.name, u64::from(info.index) + 1)
+    } else {
+        info.name.clone()
+    }
+}
+
 pub const PARTS_OF_SPEECH: &[(&str, &str)] = &[
     ("noun", "名詞"),
     ("proper_noun", "固有名詞"),
@@ -96,10 +110,19 @@ impl Draft {
             Target::CreateDictionary | Target::RenameDictionary(_) if !text(&self.name, true) => {
                 return Err("辞書名を300バイト以内で入力してください。改行は使えません。");
             }
-            Target::RenameDictionary(i) if !page.dictionaries.iter().any(|d| d.index == i) => {
-                return Err("辞書が見つかりません。一覧を更新してください。");
+            Target::CreateDictionary | Target::RenameDictionary(_) => {
+                if let Target::RenameDictionary(index) = self.target {
+                    let Some(current) = page.dictionaries.iter().find(|d| d.index == index) else {
+                        return Err("辞書が見つかりません。一覧を更新してください。");
+                    };
+                    if current.name == self.name {
+                        return Ok(());
+                    }
+                }
+                if page.dictionaries.iter().any(|d| d.name == self.name) {
+                    return Err("この辞書名はすでに使われています。別の名前を入力してください。");
+                }
             }
-            _ => {}
         }
         Ok(())
     }
@@ -287,6 +310,26 @@ mod tests {
             offset: 0,
             total: 0,
         }
+    }
+    #[test]
+    fn legacy_duplicate_names_are_numbered_only_for_display() {
+        let mut page = page();
+        assert_eq!(dictionary_label(&page, &page.dictionaries[0]), "Notes");
+        page.dictionaries.push(DictionaryInfo {
+            index: 4,
+            name: "Notes".into(),
+            entries: 0,
+        });
+        let [first, second] = page.dictionaries.as_slice() else {
+            unreachable!()
+        };
+        assert_eq!(dictionary_label(&page, first), "Notes（辞書 4）");
+        assert_eq!(dictionary_label(&page, second), "Notes（辞書 5）");
+        let mut draft = Draft::dictionary(&page, Some(first));
+        assert_eq!(draft.name, "Notes");
+        assert!(draft.validate(&page).is_ok());
+        draft.target = Target::CreateDictionary;
+        assert!(draft.validate(&page).is_err());
     }
     #[test]
     fn editing_binds_revision_indices_and_preserves_unlisted_part_of_speech() {
