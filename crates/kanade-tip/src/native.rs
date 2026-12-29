@@ -1017,15 +1017,13 @@ impl Shared {
         if let Ok(mut window) = self.window.try_borrow_mut() {
             if window
                 .as_ref()
-                .is_some_and(|w| !w.owned_by(self.owner.get()))
+                .is_none_or(|w| !w.owned_by(self.owner.get()))
             {
-                window.take();
-            }
-            if window.is_none() {
                 let weak = Rc::downgrade(self);
                 let polling = weak.clone();
                 *window = CandidateWindow::new(
                     self.owner.get(),
+                    window.take(),
                     move |handle| {
                         if let Some(s) = weak.upgrade() {
                             s.choose(handle);

@@ -92,12 +92,7 @@ struct Paint {
     _guard: ModuleGuard,
     page: RefCell<Option<Rc<DisplayPage>>>,
     pressed: Cell<Option<ipc::CandidateHandle>>,
-    factory: ID2D1Factory,
-    text: RefCell<IDWriteTextFormat>,
-    font_size: Cell<f32>,
-    footer: IDWriteTextFormat,
-    badge: IDWriteTextFormat,
-    fonts: IDWriteFactory,
+    drawing: Rc<CandidateDrawing>,
     target: RefCell<Option<RenderResources>>,
     paint_failed: Cell<bool>,
     select: Box<dyn Fn(ipc::CandidateHandle)>,
@@ -106,6 +101,42 @@ struct Paint {
     timer: Cell<usize>,
     once: Cell<bool>,
 }
+
+// These resources belong to the TSF thread, not to a particular owner HWND.
+// Keep them only as long as the popup chain, so they drop before DLL unload.
+struct CandidateDrawing {
+    factory: ID2D1Factory,
+    fonts: IDWriteFactory,
+    text: RefCell<IDWriteTextFormat>,
+    font_size: Cell<f32>,
+    footer: IDWriteTextFormat,
+    badge: IDWriteTextFormat,
+}
+
+impl CandidateDrawing {
+    fn new() -> Result<Self> {
+        let factory =
+            unsafe { D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+        let fonts: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let font_size = 17.0;
+        let text = text_format(&fonts, font_size)?;
+        let footer = text_format(&fonts, 13.0)?;
+        let badge = text_format(&fonts, 13.0)?;
+        unsafe {
+            badge.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            badge.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        }
+        Ok(Self {
+            factory,
+            fonts,
+            text: RefCell::new(text),
+            font_size: Cell::new(font_size),
+            footer,
+            badge,
+        })
+    }
+}
+
 fn text_format(fonts: &IDWriteFactory, size: f32) -> Result<IDWriteTextFormat> {
     unsafe {
         let format = fonts.CreateTextFormat(
@@ -132,9 +163,15 @@ fn text_format(fonts: &IDWriteFactory, size: f32) -> Result<IDWriteTextFormat> {
 impl CandidateWindow {
     pub fn new(
         owner: HWND,
+        previous: Option<Self>,
         select: impl Fn(ipc::CandidateHandle) + 'static,
         poll: impl Fn(bool) + 'static,
     ) -> Result<Self> {
+        // Drop the old window before locking CLASS_USERS. Its destructor locks it too.
+        let drawing = match previous {
+            Some(window) => window.state.drawing.clone(),
+            None => Rc::new(CandidateDrawing::new()?),
+        };
         let module = HINSTANCE(MODULE.load(Ordering::Acquire) as *mut c_void);
         let mut users = CLASS_USERS.lock().map_err(|_| failure())?;
         if *users == 0 {
@@ -150,27 +187,11 @@ impl CandidateWindow {
                 return Err(Error::from_thread());
             }
         }
-        let factory =
-            unsafe { D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
-        let fonts: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
-        let font_size = 17.0;
-        let text = text_format(&fonts, font_size)?;
-        let footer = text_format(&fonts, 13.0)?;
-        let badge = text_format(&fonts, 13.0)?;
-        unsafe {
-            badge.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            badge.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-        }
         let state = Rc::new(Paint {
             _guard: ModuleGuard::new(),
             page: RefCell::default(),
             pressed: Cell::new(None),
-            factory,
-            text: RefCell::new(text),
-            font_size: Cell::new(font_size),
-            footer,
-            badge,
-            fonts,
+            drawing,
             target: RefCell::new(None),
             paint_failed: Cell::new(false),
             select: Box::new(select),
@@ -203,10 +224,11 @@ impl CandidateWindow {
     }
     pub fn show(&mut self, page: &ipc::CandidatePage, caret: RECT) -> Result<()> {
         let font_size = page.font_size.clamp(12.0, 40.0);
-        if self.state.font_size.get() != font_size {
-            let text = text_format(&self.state.fonts, font_size)?;
-            *self.state.text.try_borrow_mut().map_err(|_| failure())? = text;
-            self.state.font_size.set(font_size);
+        let drawing = &self.state.drawing;
+        if drawing.font_size.get() != font_size {
+            let text = text_format(&drawing.fonts, font_size)?;
+            *drawing.text.try_borrow_mut().map_err(|_| failure())? = text;
+            drawing.font_size.set(font_size);
         }
         self.state.update_page(page)?;
         let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
@@ -385,7 +407,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 unsafe { Rc::increment_strong_count(state) };
                 let state = unsafe { Rc::from_raw(state) };
                 let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f64 / 96.0;
-                let row_height = f64::from(state.font_size.get()) + 19.0;
+                let row_height = f64::from(state.drawing.font_size.get()) + 19.0;
                 let row = (((l.0 >> 16) & 0xffff) as f64 / scale / row_height) as usize;
                 let handle = state
                     .page
@@ -428,19 +450,32 @@ impl Paint {
         self.page.take();
     }
 
+    fn target_properties(dpi: f32) -> D2D1_RENDER_TARGET_PROPERTIES {
+        D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            dpiX: dpi,
+            dpiY: dpi,
+            ..Default::default()
+        }
+    }
+
     fn create_target(&self, hwnd: HWND) -> Result<RenderResources> {
+        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
+        self.create_target_with(hwnd, Self::target_properties(dpi))
+    }
+
+    fn create_target_with(
+        &self,
+        hwnd: HWND,
+        properties: D2D1_RENDER_TARGET_PROPERTIES,
+    ) -> Result<RenderResources> {
         let mut rect = RECT::default();
         unsafe {
             GetClientRect(hwnd, &mut rect)?;
         }
-        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
         let target = unsafe {
-            self.factory.CreateHwndRenderTarget(
-                &D2D1_RENDER_TARGET_PROPERTIES {
-                    dpiX: dpi,
-                    dpiY: dpi,
-                    ..Default::default()
-                },
+            self.drawing.factory.CreateHwndRenderTarget(
+                &properties,
                 &D2D1_HWND_RENDER_TARGET_PROPERTIES {
                     hwnd,
                     pixelSize: D2D_SIZE_U {
@@ -491,15 +526,25 @@ impl Paint {
         if target.is_none() {
             *target = Some(self.create_target(hwnd)?);
         }
+        let resources = target.as_ref().ok_or_else(failure)?;
+        let text = self.drawing.text.try_borrow().map_err(|_| failure())?;
+        unsafe { resources.target.BeginDraw() };
+        self.draw_page(resources, &page, &text);
+        let result = unsafe { resources.target.EndDraw(None, None) };
+        if result.is_err() {
+            target.take();
+        }
+        result
+    }
+
+    fn draw_page(&self, resources: &RenderResources, page: &DisplayPage, text: &IDWriteTextFormat) {
         let RenderResources {
             target: rt,
             ink,
             accent,
-        } = target.as_ref().ok_or_else(failure)?;
-        let text_format = self.text.try_borrow().map_err(|_| failure())?;
-        let row_height = self.font_size.get() + 19.0;
+        } = resources;
+        let row_height = self.drawing.font_size.get() + 19.0;
         unsafe {
-            rt.BeginDraw();
             rt.Clear(Some(&D2D1_COLOR_F {
                 r: 0.99,
                 g: 0.99,
@@ -536,7 +581,7 @@ impl Paint {
                     rt.DrawRoundedRectangle(&badge, ink, 1.0, None);
                     rt.DrawText(
                         &[b'A' as u16, b'I' as u16],
-                        &self.badge,
+                        &self.drawing.badge,
                         &badge.rect,
                         ink,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -548,7 +593,7 @@ impl Paint {
             unsafe {
                 rt.DrawText(
                     &item.label,
-                    &*text_format,
+                    text,
                     &rect,
                     ink,
                     D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
@@ -560,7 +605,7 @@ impl Paint {
         unsafe {
             rt.DrawText(
                 &page.footer,
-                &self.footer,
+                &self.drawing.footer,
                 &D2D_RECT_F {
                     left: 10.0,
                     top,
@@ -572,11 +617,6 @@ impl Paint {
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         }
-        let result = unsafe { rt.EndDraw(None, None) };
-        if result.is_err() {
-            target.take();
-        }
-        result
     }
 }
 
@@ -585,7 +625,8 @@ impl Paint {
 fn a_mouse_click_uses_the_handle_from_the_pressed_page() -> Result<()> {
     let clicked = Rc::new(Cell::new(None));
     let capture = clicked.clone();
-    let window = CandidateWindow::new(HWND::default(), move |h| capture.set(Some(h)), |_| {})?;
+    let window =
+        CandidateWindow::new(HWND::default(), None, move |h| capture.set(Some(h)), |_| {})?;
     let mut handle = ipc::CandidateHandle {
         session_epoch: 1,
         candidate_revision: 1,
@@ -651,6 +692,59 @@ mod tests {
     }
 
     #[test]
+    fn popup_requests_software_rendering_at_each_dpi() {
+        for dpi in [96.0, 192.0] {
+            let properties = Paint::target_properties(dpi);
+            assert_eq!(properties.r#type, D2D1_RENDER_TARGET_TYPE_SOFTWARE);
+            assert_eq!((properties.dpiX, properties.dpiY), (dpi, dpi));
+        }
+    }
+
+    #[test]
+    fn owner_change_keeps_factories_and_formats_but_replaces_the_target() -> Result<()> {
+        host::hidden_desktop(|| {
+            let owner = CandidateWindow::new(HWND::default(), None, |_| {}, |_| {})?;
+            let shared = Shared::new();
+            let mut page = nine_rows();
+            page.font_size = 40.0;
+            shared.show(&page);
+            let (old_state, drawing, text, target) = {
+                let slot = shared.window.borrow();
+                let window = slot.as_ref().ok_or_else(failure)?;
+                window.state.draw(window.hwnd)?;
+                let state = &window.state;
+                (
+                    Rc::downgrade(state),
+                    state.drawing.clone(),
+                    state.drawing.text.borrow().clone(),
+                    state
+                        .target
+                        .borrow()
+                        .as_ref()
+                        .ok_or_else(failure)?
+                        .target
+                        .clone(),
+                )
+            };
+            shared.owner.set(owner.hwnd);
+            shared.show(&page);
+            assert!(old_state.upgrade().is_none());
+            let slot = shared.window.borrow();
+            let window = slot.as_ref().ok_or_else(failure)?;
+            assert!(window.owned_by(owner.hwnd));
+            let after = &window.state;
+            after.draw(window.hwnd)?;
+            assert!(Rc::ptr_eq(&drawing, &after.drawing));
+            assert_eq!(text, *after.drawing.text.borrow());
+            assert_ne!(
+                target,
+                after.target.borrow().as_ref().ok_or_else(failure)?.target,
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
     fn labels_track_only_visible_text_and_leave_selection_and_badges_live() -> Result<()> {
         STATS.take();
         let mut page = nine_rows();
@@ -712,7 +806,7 @@ mod tests {
     #[test]
     fn popup_reuses_brushes_until_resize_dpi_change_or_draw_failure() -> Result<()> {
         host::hidden_desktop(|| unsafe {
-            let mut window = CandidateWindow::new(HWND::default(), |_| {}, |_| {})?;
+            let mut window = CandidateWindow::new(HWND::default(), None, |_| {}, |_| {})?;
             let mut page = nine_rows();
             page.items.truncate(2);
             let mut caret = RECT::default();
@@ -732,7 +826,7 @@ mod tests {
             page.font_size = 24.0;
             window.show(&page, caret)?;
             window.state.draw(window.hwnd)?;
-            assert_eq!(window.state.text.borrow().GetFontSize(), 24.0);
+            assert_eq!(window.state.drawing.text.borrow().GetFontSize(), 24.0);
             assert_eq!(STATS.get().brushes, 2);
             assert_eq!(STATS.get().labels, 0);
 
@@ -787,7 +881,7 @@ mod tests {
     #[test]
     fn popup_repaints_after_one_draw_failure_without_a_page_update() -> Result<()> {
         host::hidden_desktop(|| unsafe {
-            let mut window = CandidateWindow::new(HWND::default(), |_| {}, |_| {})?;
+            let mut window = CandidateWindow::new(HWND::default(), None, |_| {}, |_| {})?;
             window.show(&nine_rows(), RECT::default())?;
             fail_pending_paint(&window)?;
             assert!(GetUpdateRect(window.hwnd, None, false).as_bool());
@@ -801,7 +895,7 @@ mod tests {
     #[test]
     fn popup_stops_after_two_draw_failures_and_retries_on_a_new_page() -> Result<()> {
         host::hidden_desktop(|| unsafe {
-            let mut window = CandidateWindow::new(HWND::default(), |_| {}, |_| {})?;
+            let mut window = CandidateWindow::new(HWND::default(), None, |_| {}, |_| {})?;
             let mut page = nine_rows();
             window.show(&page, RECT::default())?;
             fail_pending_paint(&window)?;
@@ -896,12 +990,222 @@ mod tests {
         Ok((unsafe { GetGuiResources(process, GR_GDIOBJECTS) }, handles))
     }
 
+    // Read the synthetic drawing surface directly. A hidden desktop may not present it.
+    fn pixels(source: HDC, width: i32, height: i32) -> Result<Vec<[u8; 4]>> {
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = vec![[0; 4]; (width * height) as usize];
+        unsafe {
+            let memory = CreateCompatibleDC(Some(source));
+            let bitmap = CreateCompatibleBitmap(source, width, height);
+            let old = SelectObject(memory, bitmap.into());
+            let copied = BitBlt(memory, 0, 0, width, height, Some(source), 0, 0, SRCCOPY);
+            SelectObject(memory, old);
+            let lines = GetDIBits(
+                memory,
+                bitmap,
+                0,
+                height as u32,
+                Some(pixels.as_mut_ptr().cast()),
+                &mut info,
+                DIB_RGB_COLORS,
+            );
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(memory);
+            copied?;
+            assert_eq!(lines, height);
+        }
+        Ok(pixels)
+    }
+
+    fn popup_pixels(
+        window: &CandidateWindow,
+        properties: D2D1_RENDER_TARGET_PROPERTIES,
+        width: i32,
+        height: i32,
+    ) -> Result<Vec<[u8; 4]>> {
+        let state = &window.state;
+        let resources = state.create_target_with(window.hwnd, properties)?;
+        let interop: ID2D1GdiInteropRenderTarget = resources.target.cast()?;
+        let current = state.page.borrow().clone().ok_or_else(failure)?;
+        unsafe {
+            resources.target.BeginDraw();
+            state.draw_page(&resources, &current, &state.drawing.text.borrow());
+            let image = interop.GetDC(D2D1_DC_INITIALIZE_MODE_COPY).and_then(|dc| {
+                let image = pixels(dc, width, height);
+                interop.ReleaseDC(None)?;
+                image
+            });
+            resources.target.EndDraw(None, None)?;
+            image
+        }
+    }
+
+    #[test]
+    #[ignore = "compares default and software Direct2D rendering on a hidden Windows desktop"]
+    fn compare_popup_pixels() -> Result<()> {
+        host::hidden_desktop(|| {
+            let mut page = nine_rows();
+            page.items.truncate(2);
+            let first = page.items.first_mut().ok_or_else(failure)?;
+            first.value = "😀".into();
+            first.annotation = "絵文字".into();
+            first.ai_recommended = true;
+            page.selected = 0;
+            let mut window = CandidateWindow::new(HWND::default(), None, |_| {}, |_| {})?;
+            for size in [12, 17, 40] {
+                page.font_size = size as f32;
+                window.show(&page, RECT::default())?;
+                for scale in [1, 2] {
+                    let row = (size + 19) * scale;
+                    let width = 520 * scale;
+                    let height = 2 * row + 34 * scale;
+                    unsafe {
+                        SetWindowPos(
+                            window.hwnd,
+                            Some(HWND_TOPMOST),
+                            0,
+                            0,
+                            width,
+                            height,
+                            SWP_NOACTIVATE,
+                        )?;
+                    }
+                    let render = |properties| popup_pixels(&window, properties, width, height);
+                    let software = D2D1_RENDER_TARGET_PROPERTIES {
+                        usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
+                        ..Paint::target_properties((96 * scale) as f32)
+                    };
+                    let default = render(D2D1_RENDER_TARGET_PROPERTIES {
+                        r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                        ..software
+                    })?;
+                    let actual = render(software)?;
+                    let delta =
+                        default
+                            .iter()
+                            .zip(&actual)
+                            .map(|([b, g, r, _], [bb, gg, rr, _])| {
+                                b.abs_diff(*bb).max(g.abs_diff(*gg)).max(r.abs_diff(*rr))
+                            });
+                    let changed = delta.clone().filter(|d| *d > 0).count();
+                    let above_one = delta.clone().filter(|d| *d > 1).count();
+                    let max = delta.max().unwrap_or_default();
+                    eprintln!(
+                        "font={size} scale={scale} changed={changed}/{} above_one={above_one} max={max}",
+                        actual.len()
+                    );
+                    // Allow a rounding step in solid fills and limited differences
+                    // at antialiased edges (at most 0.2% of all pixels).
+                    assert!(above_one * 500 <= actual.len() && max <= 32);
+
+                    // Identical images are insufficient if the surface came back blank.
+                    let selected = actual.iter().take((row * width) as usize);
+                    let yellow = selected
+                        .clone()
+                        .filter(|[b, g, r, _]| *r > 200 && *g > 120 && *b < 100)
+                        .count();
+                    let blue = selected
+                        .clone()
+                        .filter(|[b, g, r, _]| *b > 248 && *g > 230 && *r < 238)
+                        .count();
+                    let badge_ink = selected
+                        .enumerate()
+                        .filter(|(i, [b, g, r, _])| {
+                            let x = *i as i32 % width;
+                            let y = *i as i32 / width;
+                            (x - (width - 27 * scale)).abs() <= 10 * scale
+                                && (y - row / 2).abs() <= 6 * scale
+                                && *r < 120
+                                && *g < 120
+                                && *b < 120
+                        })
+                        .count();
+                    assert!(yellow > 0 && blue > (row * width / 2) as usize && badge_ink > 0);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn measure_popup_creation(legacy: bool) -> Result<()> {
+        use std::time::Instant;
+        host::hidden_desktop(move || {
+            let page = nine_rows();
+            let display = |owner, mut previous: Option<CandidateWindow>| -> Result<_> {
+                let start = Instant::now();
+                if legacy {
+                    drop(previous.take());
+                }
+                let mut window = CandidateWindow::new(owner, previous, |_| {}, |_| {})?;
+                window.show(&page, RECT::default())?;
+                assert!(window.state.target.borrow().is_none());
+                if legacy {
+                    let dpi = unsafe { GetDpiForWindow(window.hwnd) }.max(96) as f32;
+                    let target = window.state.create_target_with(
+                        window.hwnd,
+                        D2D1_RENDER_TARGET_PROPERTIES {
+                            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                            ..Paint::target_properties(dpi)
+                        },
+                    )?;
+                    window.state.target.replace(Some(target));
+                }
+                window.state.draw(window.hwnd)?;
+                Ok((window, start.elapsed()))
+            };
+            let (window, first) = display(HWND::default(), None)?;
+            let owner = unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    w!("STATIC"),
+                    None,
+                    WS_POPUP,
+                    0,
+                    0,
+                    1,
+                    1,
+                    None,
+                    None,
+                    None,
+                    None,
+                )?
+            };
+            let result = display(owner, Some(window)).map(|(_, elapsed)| elapsed);
+            unsafe { DestroyWindow(owner)? };
+            eprintln!("legacy={legacy} first={first:?} owner_change={:?}", result?);
+            Ok(())
+        })
+    }
+
+    #[test]
+    #[ignore = "run alone in a fresh release test process to measure cold initialization"]
+    fn measure_default_popup_creation() -> Result<()> {
+        measure_popup_creation(true)
+    }
+
+    #[test]
+    #[ignore = "run alone in a fresh release test process to measure cold initialization"]
+    fn measure_software_popup_creation() -> Result<()> {
+        measure_popup_creation(false)
+    }
+
     #[test]
     #[ignore = "measures a real Direct2D popup on a hidden Windows desktop; run alone in release mode"]
     fn measure_nine_row_selection() -> Result<()> {
         use std::time::Instant;
         host::hidden_desktop(|| {
-            let mut window = CandidateWindow::new(HWND::default(), |_| {}, |_| {})?;
+            let mut window = CandidateWindow::new(HWND::default(), None, |_| {}, |_| {})?;
             let mut page = nine_rows();
             let caret = RECT::default();
             let mut show = Duration::ZERO;
