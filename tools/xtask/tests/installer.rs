@@ -25,14 +25,18 @@ impl Fixture {
         fs::create_dir(path.join("methods")).unwrap();
         Self(path)
     }
-    fn command(&self) -> Command {
+    fn installer(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_kanade-installer"));
         command
             .arg("install-macos")
-            .arg("--dry-run")
             .env("HOME", &self.0)
             .env("KANADE_INSTALL_DIR", self.0.join("methods"))
             .env("KANADE_DATA_DIR", self.0.join("data"));
+        command
+    }
+    fn command(&self) -> Command {
+        let mut command = self.installer();
+        command.arg("--dry-run");
         command
     }
     fn bundle(&self, id: &str) -> PathBuf {
@@ -46,6 +50,37 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn invalid_arguments_and_help_never_begin_an_uninstall() {
+    let fixture = Fixture::new();
+    // The empty methods directory must stay empty, even of a lock file.
+    for args in [
+        &["--uninstall", "--dryrun"][..],
+        &["--uninstall", "--enable"],
+        &["--uninstall", "--bundle", "/Applications/Example.app"],
+        &["--uninstall", "--preview-pkg"],
+        &["--uninstall", "--uninstall"],
+        &["--status", "--uninstall"],
+        &["--bundle", "--uninstall"],
+        &["--bundle", "/Applications/Example.app", "--unexpected"],
+        &["--input-source-helper", "{}", "--uninstall"],
+    ] {
+        let result = fixture.installer().args(args).output().unwrap();
+        assert!(!result.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("install-macos"),
+            "{args:?}"
+        );
+    }
+    for args in [&["--uninstall", "--help"][..], &["--help"]] {
+        let result = fixture.installer().args(args).output().unwrap();
+        assert!(result.status.success());
+        assert!(String::from_utf8_lossy(&result.stdout).contains("--dry-run"));
+    }
+    assert_eq!(fs::read_dir(fixture.0.join("methods")).unwrap().count(), 0);
+    assert!(!fixture.0.join("Library").exists());
 }
 
 #[test]

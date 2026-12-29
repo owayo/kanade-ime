@@ -310,6 +310,56 @@ fn verify_engine(path: &Path) -> Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
+#[cfg(target_os = "macos")]
+const USAGE: &str = "Usage: install-macos [--bundle PATH] [--enable] [--preview-pkg] [--dry-run]
+       install-macos --uninstall [--dry-run]
+       install-macos --status
+       install-macos --help";
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct Options {
+    enable: bool,
+    preview_package: bool,
+    uninstall: bool,
+    dry_run: bool,
+    bundle: Option<PathBuf>,
+}
+
+#[cfg(target_os = "macos")]
+impl Options {
+    fn parse(args: &[String], require_bundle: bool) -> Result<Self> {
+        let mut options = Self::default();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--uninstall" if !options.uninstall => options.uninstall = true,
+                "--enable" if !options.enable => options.enable = true,
+                "--preview-pkg" if !options.preview_package => options.preview_package = true,
+                "--dry-run" if !options.dry_run => options.dry_run = true,
+                "--bundle" if options.bundle.is_none() => {
+                    let path = PathBuf::from(args.next().context("--bundle requires a path")?);
+                    ensure!(path.is_absolute(), "bundle path must be absolute");
+                    options.bundle = Some(path);
+                }
+                _ => anyhow::bail!("unknown, repeated or incompatible argument: {arg}"),
+            }
+        }
+        if options.uninstall {
+            ensure!(
+                !options.enable && !options.preview_package && options.bundle.is_none(),
+                "--uninstall accepts only --dry-run"
+            );
+        } else {
+            ensure!(
+                !(require_bundle || options.preview_package) || options.bundle.is_some(),
+                "an explicit bundle path is required"
+            );
+        }
+        Ok(options)
+    }
+}
+
 pub fn macos(root: &Path) -> Result<()> {
     #[cfg(not(target_os = "macos"))]
     {
@@ -318,11 +368,28 @@ pub fn macos(root: &Path) -> Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        if input_source::helper()? {
-            return Ok(());
+        let args: Vec<_> = std::env::args().skip(2).collect();
+        match args.as_slice() {
+            [flag, request] if flag == "--input-source-helper" => {
+                return input_source::helper(request);
+            }
+            [flag] if flag == "--status" => {
+                println!("{}", serde_json::to_string(&discover_input_source()?)?);
+                return Ok(());
+            }
+            _ if args.iter().any(|arg| arg == "--help") => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            _ => {}
         }
-        let enable = std::env::args().any(|arg| arg == "--enable");
-        let preview_package = std::env::args().any(|arg| arg == "--preview-pkg");
+        let Options {
+            enable,
+            preview_package,
+            uninstall,
+            dry_run,
+            bundle,
+        } = Options::parse(&args, root.as_os_str().is_empty()).context(USAGE)?;
         let home = PathBuf::from(std::env::var_os("HOME").context("home directory missing")?);
         let methods = std::env::var_os("KANADE_INSTALL_DIR")
             .map(PathBuf::from)
@@ -331,11 +398,6 @@ pub fn macos(root: &Path) -> Result<()> {
             methods.is_absolute(),
             "installation directory must be absolute"
         );
-        if std::env::args().any(|arg| arg == "--status") {
-            let status = discover_input_source()?;
-            println!("{}", serde_json::to_string(&status)?);
-            return Ok(());
-        }
         let data = std::env::var_os("KANADE_DATA_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join("Library/Application Support/kanade-ime"));
@@ -355,7 +417,7 @@ pub fn macos(root: &Path) -> Result<()> {
             .context("another Kanade installer is running")?;
         let layout = bundles::Layout::new(&methods, bundle_identifier);
         let target = &layout.target;
-        if std::env::args().any(|arg| arg == "--uninstall") {
+        if uninstall {
             if !target.exists() {
                 println!("Kanade is not installed in this directory");
                 return Ok(());
@@ -377,7 +439,7 @@ pub fn macos(root: &Path) -> Result<()> {
                     "the LaunchAgent belongs to another installation"
                 );
             }
-            if std::env::args().any(|arg| arg == "--dry-run") {
+            if dry_run {
                 println!(
                     "uninstall preflight passed; no application or input-source state was changed"
                 );
@@ -415,17 +477,9 @@ pub fn macos(root: &Path) -> Result<()> {
             }
             return result;
         }
-        let arguments: Vec<_> = std::env::args().collect();
-        let source = if let Some(index) = arguments.iter().position(|arg| arg == "--bundle") {
-            let path = PathBuf::from(
-                arguments
-                    .get(index + 1)
-                    .context("--bundle requires a path")?,
-            );
-            ensure!(path.is_absolute(), "bundle path must be absolute");
-            path.canonicalize()?
-        } else {
-            root.join("artifacts/macos.noindex/Kanade.app")
+        let source = match bundle {
+            Some(path) => path.canonicalize()?,
+            None => root.join("artifacts/macos.noindex/Kanade.app"),
         };
         let bundle_id = bundle_identifier(&source)?;
         ensure!(
@@ -446,7 +500,7 @@ pub fn macos(root: &Path) -> Result<()> {
                     .any(|line| line.starts_with("Authority=")),
             "installation requires a certificate-signed bundle"
         );
-        if std::env::args().any(|arg| arg == "--dry-run") {
+        if dry_run {
             layout.check_target_and_backup()?;
             println!("install preflight passed; no application or input-source state was changed");
             return Ok(());
