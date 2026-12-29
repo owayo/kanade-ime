@@ -2040,6 +2040,41 @@ mod key_tests {
     }
 }
 
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn worker_exit_distinguishes_frame_boundaries_truncation_and_invalid_lengths() {
+    use std::io::Write;
+    let binary = default_worker();
+    verify_artifact(&binary).unwrap();
+    let exit = |bytes: &[u8]| {
+        let profile = tempfile::tempdir().unwrap();
+        let mut worker = Command::new(&binary)
+            .arg(profile.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        worker.stdin.take().unwrap().write_all(bytes).unwrap();
+        worker.wait().unwrap().code().unwrap()
+    };
+    let mut request = Vec::new();
+    ipc::send(
+        &mut request,
+        &pb::Input {
+            r#type: Op::GetServerVersion as i32,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(exit(&[]), 0);
+    assert_eq!(exit(&request), 0);
+    assert_eq!(exit(&request[..3]), 7);
+    assert_eq!(exit(&request[..request.len() - 1]), 7);
+    assert_eq!(exit(&0u32.to_le_bytes()), 8);
+    assert_eq!(exit(&(ipc::MAX_FRAME as u32 + 1).to_le_bytes()), 8);
+}
+
 /// Starts that end before any worker answers, on every platform: nothing
 /// here needs a program that can run.
 #[cfg(test)]

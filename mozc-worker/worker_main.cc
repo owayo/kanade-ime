@@ -89,14 +89,23 @@ class DictionaryReloader {
   std::atomic<uint8_t> state_{0};
   uint64_t generation_ = 0;
 };
-bool ReadFrame(std::string* body) {
+
+enum class FrameStatus { kOk, kEof, kReadError, kInvalidLength };
+
+FrameStatus ReadFrame(std::string* body) {
   std::array<unsigned char, 4> h{};
-  if (std::fread(h.data(), 1, h.size(), stdin) != h.size()) return false;
+  const size_t count = std::fread(h.data(), 1, h.size(), stdin);
+  // Only EOF before the first byte of a request is an orderly close.
+  if (count == 0 && std::feof(stdin) && !std::ferror(stdin)) {
+    return FrameStatus::kEof;
+  }
+  if (count != h.size()) return FrameStatus::kReadError;
   const uint32_t n = uint32_t{h[0]} | (uint32_t{h[1]} << 8) |
                      (uint32_t{h[2]} << 16) | (uint32_t{h[3]} << 24);
-  if (n == 0 || n > kMaxFrame) return false;
+  if (n == 0 || n > kMaxFrame) return FrameStatus::kInvalidLength;
   body->resize(n);
-  return std::fread(body->data(), 1, n, stdin) == n;
+  if (std::fread(body->data(), 1, n, stdin) != n) return FrameStatus::kReadError;
+  return FrameStatus::kOk;
 }
 bool WriteFrame(const std::string& body) {
   if (body.empty() || body.size() > kMaxFrame) return false;
@@ -126,7 +135,13 @@ int RunWorker(const std::string& profile) {
   DictionaryReloader reloader(dictionary, profile);
   std::string input, output;
   mozc::commands::Command command;
-  while (ReadFrame(&input)) {
+  for (;;) {
+    switch (ReadFrame(&input)) {
+      case FrameStatus::kOk: break;
+      case FrameStatus::kEof: return 0;
+      case FrameStatus::kReadError: return 7;
+      case FrameStatus::kInvalidLength: return 8;
+    }
     if (input[0] == '\0') {
       if (input.size() != kControlSize + 9 || input.compare(0, kControlSize, kControl, kControlSize) != 0) return 5;
       const uint8_t operation = static_cast<uint8_t>(input[kControlSize]);
@@ -141,9 +156,8 @@ int RunWorker(const std::string& profile) {
     handler.EvalCommand(&command);
     output.clear();
     if (!command.output().SerializeToString(&output) || !WriteFrame(output)) return 6;
-    if (command.input().type() == mozc::commands::Input::SHUTDOWN) break;
+    if (command.input().type() == mozc::commands::Input::SHUTDOWN) return 0;
   }
-  return 0;
 }
 
 #ifdef _WIN32
