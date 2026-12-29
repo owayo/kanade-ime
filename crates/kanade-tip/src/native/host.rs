@@ -775,7 +775,22 @@ fn test_document(
     }
 }
 
+// Win32 focus can make TSF switch back to the window's own document while
+// dispatching messages, overriding the test's ITfThreadMgr::SetFocus.
 fn with_host(check: impl FnOnce(&Host) -> Result<()>) -> Result<()> {
+    with_host_window(|host, _| check(host))
+}
+
+// Give caret hints a real owner, including when testing their suppression.
+fn with_hint_host(check: impl FnOnce(&Host) -> Result<()>) -> Result<()> {
+    with_host_window(|host, window| unsafe {
+        let _ = SetFocus(Some(window));
+        assert!(GetFocus() == window);
+        check(host)
+    })
+}
+
+fn with_host_window(check: impl FnOnce(&Host, HWND) -> Result<()>) -> Result<()> {
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let result = (|| unsafe {
         let manager: ITfThreadMgr =
@@ -785,7 +800,6 @@ fn with_host(check: impl FnOnce(&Host) -> Result<()>) -> Result<()> {
             .cast::<ITfThreadMgrEx>()?
             .ActivateEx(&mut id, TF_TMAE_NOACTIVATETIP)?;
         let (documents, host) = test_document(&manager, id, test_tip(&manager)?)?;
-        // The tooltip needs a focus owner on this thread.
         let window = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             windows::core::w!("STATIC"),
@@ -800,15 +814,14 @@ fn with_host(check: impl FnOnce(&Host) -> Result<()>) -> Result<()> {
             None,
             None,
         )?;
-        let _ = SetFocus(Some(window));
-        assert!(GetFocus() == window);
         OPENS.set(0);
         HINTS.set(0);
         START_PROBES.set(0);
         CLOSE_AFTER_PROBE.set(false);
         HELLOS.set(0);
         let keyboard = HOST_KEYBOARD.replace(Some([0; 256]));
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&host)));
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&host, window)));
         HOST_KEYBOARD.set(keyboard);
         ENDPOINT.with_borrow_mut(Option::take);
         drop(host);
@@ -1131,6 +1144,21 @@ fn key_routing_wpf_passes_standalone_shift_downs_and_up() -> Result<()> {
 }
 
 #[test]
+fn tsf_document_focus_is_independent_of_win32_focus() -> Result<()> {
+    with_host(|host| unsafe {
+        assert!(GetFocus().is_invalid());
+        let manager: ITfThreadMgr =
+            CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+        let document = host.context.GetDocumentMgr()?;
+        manager.SetFocus(&document)?;
+        dispatch_pending();
+        assert!(manager.GetFocus()? == document);
+        assert!(GetFocus().is_invalid());
+        Ok(())
+    })
+}
+
+#[test]
 fn key_routing_host_owns_its_keyboard_state() -> Result<()> {
     with_host(|_| {
         let vk = usize::from(VK_F24.0);
@@ -1246,7 +1274,7 @@ fn key_routing_down_after_focus_moves_to_a_password_field() -> Result<()> {
 
 #[test]
 fn outage_drops_starters_once_and_leaves_backspace_to_the_application() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let vk = starter()?;
         for i in 0..3 {
             assert!(host.test(vk)?);
@@ -1276,7 +1304,7 @@ fn outage_drops_starters_once_and_leaves_backspace_to_the_application() -> Resul
 #[test]
 fn protected_or_unreadable_field_passes_the_key_without_a_start_or_hint() -> Result<()> {
     for case in 0..6 {
-        with_host(|host| {
+        with_hint_host(|host| {
             match case {
                 0 => host.store.set_scope(IS_PASSWORD),
                 1 => host.store.readonly.set(true),
@@ -1300,7 +1328,7 @@ fn protected_or_unreadable_field_passes_the_key_without_a_start_or_hint() -> Res
 #[test]
 fn key_routing_down_passes_a_claim_in_a_newly_protected_field() -> Result<()> {
     for connected in [false, true] {
-        with_host(|host| {
+        with_hint_host(|host| {
             let vk = starter()?;
             let server = connected.then(|| serve(&[])).transpose()?;
             assert!(host.test(vk)?);
@@ -1366,7 +1394,7 @@ fn passed_backspace_rechecks_a_field_that_became_a_password_during_test() -> Res
 
 #[test]
 fn key_routing_down_passes_a_field_protected_during_reconnection() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let vk = starter()?;
         assert!(host.test(vk)?);
         let server = serve(&[])?;
@@ -2137,7 +2165,7 @@ fn reentry_commands_follow_a_queued_starter_during_commit() -> Result<()> {
 
 #[test]
 fn reentry_mode_queue_passes_modifiers_and_untranslated_keys() -> Result<()> {
-    with_host(|host| unsafe {
+    with_hint_host(|host| unsafe {
         let server = serve(&[Reply::Commit])?;
         let keys = host.tip.to_interface();
         let context = host.context.clone();
@@ -2244,7 +2272,7 @@ fn reentry_discard_notice_uses_the_input_monitor_after_focus_loss() -> Result<()
         unsafe { (*(data.0 as *mut Vec<HMONITOR>)).push(screen) };
         true.into()
     }
-    with_host(|_| unsafe {
+    with_hint_host(|_| unsafe {
         let field = GetFocus();
         let mut screens: Vec<HMONITOR> = Vec::new();
         EnumDisplayMonitors(
@@ -2732,7 +2760,7 @@ fn reentry_enter_keeps_the_conversion_after_a_lost_ack() -> Result<()> {
 
 #[test]
 fn reentry_lost_reply_shows_hint_and_the_next_success_clears_it() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let original = serve(&[Reply::Commit, Reply::Lose])?;
         let vk = starter()?;
         assert!(host.test(vk)?);
@@ -2775,7 +2803,7 @@ fn reentry_mode_switch_follows_queued_text() -> Result<()> {
         (0xc0, false),
         (0x1a, true),
     ] {
-        with_host(|host| unsafe {
+        with_hint_host(|host| unsafe {
             let manager: ITfThreadMgr =
                 CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
             let mode = input_mode::Mode::attach(
@@ -4153,12 +4181,12 @@ impl ITfContextOwnerCompositionSink_Impl for EmptyAttributeOwner_Impl {
 
 #[test]
 fn field_with_empty_context_owner_attributes_converts() -> Result<()> {
-    with_host(|host| unsafe {
+    with_host_window(|host, window| unsafe {
         let manager: ITfThreadMgr =
             CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
         let documents = manager.CreateDocumentMgr()?;
         let owner = ComObject::new(EmptyAttributeOwner {
-            window: GetFocus(),
+            window,
             asked_for_scope: Cell::new(false),
         });
         let sink: ITfContextOwnerCompositionSink = owner.to_interface();
@@ -4727,7 +4755,7 @@ fn reentry_richedit_mode_switch_then_direct_input() -> Result<()> {
 
 #[test]
 fn recovery_between_test_and_down_delivers_one_key_and_one_document_edit() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let vk = starter()?;
         assert!(host.test(vk)?);
         let server = serve(&[Reply::Commit, Reply::PassBackspace])?;
@@ -4754,7 +4782,7 @@ fn recovery_between_test_and_down_delivers_one_key_and_one_document_edit() -> Re
 
 #[test]
 fn a_recovered_session_cannot_return_an_already_claimed_key_to_the_app() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let vk = starter()?;
         assert!(host.test(vk)?);
         let server = serve(&[Reply::Decline])?;
@@ -4772,7 +4800,7 @@ fn a_recovered_session_cannot_return_an_already_claimed_key_to_the_app() -> Resu
 
 #[test]
 fn a_successful_key_rearms_the_hint_after_repeated_lost_replies() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let vk = starter()?;
         for _ in 0..2 {
             let server = serve(&[Reply::Lose])?;
@@ -4825,7 +4853,7 @@ fn first_key_after_focus_connects_when_the_host_supplies_no_scope() -> Result<()
 
 #[test]
 fn disconnect_after_the_test_probe_still_consumes_the_starter() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let server = serve(&[])?;
         host.tip.shared.connect(false);
         ENDPOINT.with_borrow_mut(Option::take);
@@ -4922,7 +4950,7 @@ fn replacing_the_peer_on_down_keeps_the_tested_starter_claim() -> Result<()> {
 
 #[test]
 fn down_without_test_returns_the_new_peers_decline() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let server = serve(&[Reply::Decline])?;
         let vk = starter()?;
         assert!(!host.down(vk)?);
@@ -4967,7 +4995,7 @@ fn timed_out_test_handshake_is_not_repeated_on_delivery() -> Result<()> {
 
 #[test]
 fn failed_hint_is_retried_until_displayed() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let vk = starter()?;
         host.store.no_layout.set(true);
         for expected in [0, 1, 1] {
@@ -4981,7 +5009,7 @@ fn failed_hint_is_retried_until_displayed() -> Result<()> {
 }
 
 fn check_interrupted_outage_hint(interrupt: impl FnOnce(&Host) -> Result<()>) -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let vk = starter()?;
         assert!(host.down(vk)?);
         host.check_up(vk, true)?;
@@ -5033,7 +5061,7 @@ fn mode_indicator_rearms_the_outage_hint() -> Result<()> {
 
 #[test]
 fn a_successful_key_keeps_the_mode_indicator_visible() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let vk = starter()?;
         assert!(host.down(vk)?);
         assert!(host.down(usize::from(VK_IME_ON.0))?);
@@ -5050,7 +5078,7 @@ fn a_successful_key_keeps_the_mode_indicator_visible() -> Result<()> {
 
 #[test]
 fn outage_hint_stays_visible_longer_than_the_mode_indicator() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let vk = starter()?;
         assert!(host.down(vk)?);
         assert_eq!(HINTS.get(), 1);
@@ -5069,7 +5097,7 @@ fn outage_hint_stays_visible_longer_than_the_mode_indicator() -> Result<()> {
 
 #[test]
 fn continued_outage_shows_another_hint_on_the_next_drop_after_ten_seconds() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let vk = starter()?;
         assert!(host.down(vk)? && host.down(vk)?);
         assert_eq!(HINTS.get(), 1);
@@ -5085,7 +5113,7 @@ fn continued_outage_shows_another_hint_on_the_next_drop_after_ten_seconds() -> R
 
 #[test]
 fn secure_mode_uses_the_connected_engine_and_passes_keys_on_loss() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         host.tip.shared.secure.set(true);
         let vk = starter()?;
         let server = serve(&[Reply::Commit, Reply::PassBackspace, Reply::Lose])?;
@@ -5107,7 +5135,7 @@ fn secure_mode_uses_the_connected_engine_and_passes_keys_on_loss() -> Result<()>
 
 #[test]
 fn uiless_host_consumes_an_offline_starter_without_a_tooltip() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         host.tip.shared.show_mode_hint.set(false);
         let vk = starter()?;
         assert!(host.test(vk)? && host.down(vk)?);
@@ -5120,7 +5148,7 @@ fn uiless_host_consumes_an_offline_starter_without_a_tooltip() -> Result<()> {
 
 #[test]
 fn host_can_show_a_caret_hint() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let _hint = mode_hint::Hint::at_selection(&host.context, host.tip.shared.tid.get(), true)?;
         assert_eq!(HINTS.get(), 1);
         Ok(())
@@ -5129,7 +5157,7 @@ fn host_can_show_a_caret_hint() -> Result<()> {
 
 #[test]
 fn hiragana_hint_reports_only_windows_keys_still_down() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let label = |japanese| -> Result<String> {
             let _hint =
                 mode_hint::Hint::at_selection(&host.context, host.tip.shared.tid.get(), japanese)?;
@@ -5158,7 +5186,7 @@ fn hiragana_hint_reports_only_windows_keys_still_down() -> Result<()> {
 }
 
 fn check_bypassed_field(configure: impl FnOnce(&Host) -> Result<()>) -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let server = serve(&[])?;
         assert!(host.tip.shared.connect(false) == Connection::Attached);
         configure(host)?;
@@ -5501,7 +5529,7 @@ fn field_passed_in_test_stays_passed_if_it_becomes_writable() -> Result<()> {
 #[test]
 fn outage_uses_the_connected_starter_policy_in_writable_fields() -> Result<()> {
     for scope in [None, Some(IS_DEFAULT), Some(IS_PRIVATE)] {
-        with_host(|host| {
+        with_hint_host(|host| {
             if scope.is_none() {
                 host.store.supplies_scope.set(false);
             }
@@ -5763,7 +5791,7 @@ fn keypad_forms_reach_the_tsf_document_through_the_real_engine() -> Result<()> {
 #[test]
 fn idle_space_is_the_applications_while_the_setting_is_halfwidth() -> Result<()> {
     for source in [KeySource::Wpf, KeySource::Hook] {
-        with_host(|host| {
+        with_hint_host(|host| {
             // One observation for each press. The peer accepts nothing else:
             // no key of the input method's own, and no second observation
             // for a Test that is repeated.
@@ -5791,7 +5819,7 @@ fn idle_space_is_the_applications_while_the_setting_is_halfwidth() -> Result<()>
 #[test]
 fn idle_space_is_one_fullwidth_edit_while_the_setting_says_so() -> Result<()> {
     for source in [KeySource::Wpf, KeySource::Hook] {
-        with_host(|host| {
+        with_hint_host(|host| {
             // One key and one acknowledged edit for each press.
             let server = serve_wide(&[Reply::Wide, Reply::Wide, Reply::Wide])?;
             let key = source.key(SPACE, false);
@@ -5827,7 +5855,7 @@ fn idle_space_is_one_fullwidth_edit_while_the_setting_says_so() -> Result<()> {
 #[test]
 fn idle_space_without_a_test_follows_the_same_setting() -> Result<()> {
     for wide in [false, true] {
-        with_host(|host| {
+        with_hint_host(|host| {
             // Without a Test, Down uses the same setting as Test.
             let server = if wide {
                 serve_wide(&[Reply::Wide])?
@@ -5897,7 +5925,7 @@ fn a_setting_made_fullwidth_meanwhile_takes_the_first_space_once() -> Result<()>
 
 #[test]
 fn a_setting_made_halfwidth_meanwhile_leaves_the_first_space_to_the_application() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let server = serve_wide(&[Reply::DeclineNarrowed, Reply::Pass])?;
         let key = KeySource::Wpf.key(SPACE, false);
         // Test claims the key by what this connection last heard. The engine
@@ -5944,7 +5972,7 @@ fn a_space_passed_at_test_stays_passed_when_the_setting_changes_before_down() ->
 
 #[test]
 fn a_claimed_idle_space_passes_in_a_field_that_became_protected_before_down() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let server = serve_wide(&[])?;
         assert!(host.test(SPACE)?);
         host.store.set_scope(IS_PASSWORD);
@@ -5961,7 +5989,7 @@ fn a_claimed_idle_space_passes_in_a_field_that_became_protected_before_down() ->
 
 #[test]
 fn a_claimed_idle_space_reaches_the_application_once_the_engine_is_away() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let server = serve_wide(&[])?;
         assert!(host.tip.shared.connect(false) == Connection::Attached);
         // The engine is gone right after Test found the connection open.
@@ -6006,7 +6034,7 @@ fn a_modified_idle_space_is_never_claimed_by_the_setting() -> Result<()> {
 #[test]
 fn reentry_idle_space_follows_the_setting() -> Result<()> {
     for wide in [false, true] {
-        with_host(|host| {
+        with_hint_host(|host| {
             let server = if wide {
                 serve_wide(&[Reply::Compose, Reply::Commit, Reply::Wide])?
             } else {
