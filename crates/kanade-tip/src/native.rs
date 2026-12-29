@@ -2603,6 +2603,35 @@ pub extern "system" fn DllMain(module: HMODULE, reason: u32, _: *mut c_void) -> 
     }
     true.into()
 }
+
+// Initialize outside DllMain's loader lock. The shipped cdylib links its own
+// Rust runtime. Never replace a hook in the host or in a shared runtime: it
+// could run after Windows has unloaded this DLL.
+fn silence_dll_panics() {
+    use windows::{
+        Win32::System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            GetModuleHandleExW,
+        },
+        core::PCWSTR,
+    };
+    if cfg!(any(debug_assertions, test)) {
+        return;
+    }
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let flags =
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+        let address = PCWSTR(std::panic::set_hook as *const () as *const u16);
+        let mut runtime = HMODULE::default();
+        if unsafe { GetModuleHandleExW(flags, address, &mut runtime) }.is_ok()
+            && runtime.0 as usize == MODULE.load(Ordering::Acquire)
+        {
+            std::panic::set_hook(Box::new(|_| {}));
+        }
+    });
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllGetClassObject(
     class: *const GUID,
@@ -2618,6 +2647,7 @@ pub unsafe extern "system" fn DllGetClassObject(
             return CLASS_E_CLASSNOTAVAILABLE;
         }
     }
+    silence_dll_panics();
     let factory: IClassFactory = Factory {
         _guard: ModuleGuard::new(),
     }
@@ -2634,9 +2664,18 @@ pub extern "system" fn DllCanUnloadNow() -> HRESULT {
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn DllRegisterServer() -> HRESULT {
+    silence_dll_panics();
     registration::register().into()
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn DllUnregisterServer() -> HRESULT {
+    silence_dll_panics();
     registration::unregister().into()
+}
+
+// Only the DLL built by tests/windows_panic.rs exports this probe.
+#[cfg(kanade_tip_panic_probe)]
+#[unsafe(no_mangle)]
+pub extern "system" fn KanadeTestPanic() -> bool {
+    std::panic::catch_unwind(|| std::panic::panic_any("synthetic TIP panic")).is_err()
 }

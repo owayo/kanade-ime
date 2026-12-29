@@ -912,6 +912,7 @@ pub fn run() -> Result<()> {
             return Ok(());
         }
         ipc::diagnostics::start(ipc::diagnostics::Component::InputMethod, None);
+        ipc::diagnostics::record_panics();
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
         let server = unsafe {
