@@ -790,7 +790,11 @@ fn translate(event: &NSEvent) -> Option<Key> {
         return ipc::frontend::is_conversion_control(&key).then_some(key);
     }
     let text = if special == SpecialKey::None {
-        event.characters()?.to_string()
+        let mut text = event.characters()?.to_string();
+        if flags.contains(NSEventModifierFlags::CapsLock) {
+            ipc::frontend::ignore_caps_lock(&mut text, modifiers);
+        }
+        text
     } else {
         String::new()
     };
@@ -931,7 +935,7 @@ pub fn run() -> Result<()> {
 }
 
 #[cfg(test)]
-mod keypad_tests {
+mod translation_tests {
     use super::*;
 
     fn event_key(code: u16, text: &str, flags: NSEventModifierFlags) -> Option<Key> {
@@ -940,6 +944,22 @@ mod keypad_tests {
             NSEventType::KeyDown, NSPoint::default(), flags, 0.0, 0, None, &chars, &chars, false, code,
         )?;
         translate(&event)
+    }
+
+    #[test]
+    fn caps_lock_does_not_change_romaji_with_or_without_shift() {
+        let caps = NSEventModifierFlags::CapsLock;
+        let shift = NSEventModifierFlags::Shift;
+        for (flags, characters, expected, modifiers) in [
+            (NSEventModifierFlags::empty(), "a", "a", 0),
+            (shift, "A", "A", MOD_SHIFT),
+            (caps, "A", "a", 0),
+            (caps | shift, "a", "A", MOD_SHIFT),
+            (caps | shift, "A", "A", MOD_SHIFT),
+        ] {
+            let key = event_key(0, characters, flags).unwrap();
+            assert_eq!((key.text.as_str(), key.modifiers), (expected, modifiers));
+        }
     }
 
     #[test]

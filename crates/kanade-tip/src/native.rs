@@ -2553,7 +2553,11 @@ fn translate(w: WPARAM, l: LPARAM) -> Option<Key> {
         if len <= 0 {
             return None;
         }
-        String::from_utf16(chars.get(..len as usize)?).ok()?
+        let mut text = String::from_utf16(chars.get(..len as usize)?).ok()?;
+        if keys.get(usize::from(VK_CAPITAL.0))? & 1 != 0 {
+            ipc::frontend::ignore_caps_lock(&mut text, modifiers);
+        }
+        text
     };
     let keypad = match vk {
         0x6c | 0x6e if !matches!(text.as_str(), "." | ",") => return None,
@@ -2678,4 +2682,53 @@ pub extern "system" fn DllUnregisterServer() -> HRESULT {
 #[unsafe(no_mangle)]
 pub extern "system" fn KanadeTestPanic() -> bool {
     std::panic::catch_unwind(|| std::panic::panic_any("synthetic TIP panic")).is_err()
+}
+
+#[cfg(test)]
+mod translation_tests {
+    use super::*;
+
+    fn keyboard(caps_lock: bool, shift: bool) -> Result<[u8; 256]> {
+        let mut keys = [0; 256];
+        *keys
+            .get_mut(usize::from(VK_CAPITAL.0))
+            .ok_or_else(failure)? = u8::from(caps_lock);
+        *keys.get_mut(usize::from(VK_SHIFT.0)).ok_or_else(failure)? = if shift { 0x80 } else { 0 };
+        Ok(keys)
+    }
+
+    #[test]
+    fn caps_lock_does_not_change_romaji_with_or_without_shift() -> Result<()> {
+        // Some layouts have no ASCII letters on the unmodified keys.
+        let vk = unsafe { VkKeyScanW(u16::from(b'a')) };
+        if !(0..=255).contains(&vk) {
+            return Ok(());
+        }
+        for caps_lock in [false, true] {
+            for (shift, text, modifiers) in [(false, "a", 0), (true, "A", ipc::MOD_SHIFT)] {
+                let previous = host::HOST_KEYBOARD.replace(Some(keyboard(caps_lock, shift)?));
+                let key = translate(WPARAM(vk as usize), LPARAM(1));
+                host::HOST_KEYBOARD.set(previous);
+                let key = key.ok_or_else(failure)?;
+                assert_eq!((key.text.as_str(), key.modifiers), (text, modifiers));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_input_leaves_caps_lock_to_the_application() -> Result<()> {
+        let tip = Tip::new();
+        tip.shared.japanese.set(false);
+        let sink: ITfKeyEventSink = tip.into();
+        let w = WPARAM(usize::from(VK_A.0));
+        let keys = keyboard(true, false)?;
+        let previous = host::HOST_KEYBOARD.replace(Some(keys));
+        let tested = unsafe { sink.OnTestKeyDown(None, w, LPARAM(1)) };
+        let taken = unsafe { sink.OnKeyDown(None, w, LPARAM(1)) };
+        assert_eq!(host::HOST_KEYBOARD.replace(previous), Some(keys));
+        assert!(!tested?.as_bool());
+        assert!(!taken?.as_bool());
+        Ok(())
+    }
 }

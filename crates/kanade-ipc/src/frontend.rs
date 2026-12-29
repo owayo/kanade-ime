@@ -52,6 +52,18 @@ pub trait Transport {
     }
 }
 
+/// Call when the layout applied Caps Lock. Mozc treats an uppercase letter
+/// as a request for Latin input, so only Shift should determine romaji case.
+pub fn ignore_caps_lock(text: &mut str, modifiers: u32) {
+    if text.len() == 1 {
+        match modifiers {
+            0 => text.make_ascii_lowercase(),
+            MOD_SHIFT => text.make_ascii_uppercase(),
+            _ => {}
+        }
+    }
+}
+
 /// Canonical commands for the pinned MS-IME keymap, shared by both frontends.
 pub fn function_key(number: u32, modifiers: u32) -> Option<Key> {
     if modifiers != 0 {
@@ -976,4 +988,24 @@ fn valid_refinement(page: &CandidatePage, current: &CandidatePage, connection: u
     before.sort_unstable();
     after.sort_unstable();
     before == after
+}
+
+#[test]
+fn caps_lock_only_affects_the_case_of_single_romaji_letters() {
+    for (input, modifiers, expected) in [
+        ("K", 0, "k"),
+        ("k", MOD_SHIFT, "K"),
+        ("K", MOD_SHIFT, "K"),
+        ("A", MOD_CONTROL, "A"),
+        ("A", MOD_META, "A"),
+        ("a", MOD_ALT | MOD_SHIFT, "a"),
+        ("É", 0, "É"),
+        ("ｶ", 0, "ｶ"),
+        ("~", MOD_SHIFT, "~"),
+        ("AB", 0, "AB"),
+    ] {
+        let mut text = input.to_owned();
+        ignore_caps_lock(&mut text, modifiers);
+        assert_eq!(text, expected);
+    }
 }
