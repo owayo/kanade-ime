@@ -144,6 +144,25 @@ fn registry_project(data: &Path, query: &ScopeQuery) -> Result<Project> {
         })
         .ok_or_else(|| anyhow::anyhow!("project changed or disabled"))
 }
+/// A foreground CLI scan observes the same approval snapshot as a queued job.
+pub fn index_once(
+    data: &Path,
+    query: &ScopeQuery,
+    binary: &Path,
+    changed: Option<Vec<String>>,
+) -> Result<usize> {
+    let project = registry_project(data, query)?;
+    let update = changed.map_or(scan::Update::Full, scan::Update::Manual);
+    scan::index_bound(data, &project, binary, &Control::new(), update).map(|(count, _)| count)
+}
+
+/// The standalone CLI saves the edit without starting the engine's queue.
+pub fn save_reading(data: &Path, edit: crate::overrides::Edit) -> Result<()> {
+    registry_project(data, &edit.query)?;
+    crate::overrides::apply(data, edit)?;
+    Ok(())
+}
+
 impl Service {
     pub fn start(
         data: PathBuf,

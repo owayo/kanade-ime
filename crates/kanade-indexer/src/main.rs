@@ -1,5 +1,9 @@
 use anyhow::{Context, Result, bail, ensure};
-use kanade_indexer::{Project, Registry, scan, valid_id};
+use kanade_indexer::{
+    Project, Registry,
+    management::{self, Edit, Operation, ScopeQuery},
+    overrides, valid_id, workflow,
+};
 use std::path::PathBuf;
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -12,14 +16,14 @@ fn main() -> Result<()> {
     if args.first().map(String::as_str) == Some("list") {
         ensure!(args.len() == 1, "list accepts no arguments");
         let projects: Vec<_> = registry.projects.iter().map(|p| serde_json::json!({
-            "id":p.id, "root":p.root, "apps":p.apps, "enabled":p.enabled, "readings":p.readings
+            "id":p.id, "root":p.root, "apps":p.apps, "enabled":p.enabled, "monitoring":p.monitoring, "readings":p.readings
         })).collect();
         println!("{}", serde_json::to_string_pretty(&projects)?);
         return Ok(());
     }
     let id = args
         .get(1)
-        .context("usage: kanade-indexer list | approve|index|watch|remove|enable|disable|apps|reading|clear-reading ID [ARGS...]")?;
+        .context("usage: kanade-indexer list | approve|index|watch|monitor|remove|enable|disable|apps|reading|clear-reading ID [ARGS...]")?;
     ensure!(valid_id(id), "invalid project ID");
     match args.first().map(String::as_str) {
         Some("approve") => {
@@ -66,7 +70,7 @@ fn main() -> Result<()> {
             let changed = args.get(2..).filter(|a| !a.is_empty()).map(|a| a.to_vec());
             println!(
                 "indexed {} terms",
-                scan::index(&data, id, &binary, changed)?
+                workflow::index_once(&data, &scope(&registry, id)?, &binary, changed)?
             );
         }
         Some("watch") => {
@@ -81,7 +85,57 @@ fn main() -> Result<()> {
             kanade_indexer::remove_project(&data, id)?;
             println!("project removed");
         }
-        Some("enable" | "disable" | "apps" | "reading" | "clear-reading") => {
+        Some("monitor") => {
+            let query = scope(&registry, id)?;
+            let listing = match &args[2..] {
+                [] => management::Listing::from(&registry),
+                [value] if value == "status" => management::Listing::from(&registry),
+                [value] if matches!(value.as_str(), "on" | "off") => {
+                    let enabled = value == "on";
+                    ensure!(
+                        !enabled || !cfg!(windows),
+                        "automatic monitoring is unavailable on Windows"
+                    );
+                    let edit = Edit {
+                        id: query.id,
+                        approval: query.approval,
+                        revision: query.revision,
+                        operation: Operation::SetMonitoring { enabled },
+                    };
+                    management::apply(&data, edit)?.listing
+                }
+                _ => bail!("usage: kanade-indexer monitor ID [on|off|status]"),
+            };
+            let saved = listing
+                .projects
+                .iter()
+                .find(|p| &p.id == id)
+                .context("project has not been approved")?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "id": id, "enabled": saved.enabled, "monitoring": saved.monitoring,
+                    "supported": !cfg!(windows),
+                })
+            );
+        }
+        Some("reading" | "clear-reading") => {
+            let set = args[0] == "reading";
+            ensure!(
+                args.len() == if set { 4 } else { 3 },
+                "usage: reading ID IDENTIFIER KANA | clear-reading ID IDENTIFIER"
+            );
+            workflow::save_reading(
+                &data,
+                overrides::Edit {
+                    query: scope(&registry, id)?,
+                    identifier: args[2].clone(),
+                    reading: args.get(3).cloned(),
+                },
+            )?;
+            println!("reading override updated; index again or keep watch running to apply it");
+        }
+        Some("enable" | "disable" | "apps") => {
             let project = registry
                 .projects
                 .iter_mut()
@@ -101,38 +155,28 @@ fn main() -> Result<()> {
                     validate_apps(apps)?;
                     project.apps = apps.to_vec();
                 }
-                "reading" => {
-                    ensure!(args.len() == 4, "reading requires ID IDENTIFIER KANA");
-                    ensure!(
-                        kanade_indexer::valid_term(&kanade_indexer::Term {
-                            value: args[2].clone(),
-                            reading: args[3].clone()
-                        }),
-                        "invalid identifier or kana reading"
-                    );
-                    ensure!(
-                        project.readings.len() < 10_000 || project.readings.contains_key(&args[2]),
-                        "too many reading overrides"
-                    );
-                    project.readings.insert(args[2].clone(), args[3].clone());
-                }
-                "clear-reading" => {
-                    ensure!(args.len() == 3, "clear-reading requires ID IDENTIFIER");
-                    project.readings.remove(&args[2]);
-                }
                 _ => unreachable!(),
             }
             registry.save(&data)?;
-            if matches!(operation, "reading" | "clear-reading") {
-                println!("reading override updated; index again or keep watch running to apply it");
-            } else {
-                println!("project settings updated");
-            }
+            println!("project settings updated");
         }
         _ => bail!("unknown project operation"),
     }
     Ok(())
 }
+fn scope(registry: &Registry, id: &str) -> Result<ScopeQuery> {
+    let project = registry
+        .projects
+        .iter()
+        .find(|p| p.id == id)
+        .context("project has not been approved")?;
+    Ok(ScopeQuery {
+        revision: registry.revision,
+        id: id.into(),
+        approval: project.approval,
+    })
+}
+
 fn validate_apps(apps: &[String]) -> Result<()> {
     ensure!(
         kanade_indexer::management::valid_apps(apps),

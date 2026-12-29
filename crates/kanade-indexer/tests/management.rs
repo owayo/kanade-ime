@@ -168,3 +168,111 @@ fn project_management_changes_only_approved_state_and_rejects_invalid_edits() {
         serde_json::json!([])
     );
 }
+
+#[test]
+fn monitoring_is_explicit_bound_to_the_approval_and_visible_without_the_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let source = dir.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    assert!(
+        command(
+            &data,
+            &["approve", "sample", source.to_str().unwrap(), "editor"]
+        )
+        .status
+        .success()
+    );
+    let saved = || {
+        let status = command(&data, &["monitor", "sample", "status"]);
+        assert!(status.status.success());
+        serde_json::from_slice::<serde_json::Value>(&status.stdout).unwrap()
+    };
+    assert_eq!(saved()["monitoring"], false);
+    let registry = data.join("kanade/projects/registry.json");
+    let original = std::fs::read(&registry).unwrap();
+    for args in [
+        &["monitor", "unknown", "on"][..],
+        &["monitor", "sample", "yes"],
+        &["monitor", "sample", "on", "extra"],
+    ] {
+        assert!(!command(&data, args).status.success());
+        assert_eq!(std::fs::read(&registry).unwrap(), original);
+    }
+    let on = || {
+        command(&data, &["monitor", "sample", "on"])
+            .status
+            .success()
+    };
+    if cfg!(windows) {
+        assert!(!on());
+        assert_eq!(std::fs::read(&registry).unwrap(), original);
+        return;
+    }
+    assert!(on());
+    assert_eq!(saved()["monitoring"], true);
+    assert!(command(&data, &["disable", "sample"]).status.success());
+    assert!(!on());
+    assert_eq!(saved()["enabled"], false);
+    assert!(command(&data, &["enable", "sample"]).status.success());
+    let list: serde_json::Value =
+        serde_json::from_slice(&command(&data, &["list"]).stdout).unwrap();
+    assert_eq!(list[0]["monitoring"], true);
+    assert!(
+        command(&data, &["monitor", "sample", "off"])
+            .status
+            .success()
+    );
+    assert_eq!(saved()["monitoring"], false);
+    std::fs::rename(&source, dir.path().join("previous")).unwrap();
+    std::fs::create_dir(&source).unwrap();
+    assert!(!on());
+    assert!(
+        !command(&data, &["reading", "sample", "Cache", "キャッシュ"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn the_cli_rejects_control_characters_and_edits_to_disabled_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let source = dir.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    assert!(
+        command(
+            &data,
+            &["approve", "sample", source.to_str().unwrap(), "editor"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !command(&data, &["reading", "sample", "A\u{7f}B", "エー"])
+            .status
+            .success()
+    );
+    let projects = data.join("kanade/projects");
+    let mut old = kanade_indexer::Registry::load(&projects).unwrap();
+    old.projects[0]
+        .readings
+        .insert("A\u{7f}B".into(), "エー".into());
+    old.save(&projects).unwrap();
+    assert!(
+        command(&data, &["clear-reading", "sample", "A\u{7f}B"])
+            .status
+            .success()
+    );
+    assert!(
+        kanade_indexer::Registry::load(&projects).unwrap().projects[0]
+            .readings
+            .is_empty()
+    );
+    assert!(command(&data, &["disable", "sample"]).status.success());
+    assert!(
+        !command(&data, &["reading", "sample", "Cache", "キャッシュ"])
+            .status
+            .success()
+    );
+}

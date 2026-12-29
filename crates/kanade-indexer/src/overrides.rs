@@ -73,7 +73,12 @@ pub fn page(data: &Path, query: Query) -> Result<Page> {
     })
 }
 pub(crate) fn apply(data: &Path, edit: Edit) -> Result<(Project, u64)> {
-    ensure!(edit.valid(), "invalid reading edit");
+    // Older CLI versions allowed control characters. An exact removal can
+    // repair such an entry without permitting it in a new or changed reading.
+    ensure!(
+        edit.reading.is_none() || edit.valid(),
+        "invalid reading edit"
+    );
     let mut registry = Registry::load(data)?;
     let snapshot = project(&registry, &edit.query)?;
     ensure!(snapshot.enabled, "project disabled");
