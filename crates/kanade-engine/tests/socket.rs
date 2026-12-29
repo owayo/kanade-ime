@@ -217,11 +217,20 @@ fn a_dead_worker_is_restarted_when_a_new_connection_opens() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));
     }
-    let connect = || {
+    let stream = || {
         let socket = std::os::unix::net::UnixStream::connect(&socket)?;
-        Client::connect(DeadlineStream::new(socket, KEY_TIMEOUT)?)
+        DeadlineStream::new(socket, KEY_TIMEOUT)
     };
-    drop(connect().unwrap());
+    let connect = || Client::connect(stream()?);
+    let mut idle = connect().unwrap();
+    let mut first = Editor::default();
+    typing(&mut idle, &mut first, "ka");
+    assert!(press(&mut idle, &mut first, SpecialKey::Enter));
+    let mut composing = connect().unwrap();
+    let mut second = Editor::default();
+    typing(&mut composing, &mut second, "kan");
+    assert_eq!(second.preedit, "かｎ");
+    assert!(!idle.needs_transport() && !composing.needs_transport());
     let children = Command::new("pgrep")
         .args(["-P", &server.0.id().to_string()])
         .output()
@@ -247,6 +256,20 @@ fn a_dead_worker_is_restarted_when_a_new_connection_opens() {
         &mut editor
     ));
     assert_eq!(editor.preedit, "あ");
+    // The old sessions are gone before either frontend sends another key.
+    assert!(idle.needs_transport() && !idle.is_held());
+    idle.reattach(stream().unwrap()).unwrap();
+    typing(&mut idle, &mut first, "k");
+    assert_eq!(first.preedit, "ｋ");
+    assert_eq!(first.committed, "か");
+    assert!(composing.needs_transport() && composing.is_held());
+    composing.reattach(stream().unwrap()).unwrap();
+    typing(&mut composing, &mut second, "i");
+    assert_eq!(second.preedit, "かに");
+    assert!(!composing.is_held());
+    assert!(press(&mut composing, &mut second, SpecialKey::Enter));
+    assert_eq!(second.committed, "かに");
+    assert!(!client.needs_transport() && !idle.needs_transport());
 }
 
 #[test]

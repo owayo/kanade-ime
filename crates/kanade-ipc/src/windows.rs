@@ -2,6 +2,7 @@
 use std::{
     ffi::c_void,
     io::{self, Read, Write},
+    os::windows::io::{AsRawHandle, BorrowedHandle, OwnedHandle},
     path::{Path, PathBuf},
     ptr::{null, null_mut},
     time::{Duration, Instant},
@@ -43,6 +44,7 @@ unsafe extern "system" {
         security: *const SecurityAttributes,
     ) -> Handle;
     fn ConnectNamedPipe(pipe: Handle, overlap: *mut Overlapped) -> i32;
+    fn DisconnectNamedPipe(pipe: Handle) -> i32;
     fn WaitNamedPipeW(name: *const u16, timeout: u32) -> i32;
     fn GetNamedPipeServerProcessId(pipe: Handle, pid: *mut u32) -> i32;
     fn GetNamedPipeClientProcessId(pipe: Handle, pid: *mut u32) -> i32;
@@ -567,12 +569,35 @@ impl Completion {
     }
 }
 
+/// Lets the engine end one server connection while its owner waits for input.
+/// The owner keeps sole access to its OVERLAPPED, buffer and completion event.
+pub struct PipeDisconnect(OwnedHandle);
+
+impl PipeDisconnect {
+    pub fn disconnect(&self) -> io::Result<()> {
+        // Cancelling only outstanding I/O would miss a thread between reads.
+        // Disconnect the instance itself so the client also sees the loss.
+        if unsafe { DisconnectNamedPipe(self.0.as_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
 pub struct Pipe {
     handle: Owned,
     completion: Completion,
     deadline: Option<Instant>,
 }
 impl Pipe {
+    /// Duplicate the accepted handle so a concurrent close cannot cause a
+    /// later disconnect to target a reused handle in another connection.
+    pub fn disconnect_handle(&self) -> io::Result<PipeDisconnect> {
+        // SAFETY: this pipe owns the handle for the duration of the borrow.
+        let handle = unsafe { BorrowedHandle::borrow_raw(self.handle.0) };
+        handle.try_clone_to_owned().map(PipeDisconnect)
+    }
+
     /// Management is restricted to the installed settings executable. Input hosts
     /// retain conversion access without gaining access to stored learning records.
     /// The engine is never sandboxed, so the settings executable is named by
