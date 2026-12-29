@@ -331,15 +331,12 @@ impl ModeButton {
         Ok(entries)
     }
 
-    /// The compartment change reaches the text service, which calls `sync`.
-    fn apply(&self, command: input_mode::Command) -> Result<()> {
-        self.switch()?.apply(self.tid, command)
-    }
-
     fn perform(&self, choice: Choice) -> Result<()> {
+        // The popup may have outlived the service, even for Settings.
+        let switch = self.switch()?;
         match choice {
-            Choice::Hiragana => self.apply(input_mode::Command::On),
-            Choice::Direct => self.apply(input_mode::Command::Off),
+            Choice::Hiragana => switch.apply(self.tid, input_mode::Command::On),
+            Choice::Direct => switch.apply(self.tid, input_mode::Command::Off),
             Choice::Settings if (self.host.available)() => (self.host.open)(),
             Choice::Settings => Err(E_ACCESSDENIED.into()),
         }
@@ -416,7 +413,7 @@ impl ITfLangBarItem_Impl for ModeButton_Impl {
 impl ITfLangBarItemButton_Impl for ModeButton_Impl {
     fn OnClick(&self, click: TfLBIClick, at: &POINT, area: *const RECT) -> Result<()> {
         if click == TF_LBI_CLK_LEFT {
-            return self.apply(input_mode::Command::Toggle);
+            return self.switch()?.apply(self.tid, input_mode::Command::Toggle);
         }
         if click != TF_LBI_CLK_RIGHT {
             return Ok(());
@@ -1043,6 +1040,26 @@ mod tests {
             tip.to_interface::<ITfTextInputProcessorEx>().Deactivate()?;
             assert!(items.GetItem(&GUID_LBI_INPUTMODE).is_err());
             assert!(button.GetText().is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_menu_choice_expires_when_the_service_is_deactivated() -> Result<()> {
+        with_tip(|tip, thread, tid, switch| unsafe {
+            let (available, opened) = (Rc::new(Cell::new(true)), Rc::new(Cell::new(0)));
+            let installed = Item::add(thread, tid, switch.clone(), settings(&available, &opened))?;
+            let button = installed.button();
+            tip.button.replace(Some(installed));
+            // The popup runs a message loop between reading the entries and
+            // dispatching the selected command.
+            let entries = button.entries()?;
+            tip.to_interface::<ITfTextInputProcessorEx>().Deactivate()?;
+            for choice in entries.iter().filter_map(|entry| entry.choice) {
+                assert!(button.perform(choice).is_err());
+            }
+            assert_eq!(opened.get(), 0);
+            assert!(switch.japanese());
             Ok(())
         })
     }

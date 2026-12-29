@@ -1142,9 +1142,17 @@ impl Tip {
             _guard: ModuleGuard::new(),
         }
     }
+    // Compartment calls and document edits can both reenter Deactivate.
+    // Keep only the compartment handles across those calls.
+    fn mode_switch(&self) -> Option<input_mode::Switch> {
+        self.mode
+            .try_borrow()
+            .ok()
+            .and_then(|mode| mode.as_ref().map(input_mode::Mode::switch))
+    }
     fn sync_mode(&self) {
-        if let Some(mode) = self.mode.borrow().as_ref() {
-            let japanese = mode.japanese();
+        if let Some(switch) = self.mode_switch() {
+            let japanese = switch.japanese();
             if self.shared.japanese.replace(japanese)
                 && !japanese
                 && self.shared.editing.borrow().is_none()
@@ -1163,8 +1171,8 @@ impl Tip {
         command: input_mode::Command,
         context: Option<&ITfContext>,
     ) -> Result<()> {
-        if let Some(mode) = self.mode.borrow().as_ref() {
-            mode.apply(self.shared.tid.get(), command)?;
+        if let Some(switch) = self.mode_switch() {
+            switch.apply(self.shared.tid.get(), command)?;
         }
         self.sync_mode();
         if self.shared.show_mode_hint.get()
@@ -1208,13 +1216,19 @@ impl ITfTextInputProcessor_Impl for Tip_Impl {
         self.ActivateEx(manager, tid, 0)
     }
     fn Deactivate(&self) -> Result<()> {
+        // A mode key can still be waiting to show its hint.
+        self.shared.show_mode_hint.set(false);
         let button = self
             .button
             .try_borrow_mut()
             .ok()
             .and_then(|mut button| button.take());
         drop(button);
-        let mode = self.mode.borrow_mut().take();
+        let mode = self
+            .mode
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut mode| mode.take());
         drop(mode);
         self.shared.reset();
         if let Some(manager) = self

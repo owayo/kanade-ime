@@ -2794,6 +2794,81 @@ fn reentry_lost_reply_shows_hint_and_the_next_success_clears_it() -> Result<()> 
 }
 
 #[test]
+fn reentry_deactivate_during_conversion_end() -> Result<()> {
+    // Enter commits the conversion. The half/full-width key and a taskbar
+    // click both switch to direct input and finish the reading.
+    for key in [Some(0x0d), Some(0xf3), None] {
+        with_hint_host(|host| unsafe {
+            let manager: ITfThreadMgr =
+                CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+            let tid = host.tip.shared.tid.get();
+            let mode = input_mode::Mode::attach(&manager, tid, &host.tip.to_interface())?;
+            let switch = mode.switch();
+            let original = switch.japanese();
+            host.tip.mode.replace(Some(mode));
+            switch.apply(tid, input_mode::Command::On)?;
+            let item = language_bar::Item::add(
+                &manager,
+                tid,
+                switch.clone(),
+                language_bar::MenuHost {
+                    available: Box::new(|| false),
+                    open: Box::new(|| Err(failure())),
+                    status: Box::new(ipc::RuntimeStatus::default),
+                },
+            )?;
+            let button = item.button().to_interface::<ITfLangBarItemButton>();
+            host.tip.button.replace(Some(item));
+            let enter = key == Some(0x0d);
+            let server = if enter {
+                serve(&[Reply::Converted, Reply::CommitConverted])?
+            } else {
+                serve(&[Reply::Converted])?
+            };
+            press(&host.tip, &host.context, starter()?)?;
+            assert_eq!(host.composition_ranges()?, [(2, 2)]);
+
+            let processor = host.tip.to_interface::<ITfTextInputProcessorEx>();
+            host.store.callback.set(Some((
+                DuringEdit::SetText,
+                Box::new(move || processor.Deactivate()),
+            )));
+            if let Some(vk) = key {
+                assert!(host.test(vk)? && host.down(vk)?);
+                host.check_up(vk, false)?;
+            } else {
+                button.OnClick(TF_LBI_CLK_LEFT, POINT::default(), std::ptr::null())?;
+            }
+            switch.apply(
+                tid,
+                if original {
+                    input_mode::Command::On
+                } else {
+                    input_mode::Command::Off
+                },
+            )?;
+            assert!(host.tip.mode.borrow().is_none());
+            assert!(button.GetText().is_err());
+            assert!(host.tip.shared.client.borrow().is_none());
+            assert!(host.composition_ranges()?.is_empty());
+            assert_eq!(host.store.ends.get(), 1);
+            let expected = if enter { "AB漢字" } else { "ABかんじ" };
+            assert!(
+                host.store
+                    .text
+                    .borrow()
+                    .iter()
+                    .copied()
+                    .eq(expected.encode_utf16())
+            );
+            assert_eq!(HINTS.get(), 0);
+            finish(server)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn reentry_mode_switch_follows_queued_text() -> Result<()> {
     for (mode_key, turn_on_again) in [
         (0xf3, false),
