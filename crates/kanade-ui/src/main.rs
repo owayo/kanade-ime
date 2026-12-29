@@ -1,5 +1,6 @@
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use kanade_ipc::{Manage, StoreState, manage::Action};
+use std::num::NonZeroU64;
 mod dictionary;
 /// Windows opens a console for this program when it is started from the Start
 /// menu or Explorer, unless the packaged manifest tells Windows 11 24H2 or
@@ -86,41 +87,8 @@ fn main() -> Result<()> {
         Some("dictionary") => dictionary::run(&args[2..]),
         Some("models") => kanade_ui::models::run(&args[2..]),
         Some("learning") => {
-            let request = match args.get(2).map(String::as_str) {
-                Some("delete") => Manage {
-                    action: Action::DeleteLearning as i32,
-                    record_id: args
-                        .get(3)
-                        .ok_or_else(|| anyhow::anyhow!("record ID required"))?
-                        .parse()?,
-                    ..Default::default()
-                },
-                Some("clear") => Manage {
-                    action: Action::ClearLearning as i32,
-                    ..Default::default()
-                },
-                Some("clear-mozc-conversion") => Manage {
-                    action: Action::ClearMozcConversion as i32,
-                    ..Default::default()
-                },
-                Some("clear-mozc-prediction") => Manage {
-                    action: Action::ClearMozcPrediction as i32,
-                    ..Default::default()
-                },
-                Some("block") => Manage {
-                    action: Action::BlockReading as i32,
-                    json: serde_json::to_string(
-                        args.get(3)
-                            .ok_or_else(|| anyhow::anyhow!("reading required"))?,
-                    )?,
-                    ..Default::default()
-                },
-                Some("list") | None => Manage {
-                    action: Action::ListLearning as i32,
-                    ..Default::default()
-                },
-                _ => bail!("unknown learning command"),
-            };
+            let parts: Vec<_> = args[2..].iter().map(String::as_str).collect();
+            let request = learning_request(&parts)?;
             let (result, stores) = kanade_ui::manage_with_stores(request)?;
             if stores.learning == StoreState::Unreadable {
                 eprintln!(
@@ -147,9 +115,68 @@ fn main() -> Result<()> {
             }
         }
         _ => bail!(
-            "usage: kanade-ui [settings|reload-projects|models COMMAND|dictionary [list|edit|status|cancel|promote]|learning [list|delete ID|clear|clear-mozc-conversion|clear-mozc-prediction|block READING]]"
+            "usage: kanade-ui [settings|reload-projects|models COMMAND|dictionary [list|edit|status|cancel|promote]|{LEARNING_USAGE}]"
         ),
     }
+}
+
+const LEARNING_USAGE: &str = "learning [list [OFFSET]|delete ID|clear|clear-mozc-conversion|clear-mozc-prediction|block READING]";
+
+enum LearningCommand<'a> {
+    List(u32),
+    Delete(NonZeroU64),
+    Clear(Action),
+    Block(&'a str),
+}
+
+fn parse_learning<'a>(args: &[&'a str]) -> Result<LearningCommand<'a>> {
+    Ok(match args {
+        [] | ["list"] => LearningCommand::List(0),
+        ["list", offset] => LearningCommand::List(
+            offset
+                .parse()
+                .map_err(|_| anyhow!("invalid learning page offset"))?,
+        ),
+        ["delete", id] => LearningCommand::Delete(
+            id.parse()
+                .map_err(|_| anyhow!("a nonzero record ID is required"))?,
+        ),
+        ["clear"] => LearningCommand::Clear(Action::ClearLearning),
+        ["clear-mozc-conversion"] => LearningCommand::Clear(Action::ClearMozcConversion),
+        ["clear-mozc-prediction"] => LearningCommand::Clear(Action::ClearMozcPrediction),
+        ["block", reading]
+            if !reading.trim().is_empty()
+                && !matches!(*reading, "-h" | "--help")
+                && reading.len() <= 256 =>
+        {
+            LearningCommand::Block(reading)
+        }
+        _ => bail!("usage: kanade-ui {LEARNING_USAGE}"),
+    })
+}
+
+fn learning_request(args: &[&str]) -> Result<Manage> {
+    Ok(match parse_learning(args)? {
+        LearningCommand::List(offset) => Manage {
+            action: Action::ListLearning as i32,
+            offset,
+            ..Default::default()
+        },
+        LearningCommand::Delete(id) => Manage {
+            action: Action::DeleteLearning as i32,
+            record_id: id.get(),
+            ..Default::default()
+        },
+        LearningCommand::Clear(action) => Manage {
+            action: action as i32,
+            ..Default::default()
+        },
+        LearningCommand::Block(reading) => Manage {
+            action: Action::BlockReading as i32,
+            json: serde_json::to_string(reading)?,
+            ..Default::default()
+        },
+    })
 }
 
 fn check_project_reload(reply: &serde_json::Value) -> Result<()> {
@@ -170,4 +197,65 @@ fn project_reload_requires_confirmation_and_explains_how_to_retry() {
     assert!(error.to_string().contains("kanade-ui reload-projects"));
     assert!(check_project_reload(&json!({})).is_err());
     assert!(check_project_reload(&json!({"reloaded": "true"})).is_err());
+}
+
+#[test]
+fn learning_clears_require_the_exact_command() {
+    for (name, action) in [
+        ("clear", Action::ClearLearning),
+        ("clear-mozc-conversion", Action::ClearMozcConversion),
+        ("clear-mozc-prediction", Action::ClearMozcPrediction),
+    ] {
+        assert_eq!(learning_request(&[name]).unwrap().action(), action);
+        for extra in ["--help", "extra"] {
+            let error = learning_request(&[name, extra]).unwrap_err();
+            assert!(error.to_string().contains("usage: kanade-ui learning"));
+        }
+    }
+}
+
+#[test]
+fn learning_list_passes_the_offset_for_each_page() {
+    for (args, offset) in [
+        (&[][..], 0),
+        (&["list"], 0),
+        (&["list", "0"], 0),
+        (&["list", "50"], 50),
+        (&["list", "100"], 100),
+    ] {
+        let request = learning_request(args).unwrap();
+        assert_eq!(request.action(), Action::ListLearning);
+        assert_eq!(request.offset, offset);
+    }
+    for offset in ["-1", "4294967296", "--help"] {
+        assert!(learning_request(&["list", offset]).is_err());
+    }
+    assert!(learning_request(&["list", "50", "extra"]).is_err());
+}
+
+#[test]
+fn learning_edits_require_one_valid_argument() {
+    let delete = learning_request(&["delete", "42"]).unwrap();
+    assert_eq!(delete.action(), Action::DeleteLearning);
+    assert_eq!(delete.record_id, 42);
+    let block = learning_request(&["block", "かな"]).unwrap();
+    assert_eq!(block.action(), Action::BlockReading);
+    assert_eq!(block.json, r#""かな""#);
+
+    for args in [
+        &["delete"][..],
+        &["delete", "0"],
+        &["delete", "--help"],
+        &["delete", "42", "extra"],
+        &["block"],
+        &["block", ""],
+        &["block", "   "],
+        &["block", "-h"],
+        &["block", "--help"],
+        &["block", &"あ".repeat(86)],
+        &["block", "かな", "extra"],
+        &["unknown"],
+    ] {
+        assert!(learning_request(args).is_err());
+    }
 }
