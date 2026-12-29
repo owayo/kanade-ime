@@ -115,7 +115,10 @@ impl Editor {
         (retry, elapsed)
     }
     fn convert(&mut self) {
-        for ch in "kousei".chars() {
+        self.convert_reading("kousei");
+    }
+    fn convert_reading(&mut self, romaji: &str) {
+        for ch in romaji.chars() {
             self.key(&ch.to_string(), SpecialKey::None);
         }
         self.key("", SpecialKey::Space);
@@ -169,6 +172,82 @@ impl Editor {
                 .any(|word| word.reading == item.reading && word.value == item.value)
         );
         item.value
+    }
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn synthetic_word_reaches_mozc_suggestions_after_punctuation_or_continued_typing() {
+    use kanade_learn::{Correction, Evidence, Store};
+    for (typed, committed, marked) in [(".", "攻声。", "ｎ"), ("a", "攻声", "あｎ")] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::default();
+        store
+            .apply(
+                Correction {
+                    reading: "こうせい".into(),
+                    accepted: "攻声".into(),
+                    rejected: Some("構成".into()),
+                    evidence: Evidence::Strong,
+                },
+                0,
+                true,
+            )
+            .unwrap();
+        let learning = LearningService::with_store(
+            store,
+            temp.path().join("learning.json"),
+            temp.path().join("absent.hsd"),
+        )
+        .unwrap();
+        let mut editor =
+            Editor::with_version(&temp.path().join("worker"), learning, SUGGESTION_VERSION);
+        editor.engine.configure(kanade_engine::config::Config {
+            punctuation_commit: true,
+            use_dictionary_suggest: false,
+            ..Default::default()
+        });
+        editor.convert();
+        let learned = editor
+            .last
+            .candidates
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .position(|c| c.source() == CandidateSource::Learned)
+            .unwrap();
+        for _ in 0..learned {
+            editor.key("", SpecialKey::Down);
+        }
+        editor.key(typed, SpecialKey::None);
+        assert_eq!(editor.last.commit.as_ref().unwrap().value, committed);
+        let mut request = editor.key_request(Key {
+            text: "n".into(),
+            ..Default::default()
+        });
+        let Some(request::Body::Key(key)) = &mut request.body else {
+            unreachable!()
+        };
+        let context = key.context.as_mut().unwrap();
+        context.preceding_text = committed.into();
+        context.surrounding_available = true;
+        editor.seq += 1;
+        let next = editor.response(request.clone());
+        assert_eq!(surface(next.preedit.as_ref().unwrap()), marked);
+        assert_eq!(editor.response(request), next);
+        editor.acknowledge(true);
+        editor.key("", SpecialKey::Escape);
+        for ch in "kousei".chars() {
+            editor.key(&ch.to_string(), SpecialKey::None);
+        }
+        assert!(
+            editor
+                .suggestion()
+                .items
+                .iter()
+                .any(|item| item.value == "攻声")
+        );
     }
 }
 
@@ -280,6 +359,65 @@ fn third_choice_is_acknowledged_once_and_becomes_first_with_a_fresh_worker() {
 
 #[test]
 #[ignore = "requires the locked worker; make contract"]
+fn explicit_choices_with_particles_or_inflections_learn_the_whole_segment() {
+    enum Method {
+        Digit,
+        Click,
+        Navigation,
+    }
+    for romaji in ["kyouha", "kanjiwo", "kaita", "hashide", "kikaiga"] {
+        for method in [Method::Digit, Method::Click, Method::Navigation] {
+            let temp = tempfile::tempdir().unwrap();
+            let learning = LearningService::start(
+                temp.path().join("learning.json"),
+                temp.path().join("absent.hsd"),
+            )
+            .unwrap();
+            let mut editor = Editor::new(&temp.path().join("original"), learning.clone());
+            editor.convert_reading(romaji);
+            let reading = reading(editor.last.preedit.as_ref().unwrap());
+            let chosen = editor.last.candidates.as_ref().unwrap().items[1].clone();
+            assert_eq!(chosen.source(), CandidateSource::Mozc);
+            let request = match method {
+                Method::Digit => editor.key_request(Key {
+                    text: "2".into(),
+                    ..Default::default()
+                }),
+                Method::Click => editor.selection_request(chosen.handle.unwrap(), true),
+                Method::Navigation => {
+                    editor.key("", SpecialKey::Down);
+                    editor.key_request(Key {
+                        special: SpecialKey::Enter as i32,
+                        ..Default::default()
+                    })
+                }
+            };
+            editor.seq += 1;
+            let commit = editor.response(request).commit.unwrap();
+            assert_eq!(commit.value, chosen.value);
+            learning.flush().unwrap();
+            assert_eq!(learning.read(|s| s.records().count()), Some(0));
+            editor.acknowledge(true);
+            learning.flush().unwrap();
+            assert_eq!(learning.read(|s| s.records().count()), Some(1));
+            assert_eq!(
+                learning.read(|s| s.preferences(&reading)),
+                Some(vec![chosen.value.clone()])
+            );
+            drop(editor);
+
+            let mut fresh = Editor::new(&temp.path().join("fresh"), learning);
+            fresh.convert_reading(romaji);
+            let page = fresh.last.candidates.as_ref().unwrap();
+            assert_eq!(page.selected, 0);
+            assert_eq!(page.items[0].value, chosen.value);
+            assert_eq!(surface(fresh.last.preedit.as_ref().unwrap()), chosen.value);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
 fn navigation_and_digit_choices_learn_only_the_final_committed_choice() {
     for digit in [true, false] {
         let temp = tempfile::tempdir().unwrap();
@@ -316,6 +454,54 @@ fn navigation_and_digit_choices_learn_only_the_final_committed_choice() {
             chosen
         );
         assert_eq!(editor.last.candidates.as_ref().unwrap().selected, 0);
+    }
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn mozc_navigation_learns_only_the_committed_ordinary_candidate() {
+    let down = (SpecialKey::Down, 0);
+    let tab = (SpecialKey::Tab, 0);
+    let back = (SpecialKey::Tab, MOD_SHIFT);
+    for (keys, expected) in [
+        (&[][..], None),
+        (&[back], None),
+        (&[down], Some("厚生")),
+        (&[down, down, (SpecialKey::Space, MOD_SHIFT)], Some("厚生")),
+        (&[tab], Some("厚生")),
+        (&[tab, tab], Some("公正")),
+        (&[tab, tab, back], Some("厚生")),
+        (&[(SpecialKey::Down, MOD_SHIFT)], Some("抗生")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut editor, learning) = suggestions_editor(dir.path(), 2);
+        editor.convert();
+        let initial = surface(editor.last.preedit.as_ref().unwrap());
+        for &(special, modifiers) in keys {
+            editor.key_event(Key {
+                special: special as i32,
+                modifiers,
+                ..Default::default()
+            });
+        }
+        let shown = surface(editor.last.preedit.as_ref().unwrap());
+        if !keys.is_empty() {
+            assert_ne!(shown, initial);
+        }
+        editor.key("", SpecialKey::Enter);
+        assert_eq!(editor.last.commit.as_ref().unwrap().value, shown);
+        learning.flush().unwrap();
+        if let Some(value) = expected {
+            assert_eq!(shown, value);
+            assert_eq!(
+                learning.read(|s| s.preferences("こうせい")),
+                Some(vec![value.to_owned()])
+            );
+        }
+        assert_eq!(
+            learning.read(|s| s.records().count()),
+            Some(usize::from(expected.is_some()))
+        );
     }
 }
 
@@ -483,7 +669,15 @@ fn a_multisegment_commit_records_only_the_explicitly_selected_term() {
     assert!(editor.last.preedit.as_ref().unwrap().segments.len() >= 2);
     editor.key("", SpecialKey::Right);
     let term = editor.last.candidates.as_ref().unwrap().items[2].clone();
-    editor.choose_third();
+    let click = editor.selection_request(term.handle.unwrap(), true);
+    editor.seq += 1;
+    let selected = editor.response(click.clone());
+    assert!(selected.commit.is_none());
+    assert_eq!(editor.response(click), selected);
+    editor.acknowledge(true);
+    editor.enter();
+    learning.flush().unwrap();
+    assert_eq!(learning.read(|s| s.records().count()), Some(0));
     editor.acknowledge(true);
     learning.flush().unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(1));
@@ -551,10 +745,40 @@ fn benchmark_enter_worker_calls_and_latency() {
 #[test]
 #[ignore = "requires the locked worker; make contract"]
 fn enter_after_navigation_retries_once_and_rolls_back_a_rejected_edit() {
-    for applied in [false, true] {
+    check_navigation_learning(CommitKey::Enter);
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn typing_after_navigation_retries_once_and_learns_only_an_applied_edit() {
+    check_navigation_learning(CommitKey::Character);
+}
+
+#[derive(Clone, Copy)]
+enum CommitKey {
+    Enter,
+    Character,
+}
+
+fn check_navigation_learning(key: CommitKey) {
+    use kanade_engine::config::Config;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Outcome {
+        Reject,
+        Disconnect,
+        Reset,
+        Apply,
+    }
+    for outcome in [
+        Outcome::Reject,
+        Outcome::Disconnect,
+        Outcome::Reset,
+        Outcome::Apply,
+    ] {
         let temp = tempfile::tempdir().unwrap();
         let (mut editor, learning) = suggestions_editor(temp.path(), SUGGESTION_VERSION);
-        let history_only = kanade_engine::config::Config {
+        let history_only = Config {
             use_history_suggest: true,
             use_dictionary_suggest: false,
             ..Default::default()
@@ -565,42 +789,92 @@ fn enter_after_navigation_retries_once_and_rolls_back_a_rejected_edit() {
         }
         assert!(editor.last.candidates.is_none());
         editor.key("", SpecialKey::Space);
+        let baseline = surface(editor.last.preedit.as_ref().unwrap());
         editor.key("", SpecialKey::Down);
-        let (retry, _) = editor.enter();
-        let committed = editor.last.clone();
-        let chosen = committed.commit.as_ref().unwrap().value.clone();
+        let chosen = surface(editor.last.preedit.as_ref().unwrap());
+        assert!(chosen != baseline);
+        let retry = match key {
+            CommitKey::Enter => editor.enter().0,
+            CommitKey::Character => {
+                let request = editor.key_request(Key {
+                    text: "k".into(),
+                    ..Default::default()
+                });
+                editor.seq += 1;
+                let before = worker_calls();
+                let reply = editor.response(request.clone());
+                assert_eq!(worker_calls() - before, 2);
+                assert!(surface(reply.preedit.as_ref().unwrap()) == "ｋ");
+                request
+            }
+        };
+        let reply = editor.last.clone();
+        assert!(reply.consumed && reply.event_seq == editor.seq);
+        assert!(
+            reply
+                .commit
+                .as_ref()
+                .is_some_and(|c| !c.synthetic && c.value == chosen)
+        );
         let before = worker_calls();
-        assert!(editor.response(retry.clone()) == committed);
+        assert!(editor.response(retry.clone()) == reply);
         assert_eq!(worker_calls(), before);
-        if applied {
-            editor.acknowledge(true);
-            assert!(editor.response(retry) == committed);
-            assert_eq!(worker_calls(), before);
-        } else {
-            let reject = Request {
-                body: Some(request::Body::Ack(Ack {
-                    revision: committed.revision,
-                    event_seq: committed.event_seq,
-                    applied: false,
-                })),
-            };
-            assert_eq!(
-                editor.engine.handle(editor.id, reject),
-                Err(failure::Code::Unavailable)
-            );
-            // Revert, ResetContext and DeleteSession.
-            assert_eq!(worker_calls() - before, 3);
+        learning.flush().unwrap();
+        assert_eq!(learning.read(|s| s.records().count()), Some(0));
+        match outcome {
+            Outcome::Reject => {
+                let reject = Request {
+                    body: Some(request::Body::Ack(Ack {
+                        revision: reply.revision,
+                        event_seq: reply.event_seq,
+                        applied: false,
+                    })),
+                };
+                assert_eq!(
+                    editor.engine.handle(editor.id, reject),
+                    Err(failure::Code::Unavailable)
+                );
+                // Revert, ResetContext and DeleteSession, plus one Revert for a new reading.
+                let extra = usize::from(matches!(key, CommitKey::Character));
+                assert_eq!(worker_calls() - before, 3 + extra);
+            }
+            Outcome::Disconnect => editor.engine.close(editor.id),
+            Outcome::Reset => {
+                let reset = Request {
+                    body: Some(request::Body::Reset(Reset { context: 2 })),
+                };
+                let reset = editor.engine.handle(editor.id, reset).unwrap().unwrap();
+                assert!(matches!(reset.body, Some(response::Body::Ack(true))));
+            }
+            Outcome::Apply => {
+                editor.acknowledge(true);
+                assert!(editor.response(retry) == reply);
+                editor.acknowledge(true);
+                assert_eq!(worker_calls(), before);
+                if matches!(key, CommitKey::Character) {
+                    editor.key("a", SpecialKey::None);
+                    assert!(editor.last.commit.is_none());
+                    assert!(surface(editor.last.preedit.as_ref().unwrap()) == "か");
+                }
+            }
         }
+        let applied = outcome == Outcome::Apply;
         learning.flush().unwrap();
         assert_eq!(
-            learning.read(|store| store.records().count()),
-            Some(usize::from(applied))
+            learning.read(|s| s.records().map(|r| r.selection_count).sum::<u32>()),
+            Some(u32::from(applied))
         );
         editor.engine.sync().unwrap();
         drop(editor);
 
+        // Reopen only Mozc's history so Kanade's preference cannot mask the result.
+        let fresh = LearningService::start(
+            temp.path().join("fresh.json"),
+            temp.path().join("absent.hsd"),
+        )
+        .unwrap();
         let mut reopened =
-            Editor::with_version(&temp.path().join("mozc"), learning, SUGGESTION_VERSION);
+            Editor::with_version(&temp.path().join("mozc"), fresh, SUGGESTION_VERSION);
         reopened.engine.configure(history_only);
         for ch in "kami".chars() {
             reopened.key(&ch.to_string(), SpecialKey::None);
@@ -608,7 +882,13 @@ fn enter_after_navigation_retries_once_and_rolls_back_a_rejected_edit() {
         let recorded = reopened.last.candidates.as_ref().is_some_and(|page| {
             page.suggestion && page.items.iter().any(|item| item.value == chosen)
         });
-        assert_eq!(recorded, applied);
+        assert_eq!(recorded, applied, "{outcome:?}");
+        reopened.key("", SpecialKey::Space);
+        let first = surface(reopened.last.preedit.as_ref().unwrap());
+        assert!(
+            first == if applied { chosen } else { baseline },
+            "{outcome:?}"
+        );
     }
 }
 
@@ -773,7 +1053,78 @@ fn live_preview_shares_the_explicit_preference_and_preserves_romaji() {
 
 #[test]
 #[ignore = "requires the locked worker; make contract"]
-fn live_preview_edits_the_same_reading_and_submits_only_on_enter() {
+fn live_commit_keys_preserve_the_spelling_and_use_the_applied_punctuation() {
+    use kanade_engine::config::Config;
+    use kanade_mozc::{NumpadCharacterForm, PunctuationMethod};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut editor, learning) = suggestions_editor(dir.path(), LIVE_VERSION);
+    for (text, modifiers, punctuation, suffix) in [
+        (".", 0, PunctuationMethod::ToutenKuten, "。"),
+        ("", MOD_CONTROL, PunctuationMethod::ToutenKuten, ""),
+        (",", 0, PunctuationMethod::CommaPeriod, "，"),
+        ("?", MOD_SHIFT, PunctuationMethod::CommaPeriod, "？"),
+        ("!", MOD_SHIFT, PunctuationMethod::ToutenPeriod, "！"),
+    ] {
+        editor.engine.configure(Config {
+            punctuation_commit: !text.is_empty(),
+            punctuation_method: punctuation,
+            ..live_settings()
+        });
+        editor.type_reading();
+        editor.preview();
+        let shown = surface(editor.last.preedit.as_ref().unwrap());
+        assert_eq!(shown, "日本語");
+        let mut key = Key {
+            text: text.into(),
+            modifiers,
+            ..Default::default()
+        };
+        if text.is_empty() {
+            key.special = SpecialKey::Enter as i32;
+        }
+        let calls = worker_calls();
+        editor.key_event(key.clone());
+        assert_eq!(worker_calls() - calls, 1);
+        assert!(editor.last.consumed && editor.last.preedit.as_ref().unwrap().segments.is_empty());
+        assert_eq!(
+            editor.last.commit.as_ref().unwrap().value,
+            format!("{shown}{suffix}")
+        );
+        if !text.is_empty() {
+            // ライブ変換を経由しない同じキーとワーカーの表記が一致する。
+            editor.key_event(key);
+            assert_eq!(editor.last.commit.as_ref().unwrap().value, suffix);
+        }
+    }
+    learning.flush().unwrap();
+    assert_eq!(learning.read(|s| s.records().count()), Some(0));
+
+    for (keypad, expected) in [(false, "にほんご。"), (true, "にほんご．")] {
+        editor.engine.configure(Config {
+            punctuation_commit: keypad,
+            numpad_character_form: NumpadCharacterForm::FullWidth,
+            ..live_settings()
+        });
+        editor.type_reading();
+        editor.preview();
+        let mut key = Key {
+            text: ".".into(),
+            ..Default::default()
+        };
+        if keypad {
+            key.keypad = KeypadFallback::AsText as i32;
+        }
+        editor.key_event(key);
+        assert!(editor.last.commit.is_none());
+        assert_eq!(surface(editor.last.preedit.as_ref().unwrap()), expected);
+        editor.key("", SpecialKey::Enter);
+    }
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn live_preview_edits_the_same_reading_and_submits_on_enter() {
     let dir = tempfile::tempdir().unwrap();
     let (mut editor, learning) = suggestions_editor(dir.path(), LIVE_VERSION);
     editor.engine.configure(live_settings());

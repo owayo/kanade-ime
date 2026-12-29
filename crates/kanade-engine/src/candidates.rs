@@ -344,10 +344,26 @@ fn insert_emoji(
     choices.splice(position..position, extra.flatten());
 }
 
-fn navigation_slot(session: &mut Session, up: bool, emoji: bool) -> Option<usize> {
+fn navigation_slot(session: &mut Session, key: &Key, emoji: bool) -> Option<usize> {
+    let up = matches!(key.special(), SpecialKey::Up | SpecialKey::PageUp)
+        || (key.special() == SpecialKey::Henkan && key.modifiers == MOD_SHIFT);
     // 上移動では選択行の手前、下移動では直後を起点にする。設定変更で
     // 選択行や移動先の絵文字が消えても、同じ方向の次の候補に進む。
-    let mut boundary = session.selected_choice + usize::from(!up);
+    let mut boundary = if key.special().is_page_key() {
+        // Mozc と同じく、先頭と末尾で循環し、移動先の先頭行を選ぶ。
+        // 短い最終ページでも設定変更前に表示したページ幅を使う。
+        let size = session.displayed_page_size;
+        let pages = session.choices.len().div_ceil(size);
+        let current = session.selected_choice / size;
+        let page = if up {
+            (current + pages - 1) % pages
+        } else {
+            (current + 1) % pages
+        };
+        page * size + usize::from(up)
+    } else {
+        session.selected_choice + usize::from(!up)
+    };
     if !emoji
         && session
             .choices
@@ -395,6 +411,27 @@ fn same_conversion(before: &Snapshot, after: &Snapshot) -> bool {
         && before.candidates == after.candidates
 }
 
+// Tab や Shift+Space は Mozc が直接候補を動かす。表示順は Mozc の
+// 順序と違うことがあるので、移動先は文節の表記から探す。
+pub(super) fn observe_navigation(session: &mut Session, after: &Snapshot) {
+    let before = session.preview_base.as_ref().unwrap_or(&session.snapshot);
+    let focus = after.focused_segment;
+    if before.converting
+        && let Some(old) = before.preedit.segments.get(focus)
+        && let Some(segment) = after.preedit.segments.get(focus)
+        && old.value != segment.value
+        && same_conversion(before, after)
+        && let Some(choice) = session
+            .choices
+            .iter()
+            .find(|c| c.source == CandidateSource::Mozc && c.value == segment.value)
+            .cloned()
+    {
+        session.manual = true;
+        remember_selection(session, &choice);
+    }
+}
+
 pub(super) fn remember_selection(session: &mut Session, choice: &Choice) {
     if session.privacy != Privacy::Normal
         || choice.source != CandidateSource::Mozc
@@ -402,16 +439,54 @@ pub(super) fn remember_selection(session: &mut Session, choice: &Choice) {
     {
         return;
     }
+    // 変換候補の読みは自立語だけでも、表記は助詞などを含む文節全体。
+    // 入力中の予測候補は、確定する範囲が未確定文字列と異なることがある。
+    let base = session.preview_base.as_ref().unwrap_or(&session.snapshot);
+    let reading = if base.suggesting {
+        &choice.reading
+    } else {
+        let Some(segment) = base.preedit.segments.get(base.focused_segment) else {
+            return;
+        };
+        &segment.reading
+    };
     session
         .selection_intents
-        .retain(|word| word.reading != choice.reading);
+        .retain(|word| word.reading != *reading);
     if session.selection_intents.len() < 32 {
         session.selection_intents.push(Word {
-            reading: choice.reading.clone(),
+            reading: reading.clone(),
             value: choice.value.clone(),
         });
     }
 }
+
+// Mozc は選択した一文節を複数の語に分けて確定することがある。
+// 連結文字列を作らず、読みと表記を同じ語境界から同時に照合する。
+pub(super) fn contains_selection(words: &[Word], selection: &Word) -> bool {
+    for start in 0..words.len() {
+        let mut reading = selection.reading.as_str();
+        let mut value = selection.value.as_str();
+        for word in &words[start..] {
+            if word.reading.is_empty() || word.value.is_empty() {
+                break;
+            }
+            let (Some(rest_reading), Some(rest_value)) = (
+                reading.strip_prefix(&word.reading),
+                value.strip_prefix(&word.value),
+            ) else {
+                break;
+            };
+            if rest_reading.is_empty() && rest_value.is_empty() {
+                return true;
+            }
+            reading = rest_reading;
+            value = rest_value;
+        }
+    }
+    false
+}
+
 fn apply_preferences(choices: &mut [Choice], preferences: &[String]) -> Option<String> {
     // Stable promotion within the ordinary slots only. Each preferred surface
     // occurs at most once after deduplication. Leave all other sources in place.
@@ -960,23 +1035,34 @@ impl<C: ConversionEngine> Engine<C> {
         }
         Ok(preview)
     }
+    pub(super) fn select_slot(
+        &mut self,
+        session: &mut Session,
+        slot: usize,
+        submit: bool,
+    ) -> Result<Snapshot, Code> {
+        let choice = session.choices.get(slot).cloned().ok_or(Code::Stale)?;
+        // 数字とクリックで確定するのは、選んだ候補が変換範囲全体を覆うときだけ。
+        // 全文候補の仮表示で文節が一つにまとまっていても元の文節数で判定する。
+        let base = session.preview_base.as_ref().unwrap_or(&session.snapshot);
+        let submit = submit && (choice.whole_reading || base.preedit.segments.len() == 1);
+        let snapshot = self.choose(session, &choice, submit)?;
+        remember_selection(session, &choice);
+        session.selected_choice = slot;
+        Ok(snapshot)
+    }
+
     pub(super) fn candidate_key(
         &mut self,
         session: &mut Session,
         key: &Key,
     ) -> Result<Option<Snapshot>, Code> {
-        if !session.snapshot.converting || session.choices.is_empty() {
+        if !session.snapshot.converting
+            || session.choices.is_empty()
+            || (key.modifiers != 0
+                && !(key.modifiers == MOD_SHIFT && key.special().is_conversion_key()))
+        {
             return Ok(None);
-        }
-        if key.modifiers != 0 {
-            return if session.snapshot.synthetic_preview
-                && !key.text.is_empty()
-                && key.modifiers & (MOD_CONTROL | MOD_ALT | MOD_META) == 0
-            {
-                self.continue_preview(session, key).map(Some)
-            } else {
-                Ok(None)
-            };
         }
         let digit = key
             .text
@@ -1004,54 +1090,61 @@ impl<C: ConversionEngine> Engine<C> {
             return Ok(Some(unchanged));
         } else {
             match SpecialKey::try_from(key.special).map_err(|_| Code::Invalid)? {
-                SpecialKey::Enter => (session.selected_choice, true),
-                SpecialKey::Space | SpecialKey::Down | SpecialKey::Up => {
-                    let up = key.special() == SpecialKey::Up;
-                    let Some(slot) = navigation_slot(session, up, self.settings.emoji_dictionary)
+                SpecialKey::Enter => return self.submit_choice(session).map(Some),
+                SpecialKey::Space
+                | SpecialKey::Down
+                | SpecialKey::Up
+                | SpecialKey::Henkan
+                | SpecialKey::PageDown
+                | SpecialKey::PageUp => {
+                    let Some(slot) = navigation_slot(session, key, self.settings.emoji_dictionary)
                     else {
                         return Ok(None);
                     };
                     (slot, false)
                 }
-                _ if !key.text.is_empty() && session.snapshot.synthetic_preview => {
-                    return self.continue_preview(session, key).map(Some);
-                }
                 _ => return Ok(None),
             }
         };
-        let choice = session.choices.get(slot).ok_or(Code::Stale)?;
-        if key.special == SpecialKey::Enter as i32
-            && key.text.is_empty()
-            && choice.source == CandidateSource::Mozc
+        let result = self.select_slot(session, slot, submit)?;
+        session.automatic = false;
+        Ok(Some(result))
+    }
+
+    // Enter は表示中の候補を確定するだけで、新たな選択として学習しない。
+    fn submit_choice(&mut self, session: &mut Session) -> Result<Snapshot, Code> {
+        let choice = session
+            .choices
+            .get(session.selected_choice)
+            .ok_or(Code::Stale)?;
+        if choice.source == CandidateSource::Mozc
             && !choice.transliteration
             && !session.snapshot.synthetic_preview
         {
             return self
                 .backend
                 .submit_selected(session.id, &session.snapshot, &choice.value)
-                .map(Some)
                 .map_err(|_| Code::Unavailable);
         }
         let choice = choice.clone();
-        let result = self.choose(session, &choice, submit)?;
-        // Enter は表示中の候補を確定するだけ。移動と数字で選んだ語は文書の反映通知まで保持する。
-        if key.special != SpecialKey::Enter as i32 {
-            remember_selection(session, &choice);
-            session.automatic = false;
-        }
-        session.selected_choice = slot;
-        Ok(Some(result))
+        self.choose(session, &choice, true)
     }
-    fn continue_preview(&mut self, session: &mut Session, key: &Key) -> Result<Snapshot, Code> {
-        let choice = session
-            .choices
-            .get(session.selected_choice)
-            .cloned()
-            .ok_or(Code::Stale)?;
-        let mut committed = self
-            .choose(session, &choice, true)?
-            .commit
-            .ok_or(Code::Unavailable)?;
+
+    pub(super) fn continue_conversion(
+        &mut self,
+        session: &mut Session,
+        key: &Key,
+    ) -> Result<Snapshot, Code> {
+        // Mozc は次の読みを始めるとき、直前の文脈に確定表記が含まれないと
+        // 学習の取り消しに必要な履歴を捨てる。文書への反映は一度だけ行う。
+        let submitted = if session.snapshot.synthetic_preview {
+            self.submit_choice(session)?
+        } else {
+            self.backend
+                .submit(session.id)
+                .map_err(|_| Code::Unavailable)?
+        };
+        let mut committed = submitted.commit.ok_or(Code::Unavailable)?;
         if self.input.numpad == kanade_mozc::NumpadCharacterForm::DirectInput
             && frontend::is_keypad_character(key)
         {
@@ -1060,7 +1153,6 @@ impl<C: ConversionEngine> Engine<C> {
             committed.value.push_str(&key.text);
             committed.reading.push_str(&key.text);
             committed.transient = true;
-            session.automatic = false;
             return Ok(Snapshot {
                 consumed: true,
                 commit: Some(committed),
@@ -1079,9 +1171,14 @@ impl<C: ConversionEngine> Engine<C> {
                 context.drain(..start);
             }
         }
-        let mut next = self.dispatch_key(session, key, &context)?;
+        let mut next = self.dispatch_key(session, key, &context).inspect_err(|_| {
+            // ACK を待つ前に失敗した場合も、先に確定した変換を取り消す。
+            if submitted.undo_mozc_commit && self.backend.healthy() {
+                let _ = self.backend.undo_learning(session.id);
+            }
+        })?;
+        next.undo_mozc_commit |= submitted.undo_mozc_commit;
         next.commit = Some(append_commit(committed, next.commit.take()));
-        session.automatic = false;
         Ok(next)
     }
     pub(super) fn delete_selected_history(
@@ -1114,10 +1211,11 @@ impl<C: ConversionEngine> Engine<C> {
         // 遅延登録で削除した語を復活させない。他の確定や訂正の記録は残す。
         let forget_pending = |s: &mut Session| {
             if let Some(visible) = s.visible.as_mut()
-                && visible.value == choice.value
-                && visible.history_reading.as_deref() == Some(choice.reading.as_str())
+                && let Some(word) = &visible.history_word
+                && word.value == choice.value
+                && word.reading == choice.reading
             {
-                visible.history_reading = None;
+                visible.history_word = None;
             }
         };
         for other in self.sessions.values_mut() {

@@ -1,4 +1,13 @@
 // SPDX-License-Identifier: MIT
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::dbg_macro,
+        clippy::disallowed_types
+    )
+)]
 //! Versioned, bounded local IPC. No conversion dictionaries or async runtime.
 use prost::Message;
 use std::io::{self, Read, Write};
@@ -15,7 +24,8 @@ pub mod unix;
 pub mod windows;
 
 /// The newest version supported by this peer.
-pub const CURRENT_VERSION: u32 = RESTORE_CURSOR_VERSION;
+pub const CURRENT_VERSION: u32 = CONVERSION_KEYS_VERSION;
+pub const CONVERSION_KEYS_VERSION: u32 = 7;
 pub const RESTORE_CURSOR_VERSION: u32 = 6;
 pub const LIVE_VERSION: u32 = 5;
 pub const SUGGESTION_VERSION: u32 = 4;
@@ -133,6 +143,17 @@ impl RuntimeStatus {
             (engine, self.engine_running == Some(true)),
             (ai, self.ai() == AiState::Running),
         ]
+    }
+}
+
+impl SpecialKey {
+    pub fn is_page_key(self) -> bool {
+        matches!(self, Self::PageUp | Self::PageDown)
+    }
+
+    /// Candidate paging and the Japanese keyboard's two conversion keys.
+    pub fn is_conversion_key(self) -> bool {
+        self.is_page_key() || matches!(self, Self::Henkan | Self::Muhenkan)
     }
 }
 
@@ -389,6 +410,7 @@ mod tests {
         assert_eq!(offer(1, 4), Some(SUGGESTION_VERSION));
         assert_eq!(offer(1, 5), Some(LIVE_VERSION));
         assert_eq!(offer(1, 6), Some(RESTORE_CURSOR_VERSION));
+        assert_eq!(offer(1, 7), Some(CONVERSION_KEYS_VERSION));
         assert_eq!(offer(2, 9), Some(CURRENT_VERSION));
         assert_eq!(offer(CURRENT_VERSION + 1, CURRENT_VERSION + 2), None);
         assert_eq!(offer(2, 1), None);

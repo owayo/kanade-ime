@@ -2,8 +2,8 @@ use kanade_ipc::{CandidateItem, CandidatePage};
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, rc::Retained, runtime::AnyObject, sel};
 use objc2_app_kit::{
     NSBackgroundColorAttributeName, NSBox, NSBoxType, NSButton, NSColor, NSFont,
-    NSFontAttributeName, NSForegroundColorAttributeName, NSLineBreakMode, NSPanel, NSTextAlignment,
-    NSTextField, NSView,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSLineBreakMode, NSPanel, NSScreen,
+    NSTextAlignment, NSTextField, NSView,
 };
 use objc2_foundation::{
     NSAttributedString, NSDictionary, NSMutableAttributedString, NSPoint, NSRange, NSRect, NSSize,
@@ -135,6 +135,16 @@ fn font_size(page: &CandidatePage) -> f64 {
     f64::from(page.font_size.clamp(12.0, 40.0))
 }
 
+fn visible_width(mtm: MainThreadMarker) -> f64 {
+    // Use the same screen as the controller when it places the panel at the caret.
+    NSScreen::mainScreen(mtm).map_or(f64::INFINITY, |screen| screen.visibleFrame().size.width)
+}
+
+fn panel_width(required: f64, font: f64, available: f64) -> f64 {
+    // Both native frontends allow up to 30 em, including padding and the badge.
+    required.ceil().max(200.0).min(30.0 * font).min(available)
+}
+
 impl Content {
     pub(super) fn new(
         page: &CandidatePage,
@@ -205,7 +215,6 @@ impl Content {
         let old_selected = previous.and_then(CandidatePage::highlighted_row);
         let font = font_size(page);
         let new_font = previous.is_none_or(|old| font_size(old) != font);
-        let mut layout = new_font;
         if let Some(old) = previous {
             for (index, (row, item)) in self.rows.iter_mut().zip(&page.items).enumerate() {
                 let current = Some(index as u32);
@@ -217,7 +226,6 @@ impl Content {
                         font,
                         selected == current,
                     );
-                    layout = true;
                 } else if selected != old_selected
                     && (current == old_selected || current == selected)
                 {
@@ -247,7 +255,6 @@ impl Content {
             };
             self.footer.setStringValue(&NSString::from_str(&sample));
             self.footer_width = self.footer.fittingSize().width + 24.0;
-            layout = true;
         }
         if measure_footer
             || previous.is_some_and(|old| {
@@ -265,13 +272,13 @@ impl Content {
         let row_height = font + 12.0;
         let height = self.rows.len() as f64 * row_height + FOOTER_HEIGHT + 8.0;
         let y = |row: usize| height - 4.0 - row_height * (row as f64 + 1.0);
+        let required = self
+            .rows
+            .iter()
+            .fold(self.footer_width, |width, row| width.max(row.width));
+        let width = panel_width(required, font, visible_width(self.view.mtm()));
+        let layout = self.size != NSSize::new(width, height);
         if layout {
-            let width = self
-                .rows
-                .iter()
-                .fold(self.footer_width, |width, row| width.max(row.width))
-                .ceil()
-                .clamp(200.0, 480.0);
             self.size = NSSize::new(width, height);
             self.view.setFrame(NSRect::new(NSPoint::ZERO, self.size));
             for (row, entry) in self.rows.iter().enumerate() {
@@ -399,4 +406,32 @@ pub(super) fn check(mtm: MainThreadMarker) {
             .to_string(),
         "1   候補"
     );
+
+    let screen = visible_width(mtm);
+    assert!(replacement.size.width <= 200.0);
+    let mut content = replacement;
+    for font in [12.0, 17.0, 40.0] {
+        let old = page.clone();
+        page.font_size = font;
+        page.items[0].value = "あ".repeat(20);
+        page.items[0].ai_recommended = true;
+        content.update(Some(&old), &page);
+        let row = &content.rows[0];
+        assert_eq!(content.size.width, row.width.ceil().min(screen));
+        if row.width <= screen {
+            assert!(row.button.frame().size.width >= row.button.fittingSize().width);
+        }
+    }
+}
+
+#[test]
+fn width_tracks_the_font_and_never_exceeds_the_visible_frame() {
+    for font in [12.0, 17.0, 40.0] {
+        let required = 20.0 * font + 96.0;
+        assert_eq!(panel_width(required, font, 1920.0), required);
+        assert_eq!(panel_width(100.0, font, 1920.0), 200.0);
+        assert_eq!(panel_width(2000.0, font, 1920.0), 30.0 * font);
+        assert_eq!(panel_width(required, font, 320.0), 320.0);
+        assert_eq!(panel_width(100.0, font, 180.0), 180.0);
+    }
 }

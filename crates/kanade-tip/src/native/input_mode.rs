@@ -176,10 +176,6 @@ impl Mode {
     pub(super) fn japanese(&self) -> bool {
         self.switch.japanese()
     }
-
-    pub(super) fn apply(&self, tid: u32, command: Command) -> Result<()> {
-        self.switch.apply(tid, command)
-    }
 }
 
 impl Drop for Mode {

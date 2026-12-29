@@ -1,17 +1,18 @@
 #![allow(non_snake_case)]
 use kanade_ipc::{
     self as ipc, Key, KeyReply, Preedit, Privacy, SpecialKey,
-    frontend::{Client, Document},
+    frontend::{Client, Document, PreviewPoll, Transport},
     windows::Pipe,
 };
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
     ffi::c_void,
+    io,
     path::PathBuf,
     rc::{Rc, Weak},
     sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -30,10 +31,6 @@ mod attributes;
 mod candidates;
 #[cfg(test)]
 mod host;
-#[cfg(test)]
-type SessionPipe = host::TestPipe;
-#[cfg(not(test))]
-type SessionPipe = Pipe;
 mod input_mode;
 mod language_bar;
 mod mode_hint;
@@ -202,6 +199,39 @@ enum Connection {
     HandshakeFailed,
 }
 
+// Observe actual pipe timeouts, including those on an established session.
+// A prompt disconnect, a refused edit or a missing pipe must not delay recovery.
+struct SessionPipe {
+    #[cfg(test)]
+    pipe: host::TestPipe,
+    #[cfg(not(test))]
+    pipe: Pipe,
+    retry_after: Rc<Cell<Option<Instant>>>,
+}
+
+impl SessionPipe {
+    fn on_error(&self, error: &io::Error) {
+        if error.kind() == io::ErrorKind::TimedOut {
+            self.retry_after
+                .set(Some(Instant::now() + Duration::from_secs(5)));
+        }
+    }
+}
+
+impl Transport for SessionPipe {
+    fn is_open(&mut self) -> bool {
+        self.pipe.is_open()
+    }
+    fn exchange(&mut self, request: &ipc::Request) -> io::Result<ipc::Response> {
+        self.pipe
+            .exchange(request)
+            .inspect_err(|e| self.on_error(e))
+    }
+    fn notify(&mut self, request: &ipc::Request) -> io::Result<()> {
+        self.pipe.notify(request).inspect_err(|e| self.on_error(e))
+    }
+}
+
 // One synchronous client operation, including the TSF callbacks and the ACK.
 struct Editing {
     context: ITfContext,
@@ -281,8 +311,10 @@ impl Action {
 
 struct Shared {
     open_pipe: fn(bool) -> Option<Pipe>,
+    retry_after: Rc<Cell<Option<Instant>>>,
     observed: RefCell<ipc::Context>,
     attribute: Cell<u32>,
+    target_attribute: Cell<u32>,
     ui_manager: RefCell<Option<ITfUIElementMgr>>,
     ui_element: RefCell<Option<(u32, ITfUIElement)>>,
     page: RefCell<ipc::CandidatePage>,
@@ -312,15 +344,18 @@ struct Shared {
     preedit: RefCell<Preedit>,
     window: RefCell<Option<CandidateWindow>>,
     mode_hint: RefCell<Option<mode_hint::Hint>>,
-    caret: Cell<RECT>,
+    anchor: Cell<CandidateAnchor>,
     owner: Cell<HWND>,
+    layout: RefCell<Option<LayoutSubscription>>,
 }
 impl Shared {
     fn new() -> Rc<Self> {
         Rc::new(Self {
             open_pipe: programs::engine,
+            retry_after: Rc::default(),
             observed: RefCell::new(ipc::Context::default()),
             attribute: Cell::new(0),
+            target_attribute: Cell::new(0),
             ui_manager: RefCell::new(None),
             ui_element: RefCell::new(None),
             page: RefCell::new(ipc::CandidatePage::default()),
@@ -348,13 +383,43 @@ impl Shared {
             preedit: RefCell::new(Preedit::default()),
             window: RefCell::new(None),
             mode_hint: RefCell::new(None),
-            caret: Cell::new(RECT::default()),
+            anchor: Cell::default(),
             owner: Cell::new(HWND::default()),
+            layout: RefCell::new(None),
         })
     }
-    /// Gives the client a connection when it has none. An existing client is
-    /// kept: it may hold a composition that the new session will restore.
-    fn connect(&self, allow_start: bool) -> Connection {
+    fn session_pipe(&self, pipe: Pipe) -> SessionPipe {
+        SessionPipe {
+            #[cfg(test)]
+            pipe: host::TestPipe::new(pipe),
+            #[cfg(not(test))]
+            pipe,
+            retry_after: self.retry_after.clone(),
+        }
+    }
+    fn try_open_pipe(&self, allow_start: bool) -> Option<Pipe> {
+        if self.retry_after.get().is_some_and(|t| Instant::now() < t) {
+            return None;
+        }
+        (self.open_pipe)(allow_start)
+    }
+    fn connect_for_key(&self, key: &Key, starter: bool, allow_start: bool) -> Connection {
+        // Only a possible first edit needs a fresh idle session. An existing
+        // session still observes keys the host owns, including Backspace.
+        self.connect_if(allow_start && starter && self.outage_scope(), |client| {
+            starter
+                || ipc::frontend::is_plain_space(key)
+                || (key.modifiers == 0 && ipc::frontend::is_keypad_character(key))
+                || client.is_some_and(|c| c.is_held() && c.would_consume(key, Privacy::Unknown))
+        })
+    }
+    /// Check for a closed connection before deciding whether to reopen it.
+    /// An existing client may hold a composition that the new session will restore.
+    fn connect_if(
+        &self,
+        allow_start: bool,
+        eligible: impl FnOnce(Option<&Client<SessionPipe>>) -> bool,
+    ) -> Connection {
         if self.editing.borrow().is_some() {
             return Connection::Unchanged;
         }
@@ -364,17 +429,20 @@ impl Shared {
         if slot.as_mut().is_some_and(|c| !c.needs_transport()) {
             return Connection::Unchanged;
         }
+        if !eligible(slot.as_ref()) {
+            return Connection::Unavailable;
+        }
         let allow_start = allow_start && slot.as_ref().is_none_or(Client::can_start_offline);
-        let Some(pipe) = (self.open_pipe)(allow_start) else {
+        let Some(pipe) = self.try_open_pipe(allow_start) else {
             return Connection::Unavailable;
         };
-        #[cfg(test)]
-        let pipe = host::TestPipe::new(pipe);
+        let pipe = self.session_pipe(pipe);
         let result = match slot.as_mut() {
             Some(client) => client.reattach(pipe),
             None => Client::connect(pipe).map(|client| *slot = Some(client)),
         };
         if result.is_ok() {
+            self.retry_after.set(None);
             Connection::Attached
         } else {
             Connection::HandshakeFailed
@@ -385,10 +453,25 @@ impl Shared {
         context: &ITfContext,
         operation: impl FnOnce(&mut Client<SessionPipe>, &mut NativeDocument<'_>) -> R,
     ) -> Option<R> {
+        self.with_session(context, |mut client, doc| {
+            let result = operation(&mut client, doc);
+            Some((client, result))
+        })
+    }
+    // A synchronous TSF callback must own the client for the duration of a
+    // preview. Keep the same reentry guard until the host releases the lock.
+    fn with_session<R>(
+        self: &Rc<Self>,
+        context: &ITfContext,
+        operation: impl FnOnce(
+            Client<SessionPipe>,
+            &mut NativeDocument<'_>,
+        ) -> Option<(Client<SessionPipe>, R)>,
+    ) -> Option<R> {
         if self.editing.borrow().is_some() {
             return None;
         }
-        let mut client = self.client.try_borrow_mut().ok()?.take()?;
+        let client = self.client.try_borrow_mut().ok()?.take()?;
         let departure = self.departing.borrow().clone();
         let editing = Rc::new(Editing {
             context: context.clone(),
@@ -415,20 +498,22 @@ impl Shared {
         };
         editing.manager.replace(manager);
         let mut doc = NativeDocument {
-            accept_displayed: false,
-            live_preview: false,
+            purpose: EditPurpose::Key,
             editing: &editing,
             shared: self.clone(),
         };
-        let result = operation(&mut client, &mut doc);
+        let (client, result) = operation(client, &mut doc).unzip();
+        if client.is_none() {
+            doc.end_owned(None);
+        }
         if !editing.leaving.get() && !self.pending.borrow().is_empty() && !self.focused(context) {
             editing.leaving.set(true);
         }
-        if editing.terminated.get() || client.edit_rejected() {
+        if editing.terminated.get() || client.as_ref().is_none_or(Client::edit_rejected) {
             drop(client);
             self.clear_composition();
         } else {
-            self.client.replace(Some(client));
+            self.client.replace(client);
         }
         if !self.japanese.get() {
             self.finish_document(&editing);
@@ -440,7 +525,7 @@ impl Shared {
         if !self.dispatching.get() {
             self.drain();
         }
-        Some(result)
+        result
     }
 
     fn finish_document(self: &Rc<Self>, editing: &Rc<Editing>) {
@@ -451,14 +536,28 @@ impl Shared {
             && editing.attached()
         {
             let mut doc = NativeDocument {
-                accept_displayed: false,
-                live_preview: false,
+                purpose: EditPurpose::Finish,
                 editing,
                 shared: self.clone(),
             };
-            refresh_scope(self, &editing.context, editing.field, false);
-            if editing.attached() {
-                client.finish(&mut doc);
+            // A preview can have no candidate page. A suggestion, on the
+            // other hand, must not turn an unconverted reading into a choice.
+            let commit_conversion = self.preedit.borrow().reading_cursor().is_none()
+                && !client.is_held()
+                && !client.needs_transport();
+            let read = if commit_conversion {
+                ScopeRead::Conversion
+            } else {
+                ScopeRead::Field
+            };
+            let field = refresh_scope(self, &editing.context, editing.field, read);
+            if editing.attached() && !editing.terminated.get() {
+                if commit_conversion && field != FieldScope::Bypass {
+                    let context = self.observed.borrow().clone();
+                    client.commit_for_source_change(context, &mut doc);
+                } else {
+                    client.finish(&mut doc);
+                }
             }
         }
         self.clear_document();
@@ -668,7 +767,7 @@ impl Shared {
         // A refused read lock must not tear down an acknowledged mark. Check
         // scope before connecting, then use the current Welcome to read context.
         let previous = self.field.get();
-        let Some(field) = try_refresh_scope(self, context, limit, false) else {
+        let Some(field) = try_refresh_scope(self, context, limit, ScopeRead::Field) else {
             self.field.set(previous);
             return false;
         };
@@ -679,7 +778,7 @@ impl Shared {
             self.suspend_secure();
             return false;
         }
-        self.connect(starter && self.outage_scope());
+        self.connect_for_key(&key, starter, true);
         if self.can_start_offline() {
             if !self.outage_scope() || self.departing.borrow().is_some() {
                 return false;
@@ -687,7 +786,7 @@ impl Shared {
             self.report_outage(context);
             return true;
         }
-        let Some(field) = try_refresh_scope(self, context, field, true) else {
+        let Some(field) = try_refresh_scope(self, context, field, ScopeRead::Surrounding) else {
             self.field.set(field);
             return false;
         };
@@ -710,7 +809,12 @@ impl Shared {
         }
     }
 
-    fn composition_terminated(&self, composition: Ref<ITfComposition>, generation: Option<u64>) {
+    fn composition_terminated(
+        &self,
+        cookie: u32,
+        composition: Ref<ITfComposition>,
+        generation: Option<u64>,
+    ) {
         let Some(ended) = composition.as_ref() else {
             return;
         };
@@ -720,7 +824,11 @@ impl Shared {
         {
             return;
         }
-        // The host already decided what stays in the document.
+        // The host already decided what stays in the document. Its edit
+        // cookie still lets us remove the underline from this mark.
+        if let Ok(range) = unsafe { ended.GetRange() } {
+            clear_display_attribute(&range, cookie);
+        }
         if let Some(editing) = self.editing.borrow().as_ref() {
             editing.terminated.set(true);
             return;
@@ -770,6 +878,8 @@ impl Shared {
                 .is_ok_and(|slot| slot.as_ref().is_none_or(Client::can_start_offline))
     }
     fn hide(&self) {
+        self.layout.take();
+        self.anchor.take();
         *self.page.borrow_mut() = ipc::CandidatePage::default();
         self.ui_selection.set(None);
         self.stop_refinement();
@@ -901,6 +1011,9 @@ impl Shared {
                 }
             }
         }
+        if !self.ui_native.get() {
+            self.layout.take();
+        }
         if !self.ui_native.get() && page.poll_interval_ms().is_none() {
             if let Ok(window) = self.window.try_borrow()
                 && let Some(window) = window.as_ref()
@@ -913,15 +1026,13 @@ impl Shared {
         if let Ok(mut window) = self.window.try_borrow_mut() {
             if window
                 .as_ref()
-                .is_some_and(|w| !w.owned_by(self.owner.get()))
+                .is_none_or(|w| !w.owned_by(self.owner.get()))
             {
-                window.take();
-            }
-            if window.is_none() {
                 let weak = Rc::downgrade(self);
                 let polling = weak.clone();
                 *window = CandidateWindow::new(
                     self.owner.get(),
+                    window.take(),
                     move |handle| {
                         if let Some(s) = weak.upgrade() {
                             s.choose(handle);
@@ -937,7 +1048,7 @@ impl Shared {
             }
             if let Some(window) = window.as_mut() {
                 if self.ui_native.get() && !page.items.is_empty() {
-                    let _ = window.show(page, self.caret.get());
+                    let _ = window.show(page, self.anchor.get().position());
                 } else {
                     window.hide();
                 }
@@ -972,7 +1083,7 @@ impl Shared {
         let epoch = self.focus_epoch.get();
         let generation = self.composition_generation.get();
         let page = self.page.try_borrow().ok().map(|p| p.clone());
-        let Some(mut page) = page.filter(|p| p.poll_interval_ms().is_some()) else {
+        let Some(page) = page.filter(|p| p.poll_interval_ms().is_some()) else {
             self.stop_refinement();
             return;
         };
@@ -1003,17 +1114,13 @@ impl Shared {
             self.tid.get(),
             &context,
             FieldScope::Ordinary,
-            false,
+            ScopeRead::Field,
         );
         if !current() {
             return;
         }
         let Some(field) = field else {
-            // The window has already stopped the timer on the final tick.
-            if expired && page.refinement_pending {
-                page.mark_refinement_timeout();
-                self.show(&page);
-            }
+            self.skip_poll(&page, expired);
             return;
         };
         self.field.set(field);
@@ -1030,25 +1137,69 @@ impl Shared {
             return;
         }
         if self
-            .with_client(&context, |client, doc| {
-                // Getting the document manager in with_client can reenter TSF.
-                if !current() || doc.editing.leaving.get() || doc.editing.terminated.get() {
-                    return;
+            .with_session(&context, |client, doc| {
+                if !current() || !doc.editing.active() {
+                    return Some((client, ()));
                 }
-                doc.live_preview = page.live_delay_ms != 0;
-                match client.poll_with_preview(&page, doc) {
-                    Ok(result) => {
-                        if let Some(update) = result.page_to_show(&page, expired) {
-                            self.show(&update);
-                        }
+                let (mut client, outcome) =
+                    doc.request_preview(client, &page, generation, expired)?;
+                if client.edit_rejected() {
+                    // A host can report a replacement only after releasing
+                    // the write lock. Recheck the mark in a fresh read session.
+                    if current()
+                        && doc.editing.active()
+                        && query_scope(
+                            Some(self),
+                            self.tid.get(),
+                            &context,
+                            FieldScope::Ordinary,
+                            ScopeRead::Conversion,
+                        ) == Some(FieldScope::Ordinary)
+                        && current()
+                        && doc.editing.active()
+                    {
+                        client.hold_rejected_preview(ipc::surface(&self.preedit.borrow()));
                     }
-                    Err(_) => self.hide(),
+                    if client.edit_rejected() {
+                        doc.end_owned(None);
+                    }
                 }
+                if self.field.get() == FieldScope::Bypass {
+                    doc.editing.terminated.set(true);
+                    self.suspend_secure();
+                } else if self.field.get() == FieldScope::Private
+                    || matches!(outcome, PreviewOutcome::Hide)
+                {
+                    self.hide();
+                } else if doc.editing.leaving.get() {
+                    // A queued selection on the departing field must still
+                    // match the page that the engine acknowledged.
+                    if let PreviewOutcome::Show(update) = outcome {
+                        self.page.replace(update);
+                    }
+                } else if current() && doc.editing.active() {
+                    match outcome {
+                        PreviewOutcome::Skipped => self.skip_poll(&page, expired),
+                        PreviewOutcome::Show(update) => self.show(&update),
+                        _ => {}
+                    }
+                }
+                Some((client, ()))
             })
             .is_none()
-            && expired
-            && page.refinement_pending
+            && current()
         {
+            self.skip_poll(&page, expired);
+        }
+    }
+    fn skip_poll(self: &Rc<Self>, page: &ipc::CandidatePage, expired: bool) {
+        // The window has already stopped a live or final refinement timer.
+        if page.live_delay_ms != 0 {
+            let mut page = page.clone();
+            page.live_delay_ms = 0;
+            self.show(&page);
+        } else if expired && page.refinement_pending {
+            let mut page = page.clone();
             page.mark_refinement_timeout();
             self.show(&page);
         }
@@ -1078,7 +1229,8 @@ impl Shared {
             .as_ref()
             .map_or(self.focus_epoch.get(), |e| e.focus_epoch);
         let previous = self.field.get();
-        let Some(field) = try_refresh_scope(self, &context, FieldScope::Ordinary, false) else {
+        let Some(field) = try_refresh_scope(self, &context, FieldScope::Ordinary, ScopeRead::Field)
+        else {
             self.field.set(previous);
             return false;
         };
@@ -1142,9 +1294,17 @@ impl Tip {
             _guard: ModuleGuard::new(),
         }
     }
+    // Compartment calls and document edits can both reenter Deactivate.
+    // Keep only the compartment handles across those calls.
+    fn mode_switch(&self) -> Option<input_mode::Switch> {
+        self.mode
+            .try_borrow()
+            .ok()
+            .and_then(|mode| mode.as_ref().map(input_mode::Mode::switch))
+    }
     fn sync_mode(&self) {
-        if let Some(mode) = self.mode.borrow().as_ref() {
-            let japanese = mode.japanese();
+        if let Some(switch) = self.mode_switch() {
+            let japanese = switch.japanese();
             if self.shared.japanese.replace(japanese)
                 && !japanese
                 && self.shared.editing.borrow().is_none()
@@ -1163,8 +1323,8 @@ impl Tip {
         command: input_mode::Command,
         context: Option<&ITfContext>,
     ) -> Result<()> {
-        if let Some(mode) = self.mode.borrow().as_ref() {
-            mode.apply(self.shared.tid.get(), command)?;
+        if let Some(switch) = self.mode_switch() {
+            switch.apply(self.shared.tid.get(), command)?;
         }
         self.sync_mode();
         if self.shared.show_mode_hint.get()
@@ -1208,13 +1368,19 @@ impl ITfTextInputProcessor_Impl for Tip_Impl {
         self.ActivateEx(manager, tid, 0)
     }
     fn Deactivate(&self) -> Result<()> {
+        // A mode key can still be waiting to show its hint.
+        self.shared.show_mode_hint.set(false);
         let button = self
             .button
             .try_borrow_mut()
             .ok()
             .and_then(|mut button| button.take());
         drop(button);
-        let mode = self.mode.borrow_mut().take();
+        let mode = self
+            .mode
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut mode| mode.take());
         drop(mode);
         self.shared.reset();
         if let Some(manager) = self
@@ -1252,9 +1418,13 @@ impl ITfTextInputProcessorEx_Impl for Tip_Impl {
         }
         if let Ok(categories) = unsafe {
             CoCreateInstance::<_, ITfCategoryMgr>(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)
-        } && let Ok(atom) = unsafe { categories.RegisterGUID(&attributes::ATTRIBUTE) }
-        {
-            self.shared.attribute.set(atom);
+        } {
+            let register =
+                |guid: &GUID| unsafe { categories.RegisterGUID(guid) }.unwrap_or_default();
+            self.shared.attribute.set(register(&attributes::INPUT));
+            self.shared
+                .target_attribute
+                .set(register(&attributes::TARGET));
         }
         self.shared.tid.set(tid);
         if let Ok(mut slot) = self.shared.manager.try_borrow_mut() {
@@ -1287,9 +1457,6 @@ impl ITfTextInputProcessorEx_Impl for Tip_Impl {
         *self.mode.borrow_mut() = Some(mode);
         if let Ok(mut slot) = self.button.try_borrow_mut() {
             *slot = button;
-        }
-        if self.shared.japanese.get() {
-            self.shared.connect(false);
         }
         Ok(())
     }
@@ -1387,7 +1554,12 @@ impl Tip_Impl {
             self.shared.tested.set(Some(tested));
             return Ok(tested.decision != KeyTest::Passed);
         }
-        let field = refresh_scope(&self.shared, context, FieldScope::Ordinary, false);
+        let field = refresh_scope(
+            &self.shared,
+            context,
+            FieldScope::Ordinary,
+            ScopeRead::Field,
+        );
         if field == FieldScope::Bypass {
             self.shared.suspend_secure();
             self.shared.tested.set(Some(TestedKey {
@@ -1397,8 +1569,11 @@ impl Tip_Impl {
             }));
             return Ok(false);
         }
-        let connection = self.shared.connect(false);
         let key = translate(w, l);
+        let starter = key.as_ref().is_some_and(|key| is_starter(w, key));
+        let connection = key
+            .as_ref()
+            .map(|key| self.shared.connect_for_key(key, starter, false));
         let engine_owns = key.as_ref().is_some_and(|k| {
             (starter_virtual_key(w.0 as u32)
                 || k.special != SpecialKey::None as i32
@@ -1406,8 +1581,7 @@ impl Tip_Impl {
                 || ipc::frontend::is_conversion_control(k))
                 && self.shared.engine_owns(k)
         });
-        let outage_starter =
-            self.shared.outage_scope() && key.as_ref().is_some_and(|k| is_starter(w, k));
+        let outage_starter = self.shared.outage_scope() && starter;
         let test = if engine_owns {
             if outage_starter {
                 KeyTest::ConnectedStarter
@@ -1416,7 +1590,7 @@ impl Tip_Impl {
             }
         } else if outage_starter && self.shared.can_start_offline() {
             KeyTest::OfflineStarter {
-                handshake_failed: connection == Connection::HandshakeFailed,
+                handshake_failed: connection == Some(Connection::HandshakeFailed),
             }
         } else {
             // An unconsumed key may never reach Down. Observe it once using
@@ -1425,7 +1599,9 @@ impl Tip_Impl {
             if let Some(key) = key
                 && !self.shared.can_start_offline()
             {
-                if refresh_scope(&self.shared, context, field, true) == FieldScope::Bypass {
+                if refresh_scope(&self.shared, context, field, ScopeRead::Surrounding)
+                    == FieldScope::Bypass
+                {
                     self.shared.suspend_secure();
                 } else {
                     let configurable = (ipc::frontend::is_plain_space(&key)
@@ -1507,7 +1683,7 @@ impl Tip_Impl {
                 self.shared.tid.get(),
                 context,
                 FieldScope::Ordinary,
-                false,
+                ScopeRead::Field,
             )
             .unwrap_or(FieldScope::Private)
         };
@@ -1589,7 +1765,7 @@ impl Tip_Impl {
                 .replace(Some((epoch, context.clone())));
         }
         let refresh = |limit| {
-            let field = try_refresh_scope(&self.shared, context, limit, true);
+            let field = try_refresh_scope(&self.shared, context, limit, ScopeRead::Surrounding);
             if !self.shared.focus_current(Some(context), epoch) {
                 return Err(false);
             }
@@ -1619,11 +1795,11 @@ impl Tip_Impl {
             && self.shared.can_start_offline()
         {
             // Test already waited for Hello. Check only for a missing pipe.
-            drop((self.shared.open_pipe)(true));
+            drop(self.shared.try_open_pipe(true));
             self.shared.report_outage(context);
             return true;
         }
-        let connection = self.shared.connect(starter && self.shared.outage_scope());
+        let connection = self.shared.connect_for_key(&key, starter, true);
         if connection == Connection::Attached {
             // The welcome supplied the app learning policy for this first key.
             if let Err(consumed) = refresh(field) {
@@ -1667,7 +1843,9 @@ impl Shared {
             let drop_on_loss = claimed_in_queue
                 || (matches!(delivery, Delivery::Starter)
                     && client.would_consume(&key, Privacy::Unknown));
-            doc.accept_displayed = matches!(delivery, Delivery::Queued) && is_enter(&key);
+            if matches!(delivery, Delivery::Queued) && is_enter(&key) {
+                doc.purpose = EditPurpose::QueuedEnter;
+            }
             let result = if matches!(delivery, Delivery::Down)
                 && (key.special == SpecialKey::Space as i32 || ipc::frontend::is_keypad(&key))
             {
@@ -1697,7 +1875,7 @@ impl Shared {
             } else if drop_on_loss && (result.is_none() && !held || claimed_in_queue && held) {
                 // A missing pipe may need the supervisor. Leave the next Hello
                 // for the next key, even if the stalled peer still accepts opens.
-                drop((self.open_pipe)(true));
+                drop(self.try_open_pipe(true));
                 if claimed_in_queue && doc.editing.leaving.get() {
                     return Some(false);
                 }
@@ -1819,8 +1997,9 @@ impl Shared {
     }
 }
 impl ITfCompositionSink_Impl for Tip_Impl {
-    fn OnCompositionTerminated(&self, _: u32, composition: Ref<ITfComposition>) -> Result<()> {
-        self.shared.composition_terminated(composition, None);
+    fn OnCompositionTerminated(&self, cookie: u32, composition: Ref<ITfComposition>) -> Result<()> {
+        self.shared
+            .composition_terminated(cookie, composition, None);
         Ok(())
     }
 }
@@ -1829,10 +2008,8 @@ impl ITfDisplayAttributeProvider_Impl for Tip_Impl {
         Ok(attributes::Enumerator::new().into())
     }
     fn GetDisplayAttributeInfo(&self, guid: *const GUID) -> Result<ITfDisplayAttributeInfo> {
-        if guid.is_null() || unsafe { *guid } != attributes::ATTRIBUTE {
-            return Err(E_INVALIDARG.into());
-        }
-        Ok(attributes::Attribute::new().into())
+        let guid = unsafe { guid.as_ref() }.ok_or(E_INVALIDARG)?;
+        attributes::Attribute::lookup(*guid)
     }
 }
 #[implement(ITfCompositionSink)]
@@ -1842,20 +2019,210 @@ struct CompositionObserver {
     _guard: ModuleGuard,
 }
 impl ITfCompositionSink_Impl for CompositionObserver_Impl {
-    fn OnCompositionTerminated(&self, _: u32, composition: Ref<ITfComposition>) -> Result<()> {
+    fn OnCompositionTerminated(&self, cookie: u32, composition: Ref<ITfComposition>) -> Result<()> {
         if let Some(shared) = self.shared.upgrade() {
-            shared.composition_terminated(composition, Some(self.generation));
+            shared.composition_terminated(cookie, composition, Some(self.generation));
         }
         Ok(())
     }
 }
+
+struct LayoutSubscription {
+    source: ITfSource,
+    cookie: u32,
+    observer: windows_core::ComObject<LayoutObserver>,
+}
+
+impl Drop for LayoutSubscription {
+    fn drop(&mut self) {
+        // A read session already queued by TSF can outlive UnadviseSink.
+        self.observer.active.set(false);
+        let result = unsafe { self.source.UnadviseSink(self.cookie) };
+        #[cfg(test)]
+        if result.is_ok() {
+            host::LAYOUT_UNADVISES.set(host::LAYOUT_UNADVISES.get() + 1);
+        }
+        let _ = result;
+    }
+}
+
+impl Shared {
+    fn watch_layout(self: &Rc<Self>, context: &ITfContext) -> Result<()> {
+        let generation = self.composition_generation.get();
+        if self
+            .layout
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| s.observer.generation == generation)
+        {
+            return Ok(());
+        }
+        self.layout.take();
+        let source: ITfSource = context.cast()?;
+        let observer = windows_core::ComObject::new(LayoutObserver {
+            shared: Rc::downgrade(self),
+            generation,
+            active: Cell::new(true),
+            reading: Cell::new(false),
+            _guard: ModuleGuard::new(),
+        });
+        let sink: ITfTextLayoutSink = observer.to_interface();
+        let cookie = unsafe { source.AdviseSink(&ITfTextLayoutSink::IID, &sink)? };
+        #[cfg(test)]
+        host::LAYOUT_ADVISES.set(host::LAYOUT_ADVISES.get() + 1);
+        self.layout.replace(Some(LayoutSubscription {
+            source,
+            cookie,
+            observer,
+        }));
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum CandidateAnchor {
+    Text(RECT),
+    View(RECT),
+    #[default]
+    Pending,
+}
+
+impl CandidateAnchor {
+    fn read(view: Option<&ITfContextView>, cookie: u32, range: &ITfRange) -> Self {
+        let Some(view) = view else {
+            return Self::Pending;
+        };
+        let mut rect = RECT::default();
+        let mut clipped = BOOL::default();
+        if unsafe { view.GetTextExt(cookie, range, &mut rect, &mut clipped) }.is_ok()
+            && rect.bottom > rect.top
+        {
+            return Self::Text(rect);
+        }
+        // TSF can have a focused document without a Win32 focus window.
+        if unsafe { GetFocus() }.is_invalid()
+            && let Ok(bounds) = unsafe { view.GetScreenExt() }
+            && bounds.bottom > bounds.top
+            && bounds.right > bounds.left
+        {
+            let x = bounds.left.midpoint(bounds.right);
+            let y = bounds.top.midpoint(bounds.bottom);
+            return Self::View(RECT {
+                left: x,
+                top: y,
+                right: x,
+                bottom: y,
+            });
+        }
+        Self::Pending
+    }
+
+    fn position(self) -> RECT {
+        match self {
+            Self::Text(rect) | Self::View(rect) => rect,
+            Self::Pending => mode_hint::input_rect(),
+        }
+    }
+}
+
+#[implement(ITfTextLayoutSink, ITfEditSession)]
+struct LayoutObserver {
+    shared: Weak<Shared>,
+    generation: u64,
+    active: Cell<bool>,
+    reading: Cell<bool>,
+    _guard: ModuleGuard,
+}
+
+impl ITfTextLayoutSink_Impl for LayoutObserver_Impl {
+    fn OnLayoutChange(
+        &self,
+        context: Ref<ITfContext>,
+        code: TfLayoutCode,
+        _: Ref<ITfContextView>,
+    ) -> Result<()> {
+        if code != TF_LC_DESTROY
+            && self.active.get()
+            && !self.reading.get()
+            && let Some(shared) = self.shared.upgrade()
+            && let Some(context) = context.as_ref()
+            && shared
+                .context
+                .try_borrow()
+                .is_ok_and(|c| c.as_ref() == Some(context))
+        {
+            let edit: ITfEditSession = self.to_interface();
+            let _ = unsafe {
+                context.RequestEditSession(shared.tid.get(), &edit, TF_ES_READ | TF_ES_ASYNC)
+            };
+        }
+        Ok(())
+    }
+}
+
+impl ITfEditSession_Impl for LayoutObserver_Impl {
+    fn DoEditSession(&self, cookie: u32) -> Result<()> {
+        if !self.active.get() || self.reading.replace(true) {
+            return Ok(());
+        }
+        self.update_position(cookie);
+        self.reading.set(false);
+        Ok(())
+    }
+}
+
+impl LayoutObserver {
+    fn update_position(&self, cookie: u32) -> Option<()> {
+        let shared = self.shared.upgrade()?;
+        let context = shared.context.try_borrow().ok()?.clone()?;
+        let composition = shared.composition.try_borrow().ok()?.clone()?;
+        let current = || {
+            self.active.get()
+                && shared.composition_generation.get() == self.generation
+                && shared.active_edit().is_none_or(|e| e.active())
+        };
+        if !shared.focused(&context) || !current() {
+            return None;
+        }
+        let range = unsafe { composition.GetRange() }.ok()?;
+        let view = unsafe { context.GetActiveView() }.ok();
+        let anchor = CandidateAnchor::read(view.as_ref(), cookie, &range);
+        if !current() {
+            return None;
+        }
+        if let (CandidateAnchor::Text(before), CandidateAnchor::Text(after)) =
+            (shared.anchor.replace(anchor), anchor)
+            && before == after
+        {
+            return Some(());
+        }
+        // Only move the popup. Re-publishing the page would notify UILess
+        // hosts and restart the timer for live conversion or refinement.
+        if shared.ui_native.get() && !shared.busy() {
+            let page = shared.page.try_borrow().ok()?.clone();
+            if !page.items.is_empty() {
+                let mut window = shared.window.try_borrow_mut().ok()?;
+                let _ = window.as_mut()?.show(&page, anchor.position());
+            }
+        }
+        Some(())
+    }
+}
+
 fn is_enter(key: &Key) -> bool {
     key.special == SpecialKey::Enter as i32 && key.modifiers == 0 && key.text.is_empty()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditPurpose {
+    Key,
+    QueuedEnter,
+    Preview,
+    Finish,
+}
+
 struct NativeDocument<'a> {
-    accept_displayed: bool,
-    live_preview: bool,
+    purpose: EditPurpose,
     editing: &'a Editing,
     shared: Rc<Shared>,
 }
@@ -1886,6 +2253,35 @@ impl Editing {
 }
 
 impl NativeDocument<'_> {
+    fn request_preview(
+        &self,
+        client: Client<SessionPipe>,
+        page: &ipc::CandidatePage,
+        generation: u64,
+        expired: bool,
+    ) -> Option<(Client<SessionPipe>, PreviewOutcome)> {
+        // A preview advances the engine revision. Don't request it until
+        // the store has granted the very lock used to apply it.
+        let edit = windows_core::ComObject::new(PreviewEdit {
+            shared: self.shared.clone(),
+            page: page.clone(),
+            generation,
+            expired,
+            client: RefCell::new(Some(client)),
+            outcome: RefCell::default(),
+            _guard: ModuleGuard::new(),
+        });
+        // The host can reenter and even return an error after the callback
+        // completed. Only the callback knows whether a poll was sent.
+        let _ = unsafe {
+            self.editing.context.RequestEditSession(
+                self.shared.tid.get(),
+                &edit.to_interface::<ITfEditSession>(),
+                TF_ES_SYNC | TF_ES_READWRITE,
+            )
+        };
+        Some((edit.client.take()?, edit.outcome.take()))
+    }
     fn end_owned(&self, reading: Option<&str>) -> bool {
         if self.editing.terminated.get() {
             return true;
@@ -1906,7 +2302,9 @@ impl Document for NativeDocument<'_> {
     fn apply(&mut self, reply: &KeyReply) -> bool {
         if self.editing.terminated.get()
             || (self.editing.leaving.get()
-                && (self.shared.departing.borrow().is_none() || !self.editing.attached()))
+                && ((self.purpose != EditPurpose::Finish
+                    && self.shared.departing.borrow().is_none())
+                    || !self.editing.attached()))
             || self.shared.field.get() == FieldScope::Bypass
         {
             return false;
@@ -1916,6 +2314,15 @@ impl Document for NativeDocument<'_> {
         self.editing
             .policy
             .set(reply.key_policy.unwrap_or_default());
+        if self.purpose == EditPurpose::Finish
+            && reply.commit.as_ref().is_none_or(|c| c.value.is_empty())
+        {
+            // An empty Enter reply must not delete the mark. Reject this
+            // reply and finish only the previously acknowledged reading.
+            let reading = ipc::reading(&self.shared.preedit.borrow());
+            self.finish_reading(&reading);
+            return false;
+        }
         if reply.commit.is_none()
             && reply.preedit.as_ref().is_none_or(|p| p.segments.is_empty())
             && self
@@ -1934,7 +2341,7 @@ impl Document for NativeDocument<'_> {
         let edit: ITfEditSession = ApplyEdit {
             shared: self.shared.clone(),
             context: self.editing.context.clone(),
-            live_preview: self.live_preview,
+            purpose: self.purpose,
             reply: reply.clone(),
             _guard: ModuleGuard::new(),
         }
@@ -1971,7 +2378,7 @@ impl Document for NativeDocument<'_> {
     fn finish_reading(&mut self, reading: &str) -> bool {
         let writable = self.shared.field.get() != FieldScope::Bypass;
         let surface;
-        let text = if self.accept_displayed {
+        let text = if self.purpose == EditPurpose::QueuedEnter {
             surface = ipc::surface(&self.shared.preedit.borrow());
             &surface
         } else {
@@ -2013,9 +2420,15 @@ impl EndEdit {
 }
 impl ITfEditSession_Impl for EndEdit_Impl {
     fn DoEditSession(&self, cookie: u32) -> Result<()> {
-        if let Some((surface, reading)) = &self.finish {
-            let range = unsafe { self.composition.GetRange()? };
-            if range_matches(&range, cookie, surface) {
+        if let Ok(range) = unsafe { self.composition.GetRange() } {
+            // The store may change its scope after releasing the read lock,
+            // including while the frontend is waiting for a commit.
+            if let Some((surface, reading)) = &self.finish
+                && unsafe { range.GetContext() }
+                    .and_then(|context| classify_field(&context, cookie, &range))
+                    .is_ok_and(|field| field != FieldScope::Bypass)
+                && range_matches(&range, cookie, surface)
+            {
                 if surface != reading {
                     unsafe {
                         range.SetText(cookie, 0, &reading.encode_utf16().collect::<Vec<_>>())?
@@ -2023,6 +2436,7 @@ impl ITfEditSession_Impl for EndEdit_Impl {
                 }
                 return end_at_caret(&self.composition, &range, cookie);
             }
+            clear_display_attribute(&range, cookie);
         }
         unsafe { self.composition.EndComposition(cookie) }
     }
@@ -2035,26 +2449,133 @@ fn range_matches(range: &ITfRange, cookie: u32, surface: &str) -> bool {
     unsafe { range.GetText(cookie, 0, &mut actual, &mut count) }.is_ok()
         && actual.get(..count as usize) == Some(expected.as_slice())
 }
+#[derive(Default)]
+enum PreviewOutcome {
+    #[default]
+    Skipped,
+    Unchanged,
+    Show(ipc::CandidatePage),
+    Hide,
+}
+
+#[implement(ITfEditSession)]
+struct PreviewEdit {
+    shared: Rc<Shared>,
+    page: ipc::CandidatePage,
+    generation: u64,
+    expired: bool,
+    client: RefCell<Option<Client<SessionPipe>>>,
+    outcome: RefCell<PreviewOutcome>,
+    _guard: ModuleGuard,
+}
+
+impl ITfEditSession_Impl for PreviewEdit_Impl {
+    fn DoEditSession(&self, cookie: u32) -> Result<()> {
+        let mut outcome = self.outcome.try_borrow_mut().map_err(|_| failure())?;
+        let mut slot = self.client.try_borrow_mut().map_err(|_| failure())?;
+        let client = slot.as_mut().ok_or_else(failure)?;
+        let editing = self.shared.editing.borrow().clone().ok_or_else(failure)?;
+        if !matches!(*outcome, PreviewOutcome::Skipped) || !editing.active() {
+            return Err(failure());
+        }
+        let mark = self
+            .shared
+            .composition
+            .borrow()
+            .clone()
+            .ok_or_else(failure)?;
+        let range = unsafe { mark.GetRange()? };
+        let field = classify_field(&editing.context, cookie, &range)?;
+        if !editing.active()
+            || self.shared.composition_generation.get() != self.generation
+            || *self.shared.page.borrow() != self.page
+        {
+            return Err(failure());
+        }
+        if field != FieldScope::Ordinary {
+            self.shared.field.set(field);
+            return Err(failure());
+        }
+        let mut doc = PreviewDocument {
+            shared: &self.shared,
+            editing: &editing,
+            cookie,
+            page: None,
+        };
+        *outcome = match client.poll_with_preview(&self.page, &mut doc) {
+            Ok(PreviewPoll::Applied) => PreviewOutcome::Show(doc.page.unwrap_or_default()),
+            Ok(other) => other
+                .page_to_show(&self.page, self.expired)
+                .map_or(PreviewOutcome::Unchanged, PreviewOutcome::Show),
+            Err(_) => PreviewOutcome::Hide,
+        };
+        Ok(())
+    }
+}
+
+struct PreviewDocument<'a> {
+    shared: &'a Rc<Shared>,
+    editing: &'a Editing,
+    cookie: u32,
+    page: Option<ipc::CandidatePage>,
+}
+impl Document for PreviewDocument<'_> {
+    fn apply(&mut self, reply: &KeyReply) -> bool {
+        if !self.editing.active() {
+            return false;
+        }
+        self.editing
+            .policy
+            .set(reply.key_policy.unwrap_or_default());
+        let edit = ApplyEdit {
+            shared: self.shared.clone(),
+            context: self.editing.context.clone(),
+            purpose: EditPurpose::Preview,
+            reply: reply.clone(),
+            _guard: ModuleGuard::new(),
+        };
+        if edit.write(self.cookie).is_err() {
+            return false;
+        }
+        self.page.clone_from(&reply.candidates);
+        true
+    }
+    fn finish_reading(&mut self, _: &str) -> bool {
+        false
+    }
+}
+
 #[implement(ITfEditSession)]
 struct ApplyEdit {
     shared: Rc<Shared>,
     context: ITfContext,
-    live_preview: bool,
+    purpose: EditPurpose,
     reply: KeyReply,
     _guard: ModuleGuard,
 }
 impl ITfEditSession_Impl for ApplyEdit_Impl {
     fn DoEditSession(&self, cookie: u32) -> Result<()> {
+        self.write(cookie)
+    }
+}
+impl ApplyEdit {
+    fn write(&self, cookie: u32) -> Result<()> {
         // The host can edit a mark without ending it, even during a disconnect.
         // Check the last displayed spelling under the write lock, before any
         // replacement or deletion. A new mark after a commit has no prior text.
         let mark = self.shared.composition.borrow().clone();
         if let Some(mark) = mark {
-            let surface = ipc::surface(&self.shared.preedit.borrow());
-            if !range_matches(&unsafe { mark.GetRange()? }, cookie, &surface) {
+            let range = unsafe { mark.GetRange()? };
+            if self.purpose == EditPurpose::Finish
+                && classify_field(&self.context, cookie, &range)? < self.shared.field.get()
+            {
                 return Err(TF_E_COMPOSITION_REJECTED.into());
             }
-        } else if self.live_preview {
+            let surface = ipc::surface(&self.shared.preedit.borrow());
+            if !range_matches(&range, cookie, &surface) {
+                return Err(TF_E_COMPOSITION_REJECTED.into());
+            }
+        } else if matches!(self.purpose, EditPurpose::Preview | EditPurpose::Finish) {
             return Err(TF_E_COMPOSITION_REJECTED.into());
         }
         if let Some(commit) = &self.reply.commit {
@@ -2064,21 +2585,30 @@ impl ITfEditSession_Impl for ApplyEdit_Impl {
         let text = ipc::surface(&preedit);
         if !text.is_empty() {
             let range = write_composition(&self.shared, &self.context, cookie, &text, false)?;
+            // Styling is best effort once SetText succeeds.
+            let _ = attributes::apply(&self.shared, &self.context, cookie, &range, &preedit);
             if self.shared.composition_was_terminated() {
                 return Ok(());
             }
             // SetText succeeded. Layout and selection are best effort.
             let _ = set_preedit_caret(&self.context, &range, cookie, preedit.cursor_utf16);
-            if let Ok(view) = unsafe { self.context.GetActiveView() } {
-                let mut rect = RECT::default();
-                let mut clipped = BOOL::default();
-                if unsafe { view.GetTextExt(cookie, &range, &mut rect, &mut clipped) }.is_ok() {
-                    self.shared.caret.set(rect);
-                }
-                if let Ok(owner) = unsafe { view.GetWnd() } {
-                    self.shared.owner.set(owner);
-                }
+            // The store may announce layout before RequestEditSession returns.
+            if self
+                .reply
+                .candidates
+                .as_ref()
+                .is_some_and(|p| !p.items.is_empty())
+            {
+                let _ = self.shared.watch_layout(&self.context);
             }
+            let view = unsafe { self.context.GetActiveView() }.ok();
+            self.shared
+                .anchor
+                .set(CandidateAnchor::read(view.as_ref(), cookie, &range));
+            self.shared.owner.set(
+                view.and_then(|v| unsafe { v.GetWnd() }.ok())
+                    .unwrap_or_default(),
+            );
         } else if self.reply.commit.is_none() {
             let composition = self.shared.composition.borrow().clone();
             if let Some(composition) = composition {
@@ -2086,6 +2616,7 @@ impl ITfEditSession_Impl for ApplyEdit_Impl {
                     let range = composition.GetRange()?;
                     range.SetText(cookie, 0, &[])?;
                     if !self.shared.composition_was_terminated() {
+                        clear_display_attribute(&range, cookie);
                         composition.EndComposition(cookie)?;
                     }
                 }
@@ -2114,6 +2645,16 @@ fn set_preedit_caret(
     }
 }
 
+// EndComposition can leave the display property on unchanged text. A host
+// that refuses the property edit must still get the composition end.
+fn clear_display_attribute(range: &ITfRange, cookie: u32) {
+    if let Ok(context) = unsafe { range.GetContext() }
+        && let Ok(property) = unsafe { context.GetProperty(&GUID_PROP_ATTRIBUTE) }
+    {
+        let _ = unsafe { property.Clear(cookie, range) };
+    }
+}
+
 fn end_at_caret(composition: &ITfComposition, range: &ITfRange, cookie: u32) -> Result<()> {
     unsafe {
         // SetText can move the selection back to the start. Keep the endpoint
@@ -2122,6 +2663,7 @@ fn end_at_caret(composition: &ITfComposition, range: &ITfRange, cookie: u32) -> 
             r.Collapse(cookie, TF_ANCHOR_END)?;
             Ok(r)
         });
+        clear_display_attribute(range, cookie);
         composition.EndComposition(cookie)?;
         if let Ok(caret) = caret
             && let Ok(context) = range.GetContext()
@@ -2199,26 +2741,26 @@ fn write_composition(
     if shared.composition_was_terminated() {
         return Ok(range);
     }
-    if !commit
-        && shared.attribute.get() != 0
-        && let Ok(property) = unsafe { context.GetProperty(&GUID_PROP_ATTRIBUTE) }
-    {
-        let value = windows::Win32::System::Variant::VARIANT::from(shared.attribute.get() as i32);
-        let _ = unsafe { property.SetValue(cookie, &range, &value) };
-    }
     if commit {
         end_at_caret(&composition, &range, cookie)?;
         shared.composition.borrow_mut().take();
     }
     Ok(range)
 }
+#[derive(PartialEq, Eq)]
+enum ScopeRead {
+    Field,
+    Surrounding,
+    Conversion,
+}
+
 #[implement(ITfEditSession)]
 struct ScopeEdit {
     shared: Option<Rc<Shared>>,
     field: Cell<FieldScope>,
     context: ITfContext,
     limit: FieldScope,
-    read_text: bool,
+    read: ScopeRead,
     _guard: ModuleGuard,
 }
 impl ITfEditSession_Impl for ScopeEdit_Impl {
@@ -2236,7 +2778,21 @@ impl ITfEditSession_Impl for ScopeEdit_Impl {
         if count != 1 {
             return Err(failure());
         }
-        let field = classify_field(&self.context, cookie, &range)?.min(self.limit);
+        let mut field = classify_field(&self.context, cookie, &range)?.min(self.limit);
+        if self.read == ScopeRead::Conversion && field != FieldScope::Bypass {
+            // Check the departing mark before sending Enter. ApplyEdit checks
+            // it again under the write lock in case the host changed it.
+            let shared = self.shared.as_ref().ok_or_else(failure)?;
+            let mark = shared.composition.borrow().clone().ok_or_else(failure)?;
+            let range = unsafe { mark.GetRange()? };
+            field = field.min(classify_field(&self.context, cookie, &range)?);
+            if field != FieldScope::Bypass {
+                let surface = ipc::surface(&shared.preedit.borrow());
+                if !range_matches(&range, cookie, &surface) {
+                    return Err(TF_E_COMPOSITION_REJECTED.into());
+                }
+            }
+        }
         self.field.set(field);
         let Some(shared) = self.shared.as_ref() else {
             return Ok(());
@@ -2259,7 +2815,7 @@ impl ITfEditSession_Impl for ScopeEdit_Impl {
                 .and_then(|c| c.as_ref().map(|c| c.privacy_for_app(app)))
                 .unwrap_or(Privacy::Unknown)
         });
-        if self.read_text && observed.privacy() == Privacy::Normal {
+        if self.read == ScopeRead::Surrounding && observed.privacy() == Privacy::Normal {
             let before = if let Some(composition) =
                 shared.composition.try_borrow().ok().and_then(|c| c.clone())
             {
@@ -2439,18 +2995,18 @@ fn refresh_scope(
     shared: &Rc<Shared>,
     context: &ITfContext,
     limit: FieldScope,
-    read_text: bool,
+    read: ScopeRead,
 ) -> FieldScope {
-    try_refresh_scope(shared, context, limit, read_text).unwrap_or(FieldScope::Bypass)
+    try_refresh_scope(shared, context, limit, read).unwrap_or(FieldScope::Bypass)
 }
 
 fn try_refresh_scope(
     shared: &Rc<Shared>,
     context: &ITfContext,
     limit: FieldScope,
-    read_text: bool,
+    read: ScopeRead,
 ) -> Option<FieldScope> {
-    let field = query_scope(Some(shared), shared.tid.get(), context, limit, read_text);
+    let field = query_scope(Some(shared), shared.tid.get(), context, limit, read);
     shared.field.set(field.unwrap_or(FieldScope::Bypass));
     field
 }
@@ -2460,14 +3016,14 @@ fn query_scope(
     tid: u32,
     context: &ITfContext,
     limit: FieldScope,
-    read_text: bool,
+    read: ScopeRead,
 ) -> Option<FieldScope> {
     let edit = windows_core::ComObject::new(ScopeEdit {
         shared: shared.cloned(),
         field: Cell::new(FieldScope::Bypass),
         context: context.clone(),
         limit,
-        read_text,
+        read,
         _guard: ModuleGuard::new(),
     });
     let result = unsafe {
@@ -2502,6 +3058,10 @@ fn translate(w: WPARAM, l: LPARAM) -> Option<Key> {
         0x2e => SpecialKey::Delete,
         0x24 => SpecialKey::Home,
         0x23 => SpecialKey::End,
+        0x21 => SpecialKey::PageUp,
+        0x22 => SpecialKey::PageDown,
+        0x1c => SpecialKey::Henkan,
+        0x1d => SpecialKey::Muhenkan,
         _ => SpecialKey::None,
     };
     let mut modifiers = 0;
@@ -2516,6 +3076,10 @@ fn translate(w: WPARAM, l: LPARAM) -> Option<Key> {
     }
     if input_mode::held_windows_keys().is_some() {
         modifiers |= ipc::MOD_META;
+    }
+    // Keep application and system shortcuts such as Ctrl+PageUp intact.
+    if special.is_conversion_key() && modifiers & !ipc::MOD_SHIFT != 0 {
+        return None;
     }
     if (0x75..=0x79).contains(&vk) {
         return ipc::frontend::function_key(vk - 0x6f, modifiers);
@@ -2553,7 +3117,11 @@ fn translate(w: WPARAM, l: LPARAM) -> Option<Key> {
         if len <= 0 {
             return None;
         }
-        String::from_utf16(chars.get(..len as usize)?).ok()?
+        let mut text = String::from_utf16(chars.get(..len as usize)?).ok()?;
+        if keys.get(usize::from(VK_CAPITAL.0))? & 1 != 0 {
+            ipc::frontend::ignore_caps_lock(&mut text, modifiers);
+        }
+        text
     };
     let keypad = match vk {
         0x6c | 0x6e if !matches!(text.as_str(), "." | ",") => return None,
@@ -2603,6 +3171,35 @@ pub extern "system" fn DllMain(module: HMODULE, reason: u32, _: *mut c_void) -> 
     }
     true.into()
 }
+
+// Initialize outside DllMain's loader lock. The shipped cdylib links its own
+// Rust runtime. Never replace a hook in the host or in a shared runtime: it
+// could run after Windows has unloaded this DLL.
+fn silence_dll_panics() {
+    use windows::{
+        Win32::System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            GetModuleHandleExW,
+        },
+        core::PCWSTR,
+    };
+    if cfg!(any(debug_assertions, test)) {
+        return;
+    }
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let flags =
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+        let address = PCWSTR(std::panic::set_hook as *const () as *const u16);
+        let mut runtime = HMODULE::default();
+        if unsafe { GetModuleHandleExW(flags, address, &mut runtime) }.is_ok()
+            && runtime.0 as usize == MODULE.load(Ordering::Acquire)
+        {
+            std::panic::set_hook(Box::new(|_| {}));
+        }
+    });
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllGetClassObject(
     class: *const GUID,
@@ -2618,6 +3215,7 @@ pub unsafe extern "system" fn DllGetClassObject(
             return CLASS_E_CLASSNOTAVAILABLE;
         }
     }
+    silence_dll_panics();
     let factory: IClassFactory = Factory {
         _guard: ModuleGuard::new(),
     }
@@ -2634,9 +3232,67 @@ pub extern "system" fn DllCanUnloadNow() -> HRESULT {
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn DllRegisterServer() -> HRESULT {
+    silence_dll_panics();
     registration::register().into()
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn DllUnregisterServer() -> HRESULT {
+    silence_dll_panics();
     registration::unregister().into()
+}
+
+// Only the DLL built by tests/windows_panic.rs exports this probe.
+#[cfg(kanade_tip_panic_probe)]
+#[unsafe(no_mangle)]
+pub extern "system" fn KanadeTestPanic() -> bool {
+    std::panic::catch_unwind(|| std::panic::panic_any("synthetic TIP panic")).is_err()
+}
+
+#[cfg(test)]
+mod translation_tests {
+    use super::*;
+
+    fn keyboard(caps_lock: bool, shift: bool) -> Result<[u8; 256]> {
+        let mut keys = [0; 256];
+        *keys
+            .get_mut(usize::from(VK_CAPITAL.0))
+            .ok_or_else(failure)? = u8::from(caps_lock);
+        *keys.get_mut(usize::from(VK_SHIFT.0)).ok_or_else(failure)? = if shift { 0x80 } else { 0 };
+        Ok(keys)
+    }
+
+    #[test]
+    fn caps_lock_does_not_change_romaji_with_or_without_shift() -> Result<()> {
+        // Some layouts have no ASCII letters on the unmodified keys.
+        let vk = unsafe { VkKeyScanW(u16::from(b'a')) };
+        if !(0..=255).contains(&vk) {
+            return Ok(());
+        }
+        for caps_lock in [false, true] {
+            for (shift, text, modifiers) in [(false, "a", 0), (true, "A", ipc::MOD_SHIFT)] {
+                let previous = host::HOST_KEYBOARD.replace(Some(keyboard(caps_lock, shift)?));
+                let key = translate(WPARAM(vk as usize), LPARAM(1));
+                host::HOST_KEYBOARD.set(previous);
+                let key = key.ok_or_else(failure)?;
+                assert_eq!((key.text.as_str(), key.modifiers), (text, modifiers));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_input_leaves_caps_lock_to_the_application() -> Result<()> {
+        let tip = Tip::new();
+        tip.shared.japanese.set(false);
+        let sink: ITfKeyEventSink = tip.into();
+        let w = WPARAM(usize::from(VK_A.0));
+        let keys = keyboard(true, false)?;
+        let previous = host::HOST_KEYBOARD.replace(Some(keys));
+        let tested = unsafe { sink.OnTestKeyDown(None, w, LPARAM(1)) };
+        let taken = unsafe { sink.OnKeyDown(None, w, LPARAM(1)) };
+        assert_eq!(host::HOST_KEYBOARD.replace(previous), Some(keys));
+        assert!(!tested?.as_bool());
+        assert!(!taken?.as_bool());
+        Ok(())
+    }
 }

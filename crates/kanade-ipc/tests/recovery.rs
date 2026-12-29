@@ -440,6 +440,46 @@ fn private() -> Context {
         ..Default::default()
     }
 }
+
+#[test]
+fn conversion_keys_keep_the_caret_without_sending_new_values_to_older_engines() {
+    let keys = [
+        SpecialKey::PageUp,
+        SpecialKey::PageDown,
+        SpecialKey::Henkan,
+        SpecialKey::Muhenkan,
+    ];
+    for version in OLDEST_VERSION..=RESTORE_CURSOR_VERSION {
+        let mut wire = Wire::new(
+            1,
+            vec![
+                response(1, 1, "じ", "じ", None),
+                response(2, 1, "", "", Some("字")),
+            ],
+        );
+        wire.version = version;
+        let sent = wire.sent.clone();
+        let mut client = Client::connect(wire).unwrap();
+        let mut doc = Doc::default();
+        for key in keys.map(special) {
+            assert!(!client.would_consume(&key, Privacy::Private));
+            assert!(!client.deliver(key, private(), &mut doc));
+        }
+        assert!(sent.borrow().is_empty());
+        assert!(client.deliver(typed("j"), private(), &mut doc));
+        for key in keys.map(special) {
+            assert!(client.would_consume(&key, Privacy::Private));
+            assert!(!client.would_consume(&key, Privacy::Password));
+            assert!(client.deliver(key, private(), &mut doc));
+        }
+        assert_eq!(sent.borrow().len(), 2);
+        assert_eq!(doc.marked, "じ");
+        assert!(client.deliver(special(SpecialKey::Enter), private(), &mut doc));
+        assert_eq!(doc.commits, ["字"]);
+        assert_eq!(sent.borrow().len(), 4);
+    }
+}
+
 /// A client showing 漢字 for かんじ whose next exchange fails with `error`.
 fn held_after(error: io::Result<Response>) -> (Client<Wire>, Doc) {
     let wire = Wire::new(1, vec![response(1, 1, "かんじ", "漢字", None), error]);

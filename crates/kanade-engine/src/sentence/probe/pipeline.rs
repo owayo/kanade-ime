@@ -126,7 +126,7 @@ impl Model {
             &mut Conversion,
             &input.preedit,
             &input.context,
-            input.years,
+            input.fixed,
             &input.policy,
             None,
             || Some(()),
@@ -298,6 +298,28 @@ fn only_a_successful_ack_starts_one_search_without_a_poll() {
         Err(failure::Code::Unavailable)
     ));
     assert!(requests.try_recv().is_none());
+}
+
+#[test]
+fn a_pending_sentence_rechecks_privacy_at_ack_and_poll() {
+    for privacy in [Privacy::Private, Privacy::Unknown] {
+        // Keep the page and its revisions valid to isolate the second privacy
+        // check from the one that decides whether to prepare a sentence.
+        let (mut f, requests) = Fixture::new(Model::default());
+        f.engine.sessions.get_mut(&f.connection).unwrap().privacy = privacy;
+        assert!(f.send(f.ack.clone()).is_none());
+        assert!(requests.try_recv().is_none());
+
+        let (mut f, requests) = Fixture::new(Model::default());
+        assert!(f.send(f.ack.clone()).is_none());
+        let queued = requests.try_recv().unwrap();
+        f.engine.sessions.get_mut(&f.connection).unwrap().privacy = privacy;
+        assert!(matches!(
+            f.send(f.poll.clone()),
+            Some(response::Body::Candidates(update)) if !update.pending && update.candidates.is_none()
+        ));
+        queued.execute(|_, _| panic!("the protected conversion must not reach the probe"));
+    }
 }
 
 fn worker(requests: Requests, model: Model) -> thread::JoinHandle<()> {

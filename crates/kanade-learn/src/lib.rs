@@ -1,4 +1,13 @@
 // SPDX-License-Identifier: MIT
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::dbg_macro,
+        clippy::disallowed_types
+    )
+)]
 //! 訂正の判定材料は一時的に保持し、学習記録には個々の語だけを残す。
 pub mod service;
 use hasami::{Analyzer, ime::TermShape, kana::reading_key};

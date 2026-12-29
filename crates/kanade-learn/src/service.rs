@@ -1,6 +1,7 @@
 use super::*;
+use kanade_ipc::diagnostics::{Event, record};
 use std::sync::{
-    Arc, RwLock,
+    Arc, OnceLock, RwLock,
     mpsc::{self, SyncSender},
 };
 enum Job {
@@ -24,6 +25,7 @@ pub struct LearningService {
 struct Worker {
     tx: Option<SyncSender<Job>>,
     snapshot: Arc<RwLock<Store>>,
+    dictionary_available: Arc<OnceLock<bool>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 impl Drop for Worker {
@@ -40,21 +42,46 @@ impl LearningService {
     }
     /// 読み込み済みのストアを受け取り、以降の変更を同じパスに保存する。
     pub fn with_store(store: Store, path: PathBuf, dict: PathBuf) -> io::Result<Self> {
-        Self::start_worker(store, dict, move |store| store.save_with_len(&path))
+        Self::with_dictionary_fallback(store, path, dict, None)
+    }
+    /// ユーザーの辞書を先に開き、使えないときだけ同梱版を試す。
+    pub fn with_dictionary_fallback(
+        store: Store,
+        path: PathBuf,
+        dict: PathBuf,
+        bundled: Option<PathBuf>,
+    ) -> io::Result<Self> {
+        Self::start_worker(store, dict, bundled, move |store| {
+            store.save_with_len(&path)
+        })
+    }
+    /// 学習スレッドが辞書を開いている間は `None`。
+    pub fn dictionary_available(&self) -> Option<bool> {
+        self.worker.dictionary_available.get().copied()
     }
     fn start_worker(
         store: Store,
         dict: PathBuf,
+        bundled: Option<PathBuf>,
         save: impl Fn(&Store) -> io::Result<usize> + Send + 'static,
     ) -> io::Result<Self> {
         let snapshot = Arc::new(RwLock::new(store.clone()));
         let shared = snapshot.clone();
+        let dictionary_available = Arc::new(OnceLock::new());
+        let available = dictionary_available.clone();
         let (tx, rx) = mpsc::sync_channel::<Job>(64);
         let thread = std::thread::Builder::new()
             .name("kanade-learning".into())
             .spawn(move || {
                 let mut store = store;
-                let mut analyzer = None;
+                // 入力や設定の要求を待たせず、起動ごとに一度だけ調べる。
+                let mut analyzer = Analyzer::load(dict)
+                    .ok()
+                    .or_else(|| Analyzer::load(bundled?).ok());
+                if analyzer.is_none() {
+                    record(Event::CorrectionDictionaryUnreadable);
+                }
+                let _ = available.set(analyzer.is_some());
                 let mut saved_len = None;
                 let mut source_ids = BTreeMap::<u64, Vec<Change>>::new();
                 // The published snapshot is the last committed store. Only a
@@ -92,9 +119,6 @@ impl LearningService {
                             let _ = reply.send(Ok(()));
                         }
                         Job::Learned(source, corrections, selections, time) => {
-                            if !corrections.is_empty() && analyzer.is_none() {
-                                analyzer = Analyzer::load(&dict).ok();
-                            }
                             let corrections = corrections.into_iter().filter_map(|correction| {
                                 let vocabulary = classify(analyzer.as_mut()?, &correction)?;
                                 Some((correction, vocabulary))
@@ -151,6 +175,7 @@ impl LearningService {
             worker: Arc::new(Worker {
                 tx: Some(tx),
                 snapshot,
+                dictionary_available,
                 thread: Some(thread),
             }),
         })
@@ -234,13 +259,72 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    fn correction() -> Correction {
+        Correction {
+            reading: reading_key(&term().reading),
+            accepted: term().value,
+            rejected: Some("構成".into()),
+            evidence: Evidence::Strong,
+        }
+    }
+
+    #[test]
+    fn an_unreadable_dictionary_stops_only_corrections() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("learning.json");
+        let broken = temp.path().join("broken.hsd");
+        fs::write(&broken, b"invalid").unwrap();
+        let learning = LearningService::with_dictionary_fallback(
+            Store::default(),
+            path.clone(),
+            temp.path().join("missing.hsd"),
+            Some(broken),
+        )
+        .unwrap();
+        learning.flush().unwrap();
+        assert_eq!(learning.dictionary_available(), Some(false));
+        for id in 1..=2 {
+            assert!(learning.learned(id, vec![correction()], vec![term()], id));
+        }
+        learning.flush().unwrap();
+        let saved = Store::load(&path).unwrap();
+        assert_eq!(saved.records.len(), 1);
+        assert_eq!(saved.records[&1].selection_count, 2);
+        assert_eq!(learning.dictionary_available(), Some(false));
+    }
+
+    #[test]
+    #[ignore = "requires the pinned IPAdic dictionary in KANADE_TEST_DICT"]
+    fn a_bundled_dictionary_records_corrections_without_a_user_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("learning.json");
+        let user = temp.path().join("absent.hsd");
+        let learning = LearningService::with_dictionary_fallback(
+            Store::default(),
+            path.clone(),
+            user.clone(),
+            Some(std::env::var_os("KANADE_TEST_DICT").unwrap().into()),
+        )
+        .unwrap();
+        for id in 1..=2 {
+            assert!(learning.corrections(id, vec![correction()], id));
+        }
+        learning.flush().unwrap();
+        assert_eq!(learning.dictionary_available(), Some(true));
+        assert!(!user.exists());
+        let saved = Store::load(&path).unwrap();
+        assert_eq!(saved.records.len(), 2);
+        let expected = correction();
+        assert!(saved.records().all(|record| record.correction == expected));
+    }
+
     fn counting_worker(
         store: Store,
         fail_on: Option<usize>,
     ) -> (LearningService, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
-        let service = LearningService::start_worker(store, PathBuf::new(), move |store| {
+        let service = LearningService::start_worker(store, PathBuf::new(), None, move |store| {
             let call = count.fetch_add(1, Ordering::Relaxed) + 1;
             if Some(call) == fail_on {
                 return Err(io::ErrorKind::StorageFull.into());

@@ -1,4 +1,5 @@
 mod candidates;
+mod context;
 mod input;
 mod refinement;
 
@@ -24,11 +25,13 @@ use objc2::{
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSButton,
     NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags,
-    NSEventType, NSImage, NSImageNameStatusAvailable, NSMenu, NSMenuItem, NSPanel, NSScreen,
+    NSEventType, NSImage, NSImageNameStatusAvailable, NSMarkedClauseSegmentAttributeName, NSMenu,
+    NSMenuItem, NSPanel, NSScreen, NSUnderlineStyle, NSUnderlineStyleAttributeName,
     NSWindowStyleMask, NSWorkspace, NSWorkspaceOpenConfiguration,
 };
 use objc2_foundation::{
-    NSAttributedString, NSBundle, NSNotFound, NSObject, NSPoint, NSRange, NSRect, NSSize, NSString,
+    NSAttributedString, NSBundle, NSMutableAttributedString, NSNotFound, NSNumber, NSObject,
+    NSPoint, NSRange, NSRect, NSSize, NSString,
 };
 use objc2_input_method_kit::{IMKInputController, IMKServer};
 use std::{
@@ -313,6 +316,7 @@ fn open_settings_application() {
         );
         true
     });
+    #[allow(clippy::print_stderr, reason = "fixed settings launch failure message")]
     if !opened {
         settings_log(LogComponent::InputMethod, LogEvent::LaunchFailed);
         eprintln!("kanade-imk: settings could not open");
@@ -368,6 +372,7 @@ impl Controller {
         let selected = guarded(|| unsafe { TISSelectInputSource(source) == 0 });
         self.ivars().selecting_source.set(false);
         unsafe { CFRelease(source) };
+        #[allow(clippy::print_stderr, reason = "fixed input source failure message")]
         if !selected {
             eprintln!("kanade-imk: ASCII input source could not be selected");
         }
@@ -397,23 +402,15 @@ impl Controller {
         })
     }
     fn context(&self, sender: &AnyObject, client: &EngineClient) -> ipc::Context {
-        if unsafe { IsSecureEventInputEnabled() } {
-            return ipc::Context {
-                privacy: Privacy::Password as i32,
-                ..Default::default()
-            };
-        }
-        let app = Self::app_id(sender);
-        let privacy = client.privacy_for_app(&app);
-        let mut context = ipc::Context {
-            privacy: privacy as i32,
-            app,
-            ..Default::default()
-        };
-        if privacy != Privacy::Normal {
-            return context;
-        }
-        let before = guarded(|| unsafe {
+        context::input_context(
+            unsafe { IsSecureEventInputEnabled() },
+            || Self::app_id(sender),
+            |app| client.privacy_for_app(app),
+            || self.preceding_text(sender),
+        )
+    }
+    fn preceding_text(&self, sender: &AnyObject) -> Option<String> {
+        guarded(|| unsafe {
             let selected: NSRange = msg_send![sender, selectedRange];
             if selected.location == NSNotFound as usize || selected.length != 0 {
                 return None;
@@ -433,12 +430,7 @@ impl Controller {
             let text: Option<Retained<NSAttributedString>> =
                 msg_send![sender,attributedSubstringFromRange:NSRange::new(start,end-start)];
             Some(text?.string().to_string())
-        });
-        if let Some(text) = before.filter(|s| s.len() <= MAX_CONTEXT) {
-            context.preceding_text = text;
-            context.surrounding_available = true;
-        }
-        context
+        })
     }
     fn composing(&self) -> bool {
         self.ivars()
@@ -680,6 +672,53 @@ impl CandidateDocument for NativeDocument<'_> {
         self.controller.hide();
     }
 }
+
+fn marked_text(preedit: &Preedit) -> Retained<NSAttributedString> {
+    let text = NSString::from_str(&ipc::surface(preedit));
+    // Build the attributes before calling the client. If AppKit rejects one,
+    // fall back to the plain reading style without repeating a document edit.
+    if preedit.segments.iter().any(|segment| segment.focused)
+        && let Some(marked) = guarded(|| {
+            let marked = NSMutableAttributedString::initWithString(
+                NSMutableAttributedString::alloc(),
+                &text,
+            );
+            let mut start = 0;
+            for (index, segment) in preedit.segments.iter().enumerate() {
+                let length = ipc::utf16_len(&segment.value) as usize;
+                if length == 0 {
+                    continue;
+                }
+                let range = NSRange::new(start, length);
+                let style = if segment.focused {
+                    NSUnderlineStyle::Thick
+                } else {
+                    NSUnderlineStyle::Single
+                };
+                // Both AppKit attributes take NSNumber values. Each range is
+                // measured in the same UTF-16 string given to the client.
+                unsafe {
+                    marked.addAttribute_value_range(
+                        NSMarkedClauseSegmentAttributeName,
+                        &NSNumber::new_usize(index),
+                        range,
+                    );
+                    marked.addAttribute_value_range(
+                        NSUnderlineStyleAttributeName,
+                        &NSNumber::new_isize(style.bits()),
+                        range,
+                    );
+                }
+                start += length;
+            }
+            Some(marked.into_super())
+        })
+    {
+        return marked;
+    }
+    NSAttributedString::initWithString(NSAttributedString::alloc(), &text)
+}
+
 impl Document for NativeDocument<'_> {
     fn apply(&mut self, reply: &KeyReply) -> bool {
         if !self.can_write() {
@@ -704,9 +743,7 @@ impl Document for NativeDocument<'_> {
                     if !self.is_current() || IsSecureEventInputEnabled() {
                         return;
                     }
-                    let text = NSString::from_str(&ipc::surface(preedit));
-                    let attributed =
-                        NSAttributedString::initWithString(NSAttributedString::alloc(), &text);
+                    let attributed = marked_text(preedit);
                     let _: () = msg_send![self.sender,setMarkedText:&*attributed,selectionRange:NSRange::new(preedit.cursor_utf16 as usize,0),replacementRange:NSRange::new(NSNotFound as usize,0)];
                 }
             }))
@@ -800,7 +837,11 @@ fn translate(event: &NSEvent) -> Option<Key> {
         return ipc::frontend::is_conversion_control(&key).then_some(key);
     }
     let text = if special == SpecialKey::None {
-        event.characters()?.to_string()
+        let mut text = event.characters()?.to_string();
+        if flags.contains(NSEventModifierFlags::CapsLock) {
+            ipc::frontend::ignore_caps_lock(&mut text, modifiers);
+        }
+        text
     } else {
         String::new()
     };
@@ -918,12 +959,16 @@ pub fn run() -> Result<()> {
             assert_eq!(item.tag(), 1001);
             assert_eq!(item.action(), Some(sel!(showPreferences:)));
             assert!(item.isEnabled());
-            println!(
-                "KanadeInputController commands, retained menu and bundle connection verified"
-            );
+            #[allow(clippy::print_stdout, reason = "fixed installer self-test result")]
+            {
+                println!(
+                    "KanadeInputController commands, retained menu and bundle connection verified"
+                );
+            }
             return Ok(());
         }
         ipc::diagnostics::start(ipc::diagnostics::Component::InputMethod, None);
+        ipc::diagnostics::record_panics();
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
         let server = unsafe {
@@ -937,7 +982,61 @@ pub fn run() -> Result<()> {
 }
 
 #[cfg(test)]
-mod keypad_tests {
+#[test]
+fn marked_text_tracks_segment_focus_in_utf16() {
+    autoreleasepool(|_| {
+        for focus in [None, Some(0), Some(1)] {
+            let preedit = Preedit {
+                segments: ["今日は🌸", "晴れです"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, value)| Segment {
+                        value: value.into(),
+                        focused: Some(index) == focus,
+                        ..Default::default()
+                    })
+                    .collect(),
+                cursor_utf16: 9,
+            };
+            let marked = marked_text(&preedit);
+            assert_eq!(marked.string().to_string(), ipc::surface(&preedit));
+            for (index, span) in [NSRange::new(0, 5), NSRange::new(5, 4)]
+                .into_iter()
+                .enumerate()
+            {
+                let mut range = NSRange::default();
+                let underline = unsafe {
+                    marked.attribute_atIndex_effectiveRange(
+                        NSUnderlineStyleAttributeName,
+                        span.location,
+                        &mut range,
+                    )
+                };
+                if let Some(focus) = focus {
+                    let style = if index == focus {
+                        NSUnderlineStyle::Thick
+                    } else {
+                        NSUnderlineStyle::Single
+                    };
+                    assert_eq!(range, span);
+                    assert_eq!(
+                        underline
+                            .unwrap()
+                            .downcast_ref::<NSNumber>()
+                            .unwrap()
+                            .integerValue(),
+                        style.bits()
+                    );
+                } else {
+                    assert!(underline.is_none());
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod translation_tests {
     use super::*;
 
     fn event_key(code: u16, text: &str, flags: NSEventModifierFlags) -> Option<Key> {
@@ -946,6 +1045,22 @@ mod keypad_tests {
             NSEventType::KeyDown, NSPoint::default(), flags, 0.0, 0, None, &chars, &chars, false, code,
         )?;
         translate(&event)
+    }
+
+    #[test]
+    fn caps_lock_does_not_change_romaji_with_or_without_shift() {
+        let caps = NSEventModifierFlags::CapsLock;
+        let shift = NSEventModifierFlags::Shift;
+        for (flags, characters, expected, modifiers) in [
+            (NSEventModifierFlags::empty(), "a", "a", 0),
+            (shift, "A", "A", MOD_SHIFT),
+            (caps, "A", "a", 0),
+            (caps | shift, "a", "A", MOD_SHIFT),
+            (caps | shift, "A", "A", MOD_SHIFT),
+        ] {
+            let key = event_key(0, characters, flags).unwrap();
+            assert_eq!((key.text.as_str(), key.modifiers), (expected, modifiers));
+        }
     }
 
     #[test]

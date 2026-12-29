@@ -19,7 +19,7 @@ use std::{
         OnceLock,
         mpsc::{self, SyncSender},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -86,6 +86,8 @@ pub enum Event {
     WorkerCallSlow,
     RequestExpiredInQueue,
     RequestAbandonedByConnection,
+    /// An engine refusal ended an editing session, including a one-way ACK.
+    RequestRejected,
     SyncFailed,
     // The inference worker of the optional local model. It is off the key
     // path, so none of these says anything about conversion.
@@ -123,6 +125,8 @@ pub enum Event {
     /// The learning store could not be read. The engine converts without
     /// Kanade's correction learning and leaves the file as it is.
     LearningStoreUnreadable,
+    /// The learning thread could not classify corrections. Choices still work.
+    CorrectionDictionaryUnreadable,
     FatalAlreadyRunning,
     FatalSocketDirectory,
     FatalConfiguration,
@@ -184,6 +188,7 @@ impl Event {
             Self::WorkerCallSlow => "worker-call-slow",
             Self::RequestExpiredInQueue => "request-expired-in-queue",
             Self::RequestAbandonedByConnection => "request-abandoned-by-connection",
+            Self::RequestRejected => "request-rejected",
             Self::SyncFailed => "sync-failed",
             Self::InferenceWorkerStarted => "inference-worker-started",
             Self::InferenceCallFailed => "inference-call-failed",
@@ -198,6 +203,7 @@ impl Event {
             Self::RecoveredFromPanic => "recovered-from-panic",
             Self::SettingsUnreadable => "settings-unreadable",
             Self::LearningStoreUnreadable => "learning-store-unreadable",
+            Self::CorrectionDictionaryUnreadable => "correction-dictionary-unreadable",
             Self::FatalAlreadyRunning => "fatal-already-running",
             Self::FatalSocketDirectory => "fatal-socket-directory",
             Self::FatalConfiguration => "fatal-configuration",
@@ -528,6 +534,30 @@ impl Outcome {
     }
 }
 
+/// Only the protocol variant can supply this name. The payload never enters
+/// the diagnostics queue.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RequestKind(&'static str);
+
+impl crate::Request {
+    pub fn diagnostic_kind(&self) -> RequestKind {
+        use crate::request::Body;
+        RequestKind(match &self.body {
+            Some(Body::Hello(_)) => "hello",
+            Some(Body::Key(_)) => "key",
+            Some(Body::Select(_)) => "select",
+            Some(Body::Ack(_)) => "ack",
+            Some(Body::Reset(_)) => "reset",
+            Some(Body::Close(_)) => "close",
+            Some(Body::Manage(_)) => "manage",
+            Some(Body::Poll(_)) => "poll",
+            Some(Body::Restore(_)) => "restore",
+            Some(Body::RuntimeStatus(_)) => "runtime-status",
+            None => "missing",
+        })
+    }
+}
+
 /// What an event may carry besides its name: numbers and predefined names.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Detail {
@@ -536,6 +566,10 @@ pub enum Detail {
     ExitCode(u32),
     Count(u32),
     Site(Site),
+    Rejected {
+        request: RequestKind,
+        code: crate::failure::Code,
+    },
     /// A call to the worker that returned no reply: which call, how it
     /// ended, how long the caller waited and how long it was allowed to wait.
     Call {
@@ -664,24 +698,25 @@ pub fn start(component: Component, directory: Option<&Path>) {
         let (tx, rx) = mpsc::sync_channel::<Message>(64);
         let _ = std::thread::Builder::new()
             .name(Thread::DIAGNOSTICS.into())
-            .spawn(move || {
-                let mut run = Run::default();
-                let pid = std::process::id();
-                while let Ok(message) = rx.recv() {
-                    let (lines, done) = match message {
-                        Message::Event(event, detail, at) => (run.accept(event, detail, at), None),
-                        Message::Flush(done) => (run.finish(), Some(done)),
-                    };
-                    for line in lines {
-                        let _ = append(&path, &line.format(pid));
-                    }
-                    if let Some(done) = done {
-                        let _ = done.send(());
-                    }
-                }
-            });
+            .spawn(move || write_events(&path, rx));
         tx
     });
+}
+fn write_events(path: &Path, queue: mpsc::Receiver<Message>) {
+    let mut run = Run::default();
+    let pid = std::process::id();
+    for message in queue {
+        let (lines, done) = match message {
+            Message::Event(event, detail, at) => (run.accept(event, detail, at), None),
+            Message::Flush(done) => (run.finish(), Some(done)),
+        };
+        for line in lines {
+            let _ = append(path, &line.format(pid));
+        }
+        if let Some(done) = done {
+            let _ = done.send(());
+        }
+    }
 }
 /// Queues an event without blocking. Safe on a key-handling thread.
 pub fn record(event: Event) {
@@ -701,9 +736,26 @@ pub fn record_with(event: Event, detail: Detail) {
 /// only; never call this while handling a key.
 pub fn flush(limit: Duration) {
     if let Some(queue) = QUEUE.get() {
-        let (done, wait) = mpsc::sync_channel(1);
-        if queue.try_send(Message::Flush(done)).is_ok() {
-            let _ = wait.recv_timeout(limit);
+        flush_queue(queue, limit);
+    }
+}
+fn flush_queue(queue: &SyncSender<Message>, limit: Duration) {
+    // Waiting for a slot and for the writer's reply share the exit budget.
+    let started = Instant::now();
+    let remaining = || limit.saturating_sub(started.elapsed());
+    let (done, wait) = mpsc::sync_channel(1);
+    let mut message = Message::Flush(done);
+    while !remaining().is_zero() {
+        match queue.try_send(message) {
+            Ok(()) => {
+                let _ = wait.recv_timeout(remaining());
+                return;
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => return,
+            Err(mpsc::TrySendError::Full(retry)) => {
+                message = retry;
+                std::thread::sleep(remaining().min(Duration::from_millis(1)));
+            }
         }
     }
 }
@@ -768,6 +820,12 @@ impl Line {
             Detail::ExitCode(code) if code < 0x1_0000 => write!(line, " code={code}"),
             Detail::ExitCode(code) => write!(line, " code={code:#010x}"),
             Detail::Count(count) => write!(line, " count={count}"),
+            Detail::Rejected { request, code } => write!(
+                line,
+                " request={} code={}",
+                request.0,
+                code.as_str_name().to_ascii_lowercase()
+            ),
             Detail::Site(site) => write!(
                 line,
                 " thread={} at={}:{}",
@@ -862,7 +920,7 @@ impl Run {
 }
 
 fn append(path: &Path, line: &str) -> io::Result<()> {
-    use std::io::{Seek, SeekFrom, Write};
+    use std::io::{Read, Seek, SeekFrom, Write};
     let mut options = std::fs::OpenOptions::new();
     // Windows append-only handles cannot truncate a full log. The exclusive
     // lock protects both rollover and the seek/write pair from other writers.
@@ -883,10 +941,22 @@ fn append(path: &Path, line: &str) -> io::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    if file.metadata()?.len() >= MAX_BYTES {
-        file.set_len(0)?;
+    let room = MAX_BYTES
+        .checked_sub(line.len() as u64)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    if file.seek(SeekFrom::End(0))? > room {
+        // Keep up to half the log. Read one extra byte so a line starting
+        // exactly at the cutoff survives. Discard any unfinished last line.
+        let size = room.min(MAX_BYTES / 2) as usize + 1;
+        let mut tail = vec![0; size];
+        file.seek(SeekFrom::End(-(size as i64)))?;
+        file.read_exact(&mut tail)?;
+        let start = tail.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let end = tail.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        file.rewind()?;
+        file.write_all(&tail[start..end])?;
+        file.set_len((end - start) as u64)?;
     }
-    file.seek(SeekFrom::End(0))?;
     file.write_all(line.as_bytes())
 }
 
@@ -959,6 +1029,62 @@ mod tests {
         );
     }
     #[test]
+    fn a_rejected_request_keeps_only_its_kind_and_failure_code() {
+        use crate::{Context, Key, KeyRequest, Request, SpecialKey, failure::Code, request::Body};
+
+        let request = Request {
+            body: Some(Body::Key(KeyRequest {
+                key: Some(Key {
+                    text: "ひみつ".into(),
+                    special: SpecialKey::Enter as i32,
+                    modifiers: crate::MOD_CONTROL,
+                    ..Default::default()
+                }),
+                context: Some(Context {
+                    app: "example-editor".into(),
+                    preceding_text: "文書の内容".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        };
+        let event = Event::RequestRejected;
+        let rejected = |request, code| Detail::Rejected { request, code };
+        let key = rejected(request.diagnostic_kind(), Code::Unavailable);
+        let mut run = Run::default();
+        let lines = run.accept(event, key, 10);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0].format(42),
+            "10 pid=42 request-rejected request=key code=unavailable\n"
+        );
+        for at in [11, 12] {
+            assert!(run.accept(event, key, at).is_empty());
+        }
+        let ack = Request {
+            body: Some(Body::Ack(crate::Ack::default())),
+        };
+        let lines = run.accept(
+            event,
+            rejected(ack.diagnostic_kind(), Code::Unavailable),
+            13,
+        );
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0].format(42),
+            "12 pid=42 request-rejected request=key code=unavailable repeated=2\n"
+        );
+        assert_eq!(
+            lines[1].format(42),
+            "13 pid=42 request-rejected request=ack code=unavailable\n"
+        );
+        let lines = run.accept(event, rejected(ack.diagnostic_kind(), Code::Stale), 14);
+        assert_eq!(
+            lines[0].format(42),
+            "14 pid=42 request-rejected request=ack code=stale\n"
+        );
+    }
+    #[test]
     fn lines_hold_only_time_process_and_a_predefined_name() {
         let line = line(7, Event::FatalWorkerRestart, 2);
         assert_eq!(
@@ -978,6 +1104,86 @@ mod tests {
             "7 pid=42 fatal-worker-restart repeated=2\n".repeat(2)
         );
         std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn rollover_keeps_whole_lines_and_the_reason_for_the_next_exit_code() {
+        let path = std::env::temp_dir().join(format!("kanade-rollover-{}", std::process::id()));
+        let old = line(1, Event::EngineStarted, 0).format(42);
+        let size = MAX_BYTES as usize - 1;
+        let mut initial = old.repeat(size / old.len());
+        initial.insert_str(0, &"0".repeat(size % old.len()));
+        std::fs::write(&path, initial).unwrap();
+
+        let reason = line(2, Event::FatalWorkerRestart, 0).format(42);
+        let mut exit = line(3, Event::EngineExited, 0);
+        exit.detail = Detail::ExitCode(1);
+        append(&path, &reason).unwrap();
+        let after_reason = std::fs::metadata(&path).unwrap().len();
+        append(&path, &exit.format(43)).unwrap();
+        let log = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let retained = log
+            .strip_suffix(&format!("{reason}{}", exit.format(43)))
+            .unwrap();
+        assert_eq!(retained, old.repeat(MAX_BYTES as usize / 2 / old.len()));
+        assert!(after_reason <= MAX_BYTES && log.len() as u64 <= MAX_BYTES);
+    }
+    #[test]
+    fn rollover_keeps_a_line_at_the_cutoff_and_discards_an_unfinished_tail() {
+        let path = std::env::temp_dir().join(format!("kanade-tail-{}", std::process::id()));
+        let kept = line(1, Event::FatalWorkerRestart, 0).format(42);
+        let mut old = vec![b'x'; MAX_BYTES as usize / 2 - 1];
+        old.push(b'\n');
+        old.extend_from_slice(kept.as_bytes());
+        old.resize(MAX_BYTES as usize, b'x');
+        std::fs::write(&path, old).unwrap();
+        let next = line(2, Event::EngineStarted, 0).format(43);
+        append(&path, &next).unwrap();
+        let log = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(log, kept + &next);
+    }
+    #[test]
+    fn exit_waits_for_room_in_a_full_queue_and_for_the_writer() {
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("kanade-flush-{pid}"));
+        let (queue, writer) = mpsc::sync_channel(2);
+        // Only a flush writes the count of the repeated event.
+        for at in 1..=2 {
+            queue
+                .try_send(Message::Event(Event::FatalWorkerRestart, Detail::None, at))
+                .unwrap();
+        }
+        let (finished, wait) = mpsc::channel();
+        let log = path.clone();
+        let exiting = std::thread::spawn(move || {
+            flush_queue(&queue, Duration::from_secs(5));
+            finished.send(std::fs::read_to_string(log)).unwrap();
+        });
+        assert!(matches!(
+            wait.recv_timeout(Duration::from_millis(30)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        write_events(&path, writer);
+        exiting.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            wait.recv().unwrap().unwrap(),
+            format!(
+                "1 pid={pid} fatal-worker-restart\n2 pid={pid} fatal-worker-restart repeated=1\n"
+            )
+        );
+    }
+    #[test]
+    fn exit_gives_up_when_a_full_queue_stays_full() {
+        let (queue, _writer) = mpsc::sync_channel(1);
+        queue
+            .try_send(Message::Event(Event::EngineStopped, Detail::None, 1))
+            .unwrap();
+        let limit = Duration::from_millis(10);
+        let started = Instant::now();
+        flush_queue(&queue, limit);
+        assert!(started.elapsed() >= limit);
     }
     #[test]
     fn numbers_follow_the_event_name() {

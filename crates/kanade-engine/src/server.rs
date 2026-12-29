@@ -103,6 +103,14 @@ fn settings_file(data: &Path) -> PathBuf {
 fn learning_file(data: &Path) -> PathBuf {
     data.join("kanade").join("learning.json")
 }
+fn bundled_dictionary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    #[cfg(target_os = "macos")]
+    let resources = exe.parent()?.parent()?.join("Resources");
+    #[cfg(not(target_os = "macos"))]
+    let resources = exe.parent()?;
+    Some(resources.join("dict/ipadic.hsd"))
+}
 /// Where the sentence search keeps its disposable profile: a directory of
 /// the data directory, which one engine uses at a time. An engine is ended
 /// from outside, at sign-out or by an update, and then removes nothing, so
@@ -136,10 +144,11 @@ fn open_stores(
         // thread cannot start.
         Ok(store) => Some(fatal(
             Event::FatalThread,
-            kanade_learn::service::LearningService::with_store(
+            kanade_learn::service::LearningService::with_dictionary_fallback(
                 store,
                 path,
                 data.join("dict/ipadic.hsd"),
+                bundled_dictionary(),
             ),
         )?),
         Err(_) => {
@@ -585,6 +594,10 @@ pub fn serve(path: &Path, worker: &Path, data: &Path) -> anyhow::Result<()> {
                         match administration.reload_projects(&tx) {
                             Ok(false) => retry = None,
                             outcome => {
+                                #[allow(
+                                    clippy::print_stderr,
+                                    reason = "fixed message without project data"
+                                )]
                                 if outcome.is_err() {
                                     eprintln!("project reload failed; vocabulary disabled");
                                 }
@@ -598,6 +611,7 @@ pub fn serve(path: &Path, worker: &Path, data: &Path) -> anyhow::Result<()> {
                 })
                 .inspect_err(|_| record(Event::FatalThread))?;
         }
+        #[allow(clippy::print_stderr, reason = "fixed message without project data")]
         Err(_) => eprintln!("project notifications unavailable; explicit reload required"),
     }
     let active = Arc::new(AtomicUsize::new(0));
@@ -893,6 +907,7 @@ fn serve_connection(
                 continue;
             }
             let one_way = matches!(request.body, Some(request::Body::Ack(_)));
+            let kind = request.diagnostic_kind();
             let (reply, response) = mpsc::sync_channel(1);
             tx.try_send(Work::Request(
                 id,
@@ -923,6 +938,15 @@ fn serve_connection(
                 Ok(None) if one_way => {}
                 Ok(None) => return Err(io::ErrorKind::InvalidData.into()),
                 Err(code) => {
+                    // The session ends even if the peer expects no reply or
+                    // has already disconnected before the failure can be sent.
+                    record_with(
+                        Event::RequestRejected,
+                        Detail::Rejected {
+                            request: kind,
+                            code,
+                        },
+                    );
                     if !one_way {
                         ipc::send(
                             &mut stream,

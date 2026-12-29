@@ -19,6 +19,7 @@ use kanade_llm::{
     Job, Lattice as Spellings, Path, Poll, Rerank, SPAN_STEP, Span, limits, profile::Preview,
 };
 use kanade_mozc::FocusCandidate;
+use std::borrow::Cow;
 use std::time::Duration;
 
 /// Windows scored for one conversion: every clause, and each part of a long clause.
@@ -55,6 +56,8 @@ type Change = (usize, String);
 #[derive(Clone)]
 struct Lattice {
     parts: Vec<Segment>,
+    /// An empty list fixes this segment to the spelling in `parts`. The
+    /// worker still sees that spelling, unlike an omitted segment.
     lists: Vec<Vec<FocusCandidate>>,
     /// Numbers read across these segments, found in the whole clause.
     numbers: Vec<spoken::Number>,
@@ -305,6 +308,35 @@ struct Proposal {
 }
 
 impl Proposal {
+    // Middle dots and digit notation are applied to a whole text after its
+    // spellings have been chosen. Keep the fixed words intact in that text.
+    fn keeps_fixed_words(&self, mut text: &str) -> bool {
+        if let Some(lattice) = &self.lattice {
+            for (part, list) in lattice.parts.iter().zip(&lattice.lists) {
+                if list.is_empty() {
+                    let Some((_, rest)) = text.split_once(&part.value) else {
+                        return false;
+                    };
+                    text = rest;
+                }
+            }
+        }
+        true
+    }
+
+    // A listed job needs a prefix when there is no preceding text. If the
+    // worker declines a search, compare the verb with that prefix fixed.
+    fn into_ending(mut self) -> Option<Self> {
+        let lattice = self.lattice?;
+        let ending = Ending::parse(&lattice.parts)?;
+        let list = lattice.lists.get(ending.prefix.len())?;
+        self.job.candidates.clear();
+        let mut verb = ending.proposal(list, self.job, &self.policy)?;
+        verb.before = self.before;
+        verb.after.push_str(&self.after);
+        Some(verb)
+    }
+
     fn render(&self, index: usize) -> String {
         format!(
             "{}{}{}{}",
@@ -437,7 +469,9 @@ impl Proposal {
         }
         let mut candidates = vec![text.to_owned()];
         for variant in numerals::variants(text, &self.after, spoken) {
-            if variant.chars().count() <= limits::CANDIDATE_CHARS && !candidates.contains(&variant)
+            if variant.chars().count() <= limits::CANDIDATE_CHARS
+                && self.keeps_fixed_words(&variant)
+                && !candidates.contains(&variant)
             {
                 candidates.push(variant);
             }
@@ -506,6 +540,7 @@ impl Proposal {
                 return 0;
             };
             if best.is_none_or(|(_, other)| value > other)
+                && self.keeps_fixed_words(&path.text)
                 && searched_spelling_is_kept(&shown.text, &path.text, policy.katakana)
             {
                 best = Some((index, value));
@@ -693,14 +728,28 @@ pub(super) struct Pending {
     started: Instant,
     context: String,
     year: Option<String>,
+    learned: Option<usize>,
     search: Option<probe::Ticket>,
     // In-process converters have no independent worker to own their session.
     inline: Option<Box<Scoring>>,
 }
 
+/// Spellings chosen before the disposable converter sees the reading.
+#[derive(Clone, Copy)]
+struct Fixed {
+    learned: Option<usize>,
+    years: bool,
+}
+
+struct Alternatives {
+    windows: Vec<Proposal>,
+    keep_digit_width: bool,
+}
+
 struct Scoring {
     started: Instant,
     years: bool,
+    keep_digit_width: bool,
     context: String,
     work: Option<(u64, Proposal)>,
     /// Windows not yet scored, the next one last.
@@ -713,38 +762,78 @@ struct Scoring {
     evaluated: bool,
 }
 
-impl Pending {
-    pub(super) fn prepare(session: &Session, context: String, dates: bool) -> Option<Self> {
-        let parts = &session.snapshot.preedit.segments;
-        let whole = reading(&session.snapshot.preedit);
-        let punctuation = whole.contains(['、', '。']);
-        if session.manual
-            || whole.chars().count() > limits::READING_CHARS
-            || !kanade_llm::eligible(Privacy::Normal, &whole.replace(['、', '。'], ""), false)
+// A reading can contain marks from more than one punctuation setting.
+fn is_clause_separator(c: char) -> bool {
+    matches!(c, '、' | '。' | '，' | '．')
+}
+
+// Count the nonempty segments that clause splitting would produce. Mozc
+// can put a mark in its own segment or join two clauses in one segment.
+fn has_internal_context(parts: &[Segment]) -> bool {
+    parts
+        .iter()
+        .flat_map(|part| part.reading.split(is_clause_separator))
+        .filter(|reading| !reading.is_empty())
+        .nth(1)
+        .is_some()
+}
+
+// Mozc folds ， and ． to ASCII in conversion keys. Restoring the reading
+// requires the fullwidth forms. Only restore them when the displayed marks
+// agree, and keep the original keys for verifying the probe's conversion.
+fn sentence_preedit(preedit: &Preedit) -> Option<Cow<'_, Preedit>> {
+    let mut result = Cow::Borrowed(preedit);
+    let mut length = 0;
+    for (index, part) in preedit.segments.iter().enumerate() {
+        length += part.reading.chars().count();
+        if length > limits::READING_CHARS {
+            return None;
+        }
+        if !part.reading.contains([',', '.']) {
+            continue;
+        }
+        let restored = part.reading.replace(',', "，").replace('.', "．");
+        if restored
+            .matches(is_clause_separator)
+            .ne(part.value.matches(is_clause_separator))
         {
             return None;
         }
-        // Empty at the beginning of a field, and where the preceding text
-        // may not be sent, as behind an address or a path. The conversion is
-        // scored all the same, from its reading alone.
-        let is_default = !session.automatic
-            && session.choices.get(session.selected_choice)?.source == CandidateSource::Mozc;
-        let year = if dates && is_default && whole.contains("ねん") {
+        result.to_mut().segments[index].reading = restored;
+    }
+    Some(result)
+}
+
+impl Pending {
+    pub(super) fn prepare(session: &Session, context: String, dates: bool) -> Option<Self> {
+        let preedit = sentence_preedit(&session.snapshot.preedit)?;
+        let parts = &preedit.segments;
+        let whole = reading(&preedit);
+        if session.manual
+            || session.choices.get(session.selected_choice)?.source != CandidateSource::Mozc
+            || !kanade_llm::eligible(
+                Privacy::Normal,
+                &whole.replace(is_clause_separator, ""),
+                false,
+            )
+        {
+            return None;
+        }
+        // A preference can already be first in Mozc, without a selection.
+        let learned = session
+            .automatic
+            .then_some(session.snapshot.focused_segment);
+        let year = if dates && learned.is_none() && whole.contains("ねん") {
             calendar::surface(parts, &context)
         } else {
             None
         };
-        if year.is_none() {
-            if context.is_empty() && Ending::parse(parts).is_some() {
-                if punctuation && !is_default {
-                    return None;
-                }
-            } else if !is_default
-                || !(1..=24).contains(&parts.len())
-                || (context.is_empty() && parts.len() == 1 && !punctuation)
-            {
-                return None;
-            }
+        if year.is_none()
+            && (!(1..=24).contains(&parts.len())
+                || (learned.is_some() && parts.len() == 1)
+                || ((context.is_empty() || learned.is_some()) && !has_internal_context(parts)))
+        {
+            return None;
         }
         Some(Self {
             revision: session.revision,
@@ -752,9 +841,17 @@ impl Pending {
             started: Instant::now(),
             context,
             year,
+            learned,
             search: None,
             inline: None,
         })
+    }
+
+    fn fixed(&self) -> Fixed {
+        Fixed {
+            learned: self.learned,
+            years: self.year.is_some(),
+        }
     }
 
     /// Whether nothing of this conversion can be shown without a score. A
@@ -808,17 +905,17 @@ struct Ending<'a> {
     prefix: &'a [Segment],
     displayed: &'a str,
     inflection: &'a str,
-    attached: &'static str,
-    mark: &'static str,
+    attached: &'a str,
+    mark: &'a str,
 }
 
 impl<'a> Ending<'a> {
     fn parse(parts: &'a [Segment]) -> Option<Self> {
         let (last, prefix) = parts.split_last()?;
-        let mark = ["、", "。"]
-            .into_iter()
-            .find(|mark| last.reading.ends_with(mark))
-            .unwrap_or("");
+        let mark = last
+            .reading
+            .strip_suffix(is_clause_separator)
+            .map_or("", |stem| &last.reading[stem.len()..]);
         let (verb, prefix, attached) = if !mark.is_empty() && last.reading == mark {
             if last.value != mark {
                 return None;
@@ -831,10 +928,10 @@ impl<'a> Ending<'a> {
         let reading = verb.reading.strip_suffix(attached)?;
         let displayed = verb.value.strip_suffix(attached)?;
         if !(1..=3).contains(&prefix.len())
-            || reading.contains(['、', '。'])
+            || reading.contains(is_clause_separator)
             || prefix
                 .iter()
-                .any(|part| part.reading.contains(['、', '。']))
+                .any(|part| part.reading.contains(is_clause_separator))
         {
             return None;
         }
@@ -943,7 +1040,8 @@ fn searched(
         // A spelling that agreed with the source text where the dictionary
         // order did not is searched even where the dictionary lacks it. It
         // takes the last place of a full list.
-        if let Some((spelling, _)) = search::teacher_spelling(&part.reading, &part.value)
+        if !list.is_empty()
+            && let Some((spelling, _)) = search::teacher_spelling(&part.reading, &part.value)
             && offered(&spelling)
             && !choices.contains(&spelling)
         {
@@ -1103,7 +1201,9 @@ fn contextual_proposal(
     // Reserve at most two slots for source-confirmed alternatives. They still
     // need a positive model score lead and pass the normal preview checks.
     for (pos, part) in parts.iter().enumerate() {
-        if let Some((spelling, support)) = search::teacher_spelling(&part.reading, &part.value) {
+        if !lists[pos].is_empty()
+            && let Some((spelling, support)) = search::teacher_spelling(&part.reading, &part.value)
+        {
             let value = search::substitute(parts, pos, &spelling);
             if value.chars().count() <= limits::CANDIDATE_CHARS
                 && preserves_name_spelling(&job.candidates[0], &value, policy.katakana)
@@ -1295,13 +1395,14 @@ fn scored_windows(
     job: &Job,
     limit: usize,
     policy: &Preview,
-    explore: impl FnOnce(&[Segment], &mut Proposal) -> Vec<search::Split>,
+    explore: impl FnOnce(&Lattice, &mut Proposal) -> Vec<search::Split>,
 ) -> Vec<Proposal> {
     let mut found = Vec::new();
     let mut explore = Some(explore);
     // Numbers that the converter read as separate words. The whole clause is
     // read for them, and each is scored whole.
-    let numbers = spoken::numbers(parts, lists);
+    let mut numbers = spoken::numbers(parts, lists);
+    numbers.retain(|number| !lists[number.range.clone()].iter().any(Vec::is_empty));
     // Without preceding text, the first segment has nothing to its left: a
     // listed text needs a context. A search writes it after the reading alone.
     let first = usize::from(job.context.is_empty() && policy.beam == 0);
@@ -1332,6 +1433,10 @@ fn scored_windows(
         }
         let window = &parts[start..end];
         let choices = &lists[start..end];
+        if choices.iter().all(Vec::is_empty) {
+            end = start;
+            continue;
+        }
         let before: String = parts[..start].iter().map(|s| s.value.as_str()).collect();
         let mut job = job.clone();
         if window.len() < parts.len() {
@@ -1358,21 +1463,22 @@ fn scored_windows(
             .collect();
         let after: String = parts[end..].iter().map(|s| s.value.as_str()).collect();
         let mut item = contextual_proposal(window, choices, job, policy, &inside, &before, &after);
-        let splits = explore
-            .take()
-            .map_or_else(Vec::new, |probe| probe(window, &mut item));
-        search::paired(&mut item, window, choices);
-        search::extend_splits(&mut item, window, choices, &splits);
-        if policy.beam > 0 {
-            item.search = searched(window, choices, &item, &inside, &splits);
-        }
-        item.before = before;
-        item.after = after;
-        item.lattice = Some(Lattice {
+        let lattice = Lattice {
             parts: window.to_vec(),
             lists: choices.to_vec(),
             numbers: inside,
-        });
+        };
+        let splits = explore
+            .take()
+            .map_or_else(Vec::new, |probe| probe(&lattice, &mut item));
+        search::paired(&mut item, window, choices);
+        search::extend_splits(&mut item, window, choices, &splits);
+        if policy.beam > 0 {
+            item.search = searched(window, choices, &item, &lattice.numbers, &splits);
+        }
+        item.before = before;
+        item.after = after;
+        item.lattice = Some(lattice);
         if item.search.is_some() || item.job.valid_for(true) {
             found.push(item);
         }
@@ -1420,14 +1526,15 @@ fn alternatives<C: ConversionEngine>(
     backend: &mut C,
     original: &Preedit,
     context: &str,
-    years: bool,
+    fixed: Fixed,
     policy: &Preview,
     cleanup_timeout: Option<Duration>,
     check: impl Fn() -> Option<()>,
-) -> Option<Vec<Proposal>> {
-    let parts = &original.segments;
-    let whole = reading(original);
-    let ending = if context.is_empty() && !years {
+) -> Option<Alternatives> {
+    let preedit = sentence_preedit(original)?;
+    let parts = &preedit.segments;
+    let whole = reading(&preedit);
+    let ending = if policy.beam == 0 && context.is_empty() && !fixed.years {
         Ending::parse(parts)
     } else {
         None
@@ -1437,12 +1544,13 @@ fn alternatives<C: ConversionEngine>(
     let probe = backend.create_session().ok()?;
     // Finish the current exchange before observing cancellation. All exits
     // from collect still delete the disposable session below.
-    let collect = |backend: &mut C| -> Option<Vec<Proposal>> {
+    let collect = |backend: &mut C| -> Option<Alternatives> {
         check()?;
         backend.restore(probe, &whole).ok()?;
         check()?;
         let mut snap = backend.key(probe, &key(SpecialKey::Space), context).ok()?;
         let mut lists = Vec::with_capacity(parts.len());
+        let mut keep_digit_width = false;
         let job = Job {
             context: context.into(),
             reading: kanade_llm::katakana(&whole),
@@ -1460,23 +1568,31 @@ fn alternatives<C: ConversionEngine>(
                     .segments
                     .iter()
                     .map(|s| &s.reading)
-                    .eq(parts.iter().map(|s| &s.reading))
+                    .eq(original.segments.iter().map(|s| &s.reading))
             {
                 return None;
             }
+            // An empty probe list means that the displayed spelling is the
+            // only one allowed. It still supplies context to all other words.
+            let displayed = snap
+                .candidates
+                .iter()
+                .position(|c| c.value == parts[pos].value)
+                .filter(|_| fixed.learned != Some(pos));
+            if displayed.is_none() && parts[pos].value.contains(|c| matches!(c, '０'..='９')) {
+                keep_digit_width = true;
+            }
             if let Some(ending) = &ending {
                 if pos == ending.prefix.len() {
-                    return ending
-                        .proposal(&snap.candidates, job, policy)
-                        .map(|p| vec![p]);
+                    displayed?;
+                    return Some(Alternatives {
+                        windows: vec![ending.proposal(&snap.candidates, job, policy)?],
+                        keep_digit_width,
+                    });
                 }
-            } else {
+            } else if let Some(displayed) = displayed {
                 // The disposable profile has no conversion history. Anchor the
                 // comparison to the visible spelling, even if it ranks lower here.
-                let displayed = snap
-                    .candidates
-                    .iter()
-                    .position(|c| c.value == parts[pos].value)?;
                 snap.candidates[..=displayed].rotate_right(1);
                 let mut list = Vec::<FocusCandidate>::new();
                 for c in &snap.candidates {
@@ -1488,6 +1604,8 @@ fn alternatives<C: ConversionEngine>(
                     }
                 }
                 lists.push(list);
+            } else {
+                lists.push(Vec::new());
             }
             if pos + 1 < parts.len() {
                 check()?;
@@ -1496,24 +1614,33 @@ fn alternatives<C: ConversionEngine>(
         }
         // A calendar year takes the place of the segments that spell it. The
         // other segments are scored around it; the year itself has one spelling.
-        let dated = years
+        let dated = fixed
+            .years
             .then(|| calendar::years(parts, context))
             .flatten()
+            .filter(|spans| {
+                spans
+                    .iter()
+                    .all(|&(start, end, _)| !lists[start..end].iter().any(Vec::is_empty))
+            })
             .map(|spans| with_years(parts, &lists, &spans));
         let (parts, lists) = match &dated {
             Some((parts, lists)) => (parts.as_slice(), lists.as_slice()),
             None => (parts.as_slice(), lists.as_slice()),
         };
-        let resegment = |segments: &[Segment], p: &mut Proposal| {
-            search::resegment(backend, probe, segments, p, split_deadline, &check)
+        let resegment = |lattice: &Lattice, p: &mut Proposal| {
+            search::resegment(backend, probe, lattice, p, split_deadline, &check)
         };
-        let found = if whole.contains(['、', '。']) {
+        let found = if whole.contains(is_clause_separator) {
             clause::proposals(parts, lists, &job, policy, resegment)
         } else {
             scored_windows(parts, lists, &job, MAX_WINDOWS, policy, resegment)
         };
         check()?;
-        (!found.is_empty()).then_some(found)
+        (!found.is_empty()).then_some(Alternatives {
+            windows: found,
+            keep_digit_width,
+        })
     };
     let result = collect(backend);
     if !backend.healthy() {
@@ -1622,7 +1749,7 @@ impl<C: ConversionEngine> Engine<C> {
         // A calendar year needs no model. Show it even when nothing was scored.
         let digits = |text: String| contextual_digits(&text, &pending.context).unwrap_or(text);
         let year = pending.year.take().map(digits);
-        let Some(value) = scored.map(digits).or_else(|| year.clone()) else {
+        let Some(value) = scored.or_else(|| year.clone()) else {
             return status(false, outcome);
         };
         if value == surface(&session.snapshot.preedit) {
@@ -1678,13 +1805,13 @@ impl Pending {
             if llm.setup_required() || llm.paused() {
                 return Scan::Finished(None, refine::unscored(Some(llm)));
             }
-            let years = self.year.is_some();
+            let fixed = self.fixed();
             let proposals =
-                alternatives(backend, preedit, &self.context, years, policy, None, || {
+                alternatives(backend, preedit, &self.context, fixed, policy, None, || {
                     Some(())
                 });
             self.inline = proposals
-                .and_then(|items| Scoring::new(items, self.started, &self.context, years))
+                .and_then(|items| Scoring::new(items, self.started, &self.context, fixed.years))
                 .map(Box::new);
         }
         match &mut self.inline {
@@ -1696,11 +1823,12 @@ impl Pending {
 
 impl Scoring {
     fn new(
-        mut proposals: Vec<Proposal>,
+        alternatives: Alternatives,
         started: Instant,
         context: &str,
         years: bool,
     ) -> Option<Self> {
+        let mut proposals = alternatives.windows;
         let base = proposals.first()?.render(0);
         proposals.reverse();
         // Searched windows follow the text as the windows before them settled it.
@@ -1710,6 +1838,7 @@ impl Scoring {
         Some(Self {
             started,
             years,
+            keep_digit_width: alternatives.keep_digit_width,
             context: context.to_owned(),
             work: None,
             queue: proposals,
@@ -1768,6 +1897,12 @@ impl Scoring {
                     let ticket = if searched.is_some() {
                         searched
                     } else if proposal.job.context.is_empty() {
+                        if proposal.job.prefix.is_empty() {
+                            let Some(verb) = proposal.into_ending() else {
+                                break;
+                            };
+                            proposal = verb;
+                        }
                         llm.submit(proposal.job.clone())
                     } else {
                         llm.submit_sentence(proposal.job.clone())
@@ -1833,10 +1968,13 @@ impl Scoring {
         if !self.evaluated {
             return Scan::Finished(None, refine::unscored(Some(llm)));
         }
-        Scan::Finished(
-            Some(compose(&self.base, &self.edits)),
-            RefinementOutcome::Evaluated,
-        )
+        let mut text = compose(&self.base, &self.edits);
+        if !self.keep_digit_width
+            && let Some(digits) = contextual_digits(&text, &self.context)
+        {
+            text = digits;
+        }
+        Scan::Finished(Some(text), RefinementOutcome::Evaluated)
     }
 }
 
@@ -2952,15 +3090,18 @@ mod tests {
             ..Default::default()
         };
         let base = make("のりものに", "乗り物に");
-        for parts in [
-            vec![base.clone(), make("のります。", "乗ります。")],
-            vec![base.clone(), make("のります", "乗ります"), make("。", "。")],
-        ] {
-            let span = Ending::parse(&parts).unwrap();
-            assert_eq!(
-                (span.prefix.len(), span.displayed, span.mark),
-                (1, "乗ります", "。")
-            );
+        for mark in ["、", "。", "，", "．"] {
+            let attached = make(&format!("のります{mark}"), &format!("乗ります{mark}"));
+            for parts in [
+                vec![base.clone(), attached],
+                vec![base.clone(), make("のります", "乗ります"), make(mark, mark)],
+            ] {
+                let span = Ending::parse(&parts).unwrap();
+                assert_eq!(
+                    (span.prefix.len(), span.displayed, span.mark),
+                    (1, "乗ります", mark)
+                );
+            }
         }
         assert!(Ending::parse(&[base.clone(), make("のります。", "乗ります．")]).is_none());
         assert!(

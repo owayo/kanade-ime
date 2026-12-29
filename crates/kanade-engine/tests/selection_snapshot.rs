@@ -2,12 +2,14 @@
 use kanade_engine::{Engine, InputChange, config::Config, dates::Date};
 use kanade_ipc::*;
 use kanade_learn::{Correction, Evidence, Store, service::LearningService};
-use kanade_mozc::{ConversionEngine, FocusCandidate, Result, SessionId, Snapshot};
+use kanade_mozc::{ConversionEngine, Error, FocusCandidate, Result, SessionId, Snapshot};
 use std::{cell::Cell, rc::Rc};
 
 struct Backend {
     learning: LearningService,
     history_calls: Rc<Cell<usize>>,
+    history_error: Rc<Cell<Option<Error>>>,
+    undos: Rc<Cell<usize>>,
     reading: &'static str,
     composing: bool,
     converting: bool,
@@ -15,6 +17,12 @@ struct Backend {
     injected: bool,
 }
 impl Backend {
+    fn candidates(&self) -> (&'static str, [&'static str; 3]) {
+        match self.reading {
+            "かんじを" => ("かんじ", ["感じを", "漢字を", "幹事を"]),
+            _ => (self.reading, ["構成", "校正", "公正"]),
+        }
+    }
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             consumed: true,
@@ -33,11 +41,12 @@ impl Backend {
                 },
             },
             candidates: if self.converting {
-                ["構成", "校正", "公正"]
+                let (reading, values) = self.candidates();
+                values
                     .into_iter()
                     .map(|value| FocusCandidate {
                         value: value.into(),
-                        reading: self.reading.into(),
+                        reading: reading.into(),
                         annotation: String::new(),
                         transliteration: false,
                         history_deletable: false,
@@ -60,11 +69,24 @@ impl ConversionEngine for Backend {
     fn set_privacy(&mut self, _: Privacy) -> Result<()> {
         Ok(())
     }
-    fn key(&mut self, _: SessionId, key: &Key, _: &str) -> Result<Snapshot> {
+    fn key(&mut self, id: SessionId, key: &Key, _: &str) -> Result<Snapshot> {
+        if key.special() == SpecialKey::Enter {
+            return self.submit(id);
+        }
+        if self.converting && key.special() == SpecialKey::Space && key.modifiers == MOD_SHIFT {
+            let (_, choices) = self.candidates();
+            let index = choices.iter().position(|&s| s == self.selected).unwrap();
+            self.selected = choices[(index + choices.len() - 1) % choices.len()].into();
+            return Ok(self.snapshot());
+        }
         self.composing = key.special != SpecialKey::Escape as i32;
         self.converting = key.special == SpecialKey::Space as i32;
         self.selected = if self.converting {
-            "構成"
+            self.candidates().1[0]
+        } else if key.text == "." {
+            "。"
+        } else if key.text == "n" {
+            "ｎ"
         } else {
             self.reading
         }
@@ -91,15 +113,26 @@ impl ConversionEngine for Backend {
     fn submit(&mut self, _: SessionId) -> Result<Snapshot> {
         self.composing = false;
         self.converting = false;
+        let reading = if self.selected == "。" {
+            "。"
+        } else {
+            self.reading
+        };
+        let word = |reading: &str, value: &str| Word {
+            reading: reading.into(),
+            value: value.into(),
+        };
+        let words = match (reading.strip_suffix('を'), self.selected.strip_suffix('を')) {
+            (Some(stem), Some(value)) => vec![word(stem, value), word("を", "を")],
+            _ => vec![word(reading, &self.selected)],
+        };
         Ok(Snapshot {
             consumed: true,
+            undo_mozc_commit: true,
             commit: Some(Commit {
-                reading: self.reading.into(),
+                reading: reading.into(),
                 value: self.selected.clone(),
-                words: vec![Word {
-                    reading: self.reading.into(),
-                    value: self.selected.clone(),
-                }],
+                words,
                 ..Default::default()
             }),
             ..Default::default()
@@ -114,6 +147,7 @@ impl ConversionEngine for Backend {
         Ok(())
     }
     fn undo_learning(&mut self, _: SessionId) -> Result<()> {
+        self.undos.set(self.undos.get() + 1);
         Ok(())
     }
     fn sync(&mut self) -> Result<()> {
@@ -125,7 +159,7 @@ impl ConversionEngine for Backend {
     fn add_history(&mut self, reading: &str, value: &str) -> Result<()> {
         assert_eq!((reading, value), ("こうせい", "厚生"));
         self.history_calls.set(self.history_calls.get() + 1);
-        Ok(())
+        self.history_error.take().map_or(Ok(()), Err)
     }
 }
 
@@ -134,15 +168,21 @@ struct Editor {
     revision: Revision,
     seq: u64,
     history_calls: Rc<Cell<usize>>,
+    history_error: Rc<Cell<Option<Error>>>,
+    undos: Rc<Cell<usize>>,
     privacy: Privacy,
 }
 
 fn editor(learning: &LearningService, inject_publication: bool, reading: &'static str) -> Editor {
     let history_calls = Rc::new(Cell::new(0));
+    let history_error = Rc::new(Cell::new(None));
+    let undos = Rc::new(Cell::new(0));
     let mut engine = Engine::new(
         Backend {
             learning: learning.clone(),
             history_calls: history_calls.clone(),
+            history_error: history_error.clone(),
+            undos: undos.clone(),
             reading,
             composing: false,
             converting: false,
@@ -168,12 +208,23 @@ fn editor(learning: &LearningService, inject_publication: bool, reading: &'stati
         revision,
         seq: 0,
         history_calls,
+        history_error,
+        undos,
         privacy: Privacy::Normal,
     }
 }
 
 impl Editor {
     fn send(&mut self, text: &str, key: SpecialKey, document: &str) -> KeyReply {
+        self.try_send(text, key, 0, document).unwrap()
+    }
+    fn try_send(
+        &mut self,
+        text: &str,
+        key: SpecialKey,
+        modifiers: u32,
+        document: &str,
+    ) -> std::result::Result<KeyReply, failure::Code> {
         // Native clients report the last 512 UTF-16 units before this key.
         let units = document.encode_utf16().collect::<Vec<_>>();
         let window = &units[units.len().saturating_sub(512)..];
@@ -194,6 +245,7 @@ impl Editor {
                         key: Some(Key {
                             text: text.into(),
                             special: key as i32,
+                            modifiers,
                             ..Default::default()
                         }),
                         context: Some(Context {
@@ -205,14 +257,13 @@ impl Editor {
                         passed_through: key == SpecialKey::Backspace,
                     })),
                 },
-            )
-            .unwrap()
+            )?
             .unwrap();
         let Some(response::Body::Key(reply)) = response.body else {
             panic!("key reply required")
         };
         self.revision = reply.revision.unwrap();
-        reply
+        Ok(reply)
     }
     fn ack(&mut self, applied: bool) -> std::result::Result<Option<Response>, failure::Code> {
         self.engine.handle(
@@ -283,11 +334,7 @@ fn learned_commit(learning: &LearningService, anchor: &str) -> Editor {
     editor
 }
 
-#[test]
-fn enter_after_leaving_a_synthetic_preview_commits_the_restored_conversion() {
-    let temp = tempfile::tempdir().unwrap();
-    let learning = vocabulary(&temp);
-    let mut editor = editor(&learning, false, "こうせい");
+fn preview_learned(editor: &mut Editor) -> String {
     editor.press("a", SpecialKey::None, "");
     let page = editor.press("", SpecialKey::Space, "").candidates.unwrap();
     let learned = page
@@ -299,10 +346,107 @@ fn enter_after_leaving_a_synthetic_preview_commits_the_restored_conversion() {
     for _ in 0..learned {
         editor.press("", SpecialKey::Down, "");
     }
+    page.items[learned - 1].value.clone()
+}
+
+#[test]
+fn enter_after_leaving_a_synthetic_preview_commits_the_restored_conversion() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = vocabulary(&temp);
+    let mut editor = editor(&learning, false, "こうせい");
+    let previous = preview_learned(&mut editor);
     let restored = editor.press("", SpecialKey::Up, "").preedit.unwrap();
     let commit = editor.press("", SpecialKey::Enter, "").commit.unwrap();
     assert!(!commit.synthetic && commit.value == surface(&restored));
-    assert!(commit.value == page.items[learned - 1].value);
+    assert_eq!(commit.value, previous);
+}
+
+fn pending_continuation(learning: &LearningService, text: &str, document: &str) -> Editor {
+    let mut editor = editor(learning, false, "こうせい");
+    editor.engine.configure(Config {
+        punctuation_commit: true,
+        ..Default::default()
+    });
+    preview_learned(&mut editor);
+    let reply = editor.send(text, SpecialKey::None, "");
+    assert_eq!(reply.commit.unwrap().value, document);
+    assert_eq!(reply.preedit.unwrap().segments.is_empty(), text == ".");
+    assert_eq!(editor.history_calls.get(), 0);
+    editor
+}
+
+#[test]
+fn history_registers_the_word_once_after_punctuation_or_continued_typing() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = vocabulary(&temp);
+    for (text, document) in [(".", "厚生。"), ("a", "厚生")] {
+        let mut editor = pending_continuation(&learning, text, document);
+        editor.ack(true).unwrap();
+        assert_eq!(editor.history_calls.get(), 0);
+        let next = editor.press("n", SpecialKey::None, document);
+        assert!(next.consumed);
+        assert_eq!(surface(&next.preedit.unwrap()), "ｎ");
+        assert_eq!(editor.history_calls.get(), 1);
+        editor.press("a", SpecialKey::None, document);
+        assert_eq!(editor.history_calls.get(), 1);
+    }
+}
+
+#[test]
+fn history_survives_an_immediate_enter_for_the_next_reading() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = vocabulary(&temp);
+    let mut editor = pending_continuation(&learning, "a", "厚生");
+    editor.ack(true).unwrap();
+    assert_eq!(editor.history_calls.get(), 0);
+    let next = editor.press("", SpecialKey::Enter, "厚生");
+    assert!(next.commit.is_some());
+    assert_eq!(editor.history_calls.get(), 1);
+}
+
+#[test]
+fn combined_edit_requires_ack_and_the_complete_unchanged_document() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = vocabulary(&temp);
+    for (text, document, shortened) in [(".", "厚生。", "厚生"), ("a", "厚生", "厚")] {
+        let mut rejected = pending_continuation(&learning, text, document);
+        assert_eq!(rejected.ack(false), Err(failure::Code::Unavailable));
+        assert_eq!(rejected.history_calls.get(), 0);
+        assert_eq!(rejected.undos.get(), usize::from(text == "."));
+
+        let mut changed = pending_continuation(&learning, text, document);
+        changed.ack(true).unwrap();
+        changed.press("n", SpecialKey::None, shortened);
+        assert_eq!(changed.history_calls.get(), 0);
+
+        let mut deleting = pending_continuation(&learning, text, document);
+        deleting.ack(true).unwrap();
+        deleting.press("", SpecialKey::Backspace, document);
+        deleting.press("n", SpecialKey::None, document);
+        assert_eq!(deleting.history_calls.get(), 0);
+    }
+}
+
+#[test]
+fn history_refusal_does_not_interrupt_the_key_or_retry_the_word() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = vocabulary(&temp);
+    let mut editor = learned_commit(&learning, "");
+    editor.history_error.set(Some(Error::HistoryRejected));
+    let next = editor.press("n", SpecialKey::None, "厚生");
+    assert_eq!(surface(&next.preedit.unwrap()), "ｎ");
+    editor.press("", SpecialKey::Escape, "厚生");
+    editor.press("a", SpecialKey::None, "厚生");
+    assert_eq!(editor.history_calls.get(), 1);
+
+    for error in [Error::Timeout, Error::Protocol] {
+        let mut editor = learned_commit(&learning, "");
+        editor.history_error.set(Some(error));
+        assert_eq!(
+            editor.try_send("n", SpecialKey::None, 0, "厚生"),
+            Err(failure::Code::Unavailable)
+        );
+    }
 }
 
 #[test]
@@ -430,6 +574,69 @@ fn navigation_reflects_cleared_vocabulary_without_a_reading_change() {
             .all(|c| c.source != CandidateSource::Learned as i32)
     );
     assert_eq!(moved.items[moved.selected as usize].value, "公正");
+}
+
+#[test]
+fn shift_space_replaces_the_previous_choice_only_after_commit_ack() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = LearningService::start(
+        temp.path().join("learning.json"),
+        temp.path().join("absent.hsd"),
+    )
+    .unwrap();
+    let mut editor = editor(&learning, false, "こうせい");
+    editor.press("a", SpecialKey::None, "");
+    editor.press("", SpecialKey::Space, "");
+    editor.press("", SpecialKey::Down, "");
+    editor.press("", SpecialKey::Down, "");
+    let moved = editor
+        .try_send("", SpecialKey::Space, MOD_SHIFT, "")
+        .unwrap();
+    assert_eq!(surface(moved.preedit.as_ref().unwrap()), "校正");
+    editor.ack(true).unwrap();
+    let commit = editor.send("", SpecialKey::Enter, "").commit.unwrap();
+    assert_eq!(commit.value, "校正");
+    learning.flush().unwrap();
+    assert_eq!(learning.read(|s| s.records().count()), Some(0));
+    editor.ack(true).unwrap();
+    learning.flush().unwrap();
+    assert_eq!(
+        learning.read(|s| s.preferences("こうせい")),
+        Some(vec!["校正".into()])
+    );
+}
+
+#[test]
+fn selection_uses_the_segment_reading_and_all_its_committed_words() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = LearningService::start(
+        temp.path().join("learning.json"),
+        temp.path().join("absent.hsd"),
+    )
+    .unwrap();
+    let mut editor = editor(&learning, false, "かんじを");
+    editor.press("a", SpecialKey::None, "");
+    let page = editor.press("", SpecialKey::Space, "").candidates.unwrap();
+    assert_eq!(page.items[1].reading, "かんじ");
+    assert_eq!(page.items[1].value, "漢字を");
+    editor.press("", SpecialKey::Down, "");
+    let commit = editor.send("", SpecialKey::Enter, "").commit.unwrap();
+    assert_eq!(commit.words.len(), 2);
+    learning.flush().unwrap();
+    assert_eq!(learning.read(|s| s.records().count()), Some(0));
+    editor.ack(true).unwrap();
+    learning.flush().unwrap();
+    assert_eq!(learning.read(|s| s.records().count()), Some(1));
+    assert_eq!(
+        learning.read(|s| s.preferences("かんじを")),
+        Some(vec!["漢字を".into()])
+    );
+    assert_eq!(learning.read(|s| s.preferences("かんじ")), Some(vec![]));
+
+    editor.press("a", SpecialKey::None, "漢字を");
+    let next = editor.press("", SpecialKey::Space, "漢字を");
+    assert_eq!(surface(next.preedit.as_ref().unwrap()), "漢字を");
+    assert_eq!(next.candidates.unwrap().items[0].value, "漢字を");
 }
 
 #[test]

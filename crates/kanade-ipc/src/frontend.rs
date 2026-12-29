@@ -52,6 +52,18 @@ pub trait Transport {
     }
 }
 
+/// Call when the layout applied Caps Lock. Mozc treats an uppercase letter
+/// as a request for Latin input, so only Shift should determine romaji case.
+pub fn ignore_caps_lock(text: &mut str, modifiers: u32) {
+    if text.len() == 1 {
+        match modifiers {
+            0 => text.make_ascii_lowercase(),
+            MOD_SHIFT => text.make_ascii_uppercase(),
+            _ => {}
+        }
+    }
+}
+
 /// Canonical commands for the pinned MS-IME keymap, shared by both frontends.
 pub fn function_key(number: u32, modifiers: u32) -> Option<Key> {
     if modifiers != 0 {
@@ -142,6 +154,8 @@ const RESTORE_ATTEMPTS: u8 = 3;
 /// - the native side reports the end of the focus, source or document
 ///   (`finish`), which inserts the reading.
 ///
+/// For a refused preview, the host can verify the previous spelling and keep
+/// it for Enter or focus loss. A restore still uses the acknowledged reading.
 /// The key whose exchange failed is never sent again.
 pub struct Client<T> {
     learning_apps: Vec<String>,
@@ -152,6 +166,7 @@ pub struct Client<T> {
     event_seq: u64,
     applied_seq: u64,
     last_reading: String,
+    preview: PreviewRecovery,
     // Only a caret in unconverted text has an offset in the reading.
     last_cursor_utf16: Option<u32>,
     policy: KeyPolicySummary,
@@ -165,6 +180,11 @@ pub struct Client<T> {
     /// The hold cannot be restored; only an explicit action ends it.
     stranded: bool,
     restore_failures: u8,
+}
+enum PreviewRecovery {
+    None,
+    Rejected,
+    Held(String),
 }
 enum Held {
     /// A new session has the reading; process the key normally.
@@ -251,6 +271,7 @@ impl<T: Transport> Client<T> {
             event_seq: 0,
             applied_seq: 0,
             last_reading: String::new(),
+            preview: PreviewRecovery::None,
             last_cursor_utf16: None,
             policy: KeyPolicySummary {
                 enabled: true,
@@ -399,6 +420,7 @@ impl<T: Transport> Client<T> {
         if context.privacy == Privacy::Password as i32 {
             self.transport = None;
             self.last_reading.clear();
+            self.preview = PreviewRecovery::None;
             self.last_cursor_utf16 = None;
             self.policy = KeyPolicySummary::default();
             self.blocked = false;
@@ -408,6 +430,12 @@ impl<T: Transport> Client<T> {
         }
         if self.blocked {
             return Some(true);
+        }
+        // An old engine rejects unknown enum values, even as pass-through
+        // observations. Keep a marked reading in place without using a
+        // sequence number or restoring it on an unsupported key.
+        if self.version < CONVERSION_KEYS_VERSION && key.special().is_conversion_key() {
+            return Some(!passed_through && self.policy.composing);
         }
         // Restore and the key that follows it must use the same identity.
         // A path prefix could identify a different application.
@@ -513,6 +541,7 @@ impl<T: Transport> Client<T> {
             {
                 self.event_seq = reply.event_seq;
                 if !document.is_some_and(|doc| self.accept(&reply, reply.event_seq, doc)) {
+                    self.preview = PreviewRecovery::Rejected;
                     Err(io::ErrorKind::InvalidData.into())
                 } else if !self.is_connected() || self.is_held() {
                     // The document may have shown the page before its ACK failed.
@@ -550,12 +579,26 @@ impl<T: Transport> Client<T> {
             Ok(_) => Err(io::ErrorKind::InvalidData.into()),
             Err(error) => Err(error),
         };
-        if result.is_err() {
+        if result.is_err() && !self.blocked {
             // A timeout can leave a partial frame. Never reuse an uncertain
             // transport; the displayed composition is held for the next key.
             self.detach();
         }
         result
+    }
+    /// Call only after verifying that the same mark still shows the previous
+    /// spelling. The negative ACK has already retired the session and handles.
+    pub fn hold_rejected_preview(&mut self, surface: String) {
+        if self.blocked
+            && matches!(self.preview, PreviewRecovery::Rejected)
+            && !self.last_reading.is_empty()
+            && !surface.is_empty()
+            && surface.len() <= MAX_PREEDIT
+        {
+            self.preview = PreviewRecovery::Held(surface);
+            self.blocked = false;
+            self.detach();
+        }
     }
     /// Commit visible composition before a native input-source change.
     /// An uncertain document edit must keep the current source and block retries.
@@ -640,6 +683,7 @@ impl<T: Transport> Client<T> {
         };
         if applied {
             self.last_reading = reply.preedit.as_ref().map(reading).unwrap_or_default();
+            self.preview = PreviewRecovery::None;
             self.last_cursor_utf16 = reply.preedit.as_ref().and_then(Preedit::reading_cursor);
             self.policy = reply.key_policy.unwrap_or_default();
         }
@@ -727,7 +771,11 @@ impl<T: Transport> Client<T> {
             self.stranded = false;
             return false;
         }
-        if document.finish_reading(&self.last_reading) {
+        let displayed = match &self.preview {
+            PreviewRecovery::Held(surface) => surface,
+            _ => &self.last_reading,
+        };
+        if document.finish_reading(displayed) {
             record(if self.held {
                 Event::HeldReadingFinished
             } else {
@@ -743,6 +791,7 @@ impl<T: Transport> Client<T> {
     }
     fn release(&mut self) {
         self.last_reading.clear();
+        self.preview = PreviewRecovery::None;
         self.last_cursor_utf16 = None;
         self.policy.composing = false;
         self.held = false;
@@ -976,4 +1025,24 @@ fn valid_refinement(page: &CandidatePage, current: &CandidatePage, connection: u
     before.sort_unstable();
     after.sort_unstable();
     before == after
+}
+
+#[test]
+fn caps_lock_only_affects_the_case_of_single_romaji_letters() {
+    for (input, modifiers, expected) in [
+        ("K", 0, "k"),
+        ("k", MOD_SHIFT, "K"),
+        ("K", MOD_SHIFT, "K"),
+        ("A", MOD_CONTROL, "A"),
+        ("A", MOD_META, "A"),
+        ("a", MOD_ALT | MOD_SHIFT, "a"),
+        ("É", 0, "É"),
+        ("ｶ", 0, "ｶ"),
+        ("~", MOD_SHIFT, "~"),
+        ("AB", 0, "AB"),
+    ] {
+        let mut text = input.to_owned();
+        ignore_caps_lock(&mut text, modifiers);
+        assert_eq!(text, expected);
+    }
 }

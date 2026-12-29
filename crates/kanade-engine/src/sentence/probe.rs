@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Explore candidate boundaries without borrowing the live input process or its profile.
-use super::{Pending, Proposal, Scan, Scoring, alternatives};
+use super::{Alternatives, Fixed, Pending, Scan, Scoring, alternatives};
 use kanade_ipc::{Preedit, Privacy, RefinementOutcome, WORKER_KEY_TIMEOUT, diagnostics};
 use kanade_llm::{Rerank, limits, profile::Preview};
 use kanade_mozc::{ConversionEngine, Mozc};
@@ -19,12 +19,12 @@ const IDLE: Duration = Duration::from_secs(600);
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 const CLEANUP_TIMEOUT: Duration = Duration::from_millis(100);
 
-type Answer = Result<Option<Vec<Proposal>>, RefinementOutcome>;
+type Answer = Result<Option<Alternatives>, RefinementOutcome>;
 
 struct Input {
     preedit: Preedit,
     context: String,
-    years: bool,
+    fixed: Fixed,
     policy: Preview,
     started: Instant,
     llm: Arc<dyn Rerank + Sync>,
@@ -82,7 +82,7 @@ impl Request {
             Err(outcome) => Scan::Finished(None, outcome),
             Ok(items) => {
                 match items.and_then(|items| {
-                    Scoring::new(items, input.started, &input.context, input.years)
+                    Scoring::new(items, input.started, &input.context, input.fixed.years)
                 }) {
                     Some(scoring) => self.score(scoring, input.llm.as_ref()),
                     None => Scan::Finished(None, RefinementOutcome::Unspecified),
@@ -180,7 +180,7 @@ impl Worker {
         let input = Arc::new(Input {
             preedit: preedit.clone(),
             context: pending.context.clone(),
-            years: pending.year.is_some(),
+            fixed: pending.fixed(),
             policy,
             started: pending.started,
             llm,
@@ -312,7 +312,7 @@ impl Requests {
                     backend,
                     &input.preedit,
                     &input.context,
-                    input.years,
+                    input.fixed,
                     &input.policy,
                     Some(CLEANUP_TIMEOUT),
                     || {
@@ -408,6 +408,7 @@ mod tests {
             started: expires - Duration::from_millis(limits::RESULT_TTL_MS),
             context: String::new(),
             year: None,
+            learned: None,
             search: None,
             inline: None,
         }
@@ -621,7 +622,18 @@ mod tests {
             unreachable!()
         }
         fn submit(&mut self, _: SessionId) -> Result<Snapshot> {
-            unreachable!()
+            // The live session submits its conversion before handling a
+            // printable key while the previous search is still blocked.
+            let segments = self.snapshot().preedit.segments;
+            Ok(Snapshot {
+                consumed: true,
+                commit: Some(ipc::Commit {
+                    reading: segments.iter().map(|s| s.reading.as_str()).collect(),
+                    value: segments.iter().map(|s| s.value.as_str()).collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
         }
         fn undo_learning(&mut self, _: SessionId) -> Result<()> {
             unreachable!()
@@ -779,17 +791,20 @@ mod tests {
             &mut probe,
             &input.preedit,
             &input.context,
-            input.years,
+            input.fixed,
             &input.policy,
             None,
             || Some(()),
         )
         .unwrap();
-        let parts = [Segment {
+        let proposal = &mut proposals.windows[0];
+        let mut lattice = proposal.lattice.take().unwrap();
+        lattice.parts = vec![Segment {
             reading: "あいあい".into(),
             value: "仮名".into(),
             ..Default::default()
         }];
+        lattice.lists.truncate(1);
         // There is a cut between the two pairs. Cancel during reset,
         // restore or conversion of the first pair, without a wall-clock race.
         for pause_at in 1..=3 {
@@ -803,8 +818,8 @@ mod tests {
             let splits = search::resegment(
                 &mut backend,
                 SessionId::scripted(1),
-                &parts,
-                &mut proposals[0],
+                &lattice,
+                proposal,
                 Instant::now() + WAIT,
                 &|| (request.input.strong_count() > 0).then_some(()),
             );

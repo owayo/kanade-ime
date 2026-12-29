@@ -5,7 +5,9 @@ use kanade_engine::{Engine, config::Config, dates::Date};
 use kanade_ipc::*;
 use kanade_learn::service::LearningService;
 use kanade_llm::{Job, Lattice, Path, Poll, Rerank, SPAN_STEP};
-use kanade_mozc::{ConversionEngine, FocusCandidate, Result, SessionId, Snapshot};
+use kanade_mozc::{
+    ConversionEngine, FocusCandidate, PunctuationMethod, Result, SessionId, Snapshot,
+};
 use std::sync::{Arc, Mutex};
 
 const APP: &str = "com.apple.TextEdit";
@@ -25,6 +27,8 @@ struct Calls {
 struct Backend {
     probe: Option<Box<Backend>>,
     history_first: Option<&'static str>,
+    /// Only the live converter knows this dictionary entry.
+    registered_last: Option<&'static str>,
     probe_binary: Option<std::path::PathBuf>,
     calls: Arc<Mutex<Calls>>,
     reading: String,
@@ -43,16 +47,60 @@ fn table(reading: &str) -> Vec<(String, Vec<&'static str>, usize)> {
                 0,
             ),
         ],
+        "かめらでとります．" => vec![
+            ("かめらで".into(), vec!["カメラで"], 0),
+            ("とります.".into(), vec!["取ります．", "撮ります．"], 0),
+        ],
         "こうえん" => one(reading, vec!["公園", "講演", "公演", "後援"]),
+        "こうえん。" => one(reading, vec!["公園。", "講演。"]),
+        "こうえん．" => one("こうえん.", vec!["公園．", "講演．"]),
+        "きかん" => one(reading, vec!["期間", "機関"]),
+        "きかん。" => vec![
+            ("きかん".into(), vec!["期間", "機関"], 0),
+            ("。".into(), vec!["。"], 0),
+        ],
+        "さて、きかん。" => one(reading, vec!["さて、期間。", "さて、機関。"]),
+        "やく" => one(reading, vec!["薬", "約", "焼く", "役", "訳"]),
+        "かいとう" => one(reading, vec!["回答", "解答", "カイトウ"]),
         "さんびき" => one(reading, vec!["３匹", "三匹"]),
         "こんげつまつ" => one(reading, vec!["今月末", "今月松", "根月末"]),
         "こうえんをきく" => vec![
             ("こうえんを".into(), vec!["公園を", "講演を", "公演を"], 0),
             ("きく".into(), vec!["聞く", "効く", "菊"], 0),
         ],
-        "かいは、あめ。" => vec![
-            ("かいは、".into(), vec!["会は、", "回は、"], 0),
-            ("あめ。".into(), vec!["雨。", "飴。"], 0),
+        "こうえんであそびます" => vec![
+            ("こうえんで".into(), vec!["講演で", "公園で", "公演で"], 0),
+            ("あそびます".into(), vec!["遊びます", "游びます"], 0),
+        ],
+        "こうえんをききました" => vec![
+            ("こうえんを".into(), vec!["公園を", "講演を", "公演を"], 0),
+            ("ききました".into(), vec!["聞きました", "聴きました"], 0),
+        ],
+        "くるまにのります" => vec![
+            ("くるまに".into(), vec!["車に"], 0),
+            ("のります".into(), vec!["載ります", "乗ります"], 0),
+        ],
+        "ざっしにのります" => vec![
+            ("ざっしに".into(), vec!["雑誌に"], 0),
+            ("のります".into(), vec!["乗ります", "載ります"], 0),
+        ],
+        // Mozc uses ASCII in the conversion key for a fullwidth comma or period.
+        s if s.starts_with("かいは、") || s.starts_with("かいは，") => vec![
+            if s.contains('，') {
+                ("かいは,".into(), vec!["会は，", "回は，"], 0)
+            } else {
+                ("かいは、".into(), vec!["会は、", "回は、"], 0)
+            },
+            if s.ends_with('．') {
+                ("あめ.".into(), vec!["雨．", "飴．"], 0)
+            } else {
+                ("あめ。".into(), vec!["雨。", "飴。"], 0)
+            },
+        ],
+        "あめ." => one(reading, vec!["雨.", "飴."]),
+        "こうえんのさんびき" => vec![
+            ("こうえんの".into(), vec!["講演の", "公園の"], 0),
+            ("さんびき".into(), vec!["さんびき"], 0),
         ],
         "にいだ" => one(reading, vec!["二位だ", "二医だ"]),
         // A number that the converter reads as two unrelated words.
@@ -133,7 +181,10 @@ impl Backend {
                 .map(|(index, value)| FocusCandidate {
                     value: (*value).into(),
                     reading: reading.clone(),
-                    annotation: String::new(),
+                    annotation: match *value {
+                        "カイトウ" => "カタカナ".into(),
+                        _ => String::new(),
+                    },
                     transliteration: false,
                     history_deletable: index == 0,
                 })
@@ -236,10 +287,17 @@ impl ConversionEngine for Backend {
                         list[..=index].rotate_right(1);
                     }
                 }
+                if let Some(entry) = self.registered_last {
+                    self.segments.last_mut().unwrap().1.insert(0, entry);
+                }
                 self.converting = true;
             }
             SpecialKey::Right if self.converting => {
                 self.focused = (self.focused + 1).min(self.segments.len() - 1)
+            }
+            SpecialKey::Tab if self.converting => {
+                let (_, choices, selected) = &mut self.segments[self.focused];
+                *selected = (*selected + 1) % choices.len();
             }
             SpecialKey::Left if self.converting => self.focused = self.focused.saturating_sub(1),
             SpecialKey::Enter => return Ok(self.commit()),
@@ -668,6 +726,31 @@ fn nothing_is_queued_when_disabled_or_outside_a_normal_safe_context() {
 }
 
 #[test]
+fn a_protected_multi_segment_conversion_never_starts_a_sentence_search() {
+    for privacy in [Privacy::Private, Privacy::Unknown, Privacy::Normal] {
+        let mut config = settings(true);
+        if privacy == Privacy::Normal {
+            config.learning_excluded_apps.push(APP.into());
+        }
+        let mut f = fixture(config);
+        f.context.privacy = privacy as i32;
+        f.engine.set_preview(SEARCHED);
+        f.llm.find(&[]);
+        let reply = f.convert("こうえんをきく");
+        assert_eq!(reply.preedit.as_ref().unwrap().segments.len(), 2);
+        assert!(!page(&reply).refinement_pending);
+        assert!(matches!(
+            preview_poll(&mut f, &reply),
+            response::Body::Candidates(update) if !update.pending && update.candidates.is_none()
+        ));
+        assert_eq!(f.calls.lock().unwrap().searches, 0);
+        let script = f.llm.0.lock().unwrap();
+        assert!(script.searches.is_empty());
+        assert_eq!(script.offered, 0);
+    }
+}
+
+#[test]
 fn a_model_that_waits_for_the_settings_is_reported_instead_of_scored() {
     type Edit = fn(&mut Fixture);
     // The comparison each conversion would start, and how many jobs the
@@ -995,6 +1078,18 @@ fn an_update_reorders_unselected_mozc_choices_and_keeps_the_displayed_surface() 
     assert!(!commit.synthetic && !commit.transient);
     assert_eq!(f.calls.lock().unwrap().submits, 1);
     f.ack(&committed);
+
+    // An existing Mozc annotation stays beside the AI badge.
+    let reply = f.convert("かいとう");
+    let before = page(&reply);
+    assert_eq!(before.items[2].annotation, "カタカナ");
+    assert!(!before.items[2].ai_recommended);
+    f.llm.want(&["カイトウ"]);
+    let after = f.poll(before).candidates.unwrap();
+    assert_eq!(values(&after), ["回答", "カイトウ", "解答"]);
+    assert_eq!(after.items[1].annotation, "カタカナ");
+    assert!(after.items[1].ai_recommended);
+    assert_eq!(after.items.iter().filter(|c| c.ai_recommended).count(), 1);
 }
 
 #[test]
@@ -1145,11 +1240,16 @@ fn unusable_scores_leave_the_list_alone() {
 #[test]
 fn events_and_setting_changes_cancel_the_job_and_reject_its_result() {
     type Event = fn(&mut Fixture, &KeyReply);
-    let events: [(&str, Event); 6] = [
+    let events: [(&str, Event); 7] = [
         ("next candidate", |f, _| {
             let next = f.special(SpecialKey::Space);
             assert_eq!(page(&next).selected, 1);
             // A manual choice freezes the list: no second job.
+            assert!(!page(&next).refinement_pending);
+        }),
+        ("Tab handled by Mozc", |f, _| {
+            let next = f.special(SpecialKey::Tab);
+            assert_eq!(page(&next).selected, 1);
             assert!(!page(&next).refinement_pending);
         }),
         ("click", |f, reply| {
@@ -1713,7 +1813,11 @@ fn camera_preview(f: &mut Fixture) -> KeyReply {
     f.context.preceding_text.clear();
     let initial = f.convert("かめらでとります");
     f.llm.answer(&[Some(-4.0), Some(-0.2)]);
-    let response::Body::Key(preview) = preview_poll(f, &initial) else {
+    accept_preview(f, &initial)
+}
+
+fn accept_preview(f: &mut Fixture, initial: &KeyReply) -> KeyReply {
+    let response::Body::Key(preview) = preview_poll(f, initial) else {
         panic!("expected a preview")
     };
     f.seq = preview.event_seq;
@@ -1724,7 +1828,15 @@ fn camera_preview(f: &mut Fixture) -> KeyReply {
 
 #[test]
 fn sentence_preview_survives_a_round_trip_to_a_segment_choice_without_rescoring() {
-    let mut f = fixture(settings(true));
+    for emoji_dictionary in [false, true] {
+        check_camera_round_trip(fixture(Config {
+            emoji_dictionary,
+            ..settings(true)
+        }));
+    }
+}
+
+fn check_camera_round_trip(mut f: Fixture) {
     let preview = camera_preview(&mut f);
     assert_eq!(page(&preview).total, 2);
     assert_eq!(page(&preview).selected, 0);
@@ -1752,6 +1864,77 @@ fn sentence_preview_survives_a_round_trip_to_a_segment_choice_without_rescoring(
     f.ack(&committed);
     assert_eq!(f.llm.jobs(), 1);
     assert_eq!(f.llm.0.lock().unwrap().takes, 1);
+}
+
+fn yaku_preview(history_first: Option<&'static str>) -> (Fixture, KeyReply) {
+    let mut f = fixture_with_backend(
+        Config {
+            emoji_dictionary: true,
+            ..settings(true)
+        },
+        Backend {
+            history_first,
+            ..Default::default()
+        },
+        None,
+    );
+    let initial = f.convert("やく");
+    f.llm.want(&["約"]);
+    let preview = accept_preview(&mut f, &initial);
+    (f, preview)
+}
+
+#[test]
+fn sentence_preview_keeps_its_slot_when_navigation_adds_emoji() {
+    // 「薬」が先頭なら最初から絵文字があり、「焼く」が先頭なら移動中に初めて加わる。
+    for history_first in [None, Some("焼く")] {
+        let (mut f, preview) = yaku_preview(history_first);
+        let jobs = f.llm.jobs();
+        let before = page(&preview);
+        assert_eq!(before.selected, 0);
+        assert!(before.items[0].ai_recommended);
+        assert_eq!(before.items[0].value, "約");
+        let mut has_emoji = history_first.is_none();
+        assert_eq!(values(before).contains(&"💊"), has_emoji);
+        for (key, slot) in [
+            (SpecialKey::Down, 1),
+            (SpecialKey::Down, 2),
+            (SpecialKey::Down, 3),
+            (SpecialKey::Up, 2),
+            (SpecialKey::Up, 1),
+            (SpecialKey::Up, 0),
+        ] {
+            let reply = f.special(key);
+            let current = page(&reply);
+            let expected = &before.items[slot as usize].value;
+            has_emoji |= expected == "薬";
+            assert_eq!(current.selected, slot);
+            assert_eq!(surface(reply.preedit.as_ref().unwrap()), *expected);
+            assert!(current.items[0].ai_recommended);
+            assert!(values(current).starts_with(&values(before)));
+            assert_eq!(values(current).contains(&"💊"), has_emoji);
+            assert_eq!(current.refinement_outcome(), RefinementOutcome::Evaluated);
+            assert!(!current.refinement_pending);
+            f.ack(&reply);
+        }
+        assert_eq!(f.llm.jobs(), jobs);
+        assert_eq!(f.special(SpecialKey::Enter).commit.unwrap().value, "約");
+    }
+}
+
+#[test]
+fn disabling_ai_retires_the_sentence_even_when_navigation_adds_emoji() {
+    let (mut f, _) = yaku_preview(Some("焼く"));
+    let down = f.special(SpecialKey::Down);
+    f.ack(&down);
+    f.engine.configure(Config {
+        emoji_dictionary: true,
+        ..settings(false)
+    });
+    let moved = f.special(SpecialKey::Down);
+    assert_eq!(page(&moved).items[0].value, "焼く");
+    assert!(values(page(&moved)).contains(&"💊"));
+    assert!(page(&moved).items.iter().all(|c| !c.ai_recommended));
 }
 
 #[test]
@@ -2167,26 +2350,245 @@ fn every_clause_is_searched_and_a_number_read_across_segments_is_a_span() {
 }
 
 #[test]
+fn punctuation_alone_gives_a_single_word_no_context() {
+    for reading in ["きかん", "きかん。", "こうえん。", "こうえん．"] {
+        let mut f = fixture(settings(true));
+        f.engine.set_preview(SEARCHED);
+        f.context.preceding_text.clear();
+        let initial = f.convert(reading);
+        f.llm.find(&[(&[1], SHOWN + 9.0, None)]);
+        assert_eq!(previewed(&mut f, &initial), None, "{reading}");
+        assert!(!page(&initial).refinement_pending, "{reading}");
+        assert_eq!(f.calls.lock().unwrap().searches, 0, "{reading}");
+        assert_eq!(f.llm.jobs(), 0, "{reading}");
+    }
+}
+
+#[test]
+fn a_word_before_a_period_can_use_committed_text_or_a_previous_clause() {
+    for (preceding, reading, expected, context) in [
+        (CONTEXT, "こうえん。", "講演。", CONTEXT),
+        ("", "かいは、あめ。", "回は、飴。", "回は、"),
+        ("", "さて、きかん。", "さて、機関。", "さて、"),
+    ] {
+        let mut f = fixture(settings(true));
+        f.engine.set_preview(SEARCHED);
+        f.context.preceding_text = preceding.into();
+        let initial = f.convert(reading);
+        f.llm.find(&[(&[1], SHOWN + 9.0, None)]);
+        assert_eq!(previewed(&mut f, &initial).as_deref(), Some(expected));
+        let script = f.llm.0.lock().unwrap();
+        assert_eq!(script.searches.last().unwrap().context, context);
+    }
+}
+
+#[test]
 fn a_window_at_the_beginning_of_a_field_is_searched_from_its_first_segment() {
-    let mut f = fixture(settings(true));
-    f.engine.set_preview(SEARCHED);
-    f.context.preceding_text.clear();
-    let initial = f.convert("こうえんをきく");
-    f.llm.find(&[(&[1, 0], SHOWN + 7.0, None)]);
-    assert_eq!(previewed(&mut f, &initial).as_deref(), Some("講演を聞く"));
-    let script = f.llm.0.lock().unwrap();
-    // A listed text needs a context, so its first segment was only context
-    // for the rest. The search writes both segments after the reading alone.
-    assert_eq!(script.searches.len(), 1);
-    assert_eq!(script.searches[0].context, "");
-    assert_eq!(script.searches[0].segments.len(), 2);
-    drop(script);
+    for (reading, expected) in [
+        ("こうえんをきく", "講演を聞く"),
+        ("こうえんであそびます", "公園で遊びます"),
+        ("こうえんをききました", "講演を聞きました"),
+    ] {
+        let mut f = fixture(settings(true));
+        f.engine.set_preview(SEARCHED);
+        f.context.preceding_text.clear();
+        let initial = f.convert(reading);
+        f.llm.find(&[(&[1, 0], SHOWN + 7.0, None)]);
+        assert_eq!(previewed(&mut f, &initial).as_deref(), Some(expected));
+        let script = f.llm.0.lock().unwrap();
+        assert_eq!(script.searches.len(), 1);
+        assert_eq!(script.searches[0].context, "");
+        assert_eq!(script.searches[0].segments.len(), 2);
+        assert!(script.jobs.is_empty());
+    }
     // Weights without a beam leave the first segment as it is displayed.
     let mut f = fixture(settings(true));
     f.context.preceding_text.clear();
     let initial = f.convert("こうえんをきく");
     f.llm.want(&["講演を聞く", "効く"]);
     assert_eq!(previewed(&mut f, &initial).as_deref(), Some("公園を効く"));
+}
+
+#[test]
+fn a_search_can_correct_the_final_verb_and_keep_the_period() {
+    for (reading, expected) in [
+        ("くるまにのります", "車に乗ります"),
+        ("ざっしにのります", "雑誌に載ります"),
+        ("かめらでとります．", "カメラで撮ります．"),
+    ] {
+        let mut f = fixture(settings(true));
+        f.engine.set_preview(SEARCHED);
+        f.context.preceding_text.clear();
+        let initial = f.convert(reading);
+        f.llm.find(&[(&[0, 1], SHOWN + 9.0, None)]);
+        assert_eq!(previewed(&mut f, &initial).as_deref(), Some(expected));
+        let script = f.llm.0.lock().unwrap();
+        assert_eq!(script.searches.len(), 1);
+        assert!(!script.searches[0].reading.contains('．'));
+        assert!(script.jobs.is_empty());
+    }
+}
+
+#[test]
+fn a_sentence_keeps_only_its_learned_or_registered_segments_fixed() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = learning_store(&temp);
+    assert!(learning.learned(
+        1,
+        vec![],
+        vec![Word {
+            reading: "こうえんを".into(),
+            value: "公演を".into(),
+        }],
+        0,
+    ));
+    learning.flush().unwrap();
+    for (learned, registered_last, displayed, corrected, steps) in [
+        (false, None, "公園を聞く", "講演を聞く", [1, 0]),
+        (true, None, "公演を聞く", "公演を効く", [0, 1]),
+        (false, Some("利久"), "公園を利久", "講演を利久", [1, 0]),
+    ] {
+        for policy in [POLICY, SEARCHED] {
+            let backend = Backend {
+                registered_last,
+                ..Default::default()
+            };
+            let mut f =
+                fixture_with_backend(settings(true), backend, learned.then(|| learning.clone()));
+            f.engine.set_preview(policy);
+            let initial = f.convert("こうえんをきく");
+            assert_eq!(surface(initial.preedit.as_ref().unwrap()), displayed);
+            f.llm.find(&[(&steps, SHOWN + 12.0, None)]);
+            f.llm.want(&[corrected]);
+            assert_eq!(previewed(&mut f, &initial).as_deref(), Some(corrected));
+            let script = f.llm.0.lock().unwrap();
+            if policy.beam > 0 {
+                let lattice = &script.searches[0];
+                if learned {
+                    assert_eq!(lattice.segments[0], ["公演を"]);
+                    assert!(lattice.spans.iter().all(|s| s.first > 0));
+                }
+                if registered_last.is_some() {
+                    assert_eq!(lattice.segments[1], ["利久"]);
+                    assert!(lattice.spans.iter().all(|s| s.end <= 1));
+                }
+            } else {
+                let candidates = &script.jobs.last().unwrap().candidates;
+                assert_eq!(candidates[0], displayed);
+                if learned {
+                    assert!(candidates.iter().all(|text| text.starts_with("公演を")));
+                }
+                if registered_last.is_some() {
+                    assert!(candidates.iter().all(|text| text.ends_with("利久")));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn digit_style_does_not_override_a_registered_spelling() {
+    for registered in ["３匹", "三匹"] {
+        let backend = Backend {
+            registered_last: Some(registered),
+            ..Default::default()
+        };
+        let mut f = fixture_with_backend(settings(true), backend, None);
+        f.engine.set_preview(SEARCHED);
+        f.context.preceding_text = DIGIT_CONTEXT.into();
+        let initial = f.convert("こうえんのさんびき");
+        f.llm.find(&[(&[1, 0], SHOWN + 12.0, None)]);
+        f.llm.want(&["公園の3匹"]);
+        assert_eq!(
+            previewed(&mut f, &initial),
+            Some(format!("公園の{registered}"))
+        );
+    }
+}
+
+#[test]
+fn a_search_keeps_the_learned_spelling_of_a_name_without_a_dot() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = learning_store(&temp);
+    assert!(learning.learned(
+        1,
+        vec![],
+        vec![Word {
+            reading: "じょんすみすの".into(),
+            value: "ジョンスミスの".into(),
+        }],
+        0,
+    ));
+    learning.flush().unwrap();
+    let mut f = fixture_with_backend(settings(true), Backend::default(), Some(learning));
+    f.engine.set_preview(SEARCHED);
+    let initial = f.convert("じょんすみすのうた");
+    f.llm.find(&[
+        (&[0, 0], SHOWN + 20.0, Some("ジョン・スミスの歌")),
+        (&[0, 1], SHOWN + 12.0, None),
+    ]);
+    assert_eq!(
+        previewed(&mut f, &initial).as_deref(),
+        Some("ジョンスミスの唄")
+    );
+}
+
+#[test]
+fn a_registered_verb_cannot_be_replaced_by_an_ending_comparison() {
+    let backend = Backend {
+        registered_last: Some("録ります"),
+        ..Default::default()
+    };
+    let mut f = fixture_with_backend(settings(true), backend, None);
+    f.context.preceding_text.clear();
+    let initial = f.convert("かめらでとります");
+    assert_eq!(
+        surface(initial.preedit.as_ref().unwrap()),
+        "カメラで録ります"
+    );
+    f.llm.want(&["撮ります"]);
+    assert_eq!(previewed(&mut f, &initial), None);
+    assert_eq!(f.llm.jobs(), 0);
+}
+
+#[test]
+fn a_search_without_context_keeps_the_learned_first_segment() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = learning_store(&temp);
+    assert!(learning.learned(
+        1,
+        vec![],
+        vec![Word {
+            reading: "こうえんを".into(),
+            value: "講演を".into(),
+        }],
+        0,
+    ));
+    learning.flush().unwrap();
+    for history_first in [Some("講演を"), None] {
+        let backend = Backend {
+            history_first,
+            ..Default::default()
+        };
+        let mut f = fixture_with_backend(settings(true), backend, Some(learning.clone()));
+        f.engine.set_preview(SEARCHED);
+        f.context.preceding_text.clear();
+        let initial = f.convert("こうえんをききました");
+        assert_eq!(
+            surface(initial.preedit.as_ref().unwrap()),
+            "講演を聞きました"
+        );
+        f.llm
+            .find(&[(&[1, 0], SHOWN + 20.0, None), (&[0, 1], SHOWN + 9.0, None)]);
+        assert_eq!(
+            previewed(&mut f, &initial).as_deref(),
+            Some("講演を聴きました")
+        );
+        let script = f.llm.0.lock().unwrap();
+        assert_eq!(script.searches.len(), 1);
+        assert_eq!(script.searches[0].segments[0], ["講演を"]);
+        assert!(script.jobs.is_empty());
+    }
 }
 
 #[test]
@@ -2266,6 +2668,24 @@ fn a_window_is_listed_and_scored_where_no_search_is_served() {
             .iter()
             .any(|job| job.candidates[0] == "公園を聞く")
     );
+    drop(script);
+
+    // A list without context must keep the prefix and compare only the verb.
+    let mut f = fixture(settings(true));
+    f.engine.set_preview(SEARCHED);
+    f.context.preceding_text.clear();
+    let initial = f.convert("かめらでとります．");
+    f.llm.want(&["撮ります"]);
+    assert_eq!(
+        previewed(&mut f, &initial).as_deref(),
+        Some("カメラで撮ります．")
+    );
+    let script = f.llm.0.lock().unwrap();
+    assert!(script.searches.is_empty());
+    assert_eq!(script.jobs.len(), 1);
+    assert!(script.jobs[0].valid());
+    assert_eq!(script.jobs[0].prefix, "カメラで");
+    assert_eq!(script.jobs[0].candidates, ["取ります", "撮ります"]);
 }
 
 /// Polls once for the sentence preview of a conversion.
@@ -2295,29 +2715,69 @@ fn previewed(f: &mut Fixture, initial: &KeyReply) -> Option<String> {
 
 #[test]
 fn every_clause_is_scored_and_the_accepted_spellings_are_shown_together() {
+    for punctuation_method in PunctuationMethod::ALL {
+        let [comma, period] = punctuation_method.marks();
+        let mut f = fixture(Config {
+            punctuation_method,
+            ..settings(true)
+        });
+        let initial = f.convert(&format!("かいは{comma}あめ{period}"));
+        assert!(page(&initial).refinement_pending, "{punctuation_method:?}");
+        assert_eq!(
+            surface(initial.preedit.as_ref().unwrap()),
+            format!("会は{comma}雨{period}")
+        );
+        f.llm.want(&["回は", "飴"]);
+        assert_eq!(
+            previewed(&mut f, &initial),
+            Some(format!("回は{comma}飴{period}"))
+        );
+        let script = f.llm.0.lock().unwrap();
+        // One job for each clause, each with the text displayed before it as context.
+        let first = script
+            .jobs
+            .iter()
+            .find(|job| job.candidates.contains(&"回は".to_owned()))
+            .unwrap();
+        let second = script
+            .jobs
+            .iter()
+            .find(|job| job.candidates.contains(&"飴".to_owned()))
+            .unwrap();
+        assert_eq!(first.context, CONTEXT);
+        assert_eq!(second.context, format!("{CONTEXT}会は{comma}"));
+        assert_eq!(
+            (first.reading.as_str(), second.reading.as_str()),
+            ("カイハ", "アメ")
+        );
+    }
+}
+
+#[test]
+fn a_displayed_ascii_period_is_not_a_clause_separator() {
     let mut f = fixture(settings(true));
-    let initial = f.convert("かいは、あめ。");
-    assert_eq!(surface(initial.preedit.as_ref().unwrap()), "会は、雨。");
-    f.llm.want(&["回は", "飴"]);
-    assert_eq!(previewed(&mut f, &initial).as_deref(), Some("回は、飴。"));
-    let script = f.llm.0.lock().unwrap();
-    // One job for each clause, each with the text displayed before it as context.
-    let first = script
-        .jobs
-        .iter()
-        .find(|job| job.candidates.contains(&"回は".to_owned()))
-        .unwrap();
-    let second = script
-        .jobs
-        .iter()
-        .find(|job| job.candidates.contains(&"飴".to_owned()))
-        .unwrap();
-    assert_eq!(first.context, CONTEXT);
-    assert_eq!(second.context, format!("{CONTEXT}会は、"));
+    let initial = f.convert("あめ.");
+    assert!(!page(&initial).refinement_pending);
+    assert_eq!(f.llm.jobs(), 0);
+}
+
+#[test]
+fn an_empty_field_keeps_a_fullwidth_period_outside_the_verb_comparison() {
+    let mut f = fixture(settings(true));
+    f.context.preceding_text.clear();
+    let initial = f.convert("かめらでとります．");
+    assert!(page(&initial).refinement_pending);
+    f.llm.want(&["撮ります"]);
     assert_eq!(
-        (first.reading.as_str(), second.reading.as_str()),
-        ("カイハ", "アメ")
+        previewed(&mut f, &initial).as_deref(),
+        Some("カメラで撮ります．")
     );
+    let script = f.llm.0.lock().unwrap();
+    assert_eq!(script.jobs.len(), 1);
+    let job = &script.jobs[0];
+    assert_eq!(job.reading, "カメラデトリマス");
+    assert_eq!(job.prefix, "カメラで");
+    assert_eq!(job.candidates, ["取ります", "撮ります"]);
 }
 
 #[test]

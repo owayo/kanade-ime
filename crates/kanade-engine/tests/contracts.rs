@@ -407,16 +407,10 @@ impl Editor {
                 },
             )
             .unwrap();
-        let response = reply(response);
-        if let Some(commit) = &response.commit {
-            self.document.push_str(&commit.value);
-        }
-        self.revision = response.revision.unwrap();
-        self.engine.handle(self.id, ack(&response, true)).unwrap();
+        self.confirm(reply(response));
         if special == SpecialKey::Backspace {
             self.document.pop();
         }
-        self.last = response;
     }
     fn convert(&mut self) {
         for ch in "kousei".chars() {
@@ -452,8 +446,9 @@ impl Editor {
         )
     }
     fn confirm(&mut self, response: KeyReply) {
-        self.document
-            .push_str(&response.commit.as_ref().unwrap().value);
+        if let Some(commit) = &response.commit {
+            self.document.push_str(&commit.value);
+        }
         self.revision = response.revision.unwrap();
         self.engine.handle(self.id, ack(&response, true)).unwrap();
         self.last = response;
@@ -530,22 +525,38 @@ fn sentence_probe_scores_the_segments_displayed_by_the_live_worker() {
         ..Default::default()
     });
     let mut cold = true;
-    for (keys, kana, context, minimum) in [
-        ("kurumaninorimasu.", "くるまにのります。", "", 2),
+    for (keys, kana, context, minimum, search) in [
+        ("kurumaninorimasu.", "くるまにのります。", "", 2, false),
+        ("kurumaninorimasu.", "くるまにのります。", "", 2, true),
+        ("zassininorimasu", "ざっしにのります", "", 2, true),
+        ("kouenndeasobimasu", "こうえんであそびます", "", 2, true),
         (
             "kouennwokiku",
             "こうえんをきく",
             "明日は市民ホールに行く。",
             2,
+            true,
         ),
-        ("amegafuru,hanagasaku", "あめがふる、はながさく", "", 2),
+        (
+            "amegafuru,hanagasaku",
+            "あめがふる、はながさく",
+            "",
+            2,
+            true,
+        ),
         (
             "kyouhatomodachitokouenndeasobu",
             "きょうはともだちとこうえんであそぶ",
             "",
             4,
+            true,
         ),
     ] {
+        let mut policy = kanade_llm::profile::CATALOG[0].preview;
+        if !search {
+            policy.beam = 0;
+        }
+        engine.set_preview(policy);
         let scorer = SentenceScorer::default();
         engine.set_reranker(Some(Box::new(scorer.clone())));
         let id = engine.open(&Hello::for_input()).unwrap().connection;
@@ -586,9 +597,8 @@ fn sentence_probe_scores_the_segments_displayed_by_the_live_worker() {
         assert_eq!(reading(preedit), kana);
         assert!(preedit.segments.len() >= minimum);
         let requests = scorer.0.lock().unwrap();
-        if kana.ends_with('。') {
-            // In an empty field only the verb is compared. The prefix stays
-            // fixed and the engine restores the final mark after scoring.
+        if !search {
+            // Without a beam only the verb is compared in an empty field.
             let [Scored::List(job)] = requests.as_slice() else {
                 panic!("expected a verb comparison");
             };
@@ -610,15 +620,16 @@ fn sentence_probe_scores_the_segments_displayed_by_the_live_worker() {
                     Scored::List(_) => None,
                 })
                 .collect();
-            assert_eq!(windows.len(), kana.split('、').count());
+            let clauses = kana.trim_end_matches('。');
+            assert_eq!(windows.len(), clauses.split('、').count());
             assert_eq!(windows[0].context, context);
             let mut displayed = preedit
                 .segments
                 .iter()
-                .flat_map(|segment| segment.value.split('、'))
+                .flat_map(|segment| segment.value.split(['、', '。']))
                 .filter(|part| !part.is_empty());
             let mut shown = Vec::new();
-            for (window, clause) in windows.iter().zip(kana.split('、')) {
+            for (window, clause) in windows.iter().zip(clauses.split('、')) {
                 assert_eq!(window.reading, kanade_llm::katakana(clause));
                 for choices in &window.segments {
                     assert!(choices.len() >= 2);
@@ -627,7 +638,7 @@ fn sentence_probe_scores_the_segments_displayed_by_the_live_worker() {
                 shown.push(window.shown());
             }
             assert_eq!(displayed.next(), None);
-            assert_eq!(shown.join("、"), surface(preedit));
+            assert_eq!(shown.join("、"), surface(preedit).trim_end_matches('。'));
         }
         engine = editor.engine;
         engine.close(id);
@@ -810,10 +821,79 @@ fn spoken_amounts_offer_kanji_and_ascii_from_the_keyboard() {
                 })
                 .expect("missing amount on the first page");
             let number = item.number.to_string();
+            let segment_only = item.value != expected;
             editor.key(&number, SpecialKey::None);
+            if segment_only {
+                assert!(editor.last.commit.is_none());
+                assert_eq!(surface(editor.last.preedit.as_ref().unwrap()), expected);
+                editor.key("", SpecialKey::Enter);
+            }
             assert_eq!(editor.last.commit.as_ref().unwrap().value, expected);
         }
     }
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn conversion_keys_page_and_cycle_kana_only_in_an_active_composition() {
+    use SpecialKey::{Henkan, Muhenkan, PageDown, PageUp};
+    let (_temp, mut engine, old, revision) = engine();
+    for special in [PageUp, PageDown, Henkan, Muhenkan] {
+        let mut request = input(revision, 1, "");
+        let Some(request::Body::Key(key)) = request.body.as_mut() else {
+            unreachable!()
+        };
+        key.key.as_mut().unwrap().special = special as i32;
+        assert_eq!(engine.handle(old, request), Err(failure::Code::Invalid));
+    }
+    let id = engine.open(&Hello::for_input()).unwrap().connection;
+    let mut editor = Editor {
+        engine,
+        id,
+        revision: Revision {
+            connection: id,
+            ..revision
+        },
+        seq: 0,
+        document: String::new(),
+        last: Default::default(),
+    };
+    for key in [PageUp, PageDown, Henkan, Muhenkan] {
+        editor.key("", key);
+        assert!(!editor.last.consumed);
+        assert!(editor.last.preedit.as_ref().unwrap().segments.is_empty());
+    }
+    for ch in "kousei".chars() {
+        editor.key(&ch.to_string(), SpecialKey::None);
+    }
+    let reading = editor.last.preedit.clone();
+    editor.key("", PageDown);
+    assert!(editor.last.consumed && editor.last.commit.is_none());
+    assert_eq!(editor.last.preedit, reading);
+    editor.key("", Henkan);
+    let first = editor.last.candidates.clone().unwrap();
+    assert_eq!(first.selected, 0);
+    editor.key("", Henkan);
+    assert_eq!(editor.last.candidates.as_ref().unwrap().selected, 1);
+    editor.modified_key("", Henkan, MOD_SHIFT);
+    assert_eq!(editor.last.candidates.as_ref().unwrap().selected, 0);
+    editor.key("", PageDown);
+    assert_eq!(
+        editor.last.candidates.as_ref().unwrap().selected,
+        PAGE_SIZE as u32
+    );
+    editor.key("", PageUp);
+    assert_eq!(
+        surface(editor.last.preedit.as_ref().unwrap()),
+        first.items[0].value
+    );
+    for expected in ["こうせい", "コウセイ", "ｺｳｾｲ"] {
+        editor.key("", Muhenkan);
+        assert!(editor.last.consumed && editor.last.commit.is_none());
+        assert_eq!(surface(editor.last.preedit.as_ref().unwrap()), expected);
+    }
+    editor.key("", SpecialKey::Enter);
+    assert_eq!(editor.document, "ｺｳｾｲ");
 }
 
 #[test]
@@ -992,6 +1072,54 @@ fn character_conversion_is_not_replaced_by_learned_kanji() {
         editor.modified_key(control, SpecialKey::None, MOD_CONTROL);
         assert_eq!(surface(editor.last.preedit.as_ref().unwrap()), expected);
         editor.key("", SpecialKey::Enter);
+    }
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn digits_and_clicks_keep_each_segment_selected_until_enter() {
+    for click in [false, true] {
+        let (_temp, engine, id, revision) = engine();
+        let mut editor = Editor {
+            engine,
+            id,
+            revision,
+            seq: 0,
+            document: String::new(),
+            last: Default::default(),
+        };
+        for ch in "kouennwokiku".chars() {
+            editor.key(&ch.to_string(), SpecialKey::None);
+        }
+        editor.key("", SpecialKey::Space);
+        assert_eq!(editor.last.preedit.as_ref().unwrap().segments.len(), 2);
+        for (index, value) in ["公演を", "聴く"].into_iter().enumerate() {
+            if index == 1 {
+                editor.key("", SpecialKey::Right);
+            }
+            let page = editor.last.candidates.as_ref().unwrap();
+            let item = page.items.iter().find(|item| item.value == value).unwrap();
+            if click {
+                let selected = editor.choose(value);
+                editor.confirm(selected);
+            } else {
+                editor.key(&item.number.to_string(), SpecialKey::None);
+            }
+            assert!(editor.last.consumed && editor.last.commit.is_none());
+            let segments = &editor.last.preedit.as_ref().unwrap().segments;
+            assert_eq!(segments.len(), 2);
+            assert!(segments[index].focused);
+            assert_eq!(segments[index].value, value);
+            assert_eq!(segments[0].value, "公演を");
+            let page = editor.last.candidates.as_ref().unwrap();
+            assert_eq!(
+                page.items[(page.selected - page.start) as usize].value,
+                value
+            );
+        }
+        assert!(editor.document.is_empty());
+        editor.key("", SpecialKey::Enter);
+        assert_eq!(editor.document, "公演を聴く");
     }
 }
 
@@ -1672,6 +1800,47 @@ fn typing_after_a_date_preview_commits_the_displayed_value_once() {
 
 #[test]
 #[ignore = "requires the locked worker; make contract"]
+fn a_digit_beyond_the_page_size_starts_a_reading_even_after_tab() {
+    let down = (SpecialKey::Down, 0);
+    for (keys, expected) in [
+        (&[][..], "構成"),
+        (&[down], "厚生"),
+        (&[(SpecialKey::Tab, 0)], "厚生"),
+        (&[down, down, (SpecialKey::Space, MOD_SHIFT)], "厚生"),
+    ] {
+        let (_profile, mut engine, id, revision) = engine();
+        engine.configure(kanade_engine::config::Config {
+            page_size: 5,
+            ..Default::default()
+        });
+        let mut editor = Editor {
+            engine,
+            id,
+            revision,
+            seq: 0,
+            document: String::new(),
+            last: KeyReply::default(),
+        };
+        editor.convert();
+        for &(key, modifiers) in keys {
+            editor.modified_key("", key, modifiers);
+        }
+        let page = editor.last.candidates.as_ref().unwrap();
+        assert_eq!(page.items.len(), 5);
+        assert!(page.total >= 7);
+        assert_eq!(surface(editor.last.preedit.as_ref().unwrap()), expected);
+
+        editor.key("7", SpecialKey::None);
+        assert!(editor.last.consumed);
+        assert_eq!(editor.document, expected);
+        assert_eq!(surface(editor.last.preedit.as_ref().unwrap()), "７");
+        editor.key("", SpecialKey::Enter);
+        assert_eq!(editor.document, format!("{expected}７"));
+    }
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
 fn a_number_without_a_row_on_the_last_candidate_page_does_not_commit() {
     let (_profile, engine, id, revision) = engine();
     let mut editor = Editor {
@@ -1826,10 +1995,18 @@ fn emoji_clicks_digits_scopes_and_utf16_agree() {
                 reply(editor.engine.handle(editor.id, request).unwrap()),
                 result
             );
-            let commit = result.commit.as_ref().unwrap();
+            editor.confirm(result);
+            if !prefix.is_empty() {
+                assert!(editor.last.commit.is_none());
+                assert_eq!(
+                    surface(editor.last.preedit.as_ref().unwrap()),
+                    format!("{prefix}{value}")
+                );
+                editor.key("", SpecialKey::Enter);
+            }
+            let commit = editor.last.commit.as_ref().unwrap();
             assert!(commit.synthetic && commit.transient);
             assert_eq!(commit.value, format!("{prefix}{value}"));
-            editor.confirm(result);
             assert_eq!(
                 editor.document.encode_utf16().count(),
                 prefix.encode_utf16().count() + value.encode_utf16().count()

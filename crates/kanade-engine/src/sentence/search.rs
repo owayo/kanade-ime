@@ -73,10 +73,13 @@ pub(super) fn widen(p: &mut Proposal, parts: &[Segment], lists: &[Vec<FocusCandi
     }
 }
 
-fn cuts(parts: &[Segment]) -> Vec<(u8, usize, usize)> {
+fn cuts(lattice: &Lattice) -> Vec<(u8, usize, usize)> {
     let mut choices = Vec::new();
     let mut learned = Vec::new();
-    for (pos, part) in parts.iter().enumerate() {
+    for (pos, part) in lattice.parts.iter().enumerate() {
+        if lattice.lists[pos].is_empty() {
+            continue;
+        }
         let kana: Vec<_> = part.reading.char_indices().collect();
         for i in 2..kana.len().saturating_sub(1) {
             let key = (u32::from(kana[i - 1].1) << 16) | u32::from(kana[i].1);
@@ -251,12 +254,13 @@ fn fragment<C: ConversionEngine>(
 pub(super) fn resegment<C: ConversionEngine>(
     backend: &mut C,
     probe: kanade_mozc::SessionId,
-    parts: &[Segment],
+    lattice: &Lattice,
     p: &mut Proposal,
     deadline: Instant,
     check: &impl Fn() -> Option<()>,
 ) -> Vec<Split> {
-    let cuts = cuts(parts);
+    let parts = &lattice.parts;
+    let cuts = cuts(lattice);
     let mut splits = Vec::new();
     for (index, &(_, mut pos, offset)) in cuts.iter().enumerate() {
         if Instant::now() >= deadline || check().is_none() {
@@ -267,10 +271,13 @@ pub(super) fn resegment<C: ConversionEngine>(
         let mut end = pos + 1;
         // For the second probe, let the adjacent segment share the new boundary.
         if index == 1 {
-            if pos > 0 && (end == parts.len() || a.len() < b.len()) {
+            if pos > 0
+                && !lattice.lists[pos - 1].is_empty()
+                && (end == parts.len() || a.len() < b.len())
+            {
                 pos -= 1;
                 first.insert_str(0, &parts[pos].reading);
-            } else if end < parts.len() {
+            } else if end < parts.len() && !lattice.lists[end].is_empty() {
                 second.push_str(&parts[end].reading);
                 end += 1;
             }

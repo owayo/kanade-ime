@@ -14,7 +14,7 @@ struct Clause {
 fn fields(text: &str) -> Vec<(&str, Option<char>)> {
     let mut result = Vec::new();
     let mut start = 0;
-    for (end, mark) in text.match_indices(['、', '。']) {
+    for (end, mark) in text.match_indices(is_clause_separator) {
         result.push((&text[start..end], mark.chars().next()));
         start = end + mark.len();
     }
@@ -28,7 +28,7 @@ pub(super) fn proposals(
     lists: &[Vec<FocusCandidate>],
     job: &Job,
     policy: &Preview,
-    resegment: impl FnOnce(&[Segment], &mut Proposal) -> Vec<search::Split>,
+    resegment: impl FnOnce(&Lattice, &mut Proposal) -> Vec<search::Split>,
 ) -> Vec<Proposal> {
     split(parts, lists, job, policy, resegment).unwrap_or_default()
 }
@@ -38,7 +38,7 @@ fn split(
     lists: &[Vec<FocusCandidate>],
     job: &Job,
     policy: &Preview,
-    resegment: impl FnOnce(&[Segment], &mut Proposal) -> Vec<search::Split>,
+    resegment: impl FnOnce(&Lattice, &mut Proposal) -> Vec<search::Split>,
 ) -> Option<Vec<Proposal>> {
     let mut clauses = vec![Clause::default()];
     for (part, list) in parts.iter().zip(lists) {
@@ -116,10 +116,10 @@ fn split(
             &local,
             MAX_WINDOWS - found.len(),
             policy,
-            |parts, item| {
+            |lattice, item| {
                 probe
                     .take()
-                    .map_or_else(Vec::new, |probe| probe(parts, item))
+                    .map_or_else(Vec::new, |probe| probe(lattice, item))
             },
         );
         for mut item in windows {
@@ -151,6 +151,21 @@ mod tests {
             history_deletable: false,
         }
     }
+
+    #[test]
+    fn mixed_punctuation_keeps_each_original_separator() {
+        assert_eq!(
+            fields("はる、なつ。あき，ふゆ．"),
+            [
+                ("はる", Some('、')),
+                ("なつ", Some('。')),
+                ("あき", Some('，')),
+                ("ふゆ", Some('．')),
+                ("", None),
+            ]
+        );
+    }
+
     #[test]
     fn a_clause_can_change_without_moving_punctuation_or_its_neighbors() {
         let parts = [part("さて、けんとう。", "さて、検討。")];
@@ -211,7 +226,7 @@ mod tests {
             MAX_WINDOWS,
             &crate::sentence::TEST_POLICY,
             |window, p| {
-                assert_eq!(window[0].value, "木に");
+                assert_eq!(window.parts[0].value, "木に");
                 p.job.candidates.push("木に和詩を貼る".into());
                 p.penalties.push(4.0);
                 p.changes.push(None);

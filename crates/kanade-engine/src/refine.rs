@@ -85,7 +85,6 @@ impl Frozen {
                 .segments
                 .get(self.segment)
                 .is_none_or(|s| s.reading != self.reading)
-            || choices.len() != self.values.len()
             || self.sentence.as_ref().is_some_and(|sentence| {
                 snapshot.commit.is_some()
                     || !sentence.readings.iter().eq(snapshot
@@ -95,6 +94,14 @@ impl Frozen {
                         .map(|s| &s.reading))
             })
         {
+            return false;
+        }
+        // 選択中の表記から新たに見つかった絵文字は insert_emoji が末尾に足す。
+        // 追加分を除き、初めからあった絵文字も含めて元の並びを復元する。
+        let Some((choices, added)) = choices.split_at_mut_checked(self.values.len()) else {
+            return false;
+        };
+        if added.iter().any(|c| c.source != CandidateSource::Emoji) {
             return false;
         }
         if !self.values.iter().eq(choices.iter().map(|c| &c.value))
@@ -505,10 +512,12 @@ impl<C: ConversionEngine> Engine<C> {
             session.choices[*target] = previous[*source].clone();
         }
         let mut hint = None;
-        let best = &mut session.choices[movable[0].0];
-        if selected_score.is_none_or(|score| ranked[0].1 > score) && best.annotation.is_empty() {
-            best.annotation = HINT.into();
+        if selected_score.is_none_or(|score| ranked[0].1 > score) {
+            let best = &mut session.choices[movable[0].0];
             hint = Some(best.value.clone());
+            if best.annotation.is_empty() {
+                best.annotation = HINT.into();
+            }
         }
         // Old handles name other slots now; a new revision retires them.
         session.candidate_revision = next_revision;

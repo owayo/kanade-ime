@@ -265,10 +265,72 @@ enum Work {
     Score { job: Job, sentence: bool },
     Search(Lattice),
 }
-#[derive(Clone)]
 enum Outcome {
     Scores(Vec<Option<f32>>),
     Paths(Vec<Found>),
+}
+/// Reusable entries hold only numbers. Each hit uses the current request's text.
+enum Cached {
+    Scores(Vec<Option<f32>>),
+    Paths(Vec<CachedPath>),
+}
+struct CachedPath {
+    score: f32,
+    steps: Vec<u16>,
+    /// Byte positions in the final text, including dots in the spellings.
+    dots: Vec<usize>,
+}
+impl From<&Outcome> for Cached {
+    fn from(answer: &Outcome) -> Self {
+        match answer {
+            Outcome::Scores(scores) => Self::Scores(scores.clone()),
+            Outcome::Paths(paths) => Self::Paths(
+                paths
+                    .iter()
+                    .map(|path| CachedPath {
+                        score: path.score,
+                        steps: path.steps.clone(),
+                        dots: path.text.match_indices('・').map(|(at, _)| at).collect(),
+                    })
+                    .collect(),
+            ),
+        }
+    }
+}
+impl CachedPath {
+    fn restore(&self, lattice: &Lattice) -> Option<Found> {
+        let mut path = Found {
+            score: self.score,
+            steps: self.steps.clone(),
+            text: String::new(),
+        };
+        path.text = lattice.spellings(&path)?.concat();
+        // The worker may add a dot only before katakana. A dot already at
+        // this position therefore belongs to the spelling itself.
+        for &at in &self.dots {
+            if !path.text.get(at..)?.starts_with('・') {
+                path.text.insert(at, '・');
+            }
+        }
+        Some(path)
+    }
+}
+impl Cached {
+    fn restore(&self, work: &Work) -> Option<Outcome> {
+        match (self, work) {
+            (Self::Scores(scores), Work::Score { .. }) => Some(Outcome::Scores(scores.clone())),
+            (Self::Paths(paths), Work::Search(lattice)) => {
+                let restored = paths
+                    .iter()
+                    .map(|path| path.restore(lattice))
+                    .collect::<Option<Vec<_>>>()?;
+                lattice
+                    .answered_by(&restored)
+                    .then_some(Outcome::Paths(restored))
+            }
+            _ => None,
+        }
+    }
 }
 struct Queued {
     id: u64,
@@ -607,7 +669,7 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
     // again by the next job and not before.
     let mut on_demand = false;
     let mut last_use = Instant::now();
-    let mut cache: VecDeque<([u8; 32], Outcome)> = VecDeque::new();
+    let mut cache: VecDeque<([u8; 32], Cached)> = VecDeque::new();
     // Identity of the model and profile the running backend was started for.
     let mut identity = [0u8; 32];
     loop {
@@ -707,7 +769,13 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                     let checked = match cached {
                         Some((_, found)) => spawner
                             .validate_idle(&target.path, target.model, &target.worker_sha256)
-                            .map(|valid| valid.then(|| found.clone())),
+                            .map(|valid| {
+                                if valid {
+                                    found.restore(&queued.work)
+                                } else {
+                                    None
+                                }
+                            }),
                         None => Ok(None),
                     };
                     let mut state = shared.lock();
@@ -791,8 +859,10 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                 // A request older than the display deadline is not worth scoring.
                 if queued.submitted.elapsed() <= tuning.result_ttl {
                     let key = digest(&identity, &queued.work);
-                    if let Some((_, known)) = cache.iter().find(|(cached, _)| *cached == key) {
-                        outcome = Some(known.clone());
+                    if let Some((_, known)) = cache.iter().find(|(cached, _)| *cached == key)
+                        && let Some(restored) = known.restore(&queued.work)
+                    {
+                        outcome = Some(restored);
                     } else if let Some(worker) = backend.as_mut() {
                         shared.lock().scored += 1;
                         let answer = match &queued.work {
@@ -809,7 +879,7 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                         match answer {
                             Ok(Some(found)) => {
                                 failures = 0;
-                                cache.push_back((key, found.clone()));
+                                cache.push_back((key, Cached::from(&found)));
                                 while cache.len() > limits::CACHE {
                                     cache.pop_front();
                                 }
@@ -884,8 +954,8 @@ fn served(model: &Model) -> [u8; 32] {
     digest.update(model.profile.digest());
     digest.finalize().into()
 }
-/// Cache key. A digest, so the cache never holds input text. It includes the
-/// served identity: a score is never reused for another model or profile.
+/// The key binds a cached answer to the exact request, model and profile
+/// without retaining the text of the request.
 fn digest(identity: &[u8; 32], work: &Work) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(identity);
@@ -1833,6 +1903,87 @@ mod tests {
             digest(&served(tsumugi()), &Work::Search(lattice("a"))),
             digest(&served(tsumugi()), &Work::Search(moved))
         );
+    }
+    #[test]
+    fn cached_paths_rebuild_spans_and_middle_dots_from_the_current_request() {
+        use crate::{SPAN_STEP, Span};
+
+        let mut request = Lattice {
+            context: "トム".into(),
+            reading: "ジョンスミスガヒャクニンデタ".into(),
+            segments: vec![
+                vec!["ジョンスミスが".into(), "ジョン・スミスが".into()],
+                vec!["百".into()],
+                vec!["人".into()],
+                vec!["出た".into(), "でた".into()],
+            ],
+            spans: vec![Span {
+                first: 1,
+                end: 3,
+                text: "100人".into(),
+            }],
+        };
+        let paths = vec![
+            Found {
+                score: -5.0,
+                text: request.shown(),
+                steps: vec![0, 0, 0, 0],
+            },
+            Found {
+                score: -1.25,
+                text: "・ジョン・スミスが100人でた".into(),
+                steps: vec![0, SPAN_STEP, 1],
+            },
+            Found {
+                score: -2.5,
+                text: "ジョン・スミスが百人出た".into(),
+                steps: vec![1, 0, 0, 0],
+            },
+        ];
+        assert!(request.valid() && request.answered_by(&paths));
+        let cached = Cached::from(&Outcome::Paths(paths.clone()));
+        // Account for every field retained after the answer is taken.
+        let Cached::Paths(saved) = &cached else {
+            panic!("no cached paths");
+        };
+        let CachedPath { score, steps, dots } = &saved[1];
+        assert_eq!(*score, -1.25);
+        assert_eq!(steps, &[0, SPAN_STEP, 1]);
+        assert_eq!(dots, &[0, "・ジョン".len()]);
+        let restore = |request| {
+            let Outcome::Paths(restored) = cached.restore(&Work::Search(request)).unwrap() else {
+                panic!("no paths");
+            };
+            restored
+        };
+        assert_eq!(restore(request.clone()), paths);
+        // Bypass the digest check to verify where the text comes from.
+        request.segments[0][0] = "アダムスミスが".into();
+        request.spans[0].text = "百名".into();
+        let restored = restore(request);
+        assert_eq!(restored[0].text, "アダムスミスが百人出た");
+        assert_eq!(restored[1].text, "・アダム・スミスが百名でた");
+    }
+    #[test]
+    fn an_idle_search_hit_restores_paths_without_starting_a_worker() {
+        let script = Script::default();
+        let service = Service::with(
+            script.clone(),
+            Tuning {
+                idle: Duration::from_millis(30),
+                ..tuning()
+            },
+        );
+        service.activate("model".into(), tsumugi());
+        let first = service.submit_search(lattice("a")).unwrap();
+        let answer = wait(&service, first);
+        assert!(matches!(answer, Poll::Found(_)));
+        until(&service, |health| health == Health::Idle);
+        let again = service.submit_search(lattice("a")).unwrap();
+        assert_eq!(wait(&service, again), answer);
+        assert_eq!(service.scored(), 1);
+        assert_eq!(script.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(service.health(), Health::Idle);
     }
     #[test]
     fn a_search_is_answered_once_and_only_with_spellings_of_its_lattice() {
