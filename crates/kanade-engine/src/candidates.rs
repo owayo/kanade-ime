@@ -43,10 +43,18 @@ pub(super) struct Choice {
     transliteration: bool,
 }
 impl Choice {
-    fn insert_spellings(choices: &mut Vec<Self>, reading: &str, words: &str, whole: bool) {
+    fn insert_spellings(
+        choices: &mut Vec<Self>,
+        reading: &str,
+        words: &str,
+        whole: bool,
+        position: usize,
+    ) {
         for value in words.split('\t').rev() {
             let slot = choices.iter().position(|c| c.value == value);
-            if slot == Some(0) {
+            if slot == Some(0)
+                || slot.is_some_and(|i| i < position && choices[i].whole_reading == whole)
+            {
                 continue;
             }
             // 同じ範囲を置き換えるときは元の選択方法と学習の扱いを保つ。
@@ -62,7 +70,7 @@ impl Choice {
                     transliteration: false,
                 },
             };
-            choices.insert(choices.len().min(1), choice);
+            choices.insert(choices.len().min(position), choice);
         }
     }
 
@@ -334,17 +342,25 @@ impl<C: ConversionEngine> Engine<C> {
             return;
         };
         let multi = snapshot.preedit.segments.len() > 1;
-        if let Some(words) = self.spellings.lookup(whole) {
-            Choice::insert_spellings(choices, whole, words, multi);
-        } else if multi && let Some(words) = self.spellings.lookup(&segment.reading) {
-            Choice::insert_spellings(choices, &segment.reading, words, false);
-        }
-        if let Some(word) = session
+        let literal = session
             .literal_spelling
             .as_deref()
-            .and_then(|s| self.spellings.literal(s))
-        {
-            Choice::insert_spellings(choices, whole, word, multi);
+            .and_then(|s| self.spellings.literal(s));
+        // かなに変わったローマ字が英単語と一致したら、同音の英字候補も
+        // Mozc の後ろに置く。英字が残る入力と読みだけの一致は従来の2番目。
+        let latin = |c: char| c.is_ascii_alphabetic() || matches!(c, 'Ａ'..='Ｚ' | 'ａ'..='ｚ');
+        let position = if literal.is_some() && !whole.contains(latin) {
+            choices.len()
+        } else {
+            1
+        };
+        if let Some(words) = self.spellings.lookup(whole) {
+            Choice::insert_spellings(choices, whole, words, multi, position);
+        } else if multi && let Some(words) = self.spellings.lookup(&segment.reading) {
+            Choice::insert_spellings(choices, &segment.reading, words, false, position);
+        }
+        if let Some(word) = literal {
+            Choice::insert_spellings(choices, whole, word, multi, position);
         }
     }
 

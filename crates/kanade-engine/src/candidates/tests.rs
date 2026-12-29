@@ -35,6 +35,77 @@ fn conversion(parts: &[(&str, &str)], values: &[&str]) -> Snapshot {
     }
 }
 
+fn choices_with_spellings(snapshot: &Snapshot, literal: Option<&str>) -> Vec<Choice> {
+    let mut engine = Engine::new(live_preview::LiveBackend::default(), None);
+    let connection = engine.open(&Hello::for_input()).unwrap().connection;
+    let mut session = engine.sessions.remove(&connection).unwrap();
+    session.literal_spelling = literal.map(str::to_owned);
+    let mut choices = mozc_choices(snapshot, usize::MAX);
+    engine.add_spellings(
+        &session,
+        snapshot,
+        &reading(&snapshot.preedit),
+        &mut choices,
+    );
+    choices
+}
+
+#[test]
+fn complete_kana_keeps_mozc_order_before_matching_english_spellings() {
+    for (keys, reading, values, word) in [
+        ("take", "たけ", ["竹", "丈", "たけ"], "take"),
+        ("me", "め", ["目", "め", "芽"], "ME"),
+        ("dame", "だめ", ["だめ", "駄目", "ダメ"], "dame"),
+        ("kite", "きて", ["来て", "着て", "きて"], "kite"),
+    ] {
+        let snapshot = conversion(&[(reading, values[0])], &values);
+        let choices = choices_with_spellings(&snapshot, Some(keys));
+        assert!(
+            choices
+                .iter()
+                .map(|c| c.value.as_str())
+                .eq(values.into_iter().chain([word]))
+        );
+        assert_eq!(choices[1].source, CandidateSource::Mozc);
+        assert_eq!(choices[3].source, CandidateSource::English);
+    }
+}
+
+#[test]
+fn ambiguous_spelling_defers_homophones_and_preserves_mozc_duplicates() {
+    let snapshot = conversion(&[("あい", "愛")], &["愛", "アイ", "藍"]);
+    let choices = choices_with_spellings(&snapshot, Some("ai"));
+    assert!(
+        choices
+            .iter()
+            .map(|c| c.value.as_str())
+            .eq(["愛", "アイ", "藍", "AI", "EYE", "eyes", "aye"])
+    );
+
+    let values = ["竹", "丈", "take", "たけ"];
+    let mut snapshot = conversion(&[("たけ", "竹")], &values);
+    snapshot.candidates[2].transliteration = true;
+    let choices = choices_with_spellings(&snapshot, Some("take"));
+    assert!(choices.iter().map(|c| c.value.as_str()).eq(values));
+    assert_eq!(choices[2].source, CandidateSource::Mozc);
+    assert!(choices[2].transliteration);
+}
+
+#[test]
+fn remaining_latin_letters_and_reading_only_hits_keep_the_second_slot() {
+    for (keys, reading, word) in [
+        (Some("monday"), "もんだｙ", "Monday"),
+        (Some("google"), "ごおgぇ", "Google"),
+        (None, "まんでー", "Monday"),
+        (Some("raito"), "らいと", "light"),
+    ] {
+        let snapshot = conversion(&[(reading, reading)], &[reading, "別候補"]);
+        let choices = choices_with_spellings(&snapshot, keys);
+        assert_eq!(choices[1].value, word);
+        assert_eq!(choices[1].source, CandidateSource::English);
+    }
+}
+
 fn choices_with_emoji(snapshot: &Snapshot) -> Vec<Choice> {
     let mut choices = mozc_choices(snapshot, usize::MAX);
     insert_emoji(

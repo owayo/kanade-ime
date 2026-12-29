@@ -7,7 +7,7 @@ use kanade_mozc::{Error, Result};
 const APP: &str = "com.example.Editor";
 
 #[derive(Default)]
-struct LiveBackend {
+pub(super) struct LiveBackend {
     next: Option<Snapshot>,
     selected: Option<Snapshot>,
     reading: String,
