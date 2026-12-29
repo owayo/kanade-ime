@@ -4,7 +4,7 @@ import urllib.error
 from unittest.mock import patch
 
 import release_notes
-from bundled_model import INSTALLERS, PREVIEW_INSTALLERS, WINDOWS_INSTALLER
+from bundled_model import INSTALLERS, PREVIEW_INSTALLERS, ROOT, WINDOWS_INSTALLER
 
 WEIGHTS = b"test model"
 OTHER = b"model of an earlier lock"
@@ -91,12 +91,27 @@ class UpdateNoticeTests(unittest.TestCase):
                 release_notes.update_notice(MODEL, unknown), release_notes.STEPS
             )
 
-    def test_the_steps_name_the_place_the_action_and_the_effect(self):
-        for part in ("インストーラー", "「AI変換」", "「同意して使う」", "検証完了後"):
-            self.assertIn(part, release_notes.STEPS)
+    def test_the_steps_explain_when_the_new_model_is_ready(self):
+        self.assertIn("インストーラーで新しいモデルの利用条件", release_notes.STEPS)
+        self.assertIn("検証完了後から AI 変換を使えます", release_notes.STEPS)
 
 
 class TextTests(unittest.TestCase):
+    def test_both_channels_name_the_ai_conversion_option_in_settings(self):
+        panel = ROOT / "crates/kanade-ui/src/native/model_panel.rs"
+        action = "有効にする"
+        self.assertIn(f'"llm-enabled", "{action}"', panel.read_text(encoding="utf-8"))
+
+        stable = release_notes.stable(MODEL, None, tag="v26.11.901")
+        preview = release_notes.preview(
+            "v26.11.901-preview.5", "26.11.901", MODEL, None, "https://ci.invalid/1"
+        )
+        for channel, text in (("stable", stable), ("preview", preview)):
+            with self.subTest(channel=channel):
+                self.assertIn(f"「入力・変換」→「AI変換」で「{action}」", text)
+                self.assertNotIn("同意して使う", text)
+                self.assertRegex(text, r"初回は[^。]*利用条件[^。]*確認")
+
     def test_stable_notes_include_the_model_digest_and_installer_checksums(self):
         for package in ("pkg", "dmg"):
             with self.subTest(package=package):
