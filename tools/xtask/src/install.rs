@@ -292,24 +292,66 @@ fn restart_agent(domain: &str, service: &str, path: &Path) -> Result<()> {
 }
 #[cfg(target_os = "macos")]
 fn verify_engine(path: &Path) -> Result<()> {
-    let started = std::time::Instant::now();
-    loop {
-        let status =
-            Command::new(path.join("Contents/Helpers/Settings.app/Contents/MacOS/kanade-ui"))
-                .arg("settings")
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()?;
-        if status.success() {
-            return Ok(());
-        }
-        ensure!(
-            started.elapsed() < std::time::Duration::from_secs(15),
-            "installed settings client could not connect to the engine"
+    use std::time::{Duration, Instant};
+    let client = path.join("Contents/Helpers/Settings.app/Contents/MacOS/kanade-ui");
+    let started = Instant::now();
+    eprintln!("変換エンジンの起動を待っています");
+    check_engine(
+        || started.elapsed(),
+        std::thread::sleep,
+        |limit| {
+            let mut command = Command::new(&client);
+            let result = subprocess::Running::silent(command.arg("settings"))?
+                .wait(limit.min(Duration::from_secs(5)))?;
+            ensure!(
+                result.status.success(),
+                "settings client exited with {}",
+                result.status
+            );
+            Ok(())
+        },
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn check_engine(
+    elapsed: impl Fn() -> std::time::Duration,
+    pause: impl FnMut(std::time::Duration),
+    probe: impl FnMut(std::time::Duration) -> Result<()>,
+) -> Result<()> {
+    kanade_ipc::wait_for_engine(elapsed, pause, probe).context(
+        "installed settings client could not connect to the engine before the startup deadline",
+    )
+}
+
+#[cfg(all(target_os = "macos", test))]
+#[test]
+fn engine_verification_waits_for_slow_startup_and_bounds_the_last_probe() {
+    use std::{cell::Cell, time::Duration};
+    for available in [true, false] {
+        let time = Cell::new(Duration::ZERO);
+        let result = check_engine(
+            || time.get(),
+            |d| time.set(time.get() + d),
+            |limit| {
+                assert!(!limit.is_zero());
+                if available && time.get() >= Duration::from_secs(31) {
+                    return Ok(());
+                }
+                time.set(time.get() + Duration::from_secs(2).min(limit));
+                anyhow::bail!("unavailable")
+            },
         );
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        if available {
+            result.unwrap();
+            assert!(time.get() >= Duration::from_secs(31));
+        } else {
+            assert_eq!(time.get(), kanade_ipc::ENGINE_STARTUP_TIMEOUT);
+            assert!(format!("{:#}", result.unwrap_err()).contains("unavailable"));
+        }
     }
 }
+
 #[cfg(target_os = "macos")]
 const USAGE: &str = "Usage: install-macos [--bundle PATH] [--enable] [--preview-pkg] [--dry-run]
        install-macos --uninstall [--dry-run]

@@ -20,11 +20,16 @@ impl Running {
     /// Nothing reads them before the process has exited, so they have to
     /// stay smaller than a pipe buffer.
     pub(super) fn start(command: &mut Command) -> Result<Self> {
-        let child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+        Self::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped()))
+    }
+
+    /// A readiness check needs only the exit code, even for large settings.
+    pub(super) fn silent(command: &mut Command) -> Result<Self> {
+        Self::spawn(command.stdout(Stdio::null()).stderr(Stdio::null()))
+    }
+
+    fn spawn(command: &mut Command) -> Result<Self> {
+        let child = command.stdin(Stdio::null()).spawn()?;
         Ok(Self {
             child,
             started: Instant::now(),

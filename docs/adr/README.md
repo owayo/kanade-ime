@@ -15,3 +15,4 @@
 | 0011 | [全文探索用の Mozc を休止時に解放する](0011-probe-lifetime.md) | 採用 |
 | 0012 | [PKG の導入を署名に使っていない Mac で検証する](0012-pkg-install-runner.md) | 採用 |
 | 0013 | [Windows の更新時に実行中のエンジンが使うファイルを照合する](0013-windows-engine-image.md) | 採用 |
+| 0014 | [導入時の初回接続を両 OS で最大90秒待つ](0014-engine-startup.md) | 採用 |

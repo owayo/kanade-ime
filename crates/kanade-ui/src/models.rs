@@ -1,5 +1,5 @@
 //! Explicit local model controls. Importing a model requires both consents.
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use kanade_ipc::{Manage, manage::Action};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -346,16 +346,35 @@ fn catalog_model<'a>(catalog: &'a [CatalogEntry], id: Option<&str>) -> Result<&'
 /// confirm both the saved preference and qualification for the terms the installer showed.
 fn activate(path: &Path, terms: &str) -> Result<()> {
     let start = Instant::now();
+    eprintln!("変換エンジンの起動を待っています");
+    activate_with(
+        terms,
+        || start.elapsed(),
+        std::thread::sleep,
+        status,
+        |state, model| {
+            if state.ready && state.has_consent(model) {
+                set_enabled(true)
+            } else if state.has_consent(model) && !state.needs_import() {
+                qualify_and_activate()
+            } else {
+                import_and_activate(path, model)
+            }
+        },
+    )
+}
+
+fn activate_with(
+    terms: &str,
+    elapsed: impl Fn() -> Duration,
+    mut pause: impl FnMut(Duration),
+    mut read: impl FnMut() -> Result<Status>,
+    mut send: impl FnMut(&Status, &CatalogEntry) -> Result<serde_json::Value>,
+) -> Result<()> {
+    let mut state = kanade_ipc::wait_for_engine(&elapsed, &mut pause, |_| read())
+        .context("model activation could not connect to the engine before the startup deadline")?;
     let mut requested = false;
     loop {
-        let state = match status() {
-            Ok(state) => state,
-            Err(_) if !requested && start.elapsed() < Duration::from_secs(15) => {
-                std::thread::sleep(Duration::from_millis(400));
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
         let model = state
             .catalog
             .iter()
@@ -368,13 +387,7 @@ fn activate(path: &Path, terms: &str) -> Result<()> {
                 return Ok(());
             }
             ensure!(!requested, "{}", state.message());
-            let response = if state.ready && state.has_consent(model) {
-                set_enabled(true)?
-            } else if state.has_consent(model) && !state.needs_import() {
-                qualify_and_activate()?
-            } else {
-                import_and_activate(path, model)?
-            };
+            let response = send(&state, model)?;
             requested = match response["result"].as_str() {
                 Some("started") => true,
                 Some("busy") => false,
@@ -382,11 +395,12 @@ fn activate(path: &Path, terms: &str) -> Result<()> {
                 _ => bail!("the engine refused model activation"),
             };
         }
-        ensure!(
-            start.elapsed() < Duration::from_secs(180),
-            "model preparation timed out"
-        );
-        std::thread::sleep(Duration::from_millis(400));
+        let remaining = Duration::from_secs(180).saturating_sub(elapsed());
+        ensure!(!remaining.is_zero(), "model preparation timed out");
+        pause(Duration::from_millis(400).min(remaining));
+        // Only a known "busy" response permits another request. A lost
+        // response or a failed status check never repeats a mutation.
+        state = read()?;
     }
 }
 
@@ -456,6 +470,56 @@ mod tests {
     }
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).into()).collect()
+    }
+
+    #[test]
+    fn activation_waits_for_the_first_connection_and_never_replays_a_request() {
+        use std::cell::Cell;
+        for lost in [false, true] {
+            let time = Cell::new(Duration::ZERO);
+            let sends = Cell::new(0);
+            let result = activate_with(
+                "fixture-a-terms-v1",
+                || time.get(),
+                |d| time.set(time.get() + d),
+                || {
+                    ensure!(time.get() >= Duration::from_secs(31), "starting");
+                    let mut current = state();
+                    if sends.get() != 0 {
+                        ensure!(!lost, "connection lost");
+                        current.enabled = true;
+                        current.ready = true;
+                        current.installed = Some(InstalledModel {
+                            id: "fixture-a".into(),
+                            name: None,
+                            consent_current: true,
+                        });
+                    }
+                    Ok(current)
+                },
+                |_, _| {
+                    sends.set(sends.get() + 1);
+                    Ok(serde_json::json!({"result":"started"}))
+                },
+            );
+            assert_eq!(result.is_err(), lost);
+            assert_eq!(sends.get(), 1);
+        }
+    }
+
+    #[test]
+    fn startup_timeout_keeps_the_cause_and_never_sends_an_activation() {
+        let time = std::cell::Cell::new(Duration::ZERO);
+        let error = activate_with(
+            "fixture-a-terms-v1",
+            || time.get(),
+            |d| time.set(time.get() + d),
+            || bail!("not running"),
+            |_, _| unreachable!(),
+        )
+        .unwrap_err();
+        assert_eq!(time.get(), kanade_ipc::ENGINE_STARTUP_TIMEOUT);
+        assert!(format!("{error:#}").contains("not running"));
     }
 
     #[test]
