@@ -84,6 +84,10 @@ macOS での [DMG の検証と再試行の条件](adr/0001-dmg-verification.md) 
 
 インストーラーはKanade本体を内部に持ち、macOSによるアプリの一時移動にも対応します。入力ソースの切り替えとアプリの置き換えは、既存の共通ヘルパーへ委譲します。ペイロードは実行前に署名を検証する構成です。
 
+正式版・プレビュー版ともに、既定ブランチへの `push` で始まった CI が、`Release` を実行するコミットと同じ SHA で成功している必要があります。手動で実行した CI や別のコミットの成功は使えません。対象の CI が取り消されたり、ランナーを確保できずに失敗したりした場合も、成功するまで公開できません。
+
+同じブランチで CI を手動実行しても、`push` で始まった CI は取り消されません。`main` を含め、同じブランチに続けて `push` すると、前の `push` で実行中の CI は取り消されます。
+
 `Release` の手動実行で `channel=stable` を選ぶと、次の版を採番し、そのタグから両OSのインストーラーをビルドして「Latest」として公開します。版更新コミットは `chore(release): v<バージョン>` の1行です。タグ名とタグの注釈、Release のタイトルには `v<バージョン>` だけを使います。`dry_run` では採番のテストと次の版の確認まで実行します。タグの作成、ビルド、公開は行いません。
 
 正式版の `macos_package` は `pkg` が既定です。macOSの配布用証明書と公証情報は不要です。Windowsの署名用証明書とパスワードを両方設定するとEXEに署名し、両方とも未設定なら未署名のEXEを公開します。`macos_package=dmg` を選ぶ場合は、macOSのDeveloper IDと公証情報に加えてWindowsの署名情報も必要です。必要な情報の不足やWindowsの設定漏れは、採番とタグ作成の前に検出します。
@@ -106,7 +110,7 @@ python3 .github/scripts/bundled_model.py --attach <GGUF>
 gh release delete-asset <前の Release のタグ> tsumugi-<モデルの版>.gguf
 ```
 
-正式版の公開には、既定ブランチの対象コミットでCIが成功していることが必要です。署名に使う設定の名前は `.github/workflows/release.yml` の事前検査と署名ステップで確認できます。[ネイティブ検証項目](https://github.com/owayo/kanade-ime/blob/main/docs/status.md#native-release-gates)
+署名に使う設定の名前は `.github/workflows/release.yml` の事前検査と署名ステップで確認できます。[ネイティブ検証項目](https://github.com/owayo/kanade-ime/blob/main/docs/status.md#native-release-gates)
 
 採番は`cargo xtask bump-version`を使います。日本時間の`yy.m.counter`で、ワークスペースと両方のmacOSアプリを一括更新します。インストーラーの版は本体から生成します。同じタグがある場合は止めます。ブランチとタグは`git push --atomic`で一度に送信します。
 
