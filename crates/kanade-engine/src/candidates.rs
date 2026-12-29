@@ -43,10 +43,18 @@ pub(super) struct Choice {
     transliteration: bool,
 }
 impl Choice {
-    fn insert_spellings(choices: &mut Vec<Self>, reading: &str, words: &str, whole: bool) {
+    fn insert_spellings(
+        choices: &mut Vec<Self>,
+        reading: &str,
+        words: &str,
+        whole: bool,
+        position: usize,
+    ) {
         for value in words.split('\t').rev() {
             let slot = choices.iter().position(|c| c.value == value);
-            if slot == Some(0) {
+            if slot == Some(0)
+                || slot.is_some_and(|i| i < position && choices[i].whole_reading == whole)
+            {
                 continue;
             }
             // 同じ範囲を置き換えるときは元の選択方法と学習の扱いを保つ。
@@ -62,7 +70,7 @@ impl Choice {
                     transliteration: false,
                 },
             };
-            choices.insert(choices.len().min(1), choice);
+            choices.insert(choices.len().min(position), choice);
         }
     }
 
@@ -146,6 +154,64 @@ fn insert_terms(
     }
 }
 
+/// Only an exact amount can displace the converter's default. A bare number
+/// can also be a word. Keep both spellings just behind that word.
+fn insert_numerals(choices: &mut Vec<Choice>, snapshot: &Snapshot, whole: &str) {
+    if snapshot.focused_segment != 0 || choices.is_empty() {
+        return;
+    }
+    let Some((mut values, counter)) = sentence::amount(whole) else {
+        return;
+    };
+    let segments = &snapshot.preedit.segments;
+    // A separate counter stays with Mozc. A number split across several
+    // words needs a whole-reading choice to avoid a partial replacement.
+    let separate =
+        matches!(segments.as_slice(), [_, unit] if !counter.is_empty() && unit.value == counter);
+    let whole_reading = !separate && segments.len() > 1;
+    let reading = if separate {
+        &segments[0].reading
+    } else {
+        whole
+    };
+    if !separate {
+        for value in &mut values {
+            value.push_str(counter);
+        }
+    }
+    let displayed = if whole_reading {
+        surface(&snapshot.preedit)
+    } else {
+        segments[0].value.clone()
+    };
+    let counted = !counter.is_empty() && !values.contains(&displayed);
+    // Reuse existing Mozc rows, including their selection and learning
+    // semantics. A missing counted form can be previewed immediately.
+    let mut missing = Vec::new();
+    for value in values {
+        if whole_reading && value == displayed {
+            continue;
+        }
+        if let Some(index) = choices.iter().position(|c| c.value == value) {
+            if index > 1 {
+                choices[1..=index].rotate_right(1);
+            }
+            continue;
+        }
+        missing.push(Choice {
+            value,
+            reading: reading.into(),
+            annotation: "数詞".into(),
+            source: CandidateSource::Numeral,
+            history_deletable: false,
+            whole_reading,
+            transliteration: false,
+        });
+    }
+    let at = usize::from(!counted);
+    choices.splice(at..at, missing);
+}
+
 fn emoji_matches<'a>(
     catalog: &'a kanade_emoji::Catalog,
     reading: &str,
@@ -180,39 +246,70 @@ fn emoji_terms<'a, 'b>(
     (!values.is_empty()).then_some((values, &segment.reading, false))
 }
 
+fn displayed_choices<'a>(session: &'a Session, snapshot: &Snapshot) -> &'a [Choice] {
+    // 全文の仮表示が複数文節を一つにまとめていても、元の文節境界で比較する。
+    let base = session.preview_base.as_ref().unwrap_or(&session.snapshot);
+    if base.converting
+        && !base.synthetic_preview
+        && snapshot.commit.is_none()
+        && base.focused_segment == snapshot.focused_segment
+        && base.preedit.segments.iter().map(|s| &s.reading).eq(snapshot
+            .preedit
+            .segments
+            .iter()
+            .map(|s| &s.reading))
+    {
+        &session.choices
+    } else {
+        &[]
+    }
+}
+
 fn insert_emoji(
     choices: &mut Vec<Choice>,
     catalog: &kanade_emoji::Catalog,
     snapshot: &Snapshot,
     whole: &str,
+    displayed: &[Choice],
 ) {
-    let Some((values, choice_reading, whole_reading)) = emoji_terms(catalog, snapshot, whole)
-    else {
-        return;
-    };
-
-    // 辞書の順序は保ち、照合用の索引は最大 32 件の絵文字だけに作る。
+    // 表記から見つけた絵文字も、同じ文節の一覧を開いている間は残す。
+    // 既存の置換範囲は変えず、追加分と合わせて最大 32 件に収める。
+    let retained = displayed
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.source == CandidateSource::Emoji);
     let mut slots = std::collections::BTreeMap::new();
     let mut extra = Vec::new();
-    for value in values {
-        let std::collections::btree_map::Entry::Vacant(slot) =
-            slots.entry(kanade_emoji::identity(value))
-        else {
-            continue;
-        };
-        slot.insert(extra.len());
-        extra.push(Some(Choice {
-            value: value.into(),
-            reading: choice_reading.into(),
-            annotation: String::new(),
-            source: CandidateSource::Emoji,
-            history_deletable: false,
-            whole_reading,
-            transliteration: false,
-        }));
-        if extra.len() == kanade_emoji::LIMIT {
-            break;
+    for (_, choice) in retained.clone() {
+        slots.insert(kanade_emoji::identity(&choice.value), extra.len());
+        extra.push(Some(choice.clone()));
+    }
+    if extra.len() < kanade_emoji::LIMIT
+        && let Some((values, choice_reading, whole_reading)) = emoji_terms(catalog, snapshot, whole)
+    {
+        for value in values {
+            let std::collections::btree_map::Entry::Vacant(slot) =
+                slots.entry(kanade_emoji::identity(value))
+            else {
+                continue;
+            };
+            slot.insert(extra.len());
+            extra.push(Some(Choice {
+                value: value.into(),
+                reading: choice_reading.into(),
+                annotation: String::new(),
+                source: CandidateSource::Emoji,
+                history_deletable: false,
+                whole_reading,
+                transliteration: false,
+            }));
+            if extra.len() == kanade_emoji::LIMIT {
+                break;
+            }
         }
+    }
+    if extra.is_empty() {
+        return;
     }
 
     // 異体字セレクタだけが違う候補は最後の位置を残し、辞書の表記で確定する。
@@ -232,8 +329,43 @@ fn insert_emoji(
                 || !slots.contains_key(&kanade_emoji::identity(&c.value))
         });
     }
-    let position = choices.len().min(6);
-    choices.splice(position..position, extra.into_iter().flatten());
+    let mut extra = extra.into_iter();
+    for (index, _) in retained {
+        if let Some(choice) = extra.next().flatten() {
+            choices.insert(index.min(choices.len()), choice);
+        }
+    }
+    // 初回は通常候補の先頭 6 件を優先。移動中の追加で表示済みの番号をずらさない。
+    let position = if displayed.is_empty() {
+        choices.len().min(6)
+    } else {
+        choices.len()
+    };
+    choices.splice(position..position, extra.flatten());
+}
+
+fn navigation_slot(session: &mut Session, up: bool, emoji: bool) -> Option<usize> {
+    // 上移動では選択行の手前、下移動では直後を起点にする。設定変更で
+    // 選択行や移動先の絵文字が消えても、同じ方向の次の候補に進む。
+    let mut boundary = session.selected_choice + usize::from(!up);
+    if !emoji
+        && session
+            .choices
+            .iter()
+            .any(|c| c.source == CandidateSource::Emoji)
+    {
+        let keep = |c: &Choice| c.source != CandidateSource::Emoji;
+        boundary = session
+            .choices
+            .iter()
+            .take(boundary)
+            .filter(|c| keep(c))
+            .count();
+        session.choices.retain(keep);
+        session.frozen = None;
+    }
+    let count = session.choices.len();
+    (count != 0).then(|| (boundary + count - usize::from(up)) % count)
 }
 
 // Only the focused spelling (and therefore the cursor) may have moved.
@@ -301,6 +433,11 @@ fn apply_preferences(choices: &mut [Choice], preferences: &[String]) -> Option<S
                 slot = i;
             }
         }
+        // An explicit preference still outranks an inferred amount.
+        if next == 0 && choices[0].source == CandidateSource::Numeral {
+            choices[..=slot].rotate_right(1);
+            slot = 0;
+        }
         next = slot + 1;
     }
     preferred
@@ -334,17 +471,25 @@ impl<C: ConversionEngine> Engine<C> {
             return;
         };
         let multi = snapshot.preedit.segments.len() > 1;
-        if let Some(words) = self.spellings.lookup(whole) {
-            Choice::insert_spellings(choices, whole, words, multi);
-        } else if multi && let Some(words) = self.spellings.lookup(&segment.reading) {
-            Choice::insert_spellings(choices, &segment.reading, words, false);
-        }
-        if let Some(word) = session
+        let literal = session
             .literal_spelling
             .as_deref()
-            .and_then(|s| self.spellings.literal(s))
-        {
-            Choice::insert_spellings(choices, whole, word, multi);
+            .and_then(|s| self.spellings.literal(s));
+        // かなに変わったローマ字が英単語と一致したら、同音の英字候補も
+        // Mozc の後ろに置く。英字が残る入力と読みだけの一致は従来の2番目。
+        let latin = |c: char| c.is_ascii_alphabetic() || matches!(c, 'Ａ'..='Ｚ' | 'ａ'..='ｚ');
+        let position = if literal.is_some() && !whole.contains(latin) {
+            choices.len()
+        } else {
+            1
+        };
+        if let Some(words) = self.spellings.lookup(whole) {
+            Choice::insert_spellings(choices, whole, words, multi, position);
+        } else if multi && let Some(words) = self.spellings.lookup(&segment.reading) {
+            Choice::insert_spellings(choices, &segment.reading, words, false, position);
+        }
+        if let Some(word) = literal {
+            Choice::insert_spellings(choices, whole, word, multi, position);
         }
     }
 
@@ -365,7 +510,7 @@ impl<C: ConversionEngine> Engine<C> {
         });
         self.add_spellings(session, snapshot, whole, &mut choices);
         if self.settings.emoji_dictionary {
-            insert_emoji(&mut choices, self.emoji, snapshot, whole);
+            insert_emoji(&mut choices, self.emoji, snapshot, whole, &[]);
         }
         apply_preferences(&mut choices, preferences)
     }
@@ -476,7 +621,16 @@ impl<C: ConversionEngine> Engine<C> {
             session.date_candidates = None;
         }
         if sources.emoji {
-            insert_emoji(&mut choices, self.emoji, snapshot, &whole);
+            insert_emoji(
+                &mut choices,
+                self.emoji,
+                snapshot,
+                &whole,
+                displayed_choices(session, snapshot),
+            );
+        }
+        if focused.is_some() {
+            insert_numerals(&mut choices, snapshot, &whole);
         }
         choices
     }
@@ -499,12 +653,16 @@ impl<C: ConversionEngine> Engine<C> {
                 .get(session.selected_choice)
                 .is_none_or(|c| c.source != CandidateSource::Mozc || c.value != segment.value)
             || !same_conversion(&session.snapshot, snapshot)
-            || session
-                .choices
-                .iter()
-                .any(|c| !matches!(c.source, CandidateSource::Mozc | CandidateSource::English))
         {
             return false;
+        }
+        let mut emoji_count = 0;
+        for choice in &session.choices {
+            match choice.source {
+                CandidateSource::Mozc | CandidateSource::English => {}
+                CandidateSource::Emoji if self.settings.emoji_dictionary => emoji_count += 1,
+                _ => return false,
+            }
         }
 
         // English spellings depend only on unchanged readings and literal
@@ -538,9 +696,17 @@ impl<C: ConversionEngine> Engine<C> {
         {
             return false;
         }
-        // Enabling emoji can introduce a reading hit even if the previous
-        // page had none. The new spelling can also introduce a surface hit.
-        !self.settings.emoji_dictionary || emoji_terms(self.emoji, snapshot, &whole).is_none()
+        // 表記が変わっても既存の絵文字は残る。新しい行が入るときだけ作り直す。
+        !self.settings.emoji_dictionary
+            || emoji_count == kanade_emoji::LIMIT
+            || emoji_terms(self.emoji, snapshot, &whole).is_none_or(|(hits, _, _)| {
+                hits.into_iter().all(|value| {
+                    session
+                        .choices
+                        .iter()
+                        .any(|c| c.source == CandidateSource::Emoji && c.value == value)
+                })
+            })
     }
 
     /// Live and explicit conversion share the same first choice. Freeze the
@@ -554,6 +720,8 @@ impl<C: ConversionEngine> Engine<C> {
     ) -> Result<(), Code> {
         let preferred = self.refresh_choices(session, snapshot);
         if prefer_initial
+            && self.settings.learning
+            && session.privacy == Privacy::Normal
             && let Some(value) = preferred
             && let Some(focused) = snapshot.preedit.segments.get(snapshot.focused_segment)
         {
@@ -565,6 +733,15 @@ impl<C: ConversionEngine> Engine<C> {
                 let _ = self.refresh_choices(session, snapshot);
             }
             // Mozc の初期表示と一致しても、学習で優先した表記は再採点で置き換えない。
+            session.automatic = true;
+        } else if prefer_initial
+            && let Some(first) = session.choices.first()
+            && first.source == CandidateSource::Numeral
+        {
+            let choice = first.clone();
+            session.preview_base = Some(std::mem::take(snapshot));
+            *snapshot = self.choose(session, &choice, false)?;
+            session.selected_choice = 0;
             session.automatic = true;
         }
         Ok(())
@@ -703,7 +880,7 @@ impl<C: ConversionEngine> Engine<C> {
                 .backend
                 .select(session.id, &choice.value)
                 .map_err(|_| Code::Unavailable)?;
-            session.preview_base = None;
+            // 文節の比較が終わるまで元の構成を残す。reply で破棄する。
             return if submit {
                 self.backend
                     .submit(session.id)
@@ -720,6 +897,7 @@ impl<C: ConversionEngine> Engine<C> {
                 | CandidateSource::Emoji
                 | CandidateSource::Llm
                 | CandidateSource::English
+                | CandidateSource::Numeral
         );
         if choice.source == CandidateSource::Date && !self.settings.calculated_dates {
             return Err(Code::Stale);
@@ -800,7 +978,6 @@ impl<C: ConversionEngine> Engine<C> {
                 Ok(None)
             };
         }
-        let count = session.choices.len();
         let digit = key
             .text
             .parse::<usize>()
@@ -828,10 +1005,14 @@ impl<C: ConversionEngine> Engine<C> {
         } else {
             match SpecialKey::try_from(key.special).map_err(|_| Code::Invalid)? {
                 SpecialKey::Enter => (session.selected_choice, true),
-                SpecialKey::Space | SpecialKey::Down => {
-                    ((session.selected_choice + 1) % count, false)
+                SpecialKey::Space | SpecialKey::Down | SpecialKey::Up => {
+                    let up = key.special() == SpecialKey::Up;
+                    let Some(slot) = navigation_slot(session, up, self.settings.emoji_dictionary)
+                    else {
+                        return Ok(None);
+                    };
+                    (slot, false)
                 }
-                SpecialKey::Up => ((session.selected_choice + count - 1) % count, false),
                 _ if !key.text.is_empty() && session.snapshot.synthetic_preview => {
                     return self.continue_preview(session, key).map(Some);
                 }

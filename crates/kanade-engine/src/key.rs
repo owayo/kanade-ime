@@ -97,9 +97,7 @@ impl<C: ConversionEngine> Engine<C> {
         if was_converting && (input.special != SpecialKey::Enter as i32 || !input.text.is_empty()) {
             session.automatic = false;
         }
-        let prefer_initial = self.settings.learning
-            && session.privacy == Privacy::Normal
-            && !was_converting
+        let prefer_initial = !was_converting
             && snapshot.converting
             && !key.passed_through
             && !history_delete

@@ -111,8 +111,34 @@ mod tests {
         {
             assert!(data.0.entries.iter().any(|e| e == value));
         }
-        assert!(!data.lookup("いいね").iter().any(|s| s.contains('🏽')));
         assert!(data.lookup("存在しない絵文字の読み").is_empty());
         assert!(data.0.readings.values().all(|hits| hits.len() <= LIMIT));
+    }
+
+    #[test]
+    fn bundled_skin_tones_require_an_explicit_alias() {
+        let data = Catalog::bundled();
+        let is_tone = |c| matches!(c, '\u{1f3fb}'..='\u{1f3ff}');
+        for (key, expected) in [
+            ("いいね", "👍"),
+            ("女性", "👩"),
+            ("じょせい", "👩"),
+            ("男性", "👨"),
+            ("だんせい", "👨"),
+            ("握手", "🤝"),
+            ("あくしゅ", "🤝"),
+            ("拍手", "👏"),
+            ("はくしゅ", "👏"),
+            ("woman", "👩"),
+        ] {
+            let hits = data.lookup(key);
+            assert!(hits.contains(&expected), "missing base emoji for {key}");
+            assert!(
+                !hits.iter().any(|s| s.contains(is_tone)),
+                "unexpected skin tone for {key}"
+            );
+        }
+        assert!(data.lookup("薄い肌色").contains(&"👍🏻"));
+        assert!(data.lookup("女性: 薄い肌色").contains(&"👩🏻"));
     }
 }

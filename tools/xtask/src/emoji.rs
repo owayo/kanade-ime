@@ -197,19 +197,19 @@ impl Builder {
         if text.len() > MAX_KEY_BYTES {
             return Ok(());
         }
-        if emoji
+        let has_tone = emoji
             .chars()
-            .any(|c| ('\u{1f3fb}'..='\u{1f3ff}').contains(&c))
-            && !tone_specific(text)
-        {
+            .any(|c| ('\u{1f3fb}'..='\u{1f3ff}').contains(&c));
+        if has_tone && !tone_specific(text) {
             return Ok(());
         }
         self.insert(normalize(text), id, rank, source);
-        // Labels may contain separators rather than lexical characters. Keep the
-        // full alias as well as each explicit component; never take substrings.
+        // A component and its kana reading must qualify independently of the
+        // full label, e.g. "女性" in "女性: 薄い肌色".
         for part in text
             .split([':', '：', '、'])
             .filter(|s| !s.trim().is_empty())
+            .filter(|s| !has_tone || tone_specific(s))
         {
             self.insert(normalize(part), id, rank.saturating_add(1), source);
             if !part.chars().any(han) {

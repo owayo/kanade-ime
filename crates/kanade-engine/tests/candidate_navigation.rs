@@ -95,7 +95,8 @@ impl ConversionEngine for Script {
         unreachable!()
     }
     fn reset(&mut self, _: SessionId) -> Result<()> {
-        unreachable!()
+        assert_eq!(self.0.len(), 0);
+        Ok(())
     }
     fn undo_learning(&mut self, _: SessionId) -> Result<()> {
         unreachable!()
@@ -258,7 +259,7 @@ fn a_new_surface_can_introduce_emoji_and_a_setting_can_remove_them() {
         }
         snapshot
     };
-    let mut editor = Editor::new(vec![frame(0), frame(1), frame(0)], None);
+    let mut editor = Editor::new(vec![frame(0), frame(1), frame(2), frame(0)], None);
     assert_eq!(editor.press(SpecialKey::Space).candidates.unwrap().total, 3);
     let page = editor.press(SpecialKey::Down).candidates.unwrap();
     assert!(
@@ -266,11 +267,46 @@ fn a_new_surface_can_introduce_emoji_and_a_setting_can_remove_them() {
             .iter()
             .any(|c| c.source == CandidateSource::Emoji as i32 && c.value == "🚀")
     );
+    let moved = editor.press(SpecialKey::Down).candidates.unwrap();
+    assert_eq!(moved.selected, 2);
+    assert_eq!(moved.total, page.total);
+    let row = |item: &CandidateItem| (item.number, item.value.clone(), item.source);
+    assert!(moved.items.iter().map(row).eq(page.items.iter().map(row)));
     editor.engine.configure(Config {
         emoji_dictionary: false,
         ..Default::default()
     });
-    assert_eq!(editor.press(SpecialKey::Up).candidates.unwrap().total, 3);
+    let disabled = editor.press(SpecialKey::Down).candidates.unwrap();
+    assert_eq!((disabled.total, disabled.selected), (3, 0));
+
+    let mut editor = Editor::new(vec![frame(0), frame(1), frame(2)], None);
+    editor.press(SpecialKey::Space);
+    editor.press(SpecialKey::Down);
+    editor.press(SpecialKey::Down);
+    let preview = editor.press(SpecialKey::Down);
+    assert_eq!(surface(preview.preedit.as_ref().unwrap()), "🚀");
+    let commit = editor.press(SpecialKey::Enter).commit.unwrap();
+    assert_eq!(commit.value, "🚀");
+    assert!(commit.synthetic && commit.transient);
+}
+
+#[test]
+fn moving_past_a_surface_match_reuses_off_page_choices() {
+    let measure = |count| {
+        let mut first = conversion("にほんご", count, 0);
+        first.candidates[0].value = "ロケット".into();
+        first.preedit.segments[0].value = "ロケット".into();
+        first.preedit.segments[0].value_utf16 = 4;
+        first.preedit.cursor_utf16 = 4;
+        let mut next = conversion("にほんご", count, 1);
+        next.candidates = first.candidates.clone();
+        let mut editor = Editor::new(vec![first, next], None);
+        editor.press(SpecialKey::Space);
+        let page = editor.press(SpecialKey::Down).candidates.unwrap();
+        assert_eq!(page.items[6].value, "🚀");
+        editor.allocations
+    };
+    assert!(measure(128) < measure(9) + 119);
 }
 
 #[test]

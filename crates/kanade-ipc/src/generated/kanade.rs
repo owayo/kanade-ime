@@ -765,6 +765,7 @@ pub enum CandidateSource {
     Date = 4,
     Emoji = 5,
     English = 6,
+    Numeral = 7,
 }
 impl CandidateSource {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -780,6 +781,7 @@ impl CandidateSource {
             Self::Date => "DATE",
             Self::Emoji => "EMOJI",
             Self::English => "ENGLISH",
+            Self::Numeral => "NUMERAL",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -792,6 +794,7 @@ impl CandidateSource {
             "DATE" => Some(Self::Date),
             "EMOJI" => Some(Self::Emoji),
             "ENGLISH" => Some(Self::English),
+            "NUMERAL" => Some(Self::Numeral),
             _ => None,
         }
     }
