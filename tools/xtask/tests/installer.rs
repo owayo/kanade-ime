@@ -84,6 +84,36 @@ fn invalid_arguments_and_help_never_begin_an_uninstall() {
 }
 
 #[test]
+fn dmg_uninstall_preflight_accepts_the_running_installers_own_payload() {
+    let fixture = Fixture::new();
+    let payload = fixture.0.join("DMG payload/Kanade.app");
+    let executable = payload.join("Contents/MacOS/kanade-installer");
+    fs::create_dir_all(executable.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_kanade-installer"), &executable).unwrap();
+    let installed = fixture.bundle("dev.kanade.inputmethod.Kanade");
+    let run = |bundle: &std::path::Path, flag: &str| {
+        Command::new(&executable)
+            .args(["install-macos", "--bundle"])
+            .arg(bundle)
+            .args(["--uninstall", flag])
+            .env("HOME", &fixture.0)
+            .env("KANADE_INSTALL_DIR", fixture.0.join("methods"))
+            .env("KANADE_DATA_DIR", fixture.0.join("data"))
+            .output()
+            .unwrap()
+    };
+    assert!(!run(&installed, "--dry-run").status.success());
+    let result = run(&payload, "--dry-run");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(String::from_utf8_lossy(&result.stdout).contains("uninstall preflight passed"));
+    assert!(installed.is_dir() && executable.is_file());
+}
+
+#[test]
 fn archive_installer_needs_an_absolute_bundle_path() {
     let fixture = Fixture::new();
     let result = fixture

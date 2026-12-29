@@ -377,7 +377,7 @@ fn engine_verification_waits_for_slow_startup_and_bounds_the_last_probe() {
 
 #[cfg(target_os = "macos")]
 const USAGE: &str = "Usage: install-macos [--bundle PATH] [--enable] [--preview-pkg] [--dry-run]
-       install-macos --uninstall [--dry-run]
+       install-macos [--bundle OWN_PAYLOAD] --uninstall [--dry-run]
        install-macos --status
        install-macos --help";
 
@@ -412,9 +412,20 @@ impl Options {
         }
         if options.uninstall {
             ensure!(
-                !options.enable && !options.preview_package && options.bundle.is_none(),
-                "--uninstall accepts only --dry-run"
+                !options.enable && !options.preview_package,
+                "--uninstall cannot enable or install an input source"
             );
+            // The DMG launcher always names its own payload. Do not silently
+            // ignore a different path and remove the installed app instead.
+            if let Some(bundle) = &options.bundle {
+                ensure!(
+                    bundle
+                        .canonicalize()?
+                        .join("Contents/MacOS/kanade-installer")
+                        == std::env::current_exe()?.canonicalize()?,
+                    "--uninstall only accepts the running installer's own bundle"
+                );
+            }
         } else {
             ensure!(
                 !(require_bundle || options.preview_package) || options.bundle.is_some(),
