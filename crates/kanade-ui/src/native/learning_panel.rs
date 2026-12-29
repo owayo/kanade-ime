@@ -238,10 +238,15 @@ impl Settings {
         cx.notify();
     }
     pub(super) fn learning_section(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let mut body = card().p_3().gap_3()
-            .child(div().text_sm().text_color(rgb(MUTED)).child(
-                "通常はすべてのアプリで、選んで確定した語と訂正した語を端末内に記録します。ここに追加したアプリでは学習しません。プライベート入力を判別できないアプリも除外できます。",
-            ));
+        let guidance = if cfg!(target_os = "macos") {
+            "macOS では通常のウインドウとプライベートウインドウを区別できません。初期設定ではどちらでも学習します。ブラウザーをここに追加すると、両方で学習を止められます。全アプリで止めるには「候補・訂正学習」をオフにします。"
+        } else {
+            "Windows では、アプリがプライベートと指定した欄で学習を止めます。アプリをここに追加すると、そのアプリのすべての欄で学習を止められます。全アプリで止めるには「候補・訂正学習」をオフにします。"
+        };
+        let mut body = card()
+            .p_3()
+            .gap_3()
+            .child(div().text_sm().text_color(rgb(MUTED)).child(guidance));
         if let Some(editor) = &self.learning_editor {
             if editor.frozen {
                 return section("学習しないアプリ").child(body.child("除外一覧を確認しています。"));
@@ -339,7 +344,7 @@ impl Settings {
             if let Some(apps) = &editor.reviewed {
                 body = body
                     .child(div().p_3().bg(rgb(0xeaf3ff)).child(if apps.is_empty() {
-                        "除外をすべて解除し、すべてのアプリで学習します。".to_string()
+                        "すべてのアプリの除外を解除します。".to_string()
                     } else {
                         format!("この一覧のアプリでは学習しません：{}", apps.join("、"))
                     }))
@@ -367,7 +372,7 @@ impl Settings {
                 .child(if !self.settings_loaded {
                     "未取得".into()
                 } else if self.config.learning_excluded_apps.is_empty() {
-                    "除外なし（すべてのアプリで学習）".into()
+                    "除外なし".into()
                 } else {
                     self.config.learning_excluded_apps.join("、")
                 })
