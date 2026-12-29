@@ -7,7 +7,7 @@ use kanade_ipc::{
 };
 use windows::{
     Win32::{
-        System::Variant::{VARENUM, VARIANT, VT_EMPTY},
+        System::Variant::{VARENUM, VARIANT, VT_EMPTY, VT_I4},
         UI::WindowsAndMessaging::*,
     },
     core::{BSTR, PCWSTR, PWSTR},
@@ -646,6 +646,22 @@ struct Host {
 }
 
 impl Host {
+    fn check_display_attribute(&self, expected: VARENUM) -> Result<()> {
+        unsafe {
+            let property = self.context.GetProperty(&GUID_PROP_ATTRIBUTE)?;
+            let range = self.context.GetStart(self.owner_cookie)?;
+            let acp = range.cast::<ITfRangeACP>()?;
+            // Read each unit after the store's initial "AB". A single read
+            // over a mixed range could miss a partially cleared attribute.
+            for offset in 2..self.store.end() {
+                acp.SetExtent(offset, 1)?;
+                let value = property.GetValue(self.owner_cookie, &range)?;
+                assert_eq!(value.Anonymous.Anonymous.vt, expected);
+            }
+        }
+        Ok(())
+    }
+
     fn composition_ranges(&self) -> Result<Vec<(i32, i32)>> {
         unsafe {
             let views = self
@@ -3929,6 +3945,7 @@ fn reentry_candidate_click_finalize_and_expired_poll_follow_the_ack() -> Result<
 fn reentry_owner_termination_discards_the_checked_out_client() -> Result<()> {
     for point in [DuringEdit::SetText, DuringEdit::AfterWriteLock] {
         with_host(|host| unsafe {
+            host.tip.shared.attribute.set(1);
             let owner: ITfContextOwnerCompositionServices = host.context.cast()?;
             let store = host.store.clone();
             host.store.callback.set(Some((
@@ -3953,6 +3970,7 @@ fn reentry_owner_termination_discards_the_checked_out_client() -> Result<()> {
             assert_eq!(host.store.compositions.get(), 0);
             assert!(host.tip.shared.client.borrow().is_none());
             assert!(host.tip.shared.preedit.borrow().segments.is_empty());
+            host.check_display_attribute(VT_EMPTY)?;
             finish(server)?;
             check_connected_commit(&host.tip, &host.context)?;
             assert!(
@@ -4138,6 +4156,88 @@ fn edit_recovery_acknowledges_text_despite_caret_failure() -> Result<()> {
 }
 
 #[test]
+fn display_attribute_clears_on_commit() -> Result<()> {
+    check_display_end(&[Reply::Compose, Reply::Commit], "AB字", |host| {
+        press(&host.tip, &host.context, 0x0d)
+    })
+}
+
+#[test]
+fn display_attribute_clears_on_focus_loss() -> Result<()> {
+    check_display_end(&[Reply::Compose], "ABじ", |host| {
+        let keys: ITfKeyEventSink = host.tip.to_interface();
+        unsafe { keys.OnSetFocus(false) }
+    })
+}
+
+#[test]
+fn display_attribute_clears_on_owner_termination() -> Result<()> {
+    for changed in [false, true] {
+        let expected = if changed { "AB漢C" } else { "AB漢字" };
+        check_display_end(&[Reply::Converted], expected, |host| {
+            if changed {
+                replace_mark_tail(host)?;
+            }
+            let owner: ITfContextOwnerCompositionServices = host.context.cast()?;
+            unsafe { owner.TerminateComposition(None) }
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn display_attribute_clears_when_the_field_becomes_protected() -> Result<()> {
+    for (password, deferred) in [(true, false), (false, false), (true, true)] {
+        check_display_end(&[Reply::Converted], "AB漢字", |host| {
+            assert!(host.test(0x0d)?);
+            if password {
+                host.store.set_scope(IS_PASSWORD);
+            } else {
+                host.store.range_readonly.set(Some(true));
+            }
+            if deferred {
+                host.store.refusal.set(Some(Refusal::WriteLock));
+            }
+            assert!(!host.down(0x0d)?);
+            if deferred {
+                dispatch_pending();
+            }
+            host.check_up(0x0d, false)
+        })?;
+    }
+    Ok(())
+}
+
+fn check_display_end(
+    steps: &'static [Reply],
+    expected: &str,
+    end: impl FnOnce(&Host) -> Result<()>,
+) -> Result<()> {
+    with_host(|host| {
+        // The test TIP skips activation, which normally supplies this atom.
+        host.tip.shared.attribute.set(1);
+        let server = serve(steps)?;
+        press(&host.tip, &host.context, starter()?)?;
+        assert_eq!(host.store.compositions.get(), 1);
+        host.check_display_attribute(VT_I4)?;
+        end(host)?;
+        assert_eq!(host.store.compositions.get(), 0);
+        assert_eq!(host.store.ends.get(), 1);
+        assert!(
+            host.store
+                .text
+                .borrow()
+                .iter()
+                .copied()
+                .eq(expected.encode_utf16())
+        );
+        host.check_display_attribute(VT_EMPTY)?;
+        host.tip.shared.client.borrow_mut().take();
+        finish(server)
+    })
+}
+
+#[test]
 fn edit_recovery_after_owner_termination() -> Result<()> {
     for focus_loss in [false, true] {
         with_host(|host| unsafe {
@@ -4168,43 +4268,14 @@ fn edit_recovery_after_owner_termination() -> Result<()> {
 #[test]
 fn edit_recovery_preserves_owner_changes_on_focus_loss() -> Result<()> {
     for changed in [false, true] {
-        with_host(|host| {
-            let server = serve(&[Reply::Converted])?;
-            press(&host.tip, &host.context, starter()?)?;
+        let expected = if changed { "AB漢C" } else { "ABかんじ" };
+        check_display_end(&[Reply::Converted], expected, |host| {
             assert!(*host.store.text.borrow() == [65, 66, '漢' as u16, '字' as u16]);
             if changed {
-                *host
-                    .store
-                    .text
-                    .borrow_mut()
-                    .last_mut()
-                    .ok_or_else(failure)? = 67;
-                let sink = host.store.sink.borrow().clone().ok_or_else(failure)?;
-                unsafe {
-                    sink.OnTextChange(
-                        TEXT_STORE_TEXT_CHANGE_FLAGS(0),
-                        &TS_TEXTCHANGE {
-                            acpStart: 3,
-                            acpOldEnd: 4,
-                            acpNewEnd: 4,
-                        },
-                    )?;
-                }
-                assert_eq!(host.store.compositions.get(), 1);
+                replace_mark_tail(host)?;
             }
             let keys: ITfKeyEventSink = host.tip.to_interface();
-            unsafe { keys.OnSetFocus(false)? };
-            let expected = if changed { "AB漢C" } else { "ABかんじ" };
-            assert!(
-                host.store
-                    .text
-                    .borrow()
-                    .iter()
-                    .copied()
-                    .eq(expected.encode_utf16())
-            );
-            assert_eq!(host.store.compositions.get(), 0);
-            finish(server)
+            unsafe { keys.OnSetFocus(false) }
         })?;
     }
     Ok(())

@@ -710,7 +710,12 @@ impl Shared {
         }
     }
 
-    fn composition_terminated(&self, composition: Ref<ITfComposition>, generation: Option<u64>) {
+    fn composition_terminated(
+        &self,
+        cookie: u32,
+        composition: Ref<ITfComposition>,
+        generation: Option<u64>,
+    ) {
         let Some(ended) = composition.as_ref() else {
             return;
         };
@@ -720,7 +725,11 @@ impl Shared {
         {
             return;
         }
-        // The host already decided what stays in the document.
+        // The host already decided what stays in the document. Its edit
+        // cookie still lets us remove the underline from this mark.
+        if let Ok(range) = unsafe { ended.GetRange() } {
+            clear_display_attribute(&range, cookie);
+        }
         if let Some(editing) = self.editing.borrow().as_ref() {
             editing.terminated.set(true);
             return;
@@ -1833,8 +1842,9 @@ impl Shared {
     }
 }
 impl ITfCompositionSink_Impl for Tip_Impl {
-    fn OnCompositionTerminated(&self, _: u32, composition: Ref<ITfComposition>) -> Result<()> {
-        self.shared.composition_terminated(composition, None);
+    fn OnCompositionTerminated(&self, cookie: u32, composition: Ref<ITfComposition>) -> Result<()> {
+        self.shared
+            .composition_terminated(cookie, composition, None);
         Ok(())
     }
 }
@@ -1856,9 +1866,9 @@ struct CompositionObserver {
     _guard: ModuleGuard,
 }
 impl ITfCompositionSink_Impl for CompositionObserver_Impl {
-    fn OnCompositionTerminated(&self, _: u32, composition: Ref<ITfComposition>) -> Result<()> {
+    fn OnCompositionTerminated(&self, cookie: u32, composition: Ref<ITfComposition>) -> Result<()> {
         if let Some(shared) = self.shared.upgrade() {
-            shared.composition_terminated(composition, Some(self.generation));
+            shared.composition_terminated(cookie, composition, Some(self.generation));
         }
         Ok(())
     }
@@ -2027,9 +2037,10 @@ impl EndEdit {
 }
 impl ITfEditSession_Impl for EndEdit_Impl {
     fn DoEditSession(&self, cookie: u32) -> Result<()> {
-        if let Some((surface, reading)) = &self.finish {
-            let range = unsafe { self.composition.GetRange()? };
-            if range_matches(&range, cookie, surface) {
+        if let Ok(range) = unsafe { self.composition.GetRange() } {
+            if let Some((surface, reading)) = &self.finish
+                && range_matches(&range, cookie, surface)
+            {
                 if surface != reading {
                     unsafe {
                         range.SetText(cookie, 0, &reading.encode_utf16().collect::<Vec<_>>())?
@@ -2037,6 +2048,7 @@ impl ITfEditSession_Impl for EndEdit_Impl {
                 }
                 return end_at_caret(&self.composition, &range, cookie);
             }
+            clear_display_attribute(&range, cookie);
         }
         unsafe { self.composition.EndComposition(cookie) }
     }
@@ -2100,6 +2112,7 @@ impl ITfEditSession_Impl for ApplyEdit_Impl {
                     let range = composition.GetRange()?;
                     range.SetText(cookie, 0, &[])?;
                     if !self.shared.composition_was_terminated() {
+                        clear_display_attribute(&range, cookie);
                         composition.EndComposition(cookie)?;
                     }
                 }
@@ -2128,6 +2141,16 @@ fn set_preedit_caret(
     }
 }
 
+// EndComposition can leave the display property on unchanged text. A host
+// that refuses the property edit must still get the composition end.
+fn clear_display_attribute(range: &ITfRange, cookie: u32) {
+    if let Ok(context) = unsafe { range.GetContext() }
+        && let Ok(property) = unsafe { context.GetProperty(&GUID_PROP_ATTRIBUTE) }
+    {
+        let _ = unsafe { property.Clear(cookie, range) };
+    }
+}
+
 fn end_at_caret(composition: &ITfComposition, range: &ITfRange, cookie: u32) -> Result<()> {
     unsafe {
         // SetText can move the selection back to the start. Keep the endpoint
@@ -2136,6 +2159,7 @@ fn end_at_caret(composition: &ITfComposition, range: &ITfRange, cookie: u32) -> 
             r.Collapse(cookie, TF_ANCHOR_END)?;
             Ok(r)
         });
+        clear_display_attribute(range, cookie);
         composition.EndComposition(cookie)?;
         if let Ok(caret) = caret
             && let Ok(context) = range.GetContext()
