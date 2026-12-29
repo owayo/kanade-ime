@@ -248,6 +248,9 @@ pub fn negotiate(hello: &Hello) -> Option<u32> {
 pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Vec<u8>> {
     let mut header = [0; 4];
     reader.read_exact(&mut header)?;
+    read_body(reader, header)
+}
+fn read_body(reader: &mut impl Read, header: [u8; 4]) -> io::Result<Vec<u8>> {
     let len = u32::from_le_bytes(header) as usize;
     if len == 0 || len > MAX_FRAME {
         return Err(io::ErrorKind::InvalidData.into());
@@ -278,17 +281,20 @@ pub fn read_idle_frame<R: Read>(
     reader: &mut R,
     started: impl FnOnce(&mut R) -> io::Result<()>,
 ) -> io::Result<Option<Vec<u8>>> {
-    let mut first = [0; 1];
-    loop {
-        match reader.read(&mut first) {
+    let mut header = [0; 4];
+    let received = loop {
+        match reader.read(&mut header) {
             Ok(0) => return Ok(None),
-            Ok(_) => break,
+            Ok(n) => break n,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
-    }
+    };
     started(reader)?;
-    read_frame(&mut first.as_slice().chain(reader)).map(Some)
+    if received < header.len() {
+        reader.read_exact(&mut header[received..])?;
+    }
+    read_body(reader, header).map(Some)
 }
 pub fn send<M: Message, W: Write>(writer: &mut W, message: &M) -> io::Result<()> {
     write_frame(writer, &message.encode_to_vec())
@@ -507,6 +513,57 @@ mod tests {
         let old = VersionTwo::decode(request.encode_to_vec().as_slice()).unwrap();
         assert_eq!(old, VersionTwo::default());
     }
+    #[test]
+    fn idle_read_starts_the_deadline_before_completing_a_split_header() {
+        struct Fragmented<'a> {
+            data: &'a [u8],
+            first: usize,
+            calls: usize,
+        }
+        impl Read for Fragmented<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                match self.calls {
+                    1 => Err(io::ErrorKind::Interrupted.into()),
+                    2 => {
+                        let n = self.first.min(buf.len());
+                        self.data.read(&mut buf[..n])
+                    }
+                    _ => self.data.read(buf),
+                }
+            }
+        }
+        let mut data = vec![];
+        write_frame(&mut data, b"abc").unwrap();
+        write_frame(&mut data, b"next").unwrap();
+        for first in 1..=4 {
+            let mut reader = Fragmented {
+                data: &data,
+                first,
+                calls: 0,
+            };
+            let body = read_idle_frame(&mut reader, |r| {
+                assert_eq!(r.calls, 2);
+                assert_eq!(r.data.len(), data.len() - first);
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(body, b"abc");
+            assert_eq!(reader.calls, if first == 4 { 3 } else { 4 });
+            assert_eq!(read_frame(&mut reader).unwrap(), b"next");
+        }
+        for end in 1..7 {
+            let error = read_idle_frame(&mut &data[..end], |_| Ok(())).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        }
+        for invalid in [0, MAX_FRAME as u32 + 1] {
+            let error =
+                read_idle_frame(&mut invalid.to_le_bytes().as_slice(), |_| Ok(())).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+    }
+
     #[test]
     fn idle_frames_report_an_orderly_close_and_bound_the_rest() {
         let mut data = Vec::new();

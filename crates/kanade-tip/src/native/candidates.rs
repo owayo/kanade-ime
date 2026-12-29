@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::Mutex;
+use std::{cell::OnceCell, sync::Mutex};
 use windows::{
     Win32::{
         Graphics::{
@@ -125,7 +125,7 @@ struct Paint {
     _guard: ModuleGuard,
     page: RefCell<Option<Rc<DisplayPage>>>,
     pressed: Cell<Option<ipc::CandidateHandle>>,
-    drawing: Rc<CandidateDrawing>,
+    drawing: Rc<OnceCell<CandidateDrawing>>,
     target: RefCell<Option<RenderResources>>,
     paint_failed: Cell<bool>,
     select: Box<dyn Fn(ipc::CandidateHandle)>,
@@ -214,7 +214,7 @@ impl CandidateWindow {
         // Drop the old window before locking CLASS_USERS. Its destructor locks it too.
         let drawing = match previous {
             Some(window) => window.state.drawing.clone(),
-            None => Rc::new(CandidateDrawing::new()?),
+            None => Rc::default(),
         };
         let module = HINSTANCE(MODULE.load(Ordering::Acquire) as *mut c_void);
         let mut users = CLASS_USERS.lock().map_err(|_| failure())?;
@@ -268,7 +268,12 @@ impl CandidateWindow {
     }
     pub fn show(&mut self, page: &ipc::CandidatePage, caret: RECT) -> Result<()> {
         let font_size = page.font_size.clamp(12.0, 40.0);
-        let drawing = &self.state.drawing;
+        // ライブ変換のタイマーとホスト側の表示には HWND だけで足りる。
+        // 作成失敗を記憶せず、次の表示で再試行する。
+        if self.state.drawing.get().is_none() {
+            let _ = self.state.drawing.set(CandidateDrawing::new()?);
+        }
+        let drawing = self.state.drawing()?;
         if drawing.font_size.get() != font_size {
             let text = text_format(&drawing.fonts, font_size)?;
             *drawing.text.try_borrow_mut().map_err(|_| failure())? = text;
@@ -452,7 +457,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 unsafe { Rc::increment_strong_count(state) };
                 let state = unsafe { Rc::from_raw(state) };
                 let scale = unsafe { GetDpiForWindow(hwnd) }.max(96) as f64 / 96.0;
-                let row_height = f64::from(state.drawing.font_size.get()) + 19.0;
+                let Some(drawing) = state.drawing.get() else {
+                    return LRESULT(0);
+                };
+                let row_height = f64::from(drawing.font_size.get()) + 19.0;
                 let row = (((l.0 >> 16) & 0xffff) as f64 / scale / row_height) as usize;
                 let handle = state
                     .page
@@ -483,6 +491,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }
 impl Paint {
+    fn drawing(&self) -> Result<&CandidateDrawing> {
+        self.drawing.get().ok_or_else(failure)
+    }
+
     fn update_page(&self, page: &ipc::CandidatePage) -> Result<Rc<DisplayPage>> {
         let mut current = self.page.try_borrow_mut().map_err(|_| failure())?;
         let display = current.get_or_insert_default();
@@ -520,7 +532,7 @@ impl Paint {
             GetClientRect(hwnd, &mut rect)?;
         }
         let target = unsafe {
-            self.drawing.factory.CreateHwndRenderTarget(
+            self.drawing()?.factory.CreateHwndRenderTarget(
                 &properties,
                 &D2D1_HWND_RENDER_TARGET_PROPERTIES {
                     hwnd,
@@ -573,23 +585,26 @@ impl Paint {
             *target = Some(self.create_target(hwnd)?);
         }
         let resources = target.as_ref().ok_or_else(failure)?;
-        let text = self.drawing.text.try_borrow().map_err(|_| failure())?;
+        let drawing = self.drawing()?;
+        let text = drawing.text.try_borrow().map_err(|_| failure())?;
         unsafe { resources.target.BeginDraw() };
-        self.draw_page(resources, &page, &text);
+        drawing.draw_page(resources, &page, &text);
         let result = unsafe { resources.target.EndDraw(None, None) };
         if result.is_err() {
             target.take();
         }
         result
     }
+}
 
+impl CandidateDrawing {
     fn draw_page(&self, resources: &RenderResources, page: &DisplayPage, text: &IDWriteTextFormat) {
         let RenderResources {
             target: rt,
             ink,
             accent,
         } = resources;
-        let row_height = self.drawing.font_size.get() + 19.0;
+        let row_height = self.font_size.get() + 19.0;
         let width = unsafe { rt.GetSize() }.width;
         unsafe {
             rt.Clear(Some(&D2D1_COLOR_F {
@@ -628,7 +643,7 @@ impl Paint {
                     rt.DrawRoundedRectangle(&badge, ink, 1.0, None);
                     rt.DrawText(
                         &[b'A' as u16, b'I' as u16],
-                        &self.drawing.badge,
+                        &self.badge,
                         &badge.rect,
                         ink,
                         D2D1_DRAW_TEXT_OPTIONS_CLIP,
@@ -652,7 +667,7 @@ impl Paint {
         unsafe {
             rt.DrawText(
                 &page.footer,
-                &self.drawing.footer,
+                &self.footer,
                 &D2D_RECT_F {
                     left: FOOTER_INSET,
                     top,
@@ -674,6 +689,8 @@ fn a_mouse_click_uses_the_handle_from_the_pressed_page() -> Result<()> {
     let capture = clicked.clone();
     let window =
         CandidateWindow::new(HWND::default(), None, move |h| capture.set(Some(h)), |_| {})?;
+    // Simulate a visible page without showing a popup on the test desktop.
+    let _ = window.state.drawing.set(CandidateDrawing::new()?);
     let mut handle = ipc::CandidateHandle {
         session_epoch: 1,
         candidate_revision: 1,
@@ -776,7 +793,7 @@ mod tests {
                 GetWindowRect(window.hwnd, &mut rect)?;
                 assert_eq!(rect.right, work.right);
                 assert!(rect.left >= work.left);
-                let drawing = &window.state.drawing;
+                let drawing = window.state.drawing()?;
                 let current = window.state.page.borrow();
                 let row = current
                     .as_ref()
@@ -822,6 +839,46 @@ mod tests {
     }
 
     #[test]
+    fn a_live_timer_does_not_initialize_popup_drawing() -> Result<()> {
+        host::hidden_desktop(|| {
+            let shared = Shared::new();
+            shared.show(&ipc::CandidatePage {
+                live_delay_ms: 100,
+                ..Default::default()
+            });
+            let (hwnd, timer, drawing) = {
+                let slot = shared.window.borrow();
+                let window = slot.as_ref().ok_or_else(failure)?;
+                assert!(window.state.once.get());
+                assert!(window.state.drawing.get().is_none());
+                (
+                    window.hwnd,
+                    window.state.timer.get(),
+                    window.state.drawing.clone(),
+                )
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut message = MSG::default();
+            while !unsafe { PeekMessageW(&mut message, Some(hwnd), WM_TIMER, WM_TIMER, PM_REMOVE) }
+                .as_bool()
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "live timer did not fire"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(message.wParam.0, timer);
+            unsafe { DispatchMessageW(&message) };
+            assert!(drawing.get().is_none());
+            shared.show(&nine_rows());
+            assert!(drawing.get().is_some());
+            shared.hide();
+            Ok(())
+        })
+    }
+
+    #[test]
     fn owner_change_keeps_factories_and_formats_but_replaces_the_target() -> Result<()> {
         host::hidden_desktop(|| {
             let owner = CandidateWindow::new(HWND::default(), None, |_| {}, |_| {})?;
@@ -837,7 +894,7 @@ mod tests {
                 (
                     Rc::downgrade(state),
                     state.drawing.clone(),
-                    state.drawing.text.borrow().clone(),
+                    state.drawing()?.text.borrow().clone(),
                     state
                         .target
                         .borrow()
@@ -856,7 +913,7 @@ mod tests {
             let after = &window.state;
             after.draw(window.hwnd)?;
             assert!(Rc::ptr_eq(&drawing, &after.drawing));
-            assert_eq!(text, *after.drawing.text.borrow());
+            assert_eq!(text, *after.drawing()?.text.borrow());
             assert_ne!(
                 target,
                 after.target.borrow().as_ref().ok_or_else(failure)?.target,
@@ -947,7 +1004,7 @@ mod tests {
             page.font_size = 24.0;
             window.show(&page, caret)?;
             window.state.draw(window.hwnd)?;
-            assert_eq!(window.state.drawing.text.borrow().GetFontSize(), 24.0);
+            assert_eq!(window.state.drawing()?.text.borrow().GetFontSize(), 24.0);
             assert_eq!(STATS.get().brushes, 2);
             assert_eq!(STATS.get().labels, 0);
 
@@ -1161,7 +1218,8 @@ mod tests {
         let current = state.page.borrow().clone().ok_or_else(failure)?;
         unsafe {
             resources.target.BeginDraw();
-            state.draw_page(&resources, &current, &state.drawing.text.borrow());
+            let drawing = state.drawing()?;
+            drawing.draw_page(&resources, &current, &drawing.text.borrow());
             let image = interop.GetDC(D2D1_DC_INITIALIZE_MODE_COPY).and_then(|dc| {
                 let image = pixels(dc, width, height);
                 interop.ReleaseDC(None)?;
@@ -1196,7 +1254,7 @@ mod tests {
                     .borrow()
                     .as_ref()
                     .ok_or_else(failure)?
-                    .preferred_width(&state.drawing)? as i32;
+                    .preferred_width(state.drawing()?)? as i32;
                 let height = (size + 19) * 2;
                 // Give the synthetic 96-DPI surface enough room even on a narrow monitor.
                 unsafe {

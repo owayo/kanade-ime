@@ -242,7 +242,7 @@ struct Inner {
     worker: PathBuf,
     service: Service,
     state: Mutex<State>,
-    tasks: Mutex<Option<SyncSender<Task>>>,
+    tasks: Mutex<Option<SyncSender<(Manager, Task)>>>,
     /// Built on the first status request; digests are not recomputed per poll.
     catalog: OnceLock<Vec<CatalogEntry>>,
 }
@@ -523,12 +523,13 @@ impl Manager {
     fn send(&self, task: Task) -> bool {
         let mut tasks = self.0.tasks.lock().unwrap_or_else(|e| e.into_inner());
         if tasks.is_none() {
-            let (sender, receiver) = mpsc::sync_channel::<Task>(4);
-            let manager = self.clone();
+            // Keep the manager alive for each accepted task. Holding a clone
+            // across recv would keep our own sender alive forever.
+            let (sender, receiver) = mpsc::sync_channel::<(Manager, Task)>(4);
             let spawned = std::thread::Builder::new()
                 .name("kanade-llm-manage".into())
                 .spawn(move || {
-                    while let Ok(task) = receiver.recv() {
+                    while let Ok((manager, task)) = receiver.recv() {
                         match task {
                             Task::Refresh => manager.refresh(),
                             Task::Import(id, path, model, activation) => {
@@ -545,7 +546,7 @@ impl Manager {
         }
         tasks
             .as_ref()
-            .is_some_and(|sender| sender.try_send(task).is_ok())
+            .is_some_and(|sender| sender.try_send((self.clone(), task)).is_ok())
     }
     fn phase(&self, id: u64, phase: JobPhase, copied: Option<u8>) {
         let mut state = self.lock();
@@ -1214,7 +1215,8 @@ mod tests {
         let (sender, tasks) = mpsc::sync_channel(1);
         *manager.0.tasks.lock().unwrap() = Some(sender);
         manager.set_enabled(true);
-        let Task::Qualify(id, None) = tasks.recv_timeout(Duration::from_secs(5)).unwrap() else {
+        let (_, Task::Qualify(id, None)) = tasks.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
             panic!("expected an automatic qualification");
         };
         let service = manager.service();
@@ -1823,6 +1825,21 @@ mod tests {
             assert!(serde_json::from_value::<ImportRequest>(extended).is_err());
         }
     }
+    #[test]
+    fn waiting_for_the_next_task_does_not_keep_the_manager_alive() {
+        let f = fixture();
+        std::fs::remove_file(f.data.join("model.gguf")).unwrap();
+        let (manager, status) = f.open(false);
+        assert_eq!(status.state, Lifecycle::NotInstalled);
+        let inner = Arc::downgrade(&manager.0);
+        drop(manager);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while inner.upgrade().is_some() {
+            assert!(Instant::now() < deadline, "manager was not released");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     #[test]
     fn status_lists_identities_without_paths_or_text() {
         let tsumugi = &CATALOG[0];

@@ -923,6 +923,9 @@ impl<C: ConversionEngine> Engine<C> {
         // by later synthetic previews or no-op commands. The retry cache keeps it.
         if !snapshot.synthetic_preview {
             session.preview_base = None;
+        } else if session.preview_base.is_none() {
+            // 全文候補の順序と ACK 用の文節位置を読み終えてから元の応答を移す。
+            session.preview_base = Some(std::mem::take(&mut session.snapshot));
         }
         session.snapshot = Snapshot {
             commit: None,
