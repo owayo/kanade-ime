@@ -83,7 +83,7 @@ impl<C: ConversionEngine> Engine<C> {
                 consumed: true,
                 ..session.snapshot.clone()
             },
-            None => self.send_key(session, input, was_composing)?,
+            None => self.send_key(session, input, was_composing, same_context)?,
         };
         // edit_live 判定後に読みで判定し直すと、仮表示の末尾が数字だったことを失う。
         if !history_delete && !live_preview {
@@ -181,6 +181,7 @@ impl<C: ConversionEngine> Engine<C> {
         session: &mut Session,
         input: &Key,
         was_composing: bool,
+        same_context: bool,
     ) -> Result<Snapshot, Code> {
         // An idle halfwidth Space belongs to the application.
         if !was_composing && frontend::is_plain_space(input) && !self.input.fullwidth_idle_space() {
@@ -194,6 +195,9 @@ impl<C: ConversionEngine> Engine<C> {
             return self.continue_conversion(session, input);
         }
         let snapshot = self.dispatch_key(session, input, &session.preceding)?;
+        if same_context && !frontend::is_conversion_control(input) {
+            candidates::observe_navigation(session, &snapshot);
+        }
         // Segment movement/resizing and cancellation end a synthetic preview.
         session.preview_base = None;
         Ok(snapshot)

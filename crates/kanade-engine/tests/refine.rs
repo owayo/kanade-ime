@@ -295,6 +295,10 @@ impl ConversionEngine for Backend {
             SpecialKey::Right if self.converting => {
                 self.focused = (self.focused + 1).min(self.segments.len() - 1)
             }
+            SpecialKey::Tab if self.converting => {
+                let (_, choices, selected) = &mut self.segments[self.focused];
+                *selected = (*selected + 1) % choices.len();
+            }
             SpecialKey::Left if self.converting => self.focused = self.focused.saturating_sub(1),
             SpecialKey::Enter => return Ok(self.commit()),
             SpecialKey::Escape => self.converting = false,
@@ -1236,11 +1240,16 @@ fn unusable_scores_leave_the_list_alone() {
 #[test]
 fn events_and_setting_changes_cancel_the_job_and_reject_its_result() {
     type Event = fn(&mut Fixture, &KeyReply);
-    let events: [(&str, Event); 6] = [
+    let events: [(&str, Event); 7] = [
         ("next candidate", |f, _| {
             let next = f.special(SpecialKey::Space);
             assert_eq!(page(&next).selected, 1);
             // A manual choice freezes the list: no second job.
+            assert!(!page(&next).refinement_pending);
+        }),
+        ("Tab handled by Mozc", |f, _| {
+            let next = f.special(SpecialKey::Tab);
+            assert_eq!(page(&next).selected, 1);
             assert!(!page(&next).refinement_pending);
         }),
         ("click", |f, reply| {

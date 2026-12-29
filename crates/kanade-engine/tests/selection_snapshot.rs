@@ -73,6 +73,12 @@ impl ConversionEngine for Backend {
         if key.special() == SpecialKey::Enter {
             return self.submit(id);
         }
+        if self.converting && key.special() == SpecialKey::Space && key.modifiers == MOD_SHIFT {
+            let (_, choices) = self.candidates();
+            let index = choices.iter().position(|&s| s == self.selected).unwrap();
+            self.selected = choices[(index + choices.len() - 1) % choices.len()].into();
+            return Ok(self.snapshot());
+        }
         self.composing = key.special != SpecialKey::Escape as i32;
         self.converting = key.special == SpecialKey::Space as i32;
         self.selected = if self.converting {
@@ -210,12 +216,13 @@ fn editor(learning: &LearningService, inject_publication: bool, reading: &'stati
 
 impl Editor {
     fn send(&mut self, text: &str, key: SpecialKey, document: &str) -> KeyReply {
-        self.try_send(text, key, document).unwrap()
+        self.try_send(text, key, 0, document).unwrap()
     }
     fn try_send(
         &mut self,
         text: &str,
         key: SpecialKey,
+        modifiers: u32,
         document: &str,
     ) -> std::result::Result<KeyReply, failure::Code> {
         // Native clients report the last 512 UTF-16 units before this key.
@@ -238,6 +245,7 @@ impl Editor {
                         key: Some(Key {
                             text: text.into(),
                             special: key as i32,
+                            modifiers,
                             ..Default::default()
                         }),
                         context: Some(Context {
@@ -435,7 +443,7 @@ fn history_refusal_does_not_interrupt_the_key_or_retry_the_word() {
         let mut editor = learned_commit(&learning, "");
         editor.history_error.set(Some(error));
         assert_eq!(
-            editor.try_send("n", SpecialKey::None, "厚生"),
+            editor.try_send("n", SpecialKey::None, 0, "厚生"),
             Err(failure::Code::Unavailable)
         );
     }
@@ -566,6 +574,36 @@ fn navigation_reflects_cleared_vocabulary_without_a_reading_change() {
             .all(|c| c.source != CandidateSource::Learned as i32)
     );
     assert_eq!(moved.items[moved.selected as usize].value, "公正");
+}
+
+#[test]
+fn shift_space_replaces_the_previous_choice_only_after_commit_ack() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = LearningService::start(
+        temp.path().join("learning.json"),
+        temp.path().join("absent.hsd"),
+    )
+    .unwrap();
+    let mut editor = editor(&learning, false, "こうせい");
+    editor.press("a", SpecialKey::None, "");
+    editor.press("", SpecialKey::Space, "");
+    editor.press("", SpecialKey::Down, "");
+    editor.press("", SpecialKey::Down, "");
+    let moved = editor
+        .try_send("", SpecialKey::Space, MOD_SHIFT, "")
+        .unwrap();
+    assert_eq!(surface(moved.preedit.as_ref().unwrap()), "校正");
+    editor.ack(true).unwrap();
+    let commit = editor.send("", SpecialKey::Enter, "").commit.unwrap();
+    assert_eq!(commit.value, "校正");
+    learning.flush().unwrap();
+    assert_eq!(learning.read(|s| s.records().count()), Some(0));
+    editor.ack(true).unwrap();
+    learning.flush().unwrap();
+    assert_eq!(
+        learning.read(|s| s.preferences("こうせい")),
+        Some(vec!["校正".into()])
+    );
 }
 
 #[test]

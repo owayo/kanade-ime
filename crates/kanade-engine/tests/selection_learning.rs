@@ -459,6 +459,54 @@ fn navigation_and_digit_choices_learn_only_the_final_committed_choice() {
 
 #[test]
 #[ignore = "requires the locked worker; make contract"]
+fn mozc_navigation_learns_only_the_committed_ordinary_candidate() {
+    let down = (SpecialKey::Down, 0);
+    let tab = (SpecialKey::Tab, 0);
+    let back = (SpecialKey::Tab, MOD_SHIFT);
+    for (keys, expected) in [
+        (&[][..], None),
+        (&[back], None),
+        (&[down], Some("厚生")),
+        (&[down, down, (SpecialKey::Space, MOD_SHIFT)], Some("厚生")),
+        (&[tab], Some("厚生")),
+        (&[tab, tab], Some("公正")),
+        (&[tab, tab, back], Some("厚生")),
+        (&[(SpecialKey::Down, MOD_SHIFT)], Some("抗生")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut editor, learning) = suggestions_editor(dir.path(), 2);
+        editor.convert();
+        let initial = surface(editor.last.preedit.as_ref().unwrap());
+        for &(special, modifiers) in keys {
+            editor.key_event(Key {
+                special: special as i32,
+                modifiers,
+                ..Default::default()
+            });
+        }
+        let shown = surface(editor.last.preedit.as_ref().unwrap());
+        if !keys.is_empty() {
+            assert_ne!(shown, initial);
+        }
+        editor.key("", SpecialKey::Enter);
+        assert_eq!(editor.last.commit.as_ref().unwrap().value, shown);
+        learning.flush().unwrap();
+        if let Some(value) = expected {
+            assert_eq!(shown, value);
+            assert_eq!(
+                learning.read(|s| s.preferences("こうせい")),
+                Some(vec![value.to_owned()])
+            );
+        }
+        assert_eq!(
+            learning.read(|s| s.records().count()),
+            Some(usize::from(expected.is_some()))
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
 fn cancellation_failed_ack_and_disabling_before_ack_do_not_learn() {
     for case in 0..4 {
         let temp = tempfile::tempdir().unwrap();

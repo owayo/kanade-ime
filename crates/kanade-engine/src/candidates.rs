@@ -411,6 +411,27 @@ fn same_conversion(before: &Snapshot, after: &Snapshot) -> bool {
         && before.candidates == after.candidates
 }
 
+// Tab や Shift+Space は Mozc が直接候補を動かす。表示順は Mozc の
+// 順序と違うことがあるので、移動先は文節の表記から探す。
+pub(super) fn observe_navigation(session: &mut Session, after: &Snapshot) {
+    let before = session.preview_base.as_ref().unwrap_or(&session.snapshot);
+    let focus = after.focused_segment;
+    if before.converting
+        && let Some(old) = before.preedit.segments.get(focus)
+        && let Some(segment) = after.preedit.segments.get(focus)
+        && old.value != segment.value
+        && same_conversion(before, after)
+        && let Some(choice) = session
+            .choices
+            .iter()
+            .find(|c| c.source == CandidateSource::Mozc && c.value == segment.value)
+            .cloned()
+    {
+        session.manual = true;
+        remember_selection(session, &choice);
+    }
+}
+
 pub(super) fn remember_selection(session: &mut Session, choice: &Choice) {
     if session.privacy != Privacy::Normal
         || choice.source != CandidateSource::Mozc
