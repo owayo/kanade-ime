@@ -860,19 +860,24 @@ fn shortcuts_and_a_rejected_edit_elsewhere_do_not_restart_the_worker() {
         &mut editor
     ));
     typing(&mut client, &mut editor, "ka");
-    // A Command chord during composition belongs to the application.
-    for text in ["s", "V"] {
-        assert!(!client.key(
-            Key {
+    // Application shortcuts must leave both a reading and a conversion intact.
+    let shortcuts = |client: &mut Client<DeadlineStream>, editor: &mut Editor| {
+        for (modifiers, text) in [
+            (MOD_META, "s"),
+            (MOD_META, "V"),
+            (MOD_CONTROL, "\u{13}"),
+            (MOD_ALT, "f"),
+        ] {
+            let key = Key {
                 text: text.into(),
-                modifiers: MOD_META,
+                modifiers,
                 ..Default::default()
-            },
-            context(),
-            true,
-            &mut editor
-        ));
-    }
+            };
+            assert_eq!(client.deliver_result(key, context(), editor), Some(false));
+            assert!(client.is_connected() && !client.is_held());
+        }
+    };
+    shortcuts(&mut client, &mut editor);
     assert_eq!(editor.preedit, "か");
     // Another frontend's document rejects an edit; only its session ends.
     struct Rejecting;
@@ -898,6 +903,13 @@ fn shortcuts_and_a_rejected_edit_elsewhere_do_not_restart_the_worker() {
     assert_eq!(editor.preedit, "かな");
     assert!(press(&mut client, &mut editor, SpecialKey::Enter));
     assert_eq!(editor.committed, "かな");
+    typing(&mut client, &mut editor, "nihon");
+    assert!(press(&mut client, &mut editor, SpecialKey::Space));
+    shortcuts(&mut client, &mut editor);
+    assert_eq!(editor.committed, "かな");
+    assert!(press(&mut client, &mut editor, SpecialKey::Enter));
+    assert_eq!(editor.committed, "かな日本");
+    assert!(editor.preedit.is_empty());
     assert!(client.is_connected() && !client.is_held());
     assert_eq!(fixture.worker(), Some(worker));
     assert!(fixture.engine_is_running());

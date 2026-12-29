@@ -837,6 +837,54 @@ fn space_converts_a_reading_and_moves_through_candidates_under_every_setting() {
 }
 
 #[test]
+fn application_shortcuts_preserve_the_reading_and_selected_conversion() {
+    fn values(page: &CandidatePage) -> Vec<&str> {
+        page.items.iter().map(|item| item.value.as_str()).collect()
+    }
+    for convert in [false, true] {
+        let mut f = fixture();
+        let mut peer = f.open();
+        let mut before = f.press(&mut peer, typed("ぬ"));
+        if convert {
+            f.press(&mut peer, special(SpecialKey::Space));
+            before = f.press(&mut peer, special(SpecialKey::Down));
+            assert_eq!(shown(&before), "二");
+        }
+        let key_calls = f.count("key");
+        for (modifiers, text) in [
+            (MOD_CONTROL, "\u{13}"),
+            (MOD_CONTROL, "\u{3}"),
+            (MOD_ALT, "f"),
+            (MOD_ALT, "\\"),
+            (MOD_META, "s"),
+        ] {
+            let shortcut = Key {
+                modifiers,
+                ..typed(text)
+            };
+            assert!(!before.key_policy.unwrap().would_consume(&shortcut));
+            let observed = f.send(&mut peer, shortcut, true);
+            assert!(!observed.consumed && observed.commit.is_none());
+            assert_eq!(observed.preedit, before.preedit);
+            if convert {
+                let page = observed.candidates.as_ref().unwrap();
+                assert_eq!(page.selected, 1);
+                assert_eq!(values(page), values(before.candidates.as_ref().unwrap()));
+            }
+            f.ack(&peer, &observed, true).unwrap();
+        }
+        assert_eq!(f.count("key"), key_calls);
+        let enter = f.press(&mut peer, special(SpecialKey::Enter));
+        assert_eq!(committed(&enter), Some(shown(&before).as_str()));
+        assert!(
+            f.press(&mut peer, special(SpecialKey::Enter))
+                .commit
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn keypad_uses_applied_settings_and_observations_do_not_edit_candidates() {
     use kanade_mozc::NumpadCharacterForm::{DirectInput, FullWidth};
     let mut f = fixture();

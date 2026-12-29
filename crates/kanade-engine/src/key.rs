@@ -38,26 +38,20 @@ impl<C: ConversionEngine> Engine<C> {
         self.observe_input(session, input, context.surrounding_available)?;
 
         let was_composing = !session.snapshot.preedit.segments.is_empty();
-        // A passed keypad event is only an observation, even during a
-        // composition. Preserve the displayed selection and leave the
-        // one physical keystroke to the application. Resolve stale
-        // frontend ownership from the worker's applied settings.
-        let pass_keypad = frontend::is_keypad(input)
-            && (key.passed_through || !self.key_policy(was_composing, false).would_consume(input));
+        // Resolve stale keypad ownership from the worker's applied settings.
+        let passed = key.passed_through
+            || (frontend::is_keypad(input)
+                && !self.key_policy(was_composing, false).would_consume(input));
         let open_live = session.live == live::State::Showing
             && same_context
-            && !key.passed_through
+            && !passed
             && (frontend::is_plain_space(input)
                 || (input.special() == SpecialKey::Henkan && input.modifiers == 0));
         if open_live {
             session.live = live::State::Idle;
-        } else if let Some((snapshot, automatic)) = self.preview_or_suggestion(
-            session,
-            input,
-            same_context,
-            key.passed_through,
-            pass_keypad,
-        )? {
+        } else if let Some((snapshot, automatic)) =
+            self.preview_or_suggestion(session, input, same_context, passed)?
+        {
             return self.reply(session, key.event_seq, snapshot, automatic);
         }
 
@@ -65,10 +59,8 @@ impl<C: ConversionEngine> Engine<C> {
         let history_delete = frontend::is_history_delete(input);
         let overlay = if history_delete {
             Some(self.delete_selected_history(session, key.passed_through)?)
-        } else if !key.passed_through {
-            self.candidate_key(session, input)?
         } else {
-            None
+            self.candidate_key(session, input)?
         };
         let navigating = overlay.is_some()
             && same_context
@@ -91,11 +83,8 @@ impl<C: ConversionEngine> Engine<C> {
                 consumed: true,
                 ..session.snapshot.clone()
             },
-            None => self.send_key(session, input, was_composing, key.passed_through)?,
+            None => self.send_key(session, input, was_composing)?,
         };
-        if key.passed_through && (snapshot.consumed || snapshot.commit.is_some()) {
-            return Err(Code::Unavailable);
-        }
         if !history_delete {
             self.commit_punctuation(session.id, input, &mut snapshot)?;
         }
@@ -108,7 +97,6 @@ impl<C: ConversionEngine> Engine<C> {
         }
         let prefer_initial = !was_converting
             && snapshot.converting
-            && !key.passed_through
             && !history_delete
             && !frontend::is_conversion_control(input)
             && input.special() != SpecialKey::Muhenkan
@@ -128,14 +116,11 @@ impl<C: ConversionEngine> Engine<C> {
         }
 
         let refinable = context.surrounding_available
-            && !key.passed_through
             && snapshot.converting
             && !snapshot.synthetic_preview
             && snapshot.commit.is_none();
         let mut reply = self.reply(session, key.event_seq, snapshot, session.automatic)?;
-        if !key.passed_through {
-            live::schedule(&self.settings, session, input, &mut reply);
-        }
+        live::schedule(&self.settings, session, input, &mut reply);
         if refinable {
             self.schedule_refinement(session, &mut reply, was_converting);
         }
@@ -148,10 +133,27 @@ impl<C: ConversionEngine> Engine<C> {
         input: &Key,
         same_context: bool,
         passed: bool,
-        pass_keypad: bool,
     ) -> Result<Option<(Snapshot, bool)>, Code> {
         if session.live == live::State::Showing {
-            return self.edit_live(session, input, same_context, passed || pass_keypad);
+            return self.edit_live(session, input, same_context, passed);
+        }
+        if passed {
+            // Mozc can consume even an unbound shortcut during composition.
+            // Keep the displayed selection without submitting or editing it.
+            let mut snapshot = if same_context {
+                session.snapshot.clone()
+            } else {
+                // A synthetic preview belongs only to its original app and scope.
+                session
+                    .preview_base
+                    .take()
+                    .unwrap_or_else(|| session.snapshot.clone())
+            };
+            snapshot.consumed = false;
+            if !same_context || (snapshot.suggesting && !self.suggestions_enabled(session)) {
+                self.refresh_choices(session, &snapshot);
+            }
+            return Ok(Some((snapshot, session.automatic)));
         }
         // Only Kanade knows the displayed order and page size. A reading,
         // a suggestion list or a single page has nowhere to move.
@@ -159,26 +161,15 @@ impl<C: ConversionEngine> Engine<C> {
             let composing = !session.snapshot.preedit.segments.is_empty();
             let can_page = session.displayed_page_size != 0
                 && session.choices.len() > session.displayed_page_size;
-            if passed || !composing || (input.special().is_page_key() && !can_page) {
+            if !composing || (input.special().is_page_key() && !can_page) {
                 let snapshot = Snapshot {
-                    consumed: composing && !passed,
+                    consumed: composing,
                     ..session.snapshot.clone()
                 };
                 return Ok(Some((snapshot, session.automatic)));
             }
         }
-        if pass_keypad || (same_context && passed && session.snapshot.synthetic_preview) {
-            // Only Kanade knows the preview. Asking Mozc about a shortcut
-            // would restore the worker's underlying candidate instead.
-            return Ok(Some((
-                Snapshot {
-                    consumed: false,
-                    ..session.snapshot.clone()
-                },
-                session.automatic,
-            )));
-        }
-        if !passed && let Some(action) = suggestions::action(session, input) {
+        if let Some(action) = suggestions::action(session, input) {
             return Ok(Some((self.apply_suggestion(session, action)?, false)));
         }
         Ok(None)
@@ -189,12 +180,9 @@ impl<C: ConversionEngine> Engine<C> {
         session: &mut Session,
         input: &Key,
         was_composing: bool,
-        passed: bool,
     ) -> Result<Snapshot, Code> {
         // An idle halfwidth Space belongs to the application.
-        if !was_composing
-            && (passed || (frontend::is_plain_space(input) && !self.input.fullwidth_idle_space()))
-        {
+        if !was_composing && frontend::is_plain_space(input) && !self.input.fullwidth_idle_space() {
             return Ok(Snapshot::default());
         }
         let snapshot = self.dispatch_key(session, input, &session.preceding)?;
