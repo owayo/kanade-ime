@@ -103,6 +103,14 @@ fn settings_file(data: &Path) -> PathBuf {
 fn learning_file(data: &Path) -> PathBuf {
     data.join("kanade").join("learning.json")
 }
+fn bundled_dictionary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    #[cfg(target_os = "macos")]
+    let resources = exe.parent()?.parent()?.join("Resources");
+    #[cfg(not(target_os = "macos"))]
+    let resources = exe.parent()?;
+    Some(resources.join("dict/ipadic.hsd"))
+}
 /// Where the sentence search keeps its disposable profile: a directory of
 /// the data directory, which one engine uses at a time. An engine is ended
 /// from outside, at sign-out or by an update, and then removes nothing, so
@@ -136,10 +144,11 @@ fn open_stores(
         // thread cannot start.
         Ok(store) => Some(fatal(
             Event::FatalThread,
-            kanade_learn::service::LearningService::with_store(
+            kanade_learn::service::LearningService::with_dictionary_fallback(
                 store,
                 path,
                 data.join("dict/ipadic.hsd"),
+                bundled_dictionary(),
             ),
         )?),
         Err(_) => {

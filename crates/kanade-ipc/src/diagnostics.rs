@@ -125,6 +125,8 @@ pub enum Event {
     /// The learning store could not be read. The engine converts without
     /// Kanade's correction learning and leaves the file as it is.
     LearningStoreUnreadable,
+    /// The learning thread could not classify corrections. Choices still work.
+    CorrectionDictionaryUnreadable,
     FatalAlreadyRunning,
     FatalSocketDirectory,
     FatalConfiguration,
@@ -201,6 +203,7 @@ impl Event {
             Self::RecoveredFromPanic => "recovered-from-panic",
             Self::SettingsUnreadable => "settings-unreadable",
             Self::LearningStoreUnreadable => "learning-store-unreadable",
+            Self::CorrectionDictionaryUnreadable => "correction-dictionary-unreadable",
             Self::FatalAlreadyRunning => "fatal-already-running",
             Self::FatalSocketDirectory => "fatal-socket-directory",
             Self::FatalConfiguration => "fatal-configuration",

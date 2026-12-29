@@ -47,12 +47,19 @@ fn convert(client: &mut Client<Pipe>, editor: &mut Editor) -> bool {
 fn count(events: &[String], event: &str) -> usize {
     events.iter().filter(|line| *line == event).count()
 }
-/// The names of the events, without what they carry. An answer that came
-/// late and in time is left out: a loaded machine records some while a
-/// worker starts, and they change nothing of what happened.
-fn names(events: &[String]) -> Vec<&str> {
+/// Each engine checks the optional dictionary asynchronously, even if the
+/// worker cannot start. The learning log has its own single-event test.
+fn startup_events(events: &[String]) -> impl Iterator<Item = &str> {
     events
         .iter()
+        .map(String::as_str)
+        .filter(|event| *event != "correction-dictionary-unreadable")
+}
+
+/// Keep the startup sequence independent of slow successful calls.
+fn names(events: &[String]) -> Vec<&str> {
+    assert!(count(events, "correction-dictionary-unreadable") <= 1);
+    startup_events(events)
         .map(|event| event.split(' ').next().unwrap_or_default())
         .filter(|name| *name != "worker-call-slow")
         .collect()
@@ -87,10 +94,9 @@ fn an_engine_that_cannot_start_is_tried_again_and_each_exit_is_recorded() {
     );
     let events = supervisor.events();
     // The engine says why it could not start; the supervisor says how it
-    // ended and that it started it again. Nothing else is written.
-    assert!(events.len() >= 7, "{events:?}");
-    let (names, details): (Vec<_>, Vec<_>) = events[..7]
-        .iter()
+    // ended and that it started it again.
+    let (names, details): (Vec<_>, Vec<_>) = startup_events(&events)
+        .take(7)
         .map(|event| event.split_once(' ').unwrap_or((event, "")))
         .unzip();
     assert_eq!(

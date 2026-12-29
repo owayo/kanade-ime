@@ -41,6 +41,7 @@ Run-Native { python .github/scripts/bundled_model.py (Join-Path $payload models)
 foreach ($script in 'start-engine.ps1', 'setup-user.ps1', 'enable-profile.ps1', 'enable-tsumugi.ps1') {
     Copy-Item (Join-Path packaging/windows $script) $payload
 }
+Run-Native { python .github/scripts/bundled_dictionary.py $payload }
 Run-Native { python .github/scripts/windows-payload.py }
 Run-Native { python .github/scripts/installer_consent.py windows (Join-Path $payload kanade-ui.exe) artifacts/windows }
 & packaging/windows/build-icon.ps1 -Source assets/icons/app.png -Destination artifacts/windows/Kanade.ico

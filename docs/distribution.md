@@ -20,6 +20,8 @@ Windows の開発用チェックアウトでは、`install.bat` を実行する�
 
 配布 EXE を使う場合は、チェックアウトの外で `install.bat` と目的の EXE 1つだけを同じフォルダーに置いて実行できます。Windows では Tsumugi をインストール先の `models/` に、macOS では Kanade 内の設定アプリに配置します。インストール中にモデルのライセンスと端末内処理に同意すると、現在のユーザー用にモデルを検証し、AI 変換を有効にします。スキップした場合も[設定画面から有効にできます](usage.md#ローカルaiによる候補の並べ替え)。同梱モデルが替わらない版に更新したときは、並べ替えを有効にしていれば、Kanade がモデルを検証し直します。`install.bat` は `--accept-tsumugi-terms` を指定した場合にだけ検証の完了を待ちます。同梱モデルが替わった版に更新したときは、モデルを取り込み直すまで候補の並べ替えが働きません。その手順も同じページにあります。
 
+訂正学習用の `ipadic.hsd` と `THIRD_PARTY_LICENSES.md` は、Windows ではインストール先の `dict/`、macOS ではアプリの `Contents/Resources/dict/` に配置します。両ファイルの SHA-256 を [辞書の固定情報](../locks/dictionary.lock.toml) と照合します。学習用のスレッドは起動時に利用者のデータディレクトリの辞書を優先し、開けなければ同梱版を試します。どちらも開けない場合は `correction-dictionary-unreadable` を一度記録します。
+
 ## macOS
 
 <a name="macos-プレビュー版のpkg"></a>

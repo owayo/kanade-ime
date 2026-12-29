@@ -138,6 +138,10 @@ fn generate(root: &Path, output: &Path) -> Result<()> {
         .protoc_executable(protoc_bin_vendored::protoc_bin_path()?)
         .out_dir(target)
         .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
+        .field_attribute(
+            "kanade.Management.correction_dictionary",
+            "#[serde(default)]",
+        )
         .field_attribute("kanade.Hello.management_only", "#[serde(default)]")
         .field_attribute("kanade.Welcome.space_event", "#[serde(default)]")
         .field_attribute("kanade.KeyPolicySummary.idle_space", "#[serde(default)]")

@@ -427,6 +427,15 @@ impl Administration {
             json: serde_json::to_string(&value)?,
             settings: settings as i32,
             learning: learning as i32,
+            correction_dictionary: match self
+                .learning
+                .as_ref()
+                .and_then(LearningService::dictionary_available)
+            {
+                Some(true) => StoreState::Read,
+                Some(false) => StoreState::Unreadable,
+                None => StoreState::Unspecified,
+            } as i32,
             settings_file: named(settings, self.settings_file()),
             learning_file: named(learning, self.learning_file()),
         })
@@ -666,6 +675,18 @@ fn learning_exclusion_pages_and_edits_do_not_enqueue_input_work() {
         matches!(admin.response(&missing, &tx).unwrap(), response::Body::Failure(error) if error.code() == failure::Code::Stale)
     );
     assert!(!path.exists());
+    // The failed deletion went through the learning thread, after dictionary startup.
+    let records = admin
+        .handle(
+            &Manage {
+                action: Action::ListLearning as i32,
+                ..Default::default()
+            },
+            &tx,
+        )
+        .unwrap();
+    assert_eq!(records.learning(), StoreState::Read);
+    assert_eq!(records.correction_dictionary(), StoreState::Unreadable);
     assert_eq!(
         ask(Action::BlockReading, r#""ｺｳｾｲ""#, 0).unwrap(),
         json!({"blocked":true})

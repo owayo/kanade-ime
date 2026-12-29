@@ -529,6 +529,7 @@ pub mod failure {
 }
 /// `settings` and `learning` describe the settings file and the learning store. Unspecified: an engine from before these fields.
 /// `settings_file` and `learning_file` name, as the engine opened it, a file it could not read and are empty otherwise.
+/// `correction_dictionary` is independent of the learning store. Unspecified while loading, without a store, or on an older engine.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Management {
@@ -542,6 +543,9 @@ pub struct Management {
     pub settings_file: ::prost::alloc::string::String,
     #[prost(string, tag = "5")]
     pub learning_file: ::prost::alloc::string::String,
+    #[prost(enumeration = "StoreState", tag = "6")]
+    #[serde(default)]
+    pub correction_dictionary: i32,
 }
 /// Replaces the displayed page only. Never carries a commit or a preedit change; the selected surface is unchanged.
 #[derive(serde::Serialize, serde::Deserialize)]

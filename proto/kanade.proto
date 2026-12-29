@@ -58,7 +58,8 @@ message Failure { enum Code { INVALID = 0; STALE = 1; SEQUENCE = 2; UNAVAILABLE 
 enum StoreState { STORE_STATE_UNSPECIFIED = 0; STORE_STATE_READ = 1; STORE_STATE_UNREADABLE = 2; }
 // `settings` and `learning` describe the settings file and the learning store. Unspecified: an engine from before these fields.
 // `settings_file` and `learning_file` name, as the engine opened it, a file it could not read and are empty otherwise.
-message Management { string json = 1; StoreState settings = 2; StoreState learning = 3; string settings_file = 4; string learning_file = 5; }
+// `correction_dictionary` is independent of the learning store. Unspecified while loading, without a store, or on an older engine.
+message Management { string json = 1; StoreState settings = 2; StoreState learning = 3; string settings_file = 4; string learning_file = 5; StoreState correction_dictionary = 6; }
 // Replaces the displayed page only. Never carries a commit or a preedit change; the selected surface is unchanged.
 message CandidateUpdate { Revision revision = 1; CandidatePage candidates = 2; bool pending = 3; RefinementOutcome refinement_outcome = 4; }
 message Response { oneof body { Welcome welcome = 1; KeyReply key = 2; bool ack = 3; Failure failure = 4; Management management = 5; CandidateUpdate candidates = 6; RuntimeStatus runtime_status = 7; } }

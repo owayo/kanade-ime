@@ -34,6 +34,7 @@ pub fn stage(root: &Path) -> Result<()> {
         stage.join("manifest.json"),
     )?;
     analyzer::package(root, &stage.join("kanade-project-analyzer.exe"), &stage)?;
+    dictionary::package(root, &stage)?;
     notices::collect(root, &stage)?;
     for (source, name) in [
         ("LICENSE", "LICENSE"),
