@@ -25,11 +25,13 @@ use objc2::{
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSButton,
     NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags,
-    NSEventType, NSImage, NSImageNameStatusAvailable, NSMenu, NSMenuItem, NSPanel, NSScreen,
+    NSEventType, NSImage, NSImageNameStatusAvailable, NSMarkedClauseSegmentAttributeName, NSMenu,
+    NSMenuItem, NSPanel, NSScreen, NSUnderlineStyle, NSUnderlineStyleAttributeName,
     NSWindowStyleMask, NSWorkspace, NSWorkspaceOpenConfiguration,
 };
 use objc2_foundation::{
-    NSAttributedString, NSBundle, NSNotFound, NSObject, NSPoint, NSRange, NSRect, NSSize, NSString,
+    NSAttributedString, NSBundle, NSMutableAttributedString, NSNotFound, NSNumber, NSObject,
+    NSPoint, NSRange, NSRect, NSSize, NSString,
 };
 use objc2_input_method_kit::{IMKInputController, IMKServer};
 use std::{
@@ -670,6 +672,53 @@ impl CandidateDocument for NativeDocument<'_> {
         self.controller.hide();
     }
 }
+
+fn marked_text(preedit: &Preedit) -> Retained<NSAttributedString> {
+    let text = NSString::from_str(&ipc::surface(preedit));
+    // Build the attributes before calling the client. If AppKit rejects one,
+    // fall back to the plain reading style without repeating a document edit.
+    if preedit.segments.iter().any(|segment| segment.focused)
+        && let Some(marked) = guarded(|| {
+            let marked = NSMutableAttributedString::initWithString(
+                NSMutableAttributedString::alloc(),
+                &text,
+            );
+            let mut start = 0;
+            for (index, segment) in preedit.segments.iter().enumerate() {
+                let length = ipc::utf16_len(&segment.value) as usize;
+                if length == 0 {
+                    continue;
+                }
+                let range = NSRange::new(start, length);
+                let style = if segment.focused {
+                    NSUnderlineStyle::Thick
+                } else {
+                    NSUnderlineStyle::Single
+                };
+                // Both AppKit attributes take NSNumber values. Each range is
+                // measured in the same UTF-16 string given to the client.
+                unsafe {
+                    marked.addAttribute_value_range(
+                        NSMarkedClauseSegmentAttributeName,
+                        &NSNumber::new_usize(index),
+                        range,
+                    );
+                    marked.addAttribute_value_range(
+                        NSUnderlineStyleAttributeName,
+                        &NSNumber::new_isize(style.bits()),
+                        range,
+                    );
+                }
+                start += length;
+            }
+            Some(marked.into_super())
+        })
+    {
+        return marked;
+    }
+    NSAttributedString::initWithString(NSAttributedString::alloc(), &text)
+}
+
 impl Document for NativeDocument<'_> {
     fn apply(&mut self, reply: &KeyReply) -> bool {
         if !self.can_write() {
@@ -694,9 +743,7 @@ impl Document for NativeDocument<'_> {
                     if !self.is_current() || IsSecureEventInputEnabled() {
                         return;
                     }
-                    let text = NSString::from_str(&ipc::surface(preedit));
-                    let attributed =
-                        NSAttributedString::initWithString(NSAttributedString::alloc(), &text);
+                    let attributed = marked_text(preedit);
                     let _: () = msg_send![self.sender,setMarkedText:&*attributed,selectionRange:NSRange::new(preedit.cursor_utf16 as usize,0),replacementRange:NSRange::new(NSNotFound as usize,0)];
                 }
             }))
@@ -932,6 +979,60 @@ pub fn run() -> Result<()> {
         drop(server);
         Ok(())
     })
+}
+
+#[cfg(test)]
+#[test]
+fn marked_text_tracks_segment_focus_in_utf16() {
+    autoreleasepool(|_| {
+        for focus in [None, Some(0), Some(1)] {
+            let preedit = Preedit {
+                segments: ["今日は🌸", "晴れです"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, value)| Segment {
+                        value: value.into(),
+                        focused: Some(index) == focus,
+                        ..Default::default()
+                    })
+                    .collect(),
+                cursor_utf16: 9,
+            };
+            let marked = marked_text(&preedit);
+            assert_eq!(marked.string().to_string(), ipc::surface(&preedit));
+            for (index, span) in [NSRange::new(0, 5), NSRange::new(5, 4)]
+                .into_iter()
+                .enumerate()
+            {
+                let mut range = NSRange::default();
+                let underline = unsafe {
+                    marked.attribute_atIndex_effectiveRange(
+                        NSUnderlineStyleAttributeName,
+                        span.location,
+                        &mut range,
+                    )
+                };
+                if let Some(focus) = focus {
+                    let style = if index == focus {
+                        NSUnderlineStyle::Thick
+                    } else {
+                        NSUnderlineStyle::Single
+                    };
+                    assert_eq!(range, span);
+                    assert_eq!(
+                        underline
+                            .unwrap()
+                            .downcast_ref::<NSNumber>()
+                            .unwrap()
+                            .integerValue(),
+                        style.bits()
+                    );
+                } else {
+                    assert!(underline.is_none());
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]

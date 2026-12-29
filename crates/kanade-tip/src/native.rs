@@ -314,6 +314,7 @@ struct Shared {
     retry_after: Rc<Cell<Option<Instant>>>,
     observed: RefCell<ipc::Context>,
     attribute: Cell<u32>,
+    target_attribute: Cell<u32>,
     ui_manager: RefCell<Option<ITfUIElementMgr>>,
     ui_element: RefCell<Option<(u32, ITfUIElement)>>,
     page: RefCell<ipc::CandidatePage>,
@@ -354,6 +355,7 @@ impl Shared {
             retry_after: Rc::default(),
             observed: RefCell::new(ipc::Context::default()),
             attribute: Cell::new(0),
+            target_attribute: Cell::new(0),
             ui_manager: RefCell::new(None),
             ui_element: RefCell::new(None),
             page: RefCell::new(ipc::CandidatePage::default()),
@@ -1416,9 +1418,13 @@ impl ITfTextInputProcessorEx_Impl for Tip_Impl {
         }
         if let Ok(categories) = unsafe {
             CoCreateInstance::<_, ITfCategoryMgr>(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)
-        } && let Ok(atom) = unsafe { categories.RegisterGUID(&attributes::ATTRIBUTE) }
-        {
-            self.shared.attribute.set(atom);
+        } {
+            let register =
+                |guid: &GUID| unsafe { categories.RegisterGUID(guid) }.unwrap_or_default();
+            self.shared.attribute.set(register(&attributes::INPUT));
+            self.shared
+                .target_attribute
+                .set(register(&attributes::TARGET));
         }
         self.shared.tid.set(tid);
         if let Ok(mut slot) = self.shared.manager.try_borrow_mut() {
@@ -2002,10 +2008,8 @@ impl ITfDisplayAttributeProvider_Impl for Tip_Impl {
         Ok(attributes::Enumerator::new().into())
     }
     fn GetDisplayAttributeInfo(&self, guid: *const GUID) -> Result<ITfDisplayAttributeInfo> {
-        if guid.is_null() || unsafe { *guid } != attributes::ATTRIBUTE {
-            return Err(E_INVALIDARG.into());
-        }
-        Ok(attributes::Attribute::new().into())
+        let guid = unsafe { guid.as_ref() }.ok_or(E_INVALIDARG)?;
+        attributes::Attribute::lookup(*guid)
     }
 }
 #[implement(ITfCompositionSink)]
@@ -2581,6 +2585,8 @@ impl ApplyEdit {
         let text = ipc::surface(&preedit);
         if !text.is_empty() {
             let range = write_composition(&self.shared, &self.context, cookie, &text, false)?;
+            // Styling is best effort once SetText succeeds.
+            let _ = attributes::apply(&self.shared, &self.context, cookie, &range, &preedit);
             if self.shared.composition_was_terminated() {
                 return Ok(());
             }
@@ -2734,13 +2740,6 @@ fn write_composition(
     }
     if shared.composition_was_terminated() {
         return Ok(range);
-    }
-    if !commit
-        && shared.attribute.get() != 0
-        && let Ok(property) = unsafe { context.GetProperty(&GUID_PROP_ATTRIBUTE) }
-    {
-        let value = windows::Win32::System::Variant::VARIANT::from(shared.attribute.get() as i32);
-        let _ = unsafe { property.SetValue(cookie, &range, &value) };
     }
     if commit {
         end_at_caret(&composition, &range, cookie)?;

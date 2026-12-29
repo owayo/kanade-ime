@@ -666,6 +666,38 @@ impl Host {
         Ok(())
     }
 
+    fn display_ranges(&self) -> Result<Vec<(i32, i32, i32)>> {
+        unsafe {
+            let property = self.context.GetProperty(&GUID_PROP_ATTRIBUTE)?;
+            let document = self.context.GetStart(self.owner_cookie)?;
+            document
+                .cast::<ITfRangeACP>()?
+                .SetExtent(0, self.store.end())?;
+            let mut ranges = None;
+            property.EnumRanges(self.owner_cookie, &mut ranges, &document)?;
+            let ranges = ranges.ok_or_else(failure)?;
+            let mut result = Vec::new();
+            loop {
+                let mut slot = [None];
+                let mut fetched = 0;
+                ranges.Next(&mut slot, &mut fetched)?;
+                let Some(range) = slot[0].take() else {
+                    return Ok(result);
+                };
+                let (mut start, mut length) = (0, 0);
+                range
+                    .cast::<ITfRangeACP>()?
+                    .GetExtent(&mut start, &mut length)?;
+                let value = property.GetValue(self.owner_cookie, &range)?;
+                if value.Anonymous.Anonymous.vt == VT_EMPTY {
+                    continue;
+                }
+                assert_eq!(value.Anonymous.Anonymous.vt, VT_I4);
+                result.push((start, length, value.Anonymous.Anonymous.Anonymous.lVal));
+            }
+        }
+    }
+
     fn composition_ranges(&self) -> Result<Vec<(i32, i32)>> {
         unsafe {
             let views = self
@@ -1511,6 +1543,7 @@ enum Reply {
     UnackedCompose,
     ConvertedWithoutAck,
     Converted,
+    Segments(usize),
     CommitConverted,
     CommitDisplayed(&'static str),
     Cancel,
@@ -1792,6 +1825,7 @@ fn reply_to_policy(
                 Reply::Compose
                     | Reply::PrivateCompose
                     | Reply::Converted
+                    | Reply::Segments(_)
                     | Reply::CommitAndCompose
                     | Reply::Restore
                     | Reply::UnackedCompose
@@ -1835,15 +1869,31 @@ fn reply_to_policy(
                     revision: key.revision,
                     event_seq: key.event_seq,
                     consumed: commit || composing || step == Reply::Cancel,
-                    preedit: composing.then(|| Preedit {
-                        segments: vec![ipc::Segment {
-                            reading: reading.into(),
-                            value: surface.into(),
-                            value_utf16: width,
-                            ..Default::default()
-                        }],
-                        cursor_utf16: width,
-                    }),
+                    preedit: if let Reply::Segments(focus) = step {
+                        Some(Preedit {
+                            segments: [("きょうははな", "今日は🌸"), ("はれです", "晴れです")]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, (reading, value))| ipc::Segment {
+                                    reading: reading.into(),
+                                    value: value.into(),
+                                    value_utf16: ipc::utf16_len(value),
+                                    focused: focus == i,
+                                })
+                                .collect(),
+                            cursor_utf16: 9,
+                        })
+                    } else {
+                        composing.then(|| Preedit {
+                            segments: vec![ipc::Segment {
+                                reading: reading.into(),
+                                value: surface.into(),
+                                value_utf16: width,
+                                ..Default::default()
+                            }],
+                            cursor_utf16: width,
+                        })
+                    },
                     commit: commit.then(|| ipc::Commit {
                         value: match step {
                             Reply::CommitConverted => "漢字",
@@ -4612,6 +4662,117 @@ fn display_attribute_clears_when_the_field_becomes_protected() -> Result<()> {
                 dispatch_pending();
             }
             host.check_up(0x0d, false)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn display_attributes_are_enumerable_and_resolvable_by_guid() -> Result<()> {
+    with_host(|host| unsafe {
+        let provider: ITfDisplayAttributeProvider = host.tip.to_interface();
+        let attributes = provider.EnumDisplayAttributeInfo()?;
+        let mut slots = [None, None, None];
+        let mut fetched = 0;
+        attributes.Next(&mut slots, &mut fetched)?;
+        assert_eq!(fetched, 2);
+        let input = slots[0].take().ok_or_else(failure)?.GetGUID()?;
+        let target = slots[1].take().ok_or_else(failure)?.GetGUID()?;
+        assert_ne!(input, target);
+        for (guid, kind, bold) in [
+            (input, TF_ATTR_INPUT, false),
+            (target, TF_ATTR_TARGET_CONVERTED, true),
+        ] {
+            let info = provider.GetDisplayAttributeInfo(&guid)?;
+            assert_eq!(info.GetGUID()?, guid);
+            let mut value = TF_DISPLAYATTRIBUTE::default();
+            info.GetAttributeInfo(&mut value)?;
+            assert_eq!(value.bAttr, kind);
+            assert_eq!(value.lsStyle, TF_LS_SOLID);
+            assert_eq!(value.fBoldLine.as_bool(), bold);
+        }
+        attributes.Reset()?;
+        attributes.Skip(1)?;
+        let copy = attributes.Clone()?;
+        for enumerator in [attributes, copy] {
+            enumerator.Next(&mut slots[..1], &mut fetched)?;
+            assert_eq!(fetched, 1);
+            assert_eq!(slots[0].take().ok_or_else(failure)?.GetGUID()?, target);
+            enumerator.Next(&mut slots[..1], &mut fetched)?;
+            assert_eq!(fetched, 0);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn display_attributes_follow_segment_focus_in_utf16() -> Result<()> {
+    with_host(|host| {
+        // Test activation supplies the two display atoms without installing the TIP.
+        host.tip.shared.attribute.set(1);
+        host.tip.shared.target_attribute.set(2);
+        let server = serve_keys(
+            &[
+                Reply::Compose,
+                Reply::Segments(0),
+                Reply::Segments(1),
+                Reply::Segments(0),
+                Reply::Compose,
+                Reply::Commit,
+            ],
+            None,
+            &[
+                SpecialKey::None,
+                SpecialKey::Space,
+                SpecialKey::Right,
+                SpecialKey::Left,
+                SpecialKey::Escape,
+                SpecialKey::Enter,
+            ],
+        )?;
+        press(&host.tip, &host.context, starter()?)?;
+        assert_eq!(host.display_ranges()?, [(2, 1, 1)]);
+        for (vk, first, second) in [(0x20, 2, 1), (0x27, 1, 2), (0x25, 2, 1)] {
+            press(&host.tip, &host.context, vk)?;
+            assert_eq!(host.composition_ranges()?, [(2, 9)]);
+            assert_eq!(host.display_ranges()?, [(2, 5, first), (7, 4, second)]);
+        }
+        press(&host.tip, &host.context, 0x1b)?;
+        assert_eq!(host.display_ranges()?, [(2, 1, 1)]);
+        press(&host.tip, &host.context, 0x0d)?;
+        host.check_display_attribute(VT_EMPTY)?;
+        host.tip.shared.client.borrow_mut().take();
+        finish(server)
+    })
+}
+
+#[test]
+fn display_attributes_missing_atoms_still_allow_edit_and_commit() -> Result<()> {
+    for input in [0, 1] {
+        with_host(|host| {
+            host.tip.shared.attribute.set(input);
+            let server = serve(&[
+                Reply::Segments(0),
+                Reply::CommitDisplayed("今日は🌸晴れです"),
+            ])?;
+            press(&host.tip, &host.context, starter()?)?;
+            if input == 0 {
+                host.check_display_attribute(VT_EMPTY)?;
+            } else {
+                assert_eq!(host.display_ranges()?, [(2, 9, 1)]);
+            }
+            press(&host.tip, &host.context, 0x0d)?;
+            assert!(
+                host.store
+                    .text
+                    .borrow()
+                    .iter()
+                    .copied()
+                    .eq("AB今日は🌸晴れです".encode_utf16())
+            );
+            host.check_display_attribute(VT_EMPTY)?;
+            host.tip.shared.client.borrow_mut().take();
+            finish(server)
         })?;
     }
     Ok(())
