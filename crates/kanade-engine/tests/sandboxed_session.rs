@@ -106,6 +106,40 @@ fn project(folder: &Path) -> Arc<kanade_indexer::Catalog> {
     Arc::new(Catalog::load(folder).unwrap())
 }
 
+/// Where the system does not tell the program of a connection, it may be any
+/// that the user excluded.
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn an_unknown_program_learns_only_where_nothing_is_excluded() {
+    for (excluded, learned) in [(vec![], 1), (vec!["excluded".to_owned()], 0)] {
+        let temp = tempfile::tempdir().unwrap();
+        let learning = LearningService::start(
+            temp.path().join("learning.json"),
+            temp.path().join("absent.hsd"),
+        )
+        .unwrap();
+        let worker = Mozc::start(&kanade_mozc::default_worker(), temp.path()).unwrap();
+        let mut engine = Engine::new(worker, Some(learning.clone()));
+        engine.configure(Config {
+            learning_excluded_apps: excluded,
+            ..Default::default()
+        });
+        let unknown = Origin::Desktop {
+            program: Some(String::new()),
+        };
+        let mut frontend = Frontend::open(&mut engine, unknown);
+        assert_eq!(frontend.policy.enabled, learned == 1);
+        let offered = values(&frontend.keys(&mut engine, "kami "));
+        let commit = frontend.keys(&mut engine, "3").commit.unwrap();
+        assert_eq!(commit.value, offered[2]);
+        learning.flush().unwrap();
+        assert_eq!(
+            learning.read(|store| store.records().count()),
+            Some(learned)
+        );
+    }
+}
+
 #[test]
 #[ignore = "requires the locked worker; make contract"]
 fn a_sandboxed_session_neither_gets_nor_adds_what_the_user_typed_elsewhere() {
@@ -132,7 +166,7 @@ fn a_sandboxed_session_neither_gets_nor_adds_what_the_user_typed_elsewhere() {
     });
     engine.set_projects(project(&temp.path().join("projects")));
 
-    let mut typing = Frontend::open(&mut engine, Origin::Desktop);
+    let mut typing = Frontend::open(&mut engine, Origin::default());
     let offered = values(&typing.keys(&mut engine, "kami "));
     let (first, chosen) = (offered[0].clone(), offered[2].clone());
     let commit = typing.keys(&mut engine, "3").commit.unwrap();
@@ -141,7 +175,7 @@ fn a_sandboxed_session_neither_gets_nor_adds_what_the_user_typed_elsewhere() {
     assert_eq!(learned.as_array().unwrap().len(), 1);
 
     // What a new session of the desktop is given shows what there is to get.
-    let mut desktop = Frontend::open(&mut engine, Origin::Desktop);
+    let mut desktop = Frontend::open(&mut engine, Origin::default());
     assert_eq!(desktop.policy.excluded_apps, ["excluded"]);
     assert!(desktop.policy.enabled);
     assert!(values(&desktop.keys(&mut engine, "kami")).contains(&chosen));
@@ -160,6 +194,6 @@ fn a_sandboxed_session_neither_gets_nor_adds_what_the_user_typed_elsewhere() {
     assert!(!values(&sandbox.keys(&mut engine, "kanade ")).contains(&"奏IME".into()));
     assert_eq!(recorded(), learned);
     // Nor has the sandbox changed what the desktop is given.
-    let mut desktop = Frontend::open(&mut engine, Origin::Desktop);
+    let mut desktop = Frontend::open(&mut engine, Origin::default());
     assert_eq!(values(&desktop.keys(&mut engine, "kami "))[0], chosen);
 }

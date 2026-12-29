@@ -515,7 +515,7 @@ pub fn serve(path: &Path, worker: &Path, data: &Path) -> anyhow::Result<()> {
     }
     engine.set_reranker(Some(Box::new(llm.service())));
     engine.set_calendar(crate::dates::Calendar::local());
-    engine.configure(in_force);
+    engine.configure(in_force.follow_links());
     engine.set_projects(projects);
     #[cfg(unix)]
     let listener = fatal(Event::FatalListener, UnixListener::bind(path))?;
@@ -851,10 +851,12 @@ fn serve_connection(
     let origin = if stream.peer_is_sandboxed() {
         Origin::Sandbox
     } else {
-        Origin::Desktop
+        Origin::Desktop {
+            program: stream.peer_program(),
+        }
     };
     #[cfg(unix)]
-    let origin = Origin::Desktop;
+    let origin = Origin::default();
     // Transfer ownership directly to the waiting connection. A buffered
     // welcome could be dropped after recv_timeout without closing its session.
     let (reply, response) = mpsc::sync_channel(0);
@@ -1026,7 +1028,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(0);
         drop(rx);
         let admitted = Instant::now() + ipc::QUEUE_TIMEOUT;
-        let work = Work::Open(hello, Origin::Desktop, admitted, tx);
+        let work = Work::Open(hello, Origin::default(), admitted, tx);
         turn(
             &mut engine,
             Ok(work),
@@ -1076,7 +1078,7 @@ mod tests {
         // work, as it does while that thread replaces a worker.
         let (tx, rx) = mpsc::sync_channel(1);
         let expired = Instant::now() - Duration::from_millis(1);
-        let work = Work::Open(hello, Origin::Desktop, expired, tx);
+        let work = Work::Open(hello, Origin::default(), expired, tx);
         turn(
             &mut engine,
             Ok(work),
@@ -1092,7 +1094,7 @@ mod tests {
         // One that is taken up in time is opened as before.
         let (tx, rx) = mpsc::sync_channel(1);
         let deadline = Instant::now() + ipc::QUEUE_TIMEOUT;
-        let work = Work::Open(hello, Origin::Desktop, deadline, tx);
+        let work = Work::Open(hello, Origin::default(), deadline, tx);
         turn(
             &mut engine,
             Ok(work),
@@ -1916,7 +1918,7 @@ mod tests {
             };
             let (tx, rx) = mpsc::sync_channel(1);
             let deadline = Instant::now() + ipc::QUEUE_TIMEOUT;
-            self.turn(Work::Open(hello, Origin::Desktop, deadline, tx));
+            self.turn(Work::Open(hello, Origin::default(), deadline, tx));
             let welcome = rx.try_recv().unwrap().unwrap();
             self.connection = welcome.connection;
             self.revision = Revision {
@@ -2104,7 +2106,7 @@ mod tests {
                 queue
                     .try_send(Work::Open(
                         Hello::for_input(),
-                        Origin::Desktop,
+                        Origin::default(),
                         Instant::now() + QUEUE_TIMEOUT,
                         reply.clone(),
                     ))

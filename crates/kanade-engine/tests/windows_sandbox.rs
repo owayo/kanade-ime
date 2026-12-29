@@ -136,6 +136,7 @@ fn a_settings_program_inside_an_app_container_manages_nothing() {
     let engine = Engine::start_copy(
         &place(engine_binary(), "kanade-engine.exe"),
         "sandboxed-settings",
+        "",
     );
     // The stand-in has the name and the place of the settings program.
     let settings = place(stand_in_binary(), "kanade-ui.exe");
@@ -230,6 +231,54 @@ fn an_app_container_gets_nothing_that_was_typed_elsewhere() {
             status.unwrap().code().map(|code| code as u32)
         };
         assert_eq!(found, Some(expected), "events: {:?}", engine.events());
+    }
+}
+
+/// An application can be installed in a folder named after its version and
+/// started through a link to that folder. It then calls itself by the link.
+/// An exclusion of the path it had two versions ago holds all the same: the
+/// engine compares the path that the system has for the process as well.
+#[test]
+#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+fn an_exclusion_holds_for_a_later_version_that_is_started_through_a_link() {
+    let folder = tempfile::tempdir().unwrap();
+    // The system tells paths without short names, which a temporary folder
+    // may have in its own.
+    let root = std::fs::canonicalize(folder.path()).unwrap();
+    let root = root.to_str().unwrap().trim_start_matches(r"\\?\");
+    let installed = folder.path().join("1.2.3");
+    std::fs::create_dir(&installed).unwrap();
+    let engine_copy = installed.join("kanade-engine.exe");
+    std::fs::copy(engine_binary(), &engine_copy).unwrap();
+    std::fs::copy(stand_in_binary(), installed.join("tool.exe")).unwrap();
+    let linked = Command::new("cmd")
+        .args(["/d", "/c", "mklink", "/J"])
+        .args([&folder.path().join("current"), &installed])
+        .stdout(std::process::Stdio::null())
+        .status();
+    assert!(linked.unwrap().success());
+    // Where the application learns, the word is suggested and comes first.
+    // Elsewhere it keeps the place it had when it was chosen, and the engine
+    // says that the application does not learn: a frontend from before this
+    // comparison would not find itself among the exclusions.
+    let (learns, excluded) = (100 + 1 + 2 + 4, 300 + 4);
+    for (entry, started, expected) in [
+        (format!(r"{root}\other\tool.exe"), "current", learns),
+        (format!(r"{root}\1.0.0\tool.exe"), "current", excluded),
+        ("tool.exe".into(), "current", excluded),
+        // The other way round: the link is excluded, and the program started
+        // where it is.
+        (format!(r"{root}\current\tool.exe"), "1.2.3", excluded),
+        (format!(r"{root}\current\tool"), "1.2.3", excluded),
+    ] {
+        let settings =
+            format!("use_dictionary_suggest = false\nlearning_excluded_apps = ['{entry}']\n");
+        let engine = Engine::start_copy(&engine_copy, "linked", &settings);
+        let (_other, chosen) = choose_elsewhere(&engine, &engine_copy);
+        let result = Command::new(folder.path().join(started).join("tool.exe"))
+            .args(["look", &engine.endpoint, "kanade-engine.exe", &chosen])
+            .status();
+        assert_eq!(result.unwrap().code(), Some(expected), "{entry}");
     }
 }
 

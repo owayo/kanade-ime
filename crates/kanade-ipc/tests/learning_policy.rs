@@ -102,6 +102,40 @@ fn all_known_apps_are_normal_except_exclusions_and_unknown_identities() {
         Privacy::Unknown
     );
 }
+/// An update moves many a Windows program to a folder named after its version.
+#[cfg(windows)]
+#[test]
+fn an_exclusion_outlives_an_update_of_the_program() {
+    let privacy = |excluded: &str| {
+        let client = Client::connect(wire(policy(true, &[excluded]), vec![])).unwrap();
+        client.privacy_for_app(r"C:\Apps\chat\app-4.36.9\chat.exe")
+    };
+    for excluded in [
+        r"C:\Apps\chat\app-4.36.9\chat.exe",
+        r"C:\Apps\chat\app-4.35.126\chat.exe",
+        "chat.exe",
+    ] {
+        assert_eq!(privacy(excluded), Privacy::Unknown, "{excluded}");
+    }
+    for excluded in [r"C:\Apps\mail\app-4.36.9\chat.exe", "mail.exe"] {
+        assert_eq!(privacy(excluded), Privacy::Normal, "{excluded}");
+    }
+    // The frontend runs in the application. An exclusion can also name the
+    // program by the path that the system has for this process.
+    let own = std::env::current_exe().unwrap();
+    let own = own.file_name().unwrap().to_str().unwrap();
+    assert_eq!(privacy(own), Privacy::Unknown);
+}
+#[cfg(not(windows))]
+#[test]
+fn an_exclusion_names_one_identity_in_full() {
+    let excluded = ["com.example.Chat-1.2"];
+    let client = Client::connect(wire(policy(true, &excluded), vec![])).unwrap();
+    assert_eq!(client.privacy_for_app(excluded[0]), Privacy::Unknown);
+    for app in ["com.example.Chat-1.3", "com.example.chat-1.2", "Chat-1.2"] {
+        assert_eq!(client.privacy_for_app(app), Privacy::Normal, "{app}");
+    }
+}
 /// The engine learns a choice as made in the field of the last key, unless
 /// it is told what the field is now. Older engines cannot be told.
 #[test]

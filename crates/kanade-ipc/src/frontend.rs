@@ -336,9 +336,18 @@ impl<T: Transport> Client<T> {
             self.policy
         }
     }
+    /// What a field of `app` is to this engine, unless the field is stricter.
+    /// On Windows a frontend runs inside the application, whose program can
+    /// have another path besides the one it was started with. An exclusion of
+    /// either holds.
     pub fn privacy_for_app(&self, app: &str) -> Privacy {
         let allowed = if let Some(policy) = &self.learning_policy {
-            policy.enabled && learning_app_allowed(app, &policy.excluded_apps)
+            #[cfg(windows)]
+            let excluded = !policy.excluded_apps.is_empty()
+                && learning_app_excluded(crate::windows::own_program(), &policy.excluded_apps);
+            #[cfg(not(windows))]
+            let excluded = false;
+            policy.enabled && !excluded && learning_app_allowed(app, &policy.excluded_apps)
         } else {
             // Older engines still publish an allowlist. An absent new policy
             // must never make their scope broader.

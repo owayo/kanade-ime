@@ -7,6 +7,8 @@ mod generated {
     include!("generated/kanade.rs");
 }
 pub use generated::*;
+#[cfg(any(windows, test))]
+mod app;
 pub mod diagnostics;
 pub mod frontend;
 #[cfg(unix)]
@@ -216,13 +218,21 @@ pub fn learning_app_allowed(app: &str, excluded: &[String]) -> bool {
         && app.len() <= MAX_APP_BYTES
         && app.trim() == app
         && !app.chars().any(char::is_control)
-        && !excluded.iter().any(|value| {
-            if cfg!(windows) {
-                value.eq_ignore_ascii_case(app)
-            } else {
-                value == app
-            }
-        })
+        && !learning_app_excluded(app, excluded)
+}
+/// Whether one of the exclusions names this application. On Windows, where an
+/// application is the path of its program, an exclusion outlives an update
+/// that moves the program; see `app::names`. An application whose name cannot
+/// be told may be any of them.
+pub fn learning_app_excluded(app: &str, excluded: &[String]) -> bool {
+    if app.is_empty() {
+        return !excluded.is_empty();
+    }
+    #[cfg(windows)]
+    let names = app::names;
+    #[cfg(not(windows))]
+    let names = |entry: &str, app: &str| entry == app;
+    excluded.iter().any(|entry| names(entry, app))
 }
 
 impl Hello {

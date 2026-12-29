@@ -100,6 +100,8 @@ unsafe extern "system" {
         name: *mut u16,
         len: *mut u32,
     ) -> i32;
+    fn GetDriveTypeW(root: *const u16) -> u32;
+    fn GetLongPathNameW(path: *const u16, long: *mut u16, len: u32) -> u32;
     fn K32GetMappedFileNameW(
         process: Handle,
         address: *const c_void,
@@ -406,6 +408,64 @@ pub fn native_path_of(address: usize) -> io::Result<PathBuf> {
         .map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
+/// The program of `process` by the path that the system has for it, with
+/// short names written out. A process names itself by the path it was started
+/// with, and that may go through a link or a short name: the same program then
+/// has another name. Empty where the system does not tell: such a program may
+/// be any.
+fn program_of(process: Handle) -> String {
+    let Ok(path) = image_name(process, 0) else {
+        return String::new();
+    };
+    // Writing out a short name reads the folders on the way, and this can run
+    // on the thread that takes the keys. Every short name has this character.
+    if !path.contains('~') {
+        return path;
+    }
+    let mut long = vec![0u16; 32768];
+    let len =
+        unsafe { GetLongPathNameW(wide(&path).as_ptr(), long.as_mut_ptr(), long.len() as u32) }
+            as usize;
+    match long.get(..len) {
+        Some(long) if len != 0 => String::from_utf16(long).unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+/// The program that a full path leads to through a link or a short name, by
+/// the path that the system has for a process of it. None for a path that
+/// leads nowhere else, and for one that is not on a fixed drive: a share that
+/// does not answer would hold up the caller for long.
+pub fn linked_program(path: &str) -> Option<String> {
+    const FIXED: u32 = 3;
+    let path = path.trim_matches('"');
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let (drive, rest) = path.split_once(':')?;
+    let full = drive.len() == 1 && rest.starts_with(['\\', '/']);
+    if !full || unsafe { GetDriveTypeW(wide(&format!(r"{drive}:\")).as_ptr()) } != FIXED {
+        return None;
+    }
+    // An update may have removed the program, and an entry may leave out its
+    // extension. The link is then further up in the path.
+    let path = path.replace('/', r"\");
+    let mut known = Path::new(&path);
+    let mut gone = vec![];
+    let program = loop {
+        if let Ok(real) = std::fs::canonicalize(known) {
+            break gone.iter().rev().fold(real, |path, name| path.join(name));
+        }
+        gone.push(known.file_name()?);
+        known = known.parent()?;
+    };
+    let program = program.to_str()?;
+    let program = program.strip_prefix(r"\\?\").unwrap_or(program);
+    (!same_file_name(program, &path)).then(|| program.to_owned())
+}
+/// The program of this process, as `Pipe::peer_program` tells it of a peer.
+pub(crate) fn own_program() -> &'static str {
+    static OWN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OWN.get_or_init(|| program_of(unsafe { GetCurrentProcess() }))
+}
+
 /// Whether two paths name the same file as Windows compares file names:
 /// ordinally, ignoring case. A leading `\\?\` is not part of the name.
 fn same_file_name(first: &str, second: &str) -> bool {
@@ -647,8 +707,9 @@ pub struct Pipe {
     handle: Owned,
     completion: Completion,
     deadline: Option<Instant>,
-    /// The listener found the peer in a sandbox.
-    sandboxed: bool,
+    /// The process at the other end, as the listener verified it. Absent on a
+    /// frontend's end.
+    client: Option<Owned>,
 }
 impl Pipe {
     /// Duplicate the accepted handle so a concurrent close cannot cause a
@@ -659,11 +720,18 @@ impl Pipe {
         handle.try_clone_to_owned().map(PipeDisconnect)
     }
 
-    /// Whether the peer runs in a sandbox, as the listener found when it
-    /// accepted the connection. Always false on a frontend's end, whose peer
-    /// is the engine.
+    /// Whether the client of this connection runs in a sandbox. One whose
+    /// token cannot be read is not taken for more than that; it still converts.
     pub fn peer_is_sandboxed(&self) -> bool {
-        self.sandboxed
+        self.client
+            .as_ref()
+            .is_some_and(|client| sandboxed(client.0).unwrap_or(true))
+    }
+    /// The program of the client by the path that the system has for it. What
+    /// the client calls itself may be another path of the same program. Empty
+    /// where the system does not tell.
+    pub fn peer_program(&self) -> Option<String> {
+        Some(program_of(self.client.as_ref()?.0))
     }
 
     /// Management is restricted to the installed settings executable. Input hosts
@@ -729,7 +797,7 @@ impl Pipe {
             handle,
             completion: Completion::default(),
             deadline: Some(Instant::now() + crate::KEY_TIMEOUT),
-            sandboxed: false,
+            client: None,
         })
     }
     pub fn begin(&mut self, timeout: Duration) {
@@ -917,9 +985,7 @@ impl Listener {
             handle: connected,
             completion: Completion::default(),
             deadline: None,
-            // A peer whose token cannot be read is not taken for more than a
-            // sandboxed one. It still converts.
-            sandboxed: sandboxed(peer.0).unwrap_or(true),
+            client: Some(peer),
         })
     }
 }
@@ -1387,6 +1453,56 @@ mod tests {
         assert!(matches!(listener.accept(), Err(Refusal::Peer(_))));
         let _client = Pipe::connect_to(&name, &this_process()).unwrap();
         assert!(listener.accept().is_ok());
+    }
+    #[test]
+    fn a_link_leads_to_the_program_that_the_system_knows() {
+        let folder = std::env::temp_dir().join(format!("kanade-link-{}", std::process::id()));
+        let installed = folder.join("1.2.3");
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(installed.join("tool.exe"), "").unwrap();
+        let link = folder.join("current");
+        let linked = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .args([&link, &installed])
+            .stdout(std::process::Stdio::null())
+            .status();
+        let text = |path: PathBuf| {
+            path.to_str()
+                .unwrap()
+                .trim_start_matches(r"\\?\")
+                .to_owned()
+        };
+        // A temporary folder may have a short name in its own path.
+        let program = text(std::fs::canonicalize(installed.join("tool.exe")).unwrap());
+        let through = linked_program(&text(link.join("tool.exe")));
+        let quoted = linked_program(&format!("\"{}\"", text(link.join("tool.exe"))));
+        let plain = linked_program(&program);
+        let slashes = linked_program(&program.replace('\\', "/"));
+        // Neither is there, and both would be where the link leads to.
+        let gone = linked_program(&text(link.join("1.0").join("tool.exe")));
+        let short = linked_program(&text(link.join("tool")));
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(linked.unwrap().success());
+        assert_eq!(through.as_ref(), Some(&program));
+        assert_eq!(quoted.as_ref(), Some(&program));
+        assert_eq!((plain, slashes), (None, None));
+        let real = program.strip_suffix(r"\tool.exe").unwrap();
+        assert_eq!(gone, Some(format!(r"{real}\1.0\tool.exe")));
+        assert_eq!(short, Some(format!(r"{real}\tool")));
+        for elsewhere in [
+            "tool.exe",
+            r"\\server\share\tool.exe",
+            "",
+            "C:",
+            r"C:\",
+            "道具",
+        ] {
+            assert_eq!(linked_program(elsewhere), None, "{elsewhere}");
+        }
+        // This process, as the system tells it, without any short name.
+        let own = text(std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap());
+        assert!(same_file_name(own_program(), &own), "{}", own_program());
     }
     #[test]
     fn less_integrity_than_that_of_the_desktop_counts_as_a_sandbox() {

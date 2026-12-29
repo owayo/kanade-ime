@@ -21,3 +21,4 @@
 | 0017 | [Windows で異常終了の記録を残さない](0017-crash-records.md) | 採用 |
 | 0018 | [サンドボックスの中のアプリには変換だけを提供する](0018-sandboxed-hosts.md) | 採用 |
 | 0019 | [候補の選択に入力欄の種類を添える](0019-selection-privacy.md) | 採用 |
+| 0020 | [Windows の学習の除外を、更新で変わるパスにも効かせる](0020-windows-learning-exclusions.md) | 採用 |

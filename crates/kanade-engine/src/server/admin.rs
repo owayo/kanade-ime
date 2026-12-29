@@ -547,7 +547,7 @@ impl Administration {
         tx: &SyncSender<Work>,
     ) -> io::Result<Reach> {
         let (ack, done) = mpsc::sync_channel(1);
-        tx.send(Work::Configure(settings.clone(), ack))
+        tx.send(Work::Configure(settings.clone().follow_links(), ack))
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
         self.llm.set_enabled(settings.llm);
         *current = Settings {

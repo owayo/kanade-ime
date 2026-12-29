@@ -65,6 +65,11 @@ impl SettingsQuery {
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub learning_excluded_apps: Vec<String>,
+    /// The programs that exclusions lead to through a link or a short name,
+    /// by which the system knows them once they run. Not a setting: found
+    /// when the settings take force, by `follow_links`.
+    #[serde(skip)]
+    pub excluded_programs: Vec<String>,
     pub learning: bool,
     pub live_conversion: bool,
     pub live_delay_ms: u32,
@@ -130,6 +135,7 @@ impl Default for Config {
         let suggestions = SuggestionSettings::default();
         Self {
             learning_excluded_apps: vec![],
+            excluded_programs: vec![],
             learning: true,
             live_conversion: false,
             live_delay_ms: 300,
@@ -188,7 +194,39 @@ impl Config {
         }
     }
     pub fn learning_allowed(&self, app: &str) -> bool {
-        self.learning && kanade_ipc::learning_app_allowed(app, &self.learning_excluded_apps)
+        self.learning
+            && kanade_ipc::learning_app_allowed(app, &self.learning_excluded_apps)
+            && !kanade_ipc::learning_app_excluded(app, &self.excluded_programs)
+    }
+    /// Whether an exclusion names the program of a process, or leads to it.
+    pub fn learning_excluded(&self, program: &str) -> bool {
+        kanade_ipc::learning_app_excluded(program, &self.learning_excluded_apps)
+            || kanade_ipc::learning_app_excluded(program, &self.excluded_programs)
+    }
+    /// The exclusions as the user made them, and the programs they lead to.
+    pub fn exclusions(&self) -> impl Iterator<Item = &String> {
+        self.learning_excluded_apps
+            .iter()
+            .chain(&self.excluded_programs)
+    }
+    /// Finds the programs that exclusions lead to through a link or a short
+    /// name. This reads the disk and is not for the thread that takes keys. A
+    /// link that leads to a share which does not answer is not waited for: its
+    /// entry then holds for the path as written.
+    pub fn follow_links(mut self) -> Self {
+        self.excluded_programs.clear();
+        #[cfg(windows)]
+        if !self.learning_excluded_apps.is_empty() {
+            let entries = self.learning_excluded_apps.clone();
+            let (found, programs) = std::sync::mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                let linked = |entry: &String| kanade_ipc::windows::linked_program(entry);
+                let _ = found.send(entries.iter().filter_map(linked).collect());
+            });
+            let patience = std::time::Duration::from_secs(1);
+            self.excluded_programs = programs.recv_timeout(patience).unwrap_or_default();
+        }
+        self
     }
     /// Input and suggestion settings that the conversion worker must apply.
     pub fn input(&self) -> InputSettings {

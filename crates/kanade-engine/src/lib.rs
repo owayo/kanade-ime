@@ -174,16 +174,43 @@ struct Session {
 }
 /// Where a connection comes from. The server learns this from the system; a
 /// frontend has no say in it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Origin {
     /// An application of the desktop, or the macOS input method, which serves
     /// every application.
-    #[default]
-    Desktop,
+    Desktop {
+        /// The program of the connecting application by the path that the
+        /// system has for it, which need not be the one it calls itself by.
+        /// Empty if the system does not tell it. Only on Windows, where a
+        /// frontend runs inside the application, is there one to ask for.
+        program: Option<String>,
+    },
     /// A process in a sandbox. It converts, and gets nothing that the user
     /// typed or registered elsewhere: such a process is kept from reading the
     /// user's files, and is not to learn of them from here.
     Sandbox,
+}
+impl Default for Origin {
+    fn default() -> Self {
+        Self::Desktop { program: None }
+    }
+}
+impl Origin {
+    /// Whether the settings let Kanade learn from `app`, as this connection
+    /// calls its application.
+    fn may_learn(&self, app: &str, settings: &config::Config) -> bool {
+        settings.learning_allowed(app) && self.learns(settings)
+    }
+    /// The same whatever the connection calls its application.
+    fn learns(&self, settings: &config::Config) -> bool {
+        settings.learning
+            && match self {
+                Self::Desktop { program } => program
+                    .as_deref()
+                    .is_none_or(|program| !settings.learning_excluded(program)),
+                Self::Sandbox => false,
+            }
+    }
 }
 pub struct Engine<C> {
     spellings: &'static english::Spellings,
@@ -276,7 +303,7 @@ impl<C: ConversionEngine> Engine<C> {
             }
             if session.snapshot.suggesting
                 && (settings.input().suggestions != self.input.suggestions
-                    || !settings.learning_allowed(&session.app))
+                    || !session.origin.may_learn(&session.app, &settings))
             {
                 session.choices.clear();
                 session.suggestion_selected = false;
@@ -286,7 +313,7 @@ impl<C: ConversionEngine> Engine<C> {
             {
                 visible.history_reading = None;
             }
-            if !settings.learning_allowed(&session.app) {
+            if !session.origin.may_learn(&session.app, &settings) {
                 session.selection_intents.clear();
                 session.frozen = None;
                 session.detector.cancel();
@@ -389,7 +416,7 @@ impl<C: ConversionEngine> Engine<C> {
         }
     }
     pub fn open(&mut self, hello: &Hello) -> Result<Welcome, Code> {
-        self.open_from(hello, Origin::Desktop)
+        self.open_from(hello, Origin::default())
     }
     /// Opens a session for a connection from `origin`.
     pub fn open_from(&mut self, hello: &Hello, origin: Origin) -> Result<Welcome, Code> {
@@ -426,7 +453,7 @@ impl<C: ConversionEngine> Engine<C> {
                 pending: None,
                 snapshot: Snapshot::default(),
                 candidate_revision: 0,
-                origin,
+                origin: origin.clone(),
                 displayed_page_size: 0,
                 detector: Detector::default(),
                 visible: None,
@@ -449,14 +476,16 @@ impl<C: ConversionEngine> Engine<C> {
             version,
             connection,
             learning_apps: vec![],
-            learning_policy: Some(match origin {
-                Origin::Desktop => LearningPolicy {
-                    enabled: self.settings.learning,
-                    excluded_apps: self.settings.learning_excluded_apps.clone(),
-                },
+            learning_policy: Some(LearningPolicy {
+                // An older frontend compares whole paths. It would not find
+                // itself among the exclusions, and is told outright.
+                enabled: origin.learns(&self.settings),
                 // Which applications the user has and excludes is not for a
                 // sandbox either.
-                Origin::Sandbox => LearningPolicy::default(),
+                excluded_apps: match origin {
+                    Origin::Desktop { .. } => self.settings.exclusions().cloned().collect(),
+                    Origin::Sandbox => vec![],
+                },
             }),
             // Before the first key: who owns a Space with nothing composed.
             key_policy: Some(self.key_policy(false, false)),
@@ -603,10 +632,10 @@ impl<C: ConversionEngine> Engine<C> {
         // for none, which makes its fields unknown ones and keeps the terms
         // of every project from it.
         let app = match session.origin {
-            Origin::Desktop => context.app.as_str(),
+            Origin::Desktop { .. } => context.app.as_str(),
             Origin::Sandbox => "",
         };
-        if privacy == Privacy::Normal && !self.settings.learning_allowed(app) {
+        if privacy == Privacy::Normal && !session.origin.may_learn(app, &self.settings) {
             privacy = Privacy::Unknown;
         }
         if privacy == Privacy::Password {
@@ -660,7 +689,7 @@ impl<C: ConversionEngine> Engine<C> {
         {
             privacy = session.privacy;
         }
-        if !self.settings.learning_allowed(&session.app) {
+        if !session.origin.may_learn(&session.app, &self.settings) {
             privacy = privacy.stricter(Privacy::Unknown);
         }
         session.privacy = session.privacy.stricter(privacy);
@@ -809,7 +838,7 @@ impl<C: ConversionEngine> Engine<C> {
             let now = self.started.elapsed().as_millis() as u64;
             let allowed = self.settings.learning
                 && pending.privacy == Privacy::Normal
-                && self.settings.learning_allowed(&session.app);
+                && session.origin.may_learn(&session.app, &self.settings);
             let corrections = session.detector.confirmed(
                 receipt,
                 session.revision.context,

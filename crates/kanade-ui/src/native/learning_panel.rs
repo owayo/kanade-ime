@@ -3,6 +3,29 @@ use super::*;
 use gpui::{Entity, Focusable};
 use kanade_engine::config::LearningExclusionsEdit;
 
+/// How an application is named here. On Windows it is a program, by its path
+/// or its file name; see `kanade_ipc::learning_app_excluded`.
+#[cfg(windows)]
+mod words {
+    pub(super) const FIELD: &str = "実行ファイルのパスかファイル名";
+    pub(super) const HOW: Option<&str> = Some(
+        "アプリは、実行ファイルのフルパスか、ファイル名（notepad.exe など）で指定します。フォルダー名に付いた版番号（1.2.3 など）が更新で変わっても、除外は続きます。ファイル名だけなら、同じ名前のアプリすべてが対象です。",
+    );
+}
+#[cfg(not(windows))]
+mod words {
+    pub(super) const FIELD: &str = "学習しないアプリのID";
+    pub(super) const HOW: Option<&str> = None;
+}
+/// What names the application that the user chose as a file, or what to tell
+/// the user where nothing does.
+#[cfg(windows)]
+use crate::chosen_program::name as chosen_app;
+#[cfg(target_os = "macos")]
+fn chosen_app(path: &std::path::Path) -> Result<String, &'static str> {
+    macos::application_id(path).ok_or("アプリを選んでください。")
+}
+
 pub(super) struct Editor {
     epoch: u64,
     previous: Vec<String>,
@@ -92,7 +115,7 @@ impl Settings {
         )
     }
     fn learning_app_field(value: String, cx: &mut Context<Self>) -> Entity<TextField> {
-        let field = cx.new(|cx| TextField::new("学習しないアプリのID", value, cx));
+        let field = cx.new(|cx| TextField::new(words::FIELD, value, cx));
         cx.observe(&field, |this, _, cx| {
             if let Some(editor) = &mut this.learning_editor {
                 editor.reviewed = None;
@@ -184,7 +207,7 @@ impl Settings {
             self.learning_editor = None;
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     fn choose_learning_app(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = &self.learning_editor else {
             return;
@@ -206,15 +229,17 @@ impl Settings {
                 _ => None,
             };
             let app = if let Some(path) = path {
-                cx.background_executor()
-                    .spawn(async move { macos::application_id(&path) })
-                    .await
+                let app = cx.background_executor();
+                Some(app.spawn(async move { chosen_app(&path) }).await)
             } else {
                 None
             };
             let _ = view.update(cx, |this, cx| {
                 this.learning_busy = false;
-                if let Some(app) = app
+                if let Some(Err(reason)) = app {
+                    this.status = reason.into();
+                }
+                if let Some(Ok(app)) = app
                     && this.learning_editor.as_ref().is_some_and(|editor| {
                         editor.epoch == epoch
                             && !editor.frozen
@@ -252,6 +277,9 @@ impl Settings {
                 return section("学習しないアプリ").child(body.child("除外一覧を確認しています。"));
             }
             let editable = self.ready();
+            if let Some(how) = words::HOW {
+                body = body.child(div().text_sm().text_color(rgb(MUTED)).child(how));
+            }
             body = body.children(editor.fields.iter().map(|field| {
                 let id = field.entity_id();
                 div()
@@ -282,7 +310,11 @@ impl Settings {
                 div().flex().gap_2().flex_wrap().child(
                     button(
                         "add-learning-app",
-                        "IDの入力欄を追加",
+                        if cfg!(windows) {
+                            "入力欄を追加"
+                        } else {
+                            "IDの入力欄を追加"
+                        },
                         "除外アプリの入力欄を追加する",
                     )
                     .inactive(!editable || editor.fields.len() >= 64)
@@ -305,7 +337,7 @@ impl Settings {
                     })),
                 ),
             );
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             {
                 body = body.child(
                     button(

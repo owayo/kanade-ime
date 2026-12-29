@@ -358,9 +358,12 @@ impl Engine {
         engine.wait_for_start(1);
         engine
     }
-    /// Starts a copy of the engine, whose neighbours are not those of the build.
-    pub fn start_copy(program: &Path, name: &str) -> Self {
+    /// Starts a copy of the engine, whose neighbours are not those of the
+    /// build, with these settings.
+    pub fn start_copy(program: &Path, name: &str, settings: &str) -> Self {
         let (label, data) = (label(name), tempfile::tempdir().unwrap());
+        std::fs::create_dir_all(data.path().join("kanade")).unwrap();
+        std::fs::write(data.path().join("kanade/settings.toml"), settings).unwrap();
         let command = program_command(program, &label, data.path());
         let mut engine = Self::spawn(command, &label, data);
         engine.wait_for_start(1);
