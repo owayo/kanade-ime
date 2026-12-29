@@ -2811,8 +2811,8 @@ fn reentry_lost_reply_shows_hint_and_the_next_success_clears_it() -> Result<()> 
 
 #[test]
 fn reentry_deactivate_during_conversion_end() -> Result<()> {
-    // Enter commits the conversion. The half/full-width key and a taskbar
-    // click both switch to direct input and finish the reading.
+    // Enter, the half/full-width key and a taskbar click each request one
+    // commit, even if writing the result reenters Deactivate.
     for key in [Some(0x0d), Some(0xf3), None] {
         with_hint_host(|host| unsafe {
             let manager: ITfThreadMgr =
@@ -2835,12 +2835,11 @@ fn reentry_deactivate_during_conversion_end() -> Result<()> {
             )?;
             let button = item.button().to_interface::<ITfLangBarItemButton>();
             host.tip.button.replace(Some(item));
-            let enter = key == Some(0x0d);
-            let server = if enter {
-                serve(&[Reply::Converted, Reply::CommitConverted])?
-            } else {
-                serve(&[Reply::Converted])?
-            };
+            let server = serve_keys(
+                &[Reply::Converted, Reply::CommitConverted],
+                None,
+                &[SpecialKey::None, SpecialKey::Enter],
+            )?;
             press(&host.tip, &host.context, starter()?)?;
             assert_eq!(host.composition_ranges()?, [(2, 2)]);
 
@@ -2868,14 +2867,13 @@ fn reentry_deactivate_during_conversion_end() -> Result<()> {
             assert!(host.tip.shared.client.borrow().is_none());
             assert!(host.composition_ranges()?.is_empty());
             assert_eq!(host.store.ends.get(), 1);
-            let expected = if enter { "AB漢字" } else { "ABかんじ" };
             assert!(
                 host.store
                     .text
                     .borrow()
                     .iter()
                     .copied()
-                    .eq(expected.encode_utf16())
+                    .eq("AB漢字".encode_utf16())
             );
             assert_eq!(HINTS.get(), 0);
             finish(server)
@@ -3602,7 +3600,11 @@ fn model_preview_notifies_once_with_fresh_handles_unless_focus_left() -> Result<
             shared
                 .ui_manager
                 .replace(Some(notifications.to_interface()));
-            let server = serve(&[Reply::Candidates, Reply::ModelPreview])?;
+            let server = serve(if leave {
+                &[Reply::Candidates, Reply::ModelPreview, Reply::Commit]
+            } else {
+                &[Reply::Candidates, Reply::ModelPreview]
+            })?;
             press(&host.tip, &host.context, starter()?)?;
             if leave {
                 let owner = shared.clone();
@@ -3619,6 +3621,7 @@ fn model_preview_notifies_once_with_fresh_handles_unless_focus_left() -> Result<
             if leave {
                 assert_eq!(*notifications.events.borrow(), [first, ("end", None)]);
                 assert!(shared.page.borrow().items.is_empty());
+                assert_eq!(String::from_utf16_lossy(&host.store.text.borrow()), "AB字");
             } else {
                 let handle = ipc::CandidateHandle {
                     candidate_revision: 2,
@@ -4268,14 +4271,106 @@ fn edit_recovery_after_owner_termination() -> Result<()> {
 #[test]
 fn edit_recovery_preserves_owner_changes_on_focus_loss() -> Result<()> {
     for changed in [false, true] {
-        let expected = if changed { "AB漢C" } else { "ABかんじ" };
-        check_display_end(&[Reply::Converted], expected, |host| {
+        let (steps, expected): (&[Reply], _) = if changed {
+            (&[Reply::Converted], "AB漢C")
+        } else {
+            (&[Reply::Converted, Reply::CommitConverted], "AB漢字")
+        };
+        check_display_end(steps, expected, |host| {
             assert!(*host.store.text.borrow() == [65, 66, '漢' as u16, '字' as u16]);
             if changed {
                 replace_mark_tail(host)?;
             }
             let keys: ITfKeyEventSink = host.tip.to_interface();
             unsafe { keys.OnSetFocus(false) }
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn focus_loss_finishes_the_reading_when_the_commit_cannot_be_obtained() -> Result<()> {
+    for steps in [
+        &[Reply::Converted, Reply::Stall][..],
+        &[Reply::Converted, Reply::Lose],
+        &[Reply::ConvertedWithoutAck],
+    ] {
+        FAIL_ACK.set(matches!(steps, [Reply::ConvertedWithoutAck]));
+        check_display_end(steps, "ABかんじ", |host| {
+            let keys: ITfKeyEventSink = host.tip.to_interface();
+            unsafe { keys.OnSetFocus(false)? };
+            assert_eq!(HELLOS.get(), 1);
+            assert_eq!(START_PROBES.get(), 0);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn focus_loss_skips_the_held_reading_if_the_field_becomes_protected() -> Result<()> {
+    FAIL_ACK.set(true);
+    check_display_end(&[Reply::ConvertedWithoutAck], "AB漢字", |host| {
+        let store = host.store.clone();
+        host.store.callback.set(Some((
+            DuringEdit::AfterReadLock,
+            Box::new(move || {
+                store.set_scope(IS_PASSWORD);
+                Ok(())
+            }),
+        )));
+        let keys: ITfKeyEventSink = host.tip.to_interface();
+        unsafe { keys.OnSetFocus(false) }
+    })
+}
+
+#[test]
+fn focus_loss_rechecks_privacy_and_skips_unconverted_suggestions() -> Result<()> {
+    for (steps, scope, expected) in [
+        (&[Reply::Converted][..], IS_PASSWORD, "AB漢字"),
+        (
+            &[Reply::Converted, Reply::PrivateCommit],
+            IS_PRIVATE,
+            "AB字",
+        ),
+        (&[Reply::Suggestion], IS_DEFAULT, "ABじ"),
+    ] {
+        check_display_end(steps, expected, |host| {
+            let reads = host.store.preceding_reads.get();
+            host.store.set_scope(scope);
+            let events: ITfThreadMgrEventSink = host.tip.to_interface();
+            unsafe { events.OnSetFocus(None, &host.context.GetDocumentMgr()?)? };
+            assert_eq!(host.store.preceding_reads.get(), reads);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn focus_loss_rejects_an_empty_reply_or_a_failed_write_without_retry() -> Result<()> {
+    for (reply, expected) in [(Reply::Decline, "ABかんじ"), (Reply::Commit, "AB漢字")] {
+        with_host(|host| {
+            let server = serve_edits(
+                if reply == Reply::Decline {
+                    &[Reply::Converted, Reply::Decline]
+                } else {
+                    &[Reply::Converted, Reply::Commit]
+                },
+                Some(2),
+            )?;
+            press(&host.tip, &host.context, starter()?)?;
+            if reply == Reply::Commit {
+                host.store.refusal.set(Some(Refusal::SetText));
+            }
+            let keys: ITfKeyEventSink = host.tip.to_interface();
+            unsafe { keys.OnSetFocus(false)? };
+            assert_eq!(host.store.ends.get(), 1);
+            assert_eq!(
+                String::from_utf16_lossy(&host.store.text.borrow()),
+                expected
+            );
+            finish(server)
         })?;
     }
     Ok(())
@@ -5595,8 +5690,12 @@ fn check_preceding_text(text: Vec<u16>, expected: Option<&str>) -> Result<()> {
         let shared = &host.tip.shared;
         assert!(shared.connect(false) == Connection::Attached);
         assert!(
-            refresh_scope(shared, &host.context, FieldScope::Ordinary, true)
-                == FieldScope::Ordinary
+            refresh_scope(
+                shared,
+                &host.context,
+                FieldScope::Ordinary,
+                ScopeRead::Surrounding
+            ) == FieldScope::Ordinary
         );
         let observed = shared.observed.borrow();
         assert_eq!(observed.privacy, Privacy::Normal as i32);

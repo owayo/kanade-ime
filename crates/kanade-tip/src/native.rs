@@ -415,8 +415,7 @@ impl Shared {
         };
         editing.manager.replace(manager);
         let mut doc = NativeDocument {
-            accept_displayed: false,
-            live_preview: false,
+            purpose: EditPurpose::Key,
             editing: &editing,
             shared: self.clone(),
         };
@@ -451,14 +450,28 @@ impl Shared {
             && editing.attached()
         {
             let mut doc = NativeDocument {
-                accept_displayed: false,
-                live_preview: false,
+                purpose: EditPurpose::Finish,
                 editing,
                 shared: self.clone(),
             };
-            refresh_scope(self, &editing.context, editing.field, false);
-            if editing.attached() {
-                client.finish(&mut doc);
+            // A preview can have no candidate page. A suggestion, on the
+            // other hand, must not turn an unconverted reading into a choice.
+            let commit_conversion = self.preedit.borrow().reading_cursor().is_none()
+                && !client.is_held()
+                && !client.needs_transport();
+            let read = if commit_conversion {
+                ScopeRead::Conversion
+            } else {
+                ScopeRead::Field
+            };
+            let field = refresh_scope(self, &editing.context, editing.field, read);
+            if editing.attached() && !editing.terminated.get() {
+                if commit_conversion && field != FieldScope::Bypass {
+                    let context = self.observed.borrow().clone();
+                    client.commit_for_source_change(context, &mut doc);
+                } else {
+                    client.finish(&mut doc);
+                }
             }
         }
         self.clear_document();
@@ -668,7 +681,7 @@ impl Shared {
         // A refused read lock must not tear down an acknowledged mark. Check
         // scope before connecting, then use the current Welcome to read context.
         let previous = self.field.get();
-        let Some(field) = try_refresh_scope(self, context, limit, false) else {
+        let Some(field) = try_refresh_scope(self, context, limit, ScopeRead::Field) else {
             self.field.set(previous);
             return false;
         };
@@ -687,7 +700,7 @@ impl Shared {
             self.report_outage(context);
             return true;
         }
-        let Some(field) = try_refresh_scope(self, context, field, true) else {
+        let Some(field) = try_refresh_scope(self, context, field, ScopeRead::Surrounding) else {
             self.field.set(field);
             return false;
         };
@@ -1012,7 +1025,7 @@ impl Shared {
             self.tid.get(),
             &context,
             FieldScope::Ordinary,
-            false,
+            ScopeRead::Field,
         );
         if !current() {
             return;
@@ -1044,7 +1057,9 @@ impl Shared {
                 if !current() || doc.editing.leaving.get() || doc.editing.terminated.get() {
                     return;
                 }
-                doc.live_preview = page.live_delay_ms != 0;
+                if page.live_delay_ms != 0 {
+                    doc.purpose = EditPurpose::LivePreview;
+                }
                 match client.poll_with_preview(&page, doc) {
                     Ok(result) => {
                         if let Some(update) = result.page_to_show(&page, expired) {
@@ -1087,7 +1102,8 @@ impl Shared {
             .as_ref()
             .map_or(self.focus_epoch.get(), |e| e.focus_epoch);
         let previous = self.field.get();
-        let Some(field) = try_refresh_scope(self, &context, FieldScope::Ordinary, false) else {
+        let Some(field) = try_refresh_scope(self, &context, FieldScope::Ordinary, ScopeRead::Field)
+        else {
             self.field.set(previous);
             return false;
         };
@@ -1410,7 +1426,12 @@ impl Tip_Impl {
             self.shared.tested.set(Some(tested));
             return Ok(tested.decision != KeyTest::Passed);
         }
-        let field = refresh_scope(&self.shared, context, FieldScope::Ordinary, false);
+        let field = refresh_scope(
+            &self.shared,
+            context,
+            FieldScope::Ordinary,
+            ScopeRead::Field,
+        );
         if field == FieldScope::Bypass {
             self.shared.suspend_secure();
             self.shared.tested.set(Some(TestedKey {
@@ -1448,7 +1469,9 @@ impl Tip_Impl {
             if let Some(key) = key
                 && !self.shared.can_start_offline()
             {
-                if refresh_scope(&self.shared, context, field, true) == FieldScope::Bypass {
+                if refresh_scope(&self.shared, context, field, ScopeRead::Surrounding)
+                    == FieldScope::Bypass
+                {
                     self.shared.suspend_secure();
                 } else {
                     let configurable = (ipc::frontend::is_plain_space(&key)
@@ -1530,7 +1553,7 @@ impl Tip_Impl {
                 self.shared.tid.get(),
                 context,
                 FieldScope::Ordinary,
-                false,
+                ScopeRead::Field,
             )
             .unwrap_or(FieldScope::Private)
         };
@@ -1612,7 +1635,7 @@ impl Tip_Impl {
                 .replace(Some((epoch, context.clone())));
         }
         let refresh = |limit| {
-            let field = try_refresh_scope(&self.shared, context, limit, true);
+            let field = try_refresh_scope(&self.shared, context, limit, ScopeRead::Surrounding);
             if !self.shared.focus_current(Some(context), epoch) {
                 return Err(false);
             }
@@ -1690,7 +1713,9 @@ impl Shared {
             let drop_on_loss = claimed_in_queue
                 || (matches!(delivery, Delivery::Starter)
                     && client.would_consume(&key, Privacy::Unknown));
-            doc.accept_displayed = matches!(delivery, Delivery::Queued) && is_enter(&key);
+            if matches!(delivery, Delivery::Queued) && is_enter(&key) {
+                doc.purpose = EditPurpose::QueuedEnter;
+            }
             let result = if matches!(delivery, Delivery::Down)
                 && (key.special == SpecialKey::Space as i32 || ipc::frontend::is_keypad(&key))
             {
@@ -1877,9 +1902,16 @@ fn is_enter(key: &Key) -> bool {
     key.special == SpecialKey::Enter as i32 && key.modifiers == 0 && key.text.is_empty()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditPurpose {
+    Key,
+    QueuedEnter,
+    LivePreview,
+    Finish,
+}
+
 struct NativeDocument<'a> {
-    accept_displayed: bool,
-    live_preview: bool,
+    purpose: EditPurpose,
     editing: &'a Editing,
     shared: Rc<Shared>,
 }
@@ -1930,7 +1962,9 @@ impl Document for NativeDocument<'_> {
     fn apply(&mut self, reply: &KeyReply) -> bool {
         if self.editing.terminated.get()
             || (self.editing.leaving.get()
-                && (self.shared.departing.borrow().is_none() || !self.editing.attached()))
+                && ((self.purpose != EditPurpose::Finish
+                    && self.shared.departing.borrow().is_none())
+                    || !self.editing.attached()))
             || self.shared.field.get() == FieldScope::Bypass
         {
             return false;
@@ -1940,6 +1974,15 @@ impl Document for NativeDocument<'_> {
         self.editing
             .policy
             .set(reply.key_policy.unwrap_or_default());
+        if self.purpose == EditPurpose::Finish
+            && reply.commit.as_ref().is_none_or(|c| c.value.is_empty())
+        {
+            // An empty Enter reply must not delete the mark. Reject this
+            // reply and finish only the previously acknowledged reading.
+            let reading = ipc::reading(&self.shared.preedit.borrow());
+            self.finish_reading(&reading);
+            return false;
+        }
         if reply.commit.is_none()
             && reply.preedit.as_ref().is_none_or(|p| p.segments.is_empty())
             && self
@@ -1958,7 +2001,7 @@ impl Document for NativeDocument<'_> {
         let edit: ITfEditSession = ApplyEdit {
             shared: self.shared.clone(),
             context: self.editing.context.clone(),
-            live_preview: self.live_preview,
+            purpose: self.purpose,
             reply: reply.clone(),
             _guard: ModuleGuard::new(),
         }
@@ -1995,7 +2038,7 @@ impl Document for NativeDocument<'_> {
     fn finish_reading(&mut self, reading: &str) -> bool {
         let writable = self.shared.field.get() != FieldScope::Bypass;
         let surface;
-        let text = if self.accept_displayed {
+        let text = if self.purpose == EditPurpose::QueuedEnter {
             surface = ipc::surface(&self.shared.preedit.borrow());
             &surface
         } else {
@@ -2038,7 +2081,12 @@ impl EndEdit {
 impl ITfEditSession_Impl for EndEdit_Impl {
     fn DoEditSession(&self, cookie: u32) -> Result<()> {
         if let Ok(range) = unsafe { self.composition.GetRange() } {
+            // The store may change its scope after releasing the read lock,
+            // including while the frontend is waiting for a commit.
             if let Some((surface, reading)) = &self.finish
+                && unsafe { range.GetContext() }
+                    .and_then(|context| classify_field(&context, cookie, &range))
+                    .is_ok_and(|field| field != FieldScope::Bypass)
                 && range_matches(&range, cookie, surface)
             {
                 if surface != reading {
@@ -2065,7 +2113,7 @@ fn range_matches(range: &ITfRange, cookie: u32, surface: &str) -> bool {
 struct ApplyEdit {
     shared: Rc<Shared>,
     context: ITfContext,
-    live_preview: bool,
+    purpose: EditPurpose,
     reply: KeyReply,
     _guard: ModuleGuard,
 }
@@ -2076,11 +2124,17 @@ impl ITfEditSession_Impl for ApplyEdit_Impl {
         // replacement or deletion. A new mark after a commit has no prior text.
         let mark = self.shared.composition.borrow().clone();
         if let Some(mark) = mark {
-            let surface = ipc::surface(&self.shared.preedit.borrow());
-            if !range_matches(&unsafe { mark.GetRange()? }, cookie, &surface) {
+            let range = unsafe { mark.GetRange()? };
+            if self.purpose == EditPurpose::Finish
+                && classify_field(&self.context, cookie, &range)? < self.shared.field.get()
+            {
                 return Err(TF_E_COMPOSITION_REJECTED.into());
             }
-        } else if self.live_preview {
+            let surface = ipc::surface(&self.shared.preedit.borrow());
+            if !range_matches(&range, cookie, &surface) {
+                return Err(TF_E_COMPOSITION_REJECTED.into());
+            }
+        } else if matches!(self.purpose, EditPurpose::LivePreview | EditPurpose::Finish) {
             return Err(TF_E_COMPOSITION_REJECTED.into());
         }
         if let Some(commit) = &self.reply.commit {
@@ -2250,13 +2304,20 @@ fn write_composition(
     }
     Ok(range)
 }
+#[derive(PartialEq, Eq)]
+enum ScopeRead {
+    Field,
+    Surrounding,
+    Conversion,
+}
+
 #[implement(ITfEditSession)]
 struct ScopeEdit {
     shared: Option<Rc<Shared>>,
     field: Cell<FieldScope>,
     context: ITfContext,
     limit: FieldScope,
-    read_text: bool,
+    read: ScopeRead,
     _guard: ModuleGuard,
 }
 impl ITfEditSession_Impl for ScopeEdit_Impl {
@@ -2274,7 +2335,21 @@ impl ITfEditSession_Impl for ScopeEdit_Impl {
         if count != 1 {
             return Err(failure());
         }
-        let field = classify_field(&self.context, cookie, &range)?.min(self.limit);
+        let mut field = classify_field(&self.context, cookie, &range)?.min(self.limit);
+        if self.read == ScopeRead::Conversion && field != FieldScope::Bypass {
+            // Check the departing mark before sending Enter. ApplyEdit checks
+            // it again under the write lock in case the host changed it.
+            let shared = self.shared.as_ref().ok_or_else(failure)?;
+            let mark = shared.composition.borrow().clone().ok_or_else(failure)?;
+            let range = unsafe { mark.GetRange()? };
+            field = field.min(classify_field(&self.context, cookie, &range)?);
+            if field != FieldScope::Bypass {
+                let surface = ipc::surface(&shared.preedit.borrow());
+                if !range_matches(&range, cookie, &surface) {
+                    return Err(TF_E_COMPOSITION_REJECTED.into());
+                }
+            }
+        }
         self.field.set(field);
         let Some(shared) = self.shared.as_ref() else {
             return Ok(());
@@ -2297,7 +2372,7 @@ impl ITfEditSession_Impl for ScopeEdit_Impl {
                 .and_then(|c| c.as_ref().map(|c| c.privacy_for_app(app)))
                 .unwrap_or(Privacy::Unknown)
         });
-        if self.read_text && observed.privacy() == Privacy::Normal {
+        if self.read == ScopeRead::Surrounding && observed.privacy() == Privacy::Normal {
             let before = if let Some(composition) =
                 shared.composition.try_borrow().ok().and_then(|c| c.clone())
             {
@@ -2477,18 +2552,18 @@ fn refresh_scope(
     shared: &Rc<Shared>,
     context: &ITfContext,
     limit: FieldScope,
-    read_text: bool,
+    read: ScopeRead,
 ) -> FieldScope {
-    try_refresh_scope(shared, context, limit, read_text).unwrap_or(FieldScope::Bypass)
+    try_refresh_scope(shared, context, limit, read).unwrap_or(FieldScope::Bypass)
 }
 
 fn try_refresh_scope(
     shared: &Rc<Shared>,
     context: &ITfContext,
     limit: FieldScope,
-    read_text: bool,
+    read: ScopeRead,
 ) -> Option<FieldScope> {
-    let field = query_scope(Some(shared), shared.tid.get(), context, limit, read_text);
+    let field = query_scope(Some(shared), shared.tid.get(), context, limit, read);
     shared.field.set(field.unwrap_or(FieldScope::Bypass));
     field
 }
@@ -2498,14 +2573,14 @@ fn query_scope(
     tid: u32,
     context: &ITfContext,
     limit: FieldScope,
-    read_text: bool,
+    read: ScopeRead,
 ) -> Option<FieldScope> {
     let edit = windows_core::ComObject::new(ScopeEdit {
         shared: shared.cloned(),
         field: Cell::new(FieldScope::Bypass),
         context: context.clone(),
         limit,
-        read_text,
+        read,
         _guard: ModuleGuard::new(),
     });
     let result = unsafe {
