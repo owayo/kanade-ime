@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -122,12 +123,14 @@ fn generate_mozc(src: &Path, target: &Path) -> Result<()> {
         .compile_protos(&protos, &[src])?;
     Ok(())
 }
-fn generate(root: &Path) -> Result<()> {
+const IPC_GENERATED: &str = "crates/kanade-ipc/src/generated";
+
+fn generate(root: &Path, output: &Path) -> Result<()> {
     generate_mozc(
         &root.join("third_party/mozc/src"),
-        &root.join(mozc::GENERATED),
+        &output.join(mozc::GENERATED),
     )?;
-    let target = root.join("crates/kanade-ipc/src/generated");
+    let target = output.join(IPC_GENERATED);
     fs::create_dir_all(&target)?;
     prost_build::Config::new()
         .protoc_executable(protoc_bin_vendored::protoc_bin_path()?)
@@ -156,6 +159,37 @@ fn generate(root: &Path) -> Result<()> {
         .compile_protos(&[root.join("proto/kanade.proto")], &[root.join("proto")])?;
     Ok(())
 }
+fn generated_files(dir: &Path) -> Result<BTreeSet<OsString>> {
+    fs::read_dir(dir)
+        .with_context(|| format!("cannot read generated files in {}", dir.display()))?
+        .map(|file| Ok(file?.file_name()))
+        .collect()
+}
+
+fn verify_generated(root: &Path) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    generate(root, temp.path())?;
+    for dir in [mozc::GENERATED, IPC_GENERATED] {
+        let mut files = generated_files(&root.join(dir))?;
+        for name in generated_files(&temp.path().join(dir))? {
+            let path = Path::new(dir).join(&name);
+            ensure!(
+                files.remove(&name)
+                    && fs::read(root.join(&path))? == fs::read(temp.path().join(&path))?,
+                "missing or outdated generated file {}. Run `cargo xtask generate`",
+                path.display()
+            );
+        }
+        if let Some(name) = files.first() {
+            bail!(
+                "unexpected generated file {}",
+                Path::new(dir).join(name).display()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn verify(root: &Path) -> Result<()> {
     let lock: toml::Value = toml::from_str(&fs::read_to_string(root.join(mozc::LOCK))?)?;
     let src = root.join("third_party/mozc");
@@ -183,7 +217,7 @@ fn verify(root: &Path) -> Result<()> {
             "proto hash mismatch: {path}"
         );
     }
-    Ok(())
+    verify_generated(root)
 }
 fn windows_tool_path(path: &str) -> String {
     let path = if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
@@ -542,7 +576,7 @@ fn task() -> Result<()> {
         ),
         Some("bundle-macos") => package::macos(&root, std::env::args().any(|a| a == "--debug")),
         Some("stage-windows") => windows_package::stage(&root),
-        Some("generate") => generate(&root),
+        Some("generate") => generate(&root, &root),
         Some("lock") => lock(&root),
         Some("mozc-latest") => {
             println!("{}", mozc::latest(&root, mozc::UPSTREAM)?.commit);
@@ -566,6 +600,7 @@ fn task() -> Result<()> {
         Some("check") => {
             version::check(&root)?;
             emoji::verify(&root)?;
+            verify(&root)?;
             run(Command::new("cargo")
                 .args(["fmt", "--all", "--", "--check"])
                 .current_dir(&root))?;
@@ -583,8 +618,7 @@ fn task() -> Result<()> {
             run(Command::new("cargo")
                 .args(["test", "--workspace", "--target-dir"])
                 .arg(&target)
-                .current_dir(&root))?;
-            verify(&root)
+                .current_dir(&root))
         }
         _ => bail!(
             "usage: cargo xtask <prepare|generate|lock|mozc-latest|update-mozc [--dry-run]|verify|build-worker|check-bazel-paths|bundle-macos|version|bump-version [--dry-run]|check>"

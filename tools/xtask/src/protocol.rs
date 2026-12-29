@@ -1,22 +1,35 @@
 use super::*;
 use prost::Message;
-use prost_types::{DescriptorProto, EnumDescriptorProto, FileDescriptorSet};
-fn signatures(set: &FileDescriptorSet) -> BTreeMap<String, String> {
-    fn enumeration(prefix: &str, value: &EnumDescriptorProto, out: &mut BTreeMap<String, String>) {
+use prost_types::{
+    DescriptorProto, EnumDescriptorProto, FileDescriptorSet, field_descriptor_proto::Label,
+};
+
+#[derive(Default)]
+struct Signatures {
+    declarations: BTreeMap<String, String>,
+    required_fields: Vec<(String, String)>,
+}
+
+fn signatures(set: &FileDescriptorSet) -> Signatures {
+    fn enumeration(prefix: &str, value: &EnumDescriptorProto, out: &mut Signatures) {
         let name = format!("{prefix}.{}", value.name.as_deref().unwrap_or(""));
         for entry in &value.value {
-            out.insert(
+            out.declarations.insert(
                 format!("{name}.{}", entry.number.unwrap_or(0)),
                 entry.name.clone().unwrap_or_default(),
             );
         }
     }
-    fn message(prefix: &str, value: &DescriptorProto, out: &mut BTreeMap<String, String>) {
+    fn message(prefix: &str, value: &DescriptorProto, out: &mut Signatures) {
         let name = format!("{prefix}.{}", value.name.as_deref().unwrap_or(""));
-        out.insert(name.clone(), "message".into());
+        out.declarations.insert(name.clone(), "message".into());
         for field in &value.field {
-            out.insert(
-                format!("{name}.{}", field.number.unwrap_or(0)),
+            let key = format!("{name}.{}", field.number());
+            if field.label() == Label::Required {
+                out.required_fields.push((name.clone(), key.clone()));
+            }
+            out.declarations.insert(
+                key,
                 format!(
                     "{:?}",
                     (
@@ -37,7 +50,7 @@ fn signatures(set: &FileDescriptorSet) -> BTreeMap<String, String> {
             enumeration(&name, value, out);
         }
     }
-    let mut out = BTreeMap::new();
+    let mut out = Signatures::default();
     for file in &set.file {
         let package = file.package.as_deref().unwrap_or("");
         for value in &file.message_type {
@@ -72,12 +85,20 @@ pub fn compare(root: &Path, descriptor: &Path) -> Result<()> {
         fs::read(root.join(mozc::GENERATED).join("mozc-descriptor.bin"))?.as_slice(),
     )?;
     let new = FileDescriptorSet::decode(fs::read(descriptor)?.as_slice())?;
+    let previous = signatures(&old).declarations;
     let current = signatures(&new);
-    let changed: Vec<_> = signatures(&old)
-        .into_iter()
-        .filter(|(name, value)| current.get(name) != Some(value))
-        .map(|(name, _)| name)
-        .collect();
+    let mut changed = Vec::new();
+    for (name, value) in &previous {
+        if current.declarations.get(name) != Some(value) {
+            changed.push(name.clone());
+        }
+    }
+    // 旧版が送る既存のメッセージには、新たに必須となったフィールドがない。
+    for (message, field) in current.required_fields {
+        if previous.contains_key(&message) && !previous.contains_key(&field) {
+            changed.push(format!("{field} (new required field)"));
+        }
+    }
     ensure!(
         changed.is_empty(),
         "incompatible protocol fields or enums: {}",

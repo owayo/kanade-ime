@@ -155,14 +155,9 @@ fn regenerate(root: &Path, src: &Path, new: &Release, bazel: &str) -> Result<()>
 
     // 生成ファイルの構成が変わる場合は Rust 側のモジュール構成も手動で確認する。
     let generated = root.join(GENERATED);
-    let names = |dir: &Path| -> Result<std::collections::BTreeSet<_>> {
-        fs::read_dir(dir)?
-            .map(|file| Ok(file?.file_name()))
-            .collect()
-    };
-    let files = names(&generated)?;
+    let files = generated_files(&generated)?;
     ensure!(
-        files == names(temp.path())?,
+        files == generated_files(temp.path())?,
         "Mozc generated modules changed"
     );
     let mut changes = Vec::new();
