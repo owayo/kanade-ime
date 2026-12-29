@@ -108,12 +108,7 @@ impl LearningService {
                             // 保存できた記録だけを取り消しの対象に残す。削除した
                             // ID は再利用しないので、除外を外しても元の語は戻らない。
                             source_ids.retain(|_, changes| {
-                                changes.retain(|change| {
-                                    store.records.contains_key(&match change {
-                                        Change::Correction(id) => *id,
-                                        Change::Selection(undo) => undo.id,
-                                    })
-                                });
+                                changes.retain(|change| store.records.contains_key(&change.id()));
                                 !changes.is_empty()
                             });
                             let _ = reply.send(Ok(()));
@@ -140,7 +135,12 @@ impl LearningService {
                             let Some(ids) = source_ids.remove(&source) else {
                                 continue;
                             };
+                            let mut touched = std::collections::BTreeSet::new();
                             for change in ids.iter().rev() {
+                                let id = change.id();
+                                if let Some(record) = store.records.get(&id) {
+                                    touched.insert(reading_key(&record.correction.reading));
+                                }
                                 match change {
                                     Change::Correction(id) => {
                                         store.records.remove(id);
@@ -148,7 +148,9 @@ impl LearningService {
                                     Change::Selection(undo) => store.undo_selection(undo),
                                 }
                             }
-                            store.rebuild_index();
+                            for key in touched {
+                                store.refresh_after_removal(&key);
+                            }
                             if persist(&mut store, &mut saved_len).is_err() {
                                 source_ids.insert(source, ids);
                                 continue;
@@ -438,6 +440,41 @@ mod tests {
     }
 
     #[test]
+    fn undo_refreshes_only_changed_readings_after_repeated_selections() {
+        let mut store = Store::default();
+        let other = Word {
+            reading: "ことば".into(),
+            value: "言葉".into(),
+        };
+        let alternate = Word {
+            value: "別候補".into(),
+            ..term()
+        };
+        store.learn(vec![term(), alternate, other.clone()], [], 0, None);
+        let untouched = store.index[&reading_key(&other.reading)].clone();
+        let before = store.preferences(&term().reading);
+        let (learning, _) = counting_worker(store, None);
+        assert!(learning.learned(1, vec![], vec![term(), term()], 1));
+        learning.flush().unwrap();
+        assert_eq!(
+            learning.read(|s| s.preferences(&term().reading)[0].clone()),
+            Some(term().value)
+        );
+        assert!(learning.undo(1));
+        learning.flush().unwrap();
+        learning
+            .read(|s| {
+                assert_eq!(s.preferences(&term().reading), before);
+                assert!(Arc::ptr_eq(
+                    &untouched,
+                    &s.index[&reading_key(&other.reading)]
+                ));
+                assert_eq!(s.rebuilds, 0);
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn a_failed_undo_can_be_retried_without_rebasing_other_receipts_early() {
         for order in [[1, 2], [2, 1]] {
             let (learning, calls) = counting_worker(Store::default(), Some(3));
@@ -464,7 +501,7 @@ mod tests {
             learning.flush().unwrap();
             assert_eq!(calls.load(Ordering::Relaxed), 8);
             assert_eq!(learning.read(|s| s.records.len()), Some(0));
-            assert_eq!(learning.read(|s| s.rebuilds), Some(2));
+            assert_eq!(learning.read(|s| s.rebuilds), Some(0));
         }
     }
 

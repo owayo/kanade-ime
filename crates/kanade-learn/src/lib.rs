@@ -351,6 +351,15 @@ impl ReadingIndex {
             .collect();
     }
 }
+impl Change {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Correction(id) => *id,
+            Self::Selection(undo) => undo.id,
+        }
+    }
+}
+
 impl Store {
     fn rebuild_index(&mut self) {
         #[cfg(test)]
@@ -575,17 +584,39 @@ impl Store {
             }
         }
     }
-    pub fn undo(&mut self, id: u64) -> bool {
-        let removed = self.records.remove(&id).is_some();
-        if removed {
-            self.rebuild_index();
+    // 取り消しでは既存 ID の復元と削除だけが起こる。全変更を反映してから
+    // 読みごとに一度、残った ID から順位・語彙・却下した表記を計算し直す。
+    fn refresh_after_removal(&mut self, key: &str) {
+        let Some(entry) = self.index.get_mut(key) else {
+            return;
+        };
+        let entry = Arc::make_mut(entry);
+        entry.ids.retain(|id| self.records.contains_key(id));
+        if entry.ids.is_empty() {
+            self.index.remove(key);
+        } else {
+            entry.refresh(&self.records);
         }
-        removed
+    }
+    pub fn undo(&mut self, id: u64) -> bool {
+        let Some(record) = self.records.remove(&id) else {
+            return false;
+        };
+        self.refresh_after_removal(&reading_key(&record.correction.reading));
+        true
     }
     pub fn delete_reading(&mut self, reading: &str) {
         let key = reading_key(reading);
-        self.records.retain(|_, r| r.correction.reading != key);
-        self.rebuild_index();
+        if let Some(entry) = self.index.get(&key) {
+            // 旧形式では正規化した索引と保存済みの読みが異なることがある。
+            // これまでと同じ読みの記録だけを削除する。
+            for id in &entry.ids {
+                if self.records[id].correction.reading == key {
+                    self.records.remove(id);
+                }
+            }
+            self.refresh_after_removal(&key);
+        }
     }
     pub fn blocked_readings(&self) -> &[String] {
         &self.blocked
@@ -824,6 +855,50 @@ mod tests {
         assert_eq!(store.records[&2].selection_count, 2);
         assert_eq!(store.records[&5].selection_count, 0);
     }
+    #[test]
+    fn removing_a_reading_preserves_legacy_spellings_that_share_its_index() {
+        let mut store = Store::default();
+        store.record_selection(selected("校正"), 0).unwrap();
+        store.record_selection(selected("構成"), 0).unwrap();
+        store.records.get_mut(&1).unwrap().correction.reading = "ｺｳｾｲ".into();
+        store.rebuild_index();
+        store.delete_reading("こうせい");
+        assert_eq!(store.preferences("こうせい"), ["校正"]);
+        assert!(store.undo(1));
+        assert!(store.preferences("こうせい").is_empty());
+        assert_eq!(store.rebuilds, 1);
+    }
+
+    #[test]
+    fn deleting_one_record_promotes_the_next_entry_and_preserves_other_readings() {
+        let mut store = Store::default();
+        for i in 0..33 {
+            store
+                .record_selection(selected(&format!("候補{i}")), 0)
+                .unwrap();
+        }
+        let other = Word {
+            reading: "ことば".into(),
+            value: "言葉".into(),
+        };
+        store.record_selection(other, 0).unwrap();
+        let untouched = store.index[&reading_key("ことば")].clone();
+        assert_eq!(store.preferences("こうせい").len(), 32);
+        assert!(store.undo(33));
+        let preferences = store.preferences("こうせい");
+        assert_eq!(preferences.len(), 32);
+        assert_eq!(preferences[0], "候補31");
+        assert_eq!(preferences[31], "候補0");
+        store.delete_reading("ｺｳｾｲ");
+        assert!(store.preferences("こうせい").is_empty());
+        assert_eq!(store.records.len(), 1);
+        assert!(Arc::ptr_eq(
+            &untouched,
+            &store.index[&reading_key("ことば")]
+        ));
+        assert_eq!(store.rebuilds, 0);
+    }
+
     #[test]
     fn explicit_choices_aggregate_frequency_but_the_latest_choice_wins() {
         let mut store = Store::default();
