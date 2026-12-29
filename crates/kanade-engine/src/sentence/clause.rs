@@ -28,7 +28,7 @@ pub(super) fn proposals(
     lists: &[Vec<FocusCandidate>],
     job: &Job,
     policy: &Preview,
-    resegment: impl FnOnce(&[Segment], &mut Proposal) -> Vec<search::Split>,
+    resegment: impl FnOnce(&Lattice, &mut Proposal) -> Vec<search::Split>,
 ) -> Vec<Proposal> {
     split(parts, lists, job, policy, resegment).unwrap_or_default()
 }
@@ -38,7 +38,7 @@ fn split(
     lists: &[Vec<FocusCandidate>],
     job: &Job,
     policy: &Preview,
-    resegment: impl FnOnce(&[Segment], &mut Proposal) -> Vec<search::Split>,
+    resegment: impl FnOnce(&Lattice, &mut Proposal) -> Vec<search::Split>,
 ) -> Option<Vec<Proposal>> {
     let mut clauses = vec![Clause::default()];
     for (part, list) in parts.iter().zip(lists) {
@@ -116,10 +116,10 @@ fn split(
             &local,
             MAX_WINDOWS - found.len(),
             policy,
-            |parts, item| {
+            |lattice, item| {
                 probe
                     .take()
-                    .map_or_else(Vec::new, |probe| probe(parts, item))
+                    .map_or_else(Vec::new, |probe| probe(lattice, item))
             },
         );
         for mut item in windows {
@@ -226,7 +226,7 @@ mod tests {
             MAX_WINDOWS,
             &crate::sentence::TEST_POLICY,
             |window, p| {
-                assert_eq!(window[0].value, "木に");
+                assert_eq!(window.parts[0].value, "木に");
                 p.job.candidates.push("木に和詩を貼る".into());
                 p.penalties.push(4.0);
                 p.changes.push(None);

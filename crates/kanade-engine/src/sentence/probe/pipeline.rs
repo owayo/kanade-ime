@@ -126,7 +126,7 @@ impl Model {
             &mut Conversion,
             &input.preedit,
             &input.context,
-            input.years,
+            input.fixed,
             &input.policy,
             None,
             || Some(()),

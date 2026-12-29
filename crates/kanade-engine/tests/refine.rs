@@ -27,6 +27,8 @@ struct Calls {
 struct Backend {
     probe: Option<Box<Backend>>,
     history_first: Option<&'static str>,
+    /// Only the live converter knows this dictionary entry.
+    registered_last: Option<&'static str>,
     probe_binary: Option<std::path::PathBuf>,
     calls: Arc<Mutex<Calls>>,
     reading: String,
@@ -94,6 +96,10 @@ fn table(reading: &str) -> Vec<(String, Vec<&'static str>, usize)> {
             },
         ],
         "あめ." => one(reading, vec!["雨.", "飴."]),
+        "こうえんのさんびき" => vec![
+            ("こうえんの".into(), vec!["講演の", "公園の"], 0),
+            ("さんびき".into(), vec!["さんびき"], 0),
+        ],
         "にいだ" => one(reading, vec!["二位だ", "二医だ"]),
         // A number that the converter reads as two unrelated words.
         "はちいちせたい" => vec![
@@ -275,6 +281,9 @@ impl ConversionEngine for Backend {
                     if let Some(index) = list.iter().position(|&value| value == history) {
                         list[..=index].rotate_right(1);
                     }
+                }
+                if let Some(entry) = self.registered_last {
+                    self.segments.last_mut().unwrap().1.insert(0, entry);
                 }
                 self.converting = true;
             }
@@ -2312,7 +2321,129 @@ fn a_search_can_correct_the_final_verb_and_keep_the_period() {
 }
 
 #[test]
-fn a_learned_first_segment_allows_only_the_verb_comparison() {
+fn a_sentence_keeps_only_its_learned_or_registered_segments_fixed() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = learning_store(&temp);
+    assert!(learning.learned(
+        1,
+        vec![],
+        vec![Word {
+            reading: "こうえんを".into(),
+            value: "公演を".into(),
+        }],
+        0,
+    ));
+    learning.flush().unwrap();
+    for (learned, registered_last, displayed, corrected, steps) in [
+        (false, None, "公園を聞く", "講演を聞く", [1, 0]),
+        (true, None, "公演を聞く", "公演を効く", [0, 1]),
+        (false, Some("利久"), "公園を利久", "講演を利久", [1, 0]),
+    ] {
+        for policy in [POLICY, SEARCHED] {
+            let backend = Backend {
+                registered_last,
+                ..Default::default()
+            };
+            let mut f =
+                fixture_with_backend(settings(true), backend, learned.then(|| learning.clone()));
+            f.engine.set_preview(policy);
+            let initial = f.convert("こうえんをきく");
+            assert_eq!(surface(initial.preedit.as_ref().unwrap()), displayed);
+            f.llm.find(&[(&steps, SHOWN + 12.0, None)]);
+            f.llm.want(&[corrected]);
+            assert_eq!(previewed(&mut f, &initial).as_deref(), Some(corrected));
+            let script = f.llm.0.lock().unwrap();
+            if policy.beam > 0 {
+                let lattice = &script.searches[0];
+                if learned {
+                    assert_eq!(lattice.segments[0], ["公演を"]);
+                    assert!(lattice.spans.iter().all(|s| s.first > 0));
+                }
+                if registered_last.is_some() {
+                    assert_eq!(lattice.segments[1], ["利久"]);
+                    assert!(lattice.spans.iter().all(|s| s.end <= 1));
+                }
+            } else {
+                let candidates = &script.jobs.last().unwrap().candidates;
+                assert_eq!(candidates[0], displayed);
+                if learned {
+                    assert!(candidates.iter().all(|text| text.starts_with("公演を")));
+                }
+                if registered_last.is_some() {
+                    assert!(candidates.iter().all(|text| text.ends_with("利久")));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn digit_style_does_not_override_a_registered_spelling() {
+    for registered in ["３匹", "三匹"] {
+        let backend = Backend {
+            registered_last: Some(registered),
+            ..Default::default()
+        };
+        let mut f = fixture_with_backend(settings(true), backend, None);
+        f.engine.set_preview(SEARCHED);
+        f.context.preceding_text = DIGIT_CONTEXT.into();
+        let initial = f.convert("こうえんのさんびき");
+        f.llm.find(&[(&[1, 0], SHOWN + 12.0, None)]);
+        f.llm.want(&["公園の3匹"]);
+        assert_eq!(
+            previewed(&mut f, &initial),
+            Some(format!("公園の{registered}"))
+        );
+    }
+}
+
+#[test]
+fn a_search_keeps_the_learned_spelling_of_a_name_without_a_dot() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = learning_store(&temp);
+    assert!(learning.learned(
+        1,
+        vec![],
+        vec![Word {
+            reading: "じょんすみすの".into(),
+            value: "ジョンスミスの".into(),
+        }],
+        0,
+    ));
+    learning.flush().unwrap();
+    let mut f = fixture_with_backend(settings(true), Backend::default(), Some(learning));
+    f.engine.set_preview(SEARCHED);
+    let initial = f.convert("じょんすみすのうた");
+    f.llm.find(&[
+        (&[0, 0], SHOWN + 20.0, Some("ジョン・スミスの歌")),
+        (&[0, 1], SHOWN + 12.0, None),
+    ]);
+    assert_eq!(
+        previewed(&mut f, &initial).as_deref(),
+        Some("ジョンスミスの唄")
+    );
+}
+
+#[test]
+fn a_registered_verb_cannot_be_replaced_by_an_ending_comparison() {
+    let backend = Backend {
+        registered_last: Some("録ります"),
+        ..Default::default()
+    };
+    let mut f = fixture_with_backend(settings(true), backend, None);
+    f.context.preceding_text.clear();
+    let initial = f.convert("かめらでとります");
+    assert_eq!(
+        surface(initial.preedit.as_ref().unwrap()),
+        "カメラで録ります"
+    );
+    f.llm.want(&["撮ります"]);
+    assert_eq!(previewed(&mut f, &initial), None);
+    assert_eq!(f.llm.jobs(), 0);
+}
+
+#[test]
+fn a_search_without_context_keeps_the_learned_first_segment() {
     let temp = tempfile::tempdir().unwrap();
     let learning = learning_store(&temp);
     assert!(learning.learned(
@@ -2338,16 +2469,16 @@ fn a_learned_first_segment_allows_only_the_verb_comparison() {
             surface(initial.preedit.as_ref().unwrap()),
             "講演を聞きました"
         );
-        f.llm.find(&[(&[1, 0], SHOWN + 9.0, None)]);
-        f.llm.want(&["聴きました"]);
+        f.llm
+            .find(&[(&[1, 0], SHOWN + 20.0, None), (&[0, 1], SHOWN + 9.0, None)]);
         assert_eq!(
             previewed(&mut f, &initial).as_deref(),
             Some("講演を聴きました")
         );
         let script = f.llm.0.lock().unwrap();
-        assert!(script.searches.is_empty());
-        assert_eq!(script.jobs.len(), 1);
-        assert_eq!(script.jobs[0].prefix, "講演を");
+        assert_eq!(script.searches.len(), 1);
+        assert_eq!(script.searches[0].segments[0], ["講演を"]);
+        assert!(script.jobs.is_empty());
     }
 }
 
