@@ -180,6 +180,40 @@ fn source_change_commits_conversion_once() {
 }
 
 #[test]
+fn source_change_finishes_only_the_remaining_reading_after_a_partial_commit() {
+    for reject in [false, true] {
+        let mut client = Client::connect(Script {
+            replies: VecDeque::from([
+                response(1, 1, "かな", "かな", None),
+                response(2, 1, "な", "な", Some("蚊")),
+            ]),
+            acks: 0,
+        })
+        .unwrap();
+        let mut doc = Doc::default();
+        client.key(key(), Context::default(), false, &mut doc);
+        doc.reject_after_apply = reject;
+        assert_eq!(
+            client.commit_for_source_change(Context::default(), &mut doc),
+            !reject
+        );
+        doc.reject_after_apply = false;
+        assert_eq!(
+            client.commit_for_source_change(Context::default(), &mut doc),
+            !reject
+        );
+        if reject {
+            assert_eq!(doc.commits, ["蚊"]);
+            assert!(client.edit_rejected());
+        } else {
+            assert_eq!(doc.commits, ["蚊", "な"]);
+            assert!(doc.marked.is_empty());
+            assert!(!client.is_connected());
+        }
+    }
+}
+
+#[test]
 fn source_change_refuses_and_does_not_replay_an_uncertain_edit() {
     let mut client = Client::connect(Script {
         replies: VecDeque::from([

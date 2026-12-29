@@ -200,16 +200,13 @@ define_class!(
                     });
                 }
                 if unsafe { IsSecureEventInputEnabled() } { self.clear_context(); return; }
-                let client = self.ivars().engine.try_borrow_mut().ok().and_then(|mut c| c.take());
-                if let (Some(sender), Some(mut client)) = (sender, client) {
-                    let context = self.context(sender, &client);
-                    let mut document = NativeDocument { controller:self, sender };
-                    client.key(Key { special: SpecialKey::Enter as i32, ..Default::default() }, context, false, &mut document);
-                    // The focus is leaving. A composition the engine could not
-                    // commit ends as its reading instead of staying marked.
-                    if client.is_held() { client.finish(&mut document); }
+                let epoch = self.ivars().context_epoch.get();
+                if let Some(sender) = sender {
+                    self.finish_input(sender);
                 }
-                self.clear_context();
+                if self.ivars().context_epoch.get() == epoch {
+                    self.clear_context();
+                }
             });
         }
         #[unsafe(method(handleEvent:client:))]
@@ -229,11 +226,12 @@ define_class!(
                 self.connect();
                 let client = self.ivars().engine.try_borrow_mut().ok().and_then(|mut c| c.take());
                 let Some(mut client) = client else { return false; };
+                let mut document = self.document(sender);
                 let context = self.context(sender, &client);
+                if !document.is_current() { return true; }
                 self.stop_refinement();
-                let mut document = NativeDocument { controller:self, sender };
                 let consumed = document.dispatch(&mut client, Input::Key(key, context));
-                if let Ok(mut stored) = self.ivars().engine.try_borrow_mut() { *stored = Some(client); }
+                document.return_client(&self.ivars().engine, client);
                 consumed
             })
         }
@@ -255,13 +253,15 @@ define_class!(
                 self.stop_refinement();
                 let client = self.ivars().engine.try_borrow_mut().ok().and_then(|mut c| c.take());
                 if let Some(mut client) = client {
-                    if suggestion && client.privacy_for_app(&Self::app_id(&sender)) != Privacy::Normal {
+                    let mut document = self.document(&sender);
+                    let allowed = !suggestion || client.privacy_for_app(&Self::app_id(&sender)) == Privacy::Normal;
+                    if !document.is_current() { return; }
+                    if !allowed {
                         self.hide();
                     } else {
-                        let mut document = NativeDocument { controller:self, sender:&sender };
                         document.dispatch(&mut client, Input::Select(handle));
                     }
-                    if let Ok(mut stored) = self.ivars().engine.try_borrow_mut() { *stored = Some(client); }
+                    document.return_client(&self.ivars().engine, client);
                 }
             });
         }
@@ -273,16 +273,9 @@ define_class!(
                 }
                 if unsafe { IsSecureEventInputEnabled() } { self.clear_context(); return; }
                 let Some(sender) = sender else { return; };
-                let client = self.ivars().engine.try_borrow_mut().ok().and_then(|mut c| c.take());
-                if let Some(mut client) = client {
-                    let context = self.context(sender, &client);
-                    let mut document = NativeDocument { controller:self, sender };
-                    client.key(Key { special: SpecialKey::Enter as i32, ..Default::default() }, context, false, &mut document);
-                    // The host asked for the composition to end now.
-                    if client.is_held() { client.finish(&mut document); }
-                    if let Ok(mut stored) = self.ivars().engine.try_borrow_mut() { *stored = Some(client); }
+                if self.finish_input(sender) {
+                    self.hide();
                 }
-                self.hide();
             });
         }
     }
@@ -332,33 +325,35 @@ fn guarded<R: Default>(f: impl FnOnce() -> R) -> R {
     .unwrap_or_default()
 }
 impl Controller {
-    fn switch_to_ascii(&self, sender: &AnyObject) {
+    fn document<'a>(&'a self, sender: &'a AnyObject) -> NativeDocument<'a> {
+        NativeDocument {
+            controller: self,
+            sender,
+            epoch: self.ivars().context_epoch.get(),
+        }
+    }
+    fn finish_input(&self, sender: &AnyObject) -> bool {
         let Ok(mut slot) = self.ivars().engine.try_borrow_mut() else {
-            return;
+            return false;
         };
         let client = slot.take();
         drop(slot);
         if let Some(mut client) = client {
+            let mut document = self.document(sender);
             let context = self.context(sender, &client);
-            let finished = client.commit_for_source_change(
-                context,
-                &mut NativeDocument {
-                    controller: self,
-                    sender,
-                },
-            );
-            if let Ok(mut slot) = self.ivars().engine.try_borrow_mut() {
-                *slot = Some(client);
+            if !document.is_current() {
+                return false;
             }
-            if !finished {
-                return;
-            }
-        } else if !self
-            .ivars()
+            let finished = client.commit_for_source_change(context, &mut document);
+            return document.return_client(&self.ivars().engine, client) && finished;
+        }
+        self.ivars()
             .preedit
             .try_borrow()
             .is_ok_and(|preedit| preedit.segments.is_empty())
-        {
+    }
+    fn switch_to_ascii(&self, sender: &AnyObject) {
+        if !self.finish_input(sender) {
             return;
         }
         // Drop all controller borrows before TIS reenters deactivateServer:.
@@ -384,7 +379,6 @@ impl Controller {
     fn clear_context(&self) {
         let epoch = &self.ivars().context_epoch;
         epoch.set(epoch.get().wrapping_add(1));
-        self.hide();
         if let Ok(mut engine) = self.ivars().engine.try_borrow_mut() {
             engine.take();
         }
@@ -394,6 +388,7 @@ impl Controller {
         if let Ok(mut sender) = self.ivars().sender.try_borrow_mut() {
             sender.take();
         }
+        self.hide();
     }
     fn app_id(sender: &AnyObject) -> String {
         guarded(|| unsafe {
@@ -423,10 +418,11 @@ impl Controller {
             if selected.location == NSNotFound as usize || selected.length != 0 {
                 return None;
             }
-            let preedit = self.ivars().preedit.try_borrow().ok()?;
-            let cursor = preedit.cursor_utf16 as usize;
+            let (cursor, surface) = {
+                let preedit = self.ivars().preedit.try_borrow().ok()?;
+                (preedit.cursor_utf16 as usize, ipc::surface(&preedit))
+            };
             let end = selected.location.checked_sub(cursor)?;
-            let surface = ipc::surface(&preedit);
             if !surface.is_empty() {
                 let actual: Option<Retained<NSAttributedString>> = msg_send![sender,attributedSubstringFromRange:NSRange::new(end,ipc::utf16_len(&surface) as usize)];
                 if actual?.string().to_string() != surface {
@@ -622,15 +618,71 @@ impl Controller {
 struct NativeDocument<'a> {
     controller: &'a Controller,
     sender: &'a AnyObject,
+    epoch: u64,
 }
+
+// Some clients don't implement one or both read operations. Preserve input
+// there, but never replace a mark the host has removed or changed.
+fn mark_matches(
+    expected: &str,
+    range: Option<NSRange>,
+    read: impl FnOnce(NSRange) -> Option<String>,
+) -> bool {
+    let Some(range) = range else {
+        return true;
+    };
+    range.location != NSNotFound as usize
+        && range.length == ipc::utf16_len(expected) as usize
+        && range.location.checked_add(range.length).is_some()
+        && read(range).is_none_or(|actual| actual == expected)
+}
+
+impl NativeDocument<'_> {
+    fn can_write(&self) -> bool {
+        let active = || self.is_current() && !unsafe { IsSecureEventInputEnabled() };
+        if !active() {
+            return false;
+        }
+        let expected = {
+            let Ok(preedit) = self.controller.ivars().preedit.try_borrow() else {
+                return false;
+            };
+            ipc::surface(&preedit)
+        };
+        if expected.is_empty() {
+            return true;
+        }
+        // Neither borrow the preedit across host callbacks nor read beyond
+        // our own marked text. Each callback can transfer focus.
+        let range = guarded(|| unsafe { Some(msg_send![self.sender, markedRange]) });
+        active()
+            && mark_matches(&expected, range, |range| {
+                guarded(|| unsafe {
+                    let text: Option<Retained<NSAttributedString>> =
+                        msg_send![self.sender, attributedSubstringFromRange:range];
+                    Some(text?.string().to_string())
+                })
+            })
+            && active()
+    }
+}
+
 impl CandidateDocument for NativeDocument<'_> {
+    fn is_current(&self) -> bool {
+        self.controller.ivars().context_epoch.get() == self.epoch
+    }
+    fn discard_mark(&mut self) {
+        if let Ok(mut preedit) = self.controller.ivars().preedit.try_borrow_mut() {
+            *preedit = Preedit::default();
+        }
+    }
     fn hide_candidates(&mut self) {
         self.controller.hide();
     }
 }
 impl Document for NativeDocument<'_> {
     fn apply(&mut self, reply: &KeyReply) -> bool {
-        if unsafe { IsSecureEventInputEnabled() } {
+        if !self.can_write() {
             return false;
         }
         // An unhandled idle key has no edit to apply. Setting an empty
@@ -642,7 +694,6 @@ impl Document for NativeDocument<'_> {
         {
             return true;
         }
-        let epoch = self.controller.ivars().context_epoch.get();
         let result = catch_unwind(AssertUnwindSafe(|| {
             objc2::exception::catch(AssertUnwindSafe(|| unsafe {
                 if let Some(commit) = &reply.commit {
@@ -650,6 +701,9 @@ impl Document for NativeDocument<'_> {
                     let _: () = msg_send![self.sender,insertText:&*text,replacementRange:NSRange::new(NSNotFound as usize,0)];
                 }
                 if let Some(preedit) = &reply.preedit {
+                    if !self.is_current() || IsSecureEventInputEnabled() {
+                        return;
+                    }
                     let text = NSString::from_str(&ipc::surface(preedit));
                     let attributed =
                         NSAttributedString::initWithString(NSAttributedString::alloc(), &text);
@@ -661,7 +715,7 @@ impl Document for NativeDocument<'_> {
             return false;
         }
         // The old document accepted the edit, but its page must stay closed.
-        if self.controller.ivars().context_epoch.get() != epoch {
+        if !self.is_current() {
             return true;
         }
         if let Ok(mut preedit) = self.controller.ivars().preedit.try_borrow_mut() {
@@ -677,7 +731,7 @@ impl Document for NativeDocument<'_> {
         true
     }
     fn finish_reading(&mut self, reading: &str) -> bool {
-        if unsafe { IsSecureEventInputEnabled() } {
+        if !self.can_write() {
             return false;
         }
         let result = catch_unwind(AssertUnwindSafe(|| {
@@ -686,9 +740,9 @@ impl Document for NativeDocument<'_> {
                 let _: () = msg_send![self.sender,insertText:&*text,replacementRange:NSRange::new(NSNotFound as usize,0)];
             }))
         }));
-        guarded(|| self.controller.hide());
-        if let Ok(mut preedit) = self.controller.ivars().preedit.try_borrow_mut() {
-            *preedit = Preedit::default();
+        if self.is_current() {
+            self.discard_mark();
+            guarded(|| self.controller.hide());
         }
         matches!(result, Ok(Ok(())))
     }
