@@ -61,6 +61,7 @@ fn table(reading: &str) -> Vec<(String, Vec<&'static str>, usize)> {
         ],
         "さて、きかん。" => one(reading, vec!["さて、期間。", "さて、機関。"]),
         "やく" => one(reading, vec!["薬", "約", "焼く", "役", "訳"]),
+        "かいとう" => one(reading, vec!["回答", "解答", "カイトウ"]),
         "さんびき" => one(reading, vec!["３匹", "三匹"]),
         "こんげつまつ" => one(reading, vec!["今月末", "今月松", "根月末"]),
         "こうえんをきく" => vec![
@@ -180,7 +181,10 @@ impl Backend {
                 .map(|(index, value)| FocusCandidate {
                     value: (*value).into(),
                     reading: reading.clone(),
-                    annotation: String::new(),
+                    annotation: match *value {
+                        "カイトウ" => "カタカナ".into(),
+                        _ => String::new(),
+                    },
                     transliteration: false,
                     history_deletable: index == 0,
                 })
@@ -1070,6 +1074,18 @@ fn an_update_reorders_unselected_mozc_choices_and_keeps_the_displayed_surface() 
     assert!(!commit.synthetic && !commit.transient);
     assert_eq!(f.calls.lock().unwrap().submits, 1);
     f.ack(&committed);
+
+    // An existing Mozc annotation stays beside the AI badge.
+    let reply = f.convert("かいとう");
+    let before = page(&reply);
+    assert_eq!(before.items[2].annotation, "カタカナ");
+    assert!(!before.items[2].ai_recommended);
+    f.llm.want(&["カイトウ"]);
+    let after = f.poll(before).candidates.unwrap();
+    assert_eq!(values(&after), ["回答", "カイトウ", "解答"]);
+    assert_eq!(after.items[1].annotation, "カタカナ");
+    assert!(after.items[1].ai_recommended);
+    assert_eq!(after.items.iter().filter(|c| c.ai_recommended).count(), 1);
 }
 
 #[test]

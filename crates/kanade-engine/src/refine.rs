@@ -512,10 +512,12 @@ impl<C: ConversionEngine> Engine<C> {
             session.choices[*target] = previous[*source].clone();
         }
         let mut hint = None;
-        let best = &mut session.choices[movable[0].0];
-        if selected_score.is_none_or(|score| ranked[0].1 > score) && best.annotation.is_empty() {
-            best.annotation = HINT.into();
+        if selected_score.is_none_or(|score| ranked[0].1 > score) {
+            let best = &mut session.choices[movable[0].0];
             hint = Some(best.value.clone());
+            if best.annotation.is_empty() {
+                best.annotation = HINT.into();
+            }
         }
         // Old handles name other slots now; a new revision retires them.
         session.candidate_revision = next_revision;
