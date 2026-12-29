@@ -652,10 +652,10 @@ impl<T: Transport> Client<T> {
             if applied {
                 // The edit is in the document but the engine never learned
                 // so. Its session ends; what is displayed is held.
-                self.held = false;
                 self.detach();
             } else {
                 self.transport = None;
+                self.held = false;
                 self.blocked = true;
                 record(Event::DocumentRejectedEdit);
             }
@@ -840,10 +840,15 @@ impl<T: Transport> Client<T> {
                     .as_ref()
                     .is_some_and(|preedit| preedit.matches_reading(&self.last_reading, cursor)) =>
             {
-                self.held = false;
-                if !self.accept(&reply, seq, document) || self.held {
+                if !self.accept(&reply, seq, document) {
                     return Held::Used;
                 }
+                // A lost ACK is a failed attempt on the same hold.
+                if !self.is_connected() {
+                    return self.retry_later();
+                }
+                self.held = false;
+                self.restore_failures = 0;
                 record(Event::CompositionRestored);
                 Held::Restored
             }

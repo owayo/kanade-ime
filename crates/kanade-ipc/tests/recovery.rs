@@ -877,6 +877,85 @@ fn repeated_restore_failures_stop_retrying_and_still_insert_nothing() {
     assert!(doc.marked.is_empty());
 }
 
+fn lose_restore_ack(client: &mut Client<Wire>, doc: &mut Doc, connection: u64) {
+    assert!(client.needs_transport());
+    let mut wire = Wire::new(
+        connection,
+        vec![on(connection, response(1, 1, "かんじ", "かんじ", None))],
+    );
+    wire.lose_acks = true;
+    let sent = wire.sent.clone();
+    client.reattach(wire).unwrap();
+    assert!(client.key(typed("y"), private(), false, doc));
+    assert!(client.is_held() && !client.is_connected());
+    assert_eq!(doc.marked, "かんじ");
+    assert!(doc.commits.is_empty());
+    // The key must not follow a restore whose acknowledgement was lost.
+    let sent = sent.borrow();
+    assert_eq!(sent.len(), 1);
+    assert!(matches!(sent[0].body, Some(request::Body::Restore(_))));
+}
+
+#[test]
+fn three_lost_restore_acks_leave_the_reading_for_enter_or_escape() {
+    for end in [SpecialKey::Enter, SpecialKey::Escape] {
+        let (mut client, mut doc) = held_after(Err(io::ErrorKind::TimedOut.into()));
+        for connection in 2..=4 {
+            lose_restore_ack(&mut client, &mut doc, connection);
+        }
+        assert!(!client.needs_transport());
+        assert!(client.key(special(end), private(), false, &mut doc));
+        if end == SpecialKey::Enter {
+            assert_eq!(doc.commits, ["かんじ"]);
+        } else {
+            assert!(doc.commits.is_empty());
+        }
+        assert!(doc.marked.is_empty());
+        assert!(!client.is_held() && client.needs_transport());
+    }
+}
+
+#[test]
+fn failed_exchanges_and_lost_restore_acks_count_toward_the_same_limit() {
+    let (mut client, mut doc) = held_after(Err(io::ErrorKind::TimedOut.into()));
+    lose_restore_ack(&mut client, &mut doc, 2);
+    client
+        .reattach(Wire::new(3, vec![failure(failure::Code::Unavailable)]))
+        .unwrap();
+    assert!(client.key(typed("y"), private(), false, &mut doc));
+    lose_restore_ack(&mut client, &mut doc, 4);
+    assert!(!client.needs_transport());
+}
+
+#[test]
+fn a_successful_restore_after_lost_acks_sends_only_the_current_key() {
+    let (mut client, mut doc) = held_after(Err(io::ErrorKind::TimedOut.into()));
+    for connection in 2..=3 {
+        lose_restore_ack(&mut client, &mut doc, connection);
+    }
+    assert!(client.needs_transport());
+    let wire = Wire::new(
+        4,
+        vec![
+            on(4, response(1, 1, "かんじ", "かんじ", None)),
+            on(4, response(2, 1, "かんじあ", "かんじあ", None)),
+        ],
+    );
+    let sent = wire.sent.clone();
+    client.reattach(wire).unwrap();
+    assert!(client.key(typed("a"), private(), false, &mut doc));
+    assert!(!client.is_held() && client.is_connected());
+    assert_eq!(doc.marked, "かんじあ");
+    assert!(doc.commits.is_empty());
+    let sent = sent.borrow();
+    assert_eq!(sent.len(), 4);
+    assert!(matches!(sent[1].body, Some(request::Body::Ack(_))));
+    let Some(request::Body::Key(key)) = &sent[2].body else {
+        panic!("expected the new key");
+    };
+    assert_eq!(key.key.as_ref().unwrap().text, "a");
+}
+
 #[test]
 fn a_restore_the_document_rejects_blocks_without_inserting() {
     let (mut client, mut doc) = held_after(Err(io::ErrorKind::TimedOut.into()));
@@ -901,6 +980,7 @@ fn a_restore_the_document_rejects_blocks_without_inserting() {
     );
     assert_eq!(sent.borrow().len(), 2);
     assert!(!client.needs_transport());
+    assert!(client.edit_rejected() && !client.is_held());
     assert!(client.key(special(SpecialKey::Enter), private(), false, &mut doc));
     assert!(client.finish(&mut doc));
     assert!(doc.commits.is_empty());
