@@ -67,6 +67,30 @@ function Invoke-Installer([string]$File, [string[]]$Arguments, [int[]]$Expected,
 function Invoke-Msi([string[]]$Arguments, [int[]]$Expected) {
     Invoke-Installer msiexec.exe $Arguments $Expected
 }
+function Invoke-RollbackTest([string]$Log, [switch]$Repair) {
+    $arguments = @('/i', $msi, '/qn', '/norestart', 'KANADE_TEST_ROLLBACK=1', '/l*v', $Log)
+    if ($Repair) { $arguments += 'REINSTALL=ALL' }
+    Invoke-Msi $arguments @(1603)
+    if (-not (Select-String -LiteralPath $Log -SimpleMatch 'CustomAction TestRollback returned actual error code 1' -Quiet)) {
+        throw 'The requested failure action did not execute'
+    }
+}
+function Assert-ComRegistrations {
+    foreach ($view in @('Registry64', 'Registry32')) {
+        $dll = if ($view -eq 'Registry64') { 'Kanade\kanade_tip.dll' } else { 'Kanade\x86\kanade_tip.dll' }
+        $expected = Join-Path $env:ProgramFiles $dll
+        $registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', $view)
+        try {
+            $key = $registry.OpenSubKey("Software\Classes\CLSID\$class\InprocServer32")
+            if (-not $key) { throw "Registration missing in $view" }
+            try {
+                if ($key.GetValue('') -ne $expected -or -not (Test-Path -LiteralPath $expected -PathType Leaf)) {
+                    throw "Wrong or missing registered DLL in $view"
+                }
+            } finally { $key.Dispose() }
+        } finally { $registry.Dispose() }
+    }
+}
 function Invoke-Setup([string[]]$Arguments, [int[]]$Expected) {
     Invoke-Installer $setup $Arguments $Expected
 }
@@ -154,8 +178,7 @@ $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 & $compiler /nologo /target:winexe /platform:x64 /reference:System.Windows.Forms.dll "/out:$editorExe" (Join-Path $PSScriptRoot 'hold-installed-tip.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Could not compile the test editor' }
 try {
-    Invoke-Msi @('/i', $msi, '/qn', '/norestart', 'KANADE_TEST_ROLLBACK=1', '/l*v', 'artifacts/windows/rollback.log') @(1603)
-    if (-not (Select-String -Path artifacts/windows/rollback.log -SimpleMatch 'CustomAction TestRollback returned actual error code 1' -Quiet)) { throw 'The requested failure action did not execute' }
+    Invoke-RollbackTest 'artifacts/windows/rollback.log'
     if (Test-Registered) { throw 'Rollback left a COM registration' }
     if (Get-LogonTask) { throw 'Rollback left an engine logon task' }
     if (Test-Path -LiteralPath $shortcut) { throw 'Rollback left the Start menu shortcut' }
@@ -190,27 +213,30 @@ try {
     $legacyCode = Get-MsiProperty $installer $legacyMsi 'ProductCode'
     if ($installer.ProductState($legacyCode) -eq 5) { throw 'Legacy product was not removed by the upgrade' }
     Write-Output 'Silent upgrade removed the legacy product and preserved the original TIP host process'
-    if (-not (Test-Registered)) { throw 'COM registration is missing' }
-    foreach ($view in @('Registry64', 'Registry32')) {
-        $registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', $view)
-        try {
-            $key = $registry.OpenSubKey("Software\Classes\CLSID\$class\InprocServer32")
-            if (-not $key) { throw "Registration missing in $view" }
-            try { if (-not (Test-Path $key.GetValue(''))) { throw 'Registered DLL is missing' } }
-            finally { $key.Dispose() }
-        } finally { $registry.Dispose() }
-    }
+    Assert-ComRegistrations
     # The input switcher and the taskbar read the brand icon from the installed DLL.
     $icon = Get-RegisteredBrandIcon
     if (-not $icon.Path.StartsWith((Join-Path $env:ProgramFiles 'Kanade\'), [StringComparison]::OrdinalIgnoreCase)) {
         throw "The input profile's icon file is outside the installation: $($icon.Path)"
     }
     Write-Output "Installed input profile shows the brand icon of $($icon.Path), sizes $($icon.Sizes -join ', ')"
+    # Fail after both DLLs have been registered again by the installed package.
+    $installedCode = Get-MsiProperty $installer $msi 'ProductCode'
+    if ($installer.ProductState($installedCode) -ne 5) { throw 'The package to repair is not installed' }
+    Invoke-RollbackTest 'artifacts/windows/repair-rollback.log' -Repair
+    if ($installer.ProductState($installedCode) -ne 5) { throw 'Repair rollback removed the product' }
+    Assert-ComRegistrations
+    $restoredIcon = Get-RegisteredBrandIcon
+    if ($restoredIcon.Path -ne $icon.Path -or $restoredIcon.Index -ne $icon.Index -or $restoredIcon.Digest -ne $icon.Digest) {
+        throw 'Repair rollback changed the input profile icon'
+    }
+    Assert-LogonTask
+    if (Get-ItemProperty $runKey -Name Kanade -ErrorAction SilentlyContinue) { throw 'Repair rollback restored the legacy Run entry' }
+    Write-Output 'Repair rollback preserved both COM registrations, the input profile and the logon task'
     # Windows Installer compares three fields of a version, which builds that
     # differ only in their preview number share. Another build with the same
     # version replaces the installed one instead of being installed beside it,
     # and removing the setup it replaced leaves the TIP registered.
-    $installedCode = Get-MsiProperty $installer $msi 'ProductCode'
     $version = Get-MsiProperty $installer $msi 'ProductVersion'
     $sameMsi = New-SameVersionMsi $version
     if ((Get-MsiProperty $installer $sameMsi 'ProductCode') -eq $installedCode) { throw 'The same-version fixture has the installed product code' }

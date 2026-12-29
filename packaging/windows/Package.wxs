@@ -57,6 +57,8 @@
     <!-- Rollback actions are scheduled before the corresponding registration. -->
     <CustomAction Id="Rollback64" Directory="INSTALLDIR" ExeCommand="&quot;[System64Folder]regsvr32.exe&quot; /s /u &quot;[INSTALLDIR]kanade_tip.dll&quot;" Execute="rollback" Impersonate="no" Return="ignore" />
     <CustomAction Id="Rollback32" Directory="INSTALLDIR" ExeCommand="&quot;[SystemFolder]regsvr32.exe&quot; /s /u &quot;[INSTALLDIR]x86\kanade_tip.dll&quot;" Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="RestoreOnRepair64" Directory="INSTALLDIR" ExeCommand="&quot;[System64Folder]regsvr32.exe&quot; /s &quot;[INSTALLDIR]kanade_tip.dll&quot;" Execute="rollback" Impersonate="no" Return="check" />
+    <CustomAction Id="RestoreOnRepair32" Directory="INSTALLDIR" ExeCommand="&quot;[SystemFolder]regsvr32.exe&quot; /s &quot;[INSTALLDIR]x86\kanade_tip.dll&quot;" Execute="rollback" Impersonate="no" Return="check" />
     <CustomAction Id="Register64" Directory="INSTALLDIR" ExeCommand="&quot;[System64Folder]regsvr32.exe&quot; /s &quot;[INSTALLDIR]kanade_tip.dll&quot;" Execute="deferred" Impersonate="no" Return="check" />
     <CustomAction Id="Register32" Directory="INSTALLDIR" ExeCommand="&quot;[SystemFolder]regsvr32.exe&quot; /s &quot;[INSTALLDIR]x86\kanade_tip.dll&quot;" Execute="deferred" Impersonate="no" Return="check" />
     <CustomAction Id="Restore64" Directory="INSTALLDIR" ExeCommand="&quot;[System64Folder]regsvr32.exe&quot; /s &quot;[INSTALLDIR]kanade_tip.dll&quot;" Execute="rollback" Impersonate="no" Return="check" />
@@ -65,10 +67,14 @@
     <CustomAction Id="Unregister32" Directory="INSTALLDIR" ExeCommand="&quot;[SystemFolder]regsvr32.exe&quot; /s /u &quot;[INSTALLDIR]x86\kanade_tip.dll&quot;" Execute="deferred" Impersonate="no" Return="check" />
     <CustomAction Id="TestRollback" Directory="INSTALLDIR" ExeCommand="&quot;[SystemFolder]cmd.exe&quot; /c exit 1" Execute="deferred" Impersonate="no" Return="check" />
     <InstallExecuteSequence>
-      <!-- The old uninstaller unregisters the TIP. Register the new one after it. -->
-      <Custom Action="Rollback64" After="RemoveExistingProducts" Condition="NOT REMOVE~=&quot;ALL&quot;" />
-      <Custom Action="Register64" After="Rollback64" Condition="NOT REMOVE~=&quot;ALL&quot;" />
-      <Custom Action="Rollback32" After="Register64" Condition="NOT REMOVE~=&quot;ALL&quot;" />
+      <!-- On a major upgrade the old MSI restores its own registrations on rollback. -->
+      <Custom Action="Rollback64" After="RemoveExistingProducts" Condition="NOT Installed AND NOT REMOVE~=&quot;ALL&quot;" />
+      <!-- Rollback runs in reverse. Restore both views in the normal x64, x86
+           order so the shared profile keeps the same icon DLL after repair. -->
+      <Custom Action="RestoreOnRepair32" After="Rollback64" Condition="Installed AND NOT REMOVE~=&quot;ALL&quot;" />
+      <Custom Action="RestoreOnRepair64" After="RestoreOnRepair32" Condition="Installed AND NOT REMOVE~=&quot;ALL&quot;" />
+      <Custom Action="Register64" After="RestoreOnRepair64" Condition="NOT REMOVE~=&quot;ALL&quot;" />
+      <Custom Action="Rollback32" After="Register64" Condition="NOT Installed AND NOT REMOVE~=&quot;ALL&quot;" />
       <Custom Action="Register32" After="Rollback32" Condition="NOT REMOVE~=&quot;ALL&quot;" />
       <Custom Action="TestRollback" After="Register32" Condition="KANADE_TEST_ROLLBACK = 1" />
       <Custom Action="ApplyLogonTask" After="TestRollback" Condition="NOT UPGRADINGPRODUCTCODE AND NOT RollbackDisabled" />
