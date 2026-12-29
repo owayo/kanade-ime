@@ -5,7 +5,9 @@ use kanade_engine::{Engine, config::Config, dates::Date};
 use kanade_ipc::*;
 use kanade_learn::service::LearningService;
 use kanade_llm::{Job, Lattice, Path, Poll, Rerank, SPAN_STEP};
-use kanade_mozc::{ConversionEngine, FocusCandidate, Result, SessionId, Snapshot};
+use kanade_mozc::{
+    ConversionEngine, FocusCandidate, PunctuationMethod, Result, SessionId, Snapshot,
+};
 use std::sync::{Arc, Mutex};
 
 const APP: &str = "com.apple.TextEdit";
@@ -43,6 +45,10 @@ fn table(reading: &str) -> Vec<(String, Vec<&'static str>, usize)> {
                 0,
             ),
         ],
+        "かめらでとります．" => vec![
+            ("かめらで".into(), vec!["カメラで"], 0),
+            ("とります.".into(), vec!["取ります．", "撮ります．"], 0),
+        ],
         "こうえん" => one(reading, vec!["公園", "講演", "公演", "後援"]),
         "さんびき" => one(reading, vec!["３匹", "三匹"]),
         "こんげつまつ" => one(reading, vec!["今月末", "今月松", "根月末"]),
@@ -50,10 +56,20 @@ fn table(reading: &str) -> Vec<(String, Vec<&'static str>, usize)> {
             ("こうえんを".into(), vec!["公園を", "講演を", "公演を"], 0),
             ("きく".into(), vec!["聞く", "効く", "菊"], 0),
         ],
-        "かいは、あめ。" => vec![
-            ("かいは、".into(), vec!["会は、", "回は、"], 0),
-            ("あめ。".into(), vec!["雨。", "飴。"], 0),
+        // Mozc uses ASCII in the conversion key for a fullwidth comma or period.
+        s if s.starts_with("かいは、") || s.starts_with("かいは，") => vec![
+            if s.contains('，') {
+                ("かいは,".into(), vec!["会は，", "回は，"], 0)
+            } else {
+                ("かいは、".into(), vec!["会は、", "回は、"], 0)
+            },
+            if s.ends_with('．') {
+                ("あめ.".into(), vec!["雨．", "飴．"], 0)
+            } else {
+                ("あめ。".into(), vec!["雨。", "飴。"], 0)
+            },
         ],
+        "あめ." => one(reading, vec!["雨.", "飴."]),
         "にいだ" => one(reading, vec!["二位だ", "二医だ"]),
         // A number that the converter reads as two unrelated words.
         "はちいちせたい" => vec![
@@ -2320,29 +2336,69 @@ fn previewed(f: &mut Fixture, initial: &KeyReply) -> Option<String> {
 
 #[test]
 fn every_clause_is_scored_and_the_accepted_spellings_are_shown_together() {
+    for punctuation_method in PunctuationMethod::ALL {
+        let [comma, period] = punctuation_method.marks();
+        let mut f = fixture(Config {
+            punctuation_method,
+            ..settings(true)
+        });
+        let initial = f.convert(&format!("かいは{comma}あめ{period}"));
+        assert!(page(&initial).refinement_pending, "{punctuation_method:?}");
+        assert_eq!(
+            surface(initial.preedit.as_ref().unwrap()),
+            format!("会は{comma}雨{period}")
+        );
+        f.llm.want(&["回は", "飴"]);
+        assert_eq!(
+            previewed(&mut f, &initial),
+            Some(format!("回は{comma}飴{period}"))
+        );
+        let script = f.llm.0.lock().unwrap();
+        // One job for each clause, each with the text displayed before it as context.
+        let first = script
+            .jobs
+            .iter()
+            .find(|job| job.candidates.contains(&"回は".to_owned()))
+            .unwrap();
+        let second = script
+            .jobs
+            .iter()
+            .find(|job| job.candidates.contains(&"飴".to_owned()))
+            .unwrap();
+        assert_eq!(first.context, CONTEXT);
+        assert_eq!(second.context, format!("{CONTEXT}会は{comma}"));
+        assert_eq!(
+            (first.reading.as_str(), second.reading.as_str()),
+            ("カイハ", "アメ")
+        );
+    }
+}
+
+#[test]
+fn a_displayed_ascii_period_is_not_a_clause_separator() {
     let mut f = fixture(settings(true));
-    let initial = f.convert("かいは、あめ。");
-    assert_eq!(surface(initial.preedit.as_ref().unwrap()), "会は、雨。");
-    f.llm.want(&["回は", "飴"]);
-    assert_eq!(previewed(&mut f, &initial).as_deref(), Some("回は、飴。"));
-    let script = f.llm.0.lock().unwrap();
-    // One job for each clause, each with the text displayed before it as context.
-    let first = script
-        .jobs
-        .iter()
-        .find(|job| job.candidates.contains(&"回は".to_owned()))
-        .unwrap();
-    let second = script
-        .jobs
-        .iter()
-        .find(|job| job.candidates.contains(&"飴".to_owned()))
-        .unwrap();
-    assert_eq!(first.context, CONTEXT);
-    assert_eq!(second.context, format!("{CONTEXT}会は、"));
+    let initial = f.convert("あめ.");
+    assert!(!page(&initial).refinement_pending);
+    assert_eq!(f.llm.jobs(), 0);
+}
+
+#[test]
+fn an_empty_field_keeps_a_fullwidth_period_outside_the_verb_comparison() {
+    let mut f = fixture(settings(true));
+    f.context.preceding_text.clear();
+    let initial = f.convert("かめらでとります．");
+    assert!(page(&initial).refinement_pending);
+    f.llm.want(&["撮ります"]);
     assert_eq!(
-        (first.reading.as_str(), second.reading.as_str()),
-        ("カイハ", "アメ")
+        previewed(&mut f, &initial).as_deref(),
+        Some("カメラで撮ります．")
     );
+    let script = f.llm.0.lock().unwrap();
+    assert_eq!(script.jobs.len(), 1);
+    let job = &script.jobs[0];
+    assert_eq!(job.reading, "カメラデトリマス");
+    assert_eq!(job.prefix, "カメラで");
+    assert_eq!(job.candidates, ["取ります", "撮ります"]);
 }
 
 #[test]

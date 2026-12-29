@@ -19,6 +19,7 @@ use kanade_llm::{
     Job, Lattice as Spellings, Path, Poll, Rerank, SPAN_STEP, Span, limits, profile::Preview,
 };
 use kanade_mozc::FocusCandidate;
+use std::borrow::Cow;
 use std::time::Duration;
 
 /// Windows scored for one conversion: every clause, and each part of a long clause.
@@ -713,14 +714,49 @@ struct Scoring {
     evaluated: bool,
 }
 
+// A reading can contain marks from more than one punctuation setting.
+fn is_clause_separator(c: char) -> bool {
+    matches!(c, '、' | '。' | '，' | '．')
+}
+
+// Mozc folds ， and ． to ASCII in conversion keys. Restoring the reading
+// requires the fullwidth forms. Only restore them when the displayed marks
+// agree, and keep the original keys for verifying the probe's conversion.
+fn sentence_preedit(preedit: &Preedit) -> Option<Cow<'_, Preedit>> {
+    let mut result = Cow::Borrowed(preedit);
+    let mut length = 0;
+    for (index, part) in preedit.segments.iter().enumerate() {
+        length += part.reading.chars().count();
+        if length > limits::READING_CHARS {
+            return None;
+        }
+        if !part.reading.contains([',', '.']) {
+            continue;
+        }
+        let restored = part.reading.replace(',', "，").replace('.', "．");
+        if restored
+            .matches(is_clause_separator)
+            .ne(part.value.matches(is_clause_separator))
+        {
+            return None;
+        }
+        result.to_mut().segments[index].reading = restored;
+    }
+    Some(result)
+}
+
 impl Pending {
     pub(super) fn prepare(session: &Session, context: String, dates: bool) -> Option<Self> {
-        let parts = &session.snapshot.preedit.segments;
-        let whole = reading(&session.snapshot.preedit);
-        let punctuation = whole.contains(['、', '。']);
+        let preedit = sentence_preedit(&session.snapshot.preedit)?;
+        let parts = &preedit.segments;
+        let whole = reading(&preedit);
+        let punctuation = whole.contains(is_clause_separator);
         if session.manual
-            || whole.chars().count() > limits::READING_CHARS
-            || !kanade_llm::eligible(Privacy::Normal, &whole.replace(['、', '。'], ""), false)
+            || !kanade_llm::eligible(
+                Privacy::Normal,
+                &whole.replace(is_clause_separator, ""),
+                false,
+            )
         {
             return None;
         }
@@ -808,17 +844,17 @@ struct Ending<'a> {
     prefix: &'a [Segment],
     displayed: &'a str,
     inflection: &'a str,
-    attached: &'static str,
-    mark: &'static str,
+    attached: &'a str,
+    mark: &'a str,
 }
 
 impl<'a> Ending<'a> {
     fn parse(parts: &'a [Segment]) -> Option<Self> {
         let (last, prefix) = parts.split_last()?;
-        let mark = ["、", "。"]
-            .into_iter()
-            .find(|mark| last.reading.ends_with(mark))
-            .unwrap_or("");
+        let mark = last
+            .reading
+            .strip_suffix(is_clause_separator)
+            .map_or("", |stem| &last.reading[stem.len()..]);
         let (verb, prefix, attached) = if !mark.is_empty() && last.reading == mark {
             if last.value != mark {
                 return None;
@@ -831,10 +867,10 @@ impl<'a> Ending<'a> {
         let reading = verb.reading.strip_suffix(attached)?;
         let displayed = verb.value.strip_suffix(attached)?;
         if !(1..=3).contains(&prefix.len())
-            || reading.contains(['、', '。'])
+            || reading.contains(is_clause_separator)
             || prefix
                 .iter()
-                .any(|part| part.reading.contains(['、', '。']))
+                .any(|part| part.reading.contains(is_clause_separator))
         {
             return None;
         }
@@ -1425,8 +1461,9 @@ fn alternatives<C: ConversionEngine>(
     cleanup_timeout: Option<Duration>,
     check: impl Fn() -> Option<()>,
 ) -> Option<Vec<Proposal>> {
-    let parts = &original.segments;
-    let whole = reading(original);
+    let preedit = sentence_preedit(original)?;
+    let parts = &preedit.segments;
+    let whole = reading(&preedit);
     let ending = if context.is_empty() && !years {
         Ending::parse(parts)
     } else {
@@ -1460,7 +1497,7 @@ fn alternatives<C: ConversionEngine>(
                     .segments
                     .iter()
                     .map(|s| &s.reading)
-                    .eq(parts.iter().map(|s| &s.reading))
+                    .eq(original.segments.iter().map(|s| &s.reading))
             {
                 return None;
             }
@@ -1507,7 +1544,7 @@ fn alternatives<C: ConversionEngine>(
         let resegment = |segments: &[Segment], p: &mut Proposal| {
             search::resegment(backend, probe, segments, p, split_deadline, &check)
         };
-        let found = if whole.contains(['、', '。']) {
+        let found = if whole.contains(is_clause_separator) {
             clause::proposals(parts, lists, &job, policy, resegment)
         } else {
             scored_windows(parts, lists, &job, MAX_WINDOWS, policy, resegment)
@@ -2952,15 +2989,18 @@ mod tests {
             ..Default::default()
         };
         let base = make("のりものに", "乗り物に");
-        for parts in [
-            vec![base.clone(), make("のります。", "乗ります。")],
-            vec![base.clone(), make("のります", "乗ります"), make("。", "。")],
-        ] {
-            let span = Ending::parse(&parts).unwrap();
-            assert_eq!(
-                (span.prefix.len(), span.displayed, span.mark),
-                (1, "乗ります", "。")
-            );
+        for mark in ["、", "。", "，", "．"] {
+            let attached = make(&format!("のります{mark}"), &format!("乗ります{mark}"));
+            for parts in [
+                vec![base.clone(), attached],
+                vec![base.clone(), make("のります", "乗ります"), make(mark, mark)],
+            ] {
+                let span = Ending::parse(&parts).unwrap();
+                assert_eq!(
+                    (span.prefix.len(), span.displayed, span.mark),
+                    (1, "乗ります", mark)
+                );
+            }
         }
         assert!(Ending::parse(&[base.clone(), make("のります。", "乗ります．")]).is_none());
         assert!(

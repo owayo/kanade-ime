@@ -14,7 +14,7 @@ struct Clause {
 fn fields(text: &str) -> Vec<(&str, Option<char>)> {
     let mut result = Vec::new();
     let mut start = 0;
-    for (end, mark) in text.match_indices(['、', '。']) {
+    for (end, mark) in text.match_indices(is_clause_separator) {
         result.push((&text[start..end], mark.chars().next()));
         start = end + mark.len();
     }
@@ -151,6 +151,21 @@ mod tests {
             history_deletable: false,
         }
     }
+
+    #[test]
+    fn mixed_punctuation_keeps_each_original_separator() {
+        assert_eq!(
+            fields("はる、なつ。あき，ふゆ．"),
+            [
+                ("はる", Some('、')),
+                ("なつ", Some('。')),
+                ("あき", Some('，')),
+                ("ふゆ", Some('．')),
+                ("", None),
+            ]
+        );
+    }
+
     #[test]
     fn a_clause_can_change_without_moving_punctuation_or_its_neighbors() {
         let parts = [part("さて、けんとう。", "さて、検討。")];
