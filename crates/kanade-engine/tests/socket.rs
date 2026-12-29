@@ -776,6 +776,13 @@ fn a_slow_replacement_worker_is_waited_for_and_the_reading_is_restored() {
     let count = |name: &str| events.iter().filter(|event| named(event, name)).count();
     assert_eq!(count("engine-started"), 1, "{events:?}");
     assert_eq!(count("worker-call-timed-out"), 1, "{events:?}");
+    assert_eq!(count("request-rejected"), 1, "{events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|event| event == "request-rejected request=key code=unavailable"),
+        "{events:?}"
+    );
     assert_eq!(count("worker-restarted"), 1, "{events:?}");
     assert!(!events.iter().any(gave_up), "{events:?}");
     assert!(fixture.worker().is_some_and(|pid| pid != worker));

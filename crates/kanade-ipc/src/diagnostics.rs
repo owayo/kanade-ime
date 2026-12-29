@@ -86,6 +86,8 @@ pub enum Event {
     WorkerCallSlow,
     RequestExpiredInQueue,
     RequestAbandonedByConnection,
+    /// An engine refusal ended an editing session, including a one-way ACK.
+    RequestRejected,
     SyncFailed,
     // The inference worker of the optional local model. It is off the key
     // path, so none of these says anything about conversion.
@@ -184,6 +186,7 @@ impl Event {
             Self::WorkerCallSlow => "worker-call-slow",
             Self::RequestExpiredInQueue => "request-expired-in-queue",
             Self::RequestAbandonedByConnection => "request-abandoned-by-connection",
+            Self::RequestRejected => "request-rejected",
             Self::SyncFailed => "sync-failed",
             Self::InferenceWorkerStarted => "inference-worker-started",
             Self::InferenceCallFailed => "inference-call-failed",
@@ -528,6 +531,30 @@ impl Outcome {
     }
 }
 
+/// Only the protocol variant can supply this name. The payload never enters
+/// the diagnostics queue.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RequestKind(&'static str);
+
+impl crate::Request {
+    pub fn diagnostic_kind(&self) -> RequestKind {
+        use crate::request::Body;
+        RequestKind(match &self.body {
+            Some(Body::Hello(_)) => "hello",
+            Some(Body::Key(_)) => "key",
+            Some(Body::Select(_)) => "select",
+            Some(Body::Ack(_)) => "ack",
+            Some(Body::Reset(_)) => "reset",
+            Some(Body::Close(_)) => "close",
+            Some(Body::Manage(_)) => "manage",
+            Some(Body::Poll(_)) => "poll",
+            Some(Body::Restore(_)) => "restore",
+            Some(Body::RuntimeStatus(_)) => "runtime-status",
+            None => "missing",
+        })
+    }
+}
+
 /// What an event may carry besides its name: numbers and predefined names.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Detail {
@@ -536,6 +563,10 @@ pub enum Detail {
     ExitCode(u32),
     Count(u32),
     Site(Site),
+    Rejected {
+        request: RequestKind,
+        code: crate::failure::Code,
+    },
     /// A call to the worker that returned no reply: which call, how it
     /// ended, how long the caller waited and how long it was allowed to wait.
     Call {
@@ -786,6 +817,12 @@ impl Line {
             Detail::ExitCode(code) if code < 0x1_0000 => write!(line, " code={code}"),
             Detail::ExitCode(code) => write!(line, " code={code:#010x}"),
             Detail::Count(count) => write!(line, " count={count}"),
+            Detail::Rejected { request, code } => write!(
+                line,
+                " request={} code={}",
+                request.0,
+                code.as_str_name().to_ascii_lowercase()
+            ),
             Detail::Site(site) => write!(
                 line,
                 " thread={} at={}:{}",
@@ -986,6 +1023,62 @@ mod tests {
             run.accept(Event::EngineRestarted, Detail::Count(2), 13)
                 .len(),
             1
+        );
+    }
+    #[test]
+    fn a_rejected_request_keeps_only_its_kind_and_failure_code() {
+        use crate::{Context, Key, KeyRequest, Request, SpecialKey, failure::Code, request::Body};
+
+        let request = Request {
+            body: Some(Body::Key(KeyRequest {
+                key: Some(Key {
+                    text: "ひみつ".into(),
+                    special: SpecialKey::Enter as i32,
+                    modifiers: crate::MOD_CONTROL,
+                    ..Default::default()
+                }),
+                context: Some(Context {
+                    app: "example-editor".into(),
+                    preceding_text: "文書の内容".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        };
+        let event = Event::RequestRejected;
+        let rejected = |request, code| Detail::Rejected { request, code };
+        let key = rejected(request.diagnostic_kind(), Code::Unavailable);
+        let mut run = Run::default();
+        let lines = run.accept(event, key, 10);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0].format(42),
+            "10 pid=42 request-rejected request=key code=unavailable\n"
+        );
+        for at in [11, 12] {
+            assert!(run.accept(event, key, at).is_empty());
+        }
+        let ack = Request {
+            body: Some(Body::Ack(crate::Ack::default())),
+        };
+        let lines = run.accept(
+            event,
+            rejected(ack.diagnostic_kind(), Code::Unavailable),
+            13,
+        );
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0].format(42),
+            "12 pid=42 request-rejected request=key code=unavailable repeated=2\n"
+        );
+        assert_eq!(
+            lines[1].format(42),
+            "13 pid=42 request-rejected request=ack code=unavailable\n"
+        );
+        let lines = run.accept(event, rejected(ack.diagnostic_kind(), Code::Stale), 14);
+        assert_eq!(
+            lines[0].format(42),
+            "14 pid=42 request-rejected request=ack code=stale\n"
         );
     }
     #[test]

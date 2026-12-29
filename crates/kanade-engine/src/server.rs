@@ -893,6 +893,7 @@ fn serve_connection(
                 continue;
             }
             let one_way = matches!(request.body, Some(request::Body::Ack(_)));
+            let kind = request.diagnostic_kind();
             let (reply, response) = mpsc::sync_channel(1);
             tx.try_send(Work::Request(
                 id,
@@ -923,6 +924,15 @@ fn serve_connection(
                 Ok(None) if one_way => {}
                 Ok(None) => return Err(io::ErrorKind::InvalidData.into()),
                 Err(code) => {
+                    // The session ends even if the peer expects no reply or
+                    // has already disconnected before the failure can be sent.
+                    record_with(
+                        Event::RequestRejected,
+                        Detail::Rejected {
+                            request: kind,
+                            code,
+                        },
+                    );
                     if !one_way {
                         ipc::send(
                             &mut stream,
