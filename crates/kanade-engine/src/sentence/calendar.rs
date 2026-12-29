@@ -57,24 +57,29 @@ fn number(root: &str) -> Option<u16> {
     Some(year + unit)
 }
 
-fn calendar_year(phrase: &str) -> Option<(u16, &str)> {
+fn calendar_year(phrase: &str) -> Option<(u16, &'static str, &str)> {
     let (root, suffix) = phrase.split_once("ねん")?;
     let year = number(root)?;
-    let ending = match suffix {
-        "だい" => "代",
-        "ど" => "度",
-        "" | "に" | "の" | "から" | "まで" | "で" | "は" | "には" | "も" if year % 1000 != 0 => {
-            suffix
-        }
-        _ => return None,
+    let (unit, particle) = if let Some(rest) = suffix.strip_prefix("だい") {
+        ("年代", rest)
+    } else if let Some(rest) = suffix.strip_prefix("ど") {
+        ("年度", rest)
+    } else if !year.is_multiple_of(1000) {
+        ("年", suffix)
+    } else {
+        return None;
     };
-    Some((year, ending))
+    matches!(
+        particle,
+        "" | "に" | "の" | "から" | "まで" | "で" | "は" | "には" | "も"
+    )
+    .then_some((year, unit, particle))
 }
 
-fn is_quantity(segment: &Segment) -> bool {
+fn extends_number(segment: &Segment) -> bool {
     matches!(
         segment.reading.as_str(),
-        "すう" | "なん" | "やく" | "およそ" | "じゅう" | "ひゃく" | "せん" | "まん" | "おく"
+        "じゅう" | "ひゃく" | "せん" | "まん" | "おく"
     ) || segment.value.ends_with(['万', '億', '兆'])
 }
 
@@ -94,7 +99,7 @@ pub(super) fn surface(parts: &[Segment], context: &str) -> Option<String> {
 }
 
 /// Segment ranges that spell a calendar year, with the year in digits. `None`
-/// when no range would change the displayed text or a number is not a year.
+/// when no range would change the text or a year is part of a larger number.
 pub(super) fn years(parts: &[Segment], context: &str) -> Option<Vec<(usize, usize, String)>> {
     if parts.len() > 16 {
         return None;
@@ -110,7 +115,7 @@ pub(super) fn years(parts: &[Segment], context: &str) -> Option<Vec<(usize, usiz
             if !joined.starts_with(['に', 'せ']) {
                 break;
             }
-            if let Some((year, ending)) = calendar_year(&joined) {
+            if let Some((year, unit, particle)) = calendar_year(&joined) {
                 // に before せん and an early year is more often the first digit
                 // of 20xx, attached to the previous word as a particle. Both
                 // readings are then left to the scored comparison of numbers.
@@ -123,23 +128,23 @@ pub(super) fn years(parts: &[Segment], context: &str) -> Option<Vec<(usize, usiz
                 }
                 best = Some((
                     start + offset + 1,
-                    format!("{year}年{ending}"),
-                    ending.is_empty(),
+                    format!("{year}{unit}{particle}"),
+                    unit == "年" && particle.is_empty(),
                 ));
             }
         }
         if let Some((end, replacement, bare)) = best {
-            if (start > 0 && is_quantity(&parts[start - 1]))
-                || (start == 0
-                    && ["およそ", "凡そ", "約", "数", "何"]
-                        .iter()
-                        .any(|s| context.ends_with(s)))
-                || (bare
-                    && parts
-                        .get(end)
-                        .is_some_and(|s| s.reading.starts_with("かん")))
-            {
-                return None;
+            let approximate = match parts[..start].last() {
+                Some(s) if extends_number(s) => return None,
+                Some(s) => matches!(s.reading.as_str(), "すう" | "なん" | "やく" | "およそ"),
+                None => ["およそ", "凡そ", "約", "数", "何"]
+                    .iter()
+                    .any(|s| context.ends_with(s)),
+            };
+            // 韓国 and 環境 also start with the reading of 間.
+            if approximate || (bare && parts.get(end).is_some_and(|s| s.value.starts_with('間'))) {
+                start = end;
+                continue;
             }
             let original: String = parts[start..end].iter().map(|s| s.value.as_str()).collect();
             if original.chars().any(|c| !c.is_alphanumeric() && c != 'ー') {
@@ -177,6 +182,26 @@ mod tests {
         ]);
         assert_eq!(surface(&s, "当時は").as_deref(), Some("2009年の春"));
         assert!(surface(&s, "およそ").is_none());
+        let decade = parts(&[
+            ("せんきゅう", "船級"),
+            ("ひゃくはちじゅう", "ひゃくはちじゅう"),
+            ("ねんだいに", "年代に"),
+        ]);
+        assert_eq!(surface(&decade, "").as_deref(), Some("1980年代に"));
+        let fiscal = parts(&[("にせん", "二戦"), ("にじゅうねんどの", "二十年度の")]);
+        assert_eq!(surface(&fiscal, "").as_deref(), Some("2020年度の"));
+        let korea = parts(&[
+            ("にせん", "にせん"),
+            ("じゅうくねん", "重九年"),
+            ("かんこくで", "韓国で"),
+        ]);
+        assert_eq!(surface(&korea, "").as_deref(), Some("2019年韓国で"));
+        let environment = parts(&[
+            ("にせん", "二戦"),
+            ("ごねん", "五年"),
+            ("かんきょうの", "環境の"),
+        ]);
+        assert_eq!(surface(&environment, "").as_deref(), Some("2005年環境の"));
         assert!(
             surface(
                 &parts(&[("にせん", "二千"), ("きゅうねん", "九年"), ("かん", "間")]),
@@ -185,6 +210,7 @@ mod tests {
             .is_none()
         );
         assert!(surface(&parts(&[("にせんねん", "二千年")]), "").is_none());
+        assert!(surface(&parts(&[("にせんねん", "二千年")]), "およそ").is_none());
         assert!(surface(&parts(&[("にせん", "二、千"), ("きゅうねん", "九年")]), "").is_none());
         assert!(
             surface(
@@ -199,6 +225,45 @@ mod tests {
         );
         assert_eq!(number("せんきゅうひゃくはちじゅうよ"), Some(1984));
         assert!(number("にせんさんさん").is_none());
+    }
+
+    #[test]
+    fn durations_and_estimates_leave_other_years_intact() {
+        let mixed = parts(&[
+            ("やく", "約"),
+            ("にせんきゅうねん", "二千九年"),
+            ("まえから", "前から"),
+            ("にせんごねんまで", "二千五年まで"),
+            ("の", "の"),
+            ("にせん", "二千"),
+            ("きゅうねん", "九年"),
+            ("かんの", "間の"),
+            ("きろく", "記録"),
+        ]);
+        assert_eq!(
+            surface(&mixed, "").as_deref(),
+            Some("約二千九年前から2005年までの二千九年間の記録")
+        );
+        let estimate = parts(&[
+            ("にせんきゅうねん", "二千九年"),
+            ("まえと", "前と"),
+            ("にせんごねん", "二千五年"),
+        ]);
+        assert_eq!(
+            surface(&estimate, "およそ").as_deref(),
+            Some("二千九年前と2005年")
+        );
+    }
+
+    #[test]
+    fn part_of_a_larger_number_prevents_all_year_replacements() {
+        let mixed = parts(&[
+            ("にせんごねんに", "二千五年に"),
+            ("いちまん", "一万"),
+            ("にせん", "二千"),
+            ("きゅうねん", "九年"),
+        ]);
+        assert!(surface(&mixed, "").is_none());
     }
 
     #[test]
