@@ -251,13 +251,8 @@ fn select_temporary(lease: &Lease) -> Selection {
     settle();
     Selection::Accepted
 }
-pub(super) fn helper() -> Result<bool> {
-    let args: Vec<_> = std::env::args().collect();
-    if args.get(2).map(String::as_str) != Some("--input-source-helper") {
-        return Ok(false);
-    }
-    let request: Request =
-        serde_json::from_str(args.get(3).context("input-source request missing")?)?;
+pub(super) fn helper(json: &str) -> Result<()> {
+    let request: Request = serde_json::from_str(json)?;
     let value = match request {
         Request::Current => serde_json::to_value(current()?)?,
         Request::Prepare => {
@@ -324,5 +319,5 @@ pub(super) fn helper() -> Result<bool> {
         }
     };
     println!("{}", serde_json::to_string(&value)?);
-    Ok(true)
+    Ok(())
 }

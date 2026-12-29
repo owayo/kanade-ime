@@ -11,6 +11,12 @@ fn main() {
                 ),
                 Err(error) => {
                     eprintln!("kanade-imk: {error}");
+                    if let Some(pending) =
+                        error.downcast_ref::<kanade_imk::registration::RegistrationPending>()
+                    {
+                        println!("{}", serde_json::json!({ "registration_error": pending.0 }));
+                        std::process::exit(75);
+                    }
                     std::process::exit(1);
                 }
             }

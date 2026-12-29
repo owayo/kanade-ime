@@ -47,6 +47,37 @@ pub const KEY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(20
 /// A frame that has begun must arrive completely within this time. A
 /// connection with no frame in progress has no limit: being idle is healthy.
 pub const FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2000);
+
+/// The installer must allow for artifact verification, a 30 s worker startup
+/// and dictionary preparation before the first connection can succeed.
+pub const ENGINE_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Only retry a read-only readiness check. The probe receives the remaining
+/// budget so a subprocess cannot extend the wait by its own timeout.
+pub fn wait_for_engine<T, E>(
+    elapsed: impl Fn() -> std::time::Duration,
+    mut pause: impl FnMut(std::time::Duration),
+    mut probe: impl FnMut(std::time::Duration) -> Result<T, E>,
+) -> Result<T, E> {
+    use std::time::Duration;
+    let remaining = || ENGINE_STARTUP_TIMEOUT.saturating_sub(elapsed());
+    let mut limit = remaining();
+    loop {
+        let error = match probe(limit) {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let delay = remaining();
+        if delay.is_zero() {
+            return Err(error);
+        }
+        pause(delay.min(Duration::from_millis(400)));
+        limit = remaining();
+        if limit.is_zero() {
+            return Err(error);
+        }
+    }
+}
 const _: () = assert!(
     WORKER_TIMEOUT.as_millis() < QUEUE_TIMEOUT.as_millis()
         && QUEUE_TIMEOUT.as_millis() + WORKER_KEY_TIMEOUT.as_millis() < REQUEST_TIMEOUT.as_millis()

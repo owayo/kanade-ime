@@ -55,13 +55,6 @@ fn install_macos() -> Result<()> {
         arguments.get(1).is_some_and(|a| a == "install-macos"),
         "usage: kanade-installer install-macos --bundle PATH"
     );
-    ensure!(
-        arguments.iter().any(|a| matches!(
-            a.as_str(),
-            "--bundle" | "--status" | "--input-source-helper" | "--uninstall"
-        )),
-        "a bundle path or an explicit maintenance command is required"
-    );
     // Source-list helpers never need a checkout. The application source is an
     // explicitly supplied absolute path, validated by the shared installer.
     install::macos(Path::new(""))

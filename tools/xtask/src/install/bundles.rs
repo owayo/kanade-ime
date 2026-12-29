@@ -72,6 +72,21 @@ impl Layout {
         ))
     }
 
+    /// A previous update may have left either copy even without a target.
+    /// An unrelated directory must not prevent cleanup of the other copy.
+    pub(super) fn remove_copies(&self, dry_run: bool) -> Result<()> {
+        for (path, role) in [(&self.previous, "backup"), (&self.staging, "staged copy")] {
+            match self.existing_bundle(path, role) {
+                Ok(true) if dry_run => println!("would remove {}", path.display()),
+                Ok(true) => fs::remove_dir_all(path)
+                    .with_context(|| format!("could not remove {}", path.display()))?,
+                Ok(false) => {}
+                Err(error) => eprintln!("kept {}: {error}", path.display()),
+            }
+        }
+        Ok(())
+    }
+
     /// Clears Kanade's leftover staging bundles and copies the new version.
     /// The installed and backup bundles stay in place until the handoff.
     pub(super) fn stage(&self, copy: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
@@ -202,6 +217,36 @@ mod tests {
             assert!(legacy.to_str().unwrap().ends_with(".app"));
             assert_eq!(legacy.parent(), Some(directory));
             assert!(![&layout.target, &layout.staging, &layout.previous].contains(&legacy));
+        }
+    }
+
+    #[test]
+    fn uninstall_cleans_identified_copies_after_an_update_and_a_cancelled_handoff() {
+        let dir = Directory::new("remove-copies");
+        let layout = dir.layout();
+        bundle(&layout.target, Some(KANADE), "original");
+        layout.stage(staged("update")).unwrap();
+        layout.swap().unwrap();
+        layout.stage(staged("interrupted")).unwrap();
+        fs::remove_dir_all(&layout.target).unwrap();
+        layout.remove_copies(true).unwrap();
+        assert_eq!(mark(&layout.previous), "original");
+        assert_eq!(mark(&layout.staging), "interrupted");
+        layout.remove_copies(false).unwrap();
+        assert!(!layout.previous.exists() && !layout.staging.exists());
+        layout.remove_copies(false).unwrap();
+    }
+
+    #[test]
+    fn unknown_copies_are_kept_independently() {
+        for other in [None, Some("com.example.Other")] {
+            let dir = Directory::new("foreign-copy");
+            let layout = dir.layout();
+            bundle(&layout.previous, other, "foreign");
+            bundle(&layout.staging, Some(KANADE), "staged");
+            layout.remove_copies(false).unwrap();
+            assert_eq!(mark(&layout.previous), "foreign");
+            assert!(!layout.staging.exists());
         }
     }
 
