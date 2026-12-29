@@ -2,6 +2,7 @@ use anyhow::{Result, anyhow, bail};
 use kanade_ipc::{Manage, StoreState, manage::Action};
 use std::num::NonZeroU64;
 mod dictionary;
+mod projects;
 /// Windows opens a console for this program when it is started from the Start
 /// menu or Explorer, unless the packaged manifest tells Windows 11 24H2 or
 /// later not to. Releasing a console that no other process uses closes it; a
@@ -39,6 +40,7 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&findings)?);
             Ok(())
         }
+        Some("projects") => projects::run(&args[2..]),
         Some("reload-projects") => {
             let reply = kanade_ui::manage(Manage {
                 action: Action::ReloadProjects as i32,
@@ -115,7 +117,7 @@ fn main() -> Result<()> {
             }
         }
         _ => bail!(
-            "usage: kanade-ui [settings|reload-projects|models COMMAND|dictionary [list|edit|status|cancel|promote]|{LEARNING_USAGE}]"
+            "usage: kanade-ui [settings|projects COMMAND|reload-projects|models COMMAND|dictionary [list|edit|status|cancel|promote]|{LEARNING_USAGE}]"
         ),
     }
 }

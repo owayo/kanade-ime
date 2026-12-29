@@ -405,7 +405,46 @@ make emoji-data EMOJI_FLAGS="--offline --check"
 
 ## プロジェクト辞書
 
-プロジェクト辞書は CLI で管理します。`KANADE_DATA_DIR` を指定してから、フォルダと対象アプリを登録してください。指定外のフォルダを自動で走査しません。
+プロジェクト辞書は CLI で管理します。設定画面にはプロジェクトの管理欄がありません。フォルダと対象アプリを明示して承認すると、そのフォルダだけを解析できます。
+
+### 実行中のエンジンから管理する
+
+署名済みアプリに同梱の `kanade-ui projects` を使います。結果は JSON で返ります。macOS の例で、まず解析対象を確認します。
+
+```bash
+KANADE_UI="$HOME/Library/Input Methods/Kanade.app/Contents/Helpers/Settings.app/Contents/MacOS/kanade-ui"
+"$KANADE_UI" projects prepare sample ./sample-project com.example.Editor
+```
+
+`prepare` ではまだ承認も解析もしません。表示されたフォルダとアプリを確認し、承認する場合だけ `TOKEN` を出力の `token` に置き換え、5分以内に一度だけ使います。続く `JOB` には `approve` が返したジョブの `id` を指定してください。
+
+```bash
+"$KANADE_UI" projects approve TOKEN
+"$KANADE_UI" projects jobs JOB
+"$KANADE_UI" projects list
+"$KANADE_UI" projects monitor sample on
+"$KANADE_UI" projects monitor
+```
+
+| `kanade-ui projects` に続ける操作 | 内容 |
+| --- | --- |
+| `list`、`scope ID` | 承認の一覧と保存した設定、指定プロジェクトの対象アプリを表示 |
+| `monitor ID on`、`monitor ID off` | 自動反映を保存。新しい承認ではオフ |
+| `monitor` | エンジンの対応状況 `supported`、監視処理の正常性 `healthy`、プロジェクト別の状態 `projects` を表示 |
+| `enable ID`、`disable ID`、`apps ID APP...` | 再開、停止、対象アプリの一覧を置き換え |
+| `remove ID` | 承認を解除。`cleanup_complete` が偽なら生成ファイルの削除は未完了 |
+| `index ID` | 辞書の再作成を開始 |
+| `readings ID [OFFSET]` | 指定件数を飛ばして読みの上書きを最大50件表示。先頭は0 |
+| `reading ID IDENTIFIER KANA`、`clear-reading ID IDENTIFIER` | 読みの上書きを保存または解除し、再作成を開始 |
+| `jobs [JOB]`、`cancel JOB` | 最近のジョブまたは指定したジョブの状態を表示、取り消しを要求 |
+
+`monitor` の状態には監視中の `watching`、待機中の `waiting`、解析中の `indexing`、再試行待ちの `backoff`、利用できない `unavailable` があります。Windows ではファイル通知を利用できないため、自動反映をオンにできません。明示的に `index` してください。
+
+ジョブは `queued`、`preparing`、`indexing`、`reloading` を経て `ready` になります。`failed` や `cancelled` でも `saved_revision` に値があれば承認や読みは保存済みです。応答が途切れたら、再送する前に `jobs` と `list` で状態を確認してください。保存や作成に成功しても `reloaded` が偽なら、入力への反映は未確認です。
+
+### 承認と辞書ファイルを直接管理する
+
+`kanade-indexer` を使う場合は、先に `KANADE_DATA_DIR` にエンジンと同じデータディレクトリを指定します。
 
 `approve` と `apps` では対象アプリの ID を1〜64件指定できます。各 ID は UTF-8 で256バイトまでです。Windows では実行ファイルのフルパスで数えます。以前のバージョンで登録した257バイト以上の ID は、入力時に照合できません。`list` で確認し、`apps` で対象アプリを変更するか、`remove` でプロジェクトの承認を解除してください。
 
@@ -420,7 +459,7 @@ mise exec -- cargo run -p kanade-indexer -- watch sample
 mise exec -- cargo run -p kanade-indexer -- remove sample
 ```
 
-CLIでの解析には `scan_symbols` / `split_identifier` API を備えた astro-sight が必要です。miseは、このAPIを含む公開済みコミット [`429f894`](https://github.com/owayo/astro-sight/commit/429f894188842b0ba183db766793d4aafca19e12) を固定し、`make setup` でソースからビルドして導入します。既存の実行ファイルを使う場合は `KANADE_ASTRO_SIGHT` で指定できます。パッチの適用は不要です。
+`kanade-indexer` での解析には `scan_symbols` / `split_identifier` API を備えた astro-sight が必要です。miseは、このAPIを含む公開済みコミット [`429f894`](https://github.com/owayo/astro-sight/commit/429f894188842b0ba183db766793d4aafca19e12) を固定し、`make setup` でソースからビルドして導入します。既存の実行ファイルを使う場合は `KANADE_ASTRO_SIGHT` で指定できます。パッチの適用は不要です。
 
 開発用語とよく使う複数形663件の初期読みを同梱しています。`CacheRequest` などの複合語や `Utf8` などの英数字名にも対応します。未登録の英字は綴り読みを使います。
 
@@ -437,13 +476,22 @@ mise exec -- cargo run -p kanade-indexer -- apps sample com.example.Editor com.e
 mise exec -- cargo run -p kanade-indexer -- clear-reading sample CacheRequest
 ```
 
+macOS では、有効な承認ごとに自動反映を設定できます。設定はエンジンの再起動後も残ります。`monitor sample status`（`status` は省略可）と `list` の `monitoring` は保存した設定です。実際の稼働状況は上記の `kanade-ui projects monitor` で確認します。
+
+```bash
+mise exec -- cargo run -p kanade-indexer -- monitor sample on
+mise exec -- cargo run -p kanade-indexer -- monitor sample status
+# 自動反映を止めるとき
+mise exec -- cargo run -p kanade-indexer -- monitor sample off
+```
+
 CLIの `watch` は、明示的に起動した間だけ動きます。OSのファイル通知をまとめて再解析し、解析に失敗した場合は直前の索引を残します。フォルダの移動・置き換えや承認解除を検出すると終了します。エンジンは新しい索引と承認の変更を入力処理とは別のスレッドで読み込みます。
 
 通知を利用できない環境では、署名済みアプリに同梱したCLIで `kanade-ui reload-projects` を実行してください。新しい辞書を読み込めないと、コマンドはエラーで終了します。エンジンは承認内容が変わっていない場合に限り、直前の辞書を使い続けます。辞書ファイルを読めるようになったら、同じコマンドをもう一度実行してください。
 
 自動反映と手動の作成処理は一つのキューで解析し、手動操作を優先します。複数フォルダでは待ち時間の長いものから処理します。監視中は解析の優先度を下げ、全体走査の後に休止期間を設けます。失敗した更新は間隔を延ばしながら再試行します。ネットワークドライブは通知を保証できないため、監視の対象外です。Windowsの通知機能は現行バックエンドの制約で無効にしており、明示的な索引更新と再読込を使います。
 
-監視からの再解析には全体走査を使います。astro-sight拡張の差分APIでは除外ルールに差があるためです（[報告 #395](https://github.com/owayo/astro-sight/issues/395)）。明示的な `index sample src/main.rs` は差分APIを使用するので、除外対象のファイルを渡さないでください。
+エンジンの自動反映では、前回の索引にある通常ファイルの内容だけが変わった場合に差分を解析します。追加・削除・名前変更・除外ルール変更や通知が曖昧な場合は全体を走査します。astro-sight拡張の差分APIでは除外ルールに差があります（[報告 #395](https://github.com/owayo/astro-sight/issues/395)）。明示的な `index sample src/main.rs` は差分APIを使用するので、除外対象のファイルを渡さないでください。
 
 `make project-contract` はMozcワーカーをビルドし、承認・読み・差分更新に加え、実際のファイル通知による追加・削除・名前変更・除外ルール変更・解析失敗・承認解除を試験できます。既定ではmiseで固定した解析器を使います。`KANADE_ASTRO_SIGHT` で別の実行ファイルを指定することもできます。
 
