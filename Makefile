@@ -16,7 +16,7 @@ INSTALL_DICTIONARY ?= 1
 ENABLE_INPUT_SOURCE ?= 0
 KANADE_DATA_DIR ?= $(HOME)/Library/Application Support/kanade-ime
 MISE_CANDIDATES ?= $(HOME)/.local/bin/mise /opt/homebrew/bin/mise /usr/local/bin/mise
-SETUP_TOOLS ?= rust bazelisk python make cmake ninja cargo:owayo/astro-sight github:owayo/depup
+SETUP_TOOLS ?= rust bazelisk python make cmake ninja cargo:owayo/astro-sight github:owayo/depup $(if $(filter Darwin,$(shell uname -s)),,cargo-deny)
 
 ifeq ($(SYSTEM_TOOLS),1)
 RUN :=
@@ -163,25 +163,17 @@ verify: prepare ## バージョン、生成済みデータとMozcの固定を検
 native-check: ## macOSの設定画面を検証する
 	@if [ "$$(uname -s)" = Darwin ]; then $(RUN) cargo check $(CARGO_FLAGS) -p kanade-ui --features native; fi
 
-contract: export RUST_TEST_THREADS = 1
 contract: worker ## 実ワーカーの変換・反映・復旧を検証する
-	$(RUN) cargo run $(CARGO_FLAGS) -p kanade-eval -- contract
-	$(RUN) cargo test $(CARGO_FLAGS) -p kanade-eval -- --ignored
-	$(RUN) cargo test $(CARGO_FLAGS) -p kanade-mozc --test learning --test symbols -- --ignored
-	$(RUN) cargo test $(CARGO_FLAGS) -p kanade-mozc --lib -- --ignored
-	$(RUN) cargo test $(CARGO_FLAGS) -p kanade-engine --lib --test contracts --test selection_learning --test sandboxed_session -- --ignored --skip dictionary_
-	$(RUN) cargo test $(CARGO_FLAGS) -p kanade-engine --test socket -- --ignored
-	$(RUN) cargo test $(CARGO_FLAGS) -p kanade-engine --test windows_pipe --test windows_supervisor --test windows_sandbox -- --ignored
-	$(RUN) cargo test $(CARGO_FLAGS) -p kanade-engine --test dictionary -- --ignored --skip project_approval_and_rebuild
+	$(XTASK) contract
 
 learning-contract: worker dictionary ## 辞書を使う訂正学習を検証する
-	KANADE_TEST_DICT="$(KANADE_DATA_DIR)/dict/ipadic.hsd" $(RUN) cargo test $(CARGO_FLAGS) -p kanade-engine --test contracts dictionary_ -- --ignored
+	KANADE_TEST_DICT="$(KANADE_DATA_DIR)/dict/ipadic.hsd" $(RUN) python .github/scripts/feature_tests.py learning
 
 evaluate: worker ## 変換の基本的な評価を実行する
 	$(RUN) cargo run $(CARGO_FLAGS) -p kanade-eval -- evaluate
 
-input-regression: worker ## 広範な合成入力で変換精度を評価する
-	$(RUN) cargo run $(CARGO_FLAGS) -p kanade-eval -- evaluate eval/input-regression.jsonl
+input-regression: worker ## 合成入力の各行で第1候補と上位9件の正解を基準と照合する
+	$(RUN) cargo run $(CARGO_FLAGS) -p kanade-eval -- evaluate eval/input-regression.jsonl --baseline eval/input-regression-baseline.json
 
 project-contract: worker ## 固定した解析器でプロジェクト索引・監視・エンジン連携を検証する
 	$(RUN) sh -c 'KANADE_ASTRO_SIGHT="$${KANADE_ASTRO_SIGHT:-$$(command -v astro-sight)}" exec cargo test $(CARGO_FLAGS) -p kanade-indexer --lib --test indexing --test watching -- --include-ignored --test-threads 1'

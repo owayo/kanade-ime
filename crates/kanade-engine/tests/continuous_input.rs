@@ -4,7 +4,6 @@
 use kanade_ipc::{frontend::*, unix::DeadlineStream, *};
 use std::{
     os::unix::fs::PermissionsExt,
-    path::Path,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -155,19 +154,21 @@ fn check_continuity(delay_ms: u32, repetitions: usize) {
     );
     let socket = temporary.path().join("kanade-ime/engine.sock");
     let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    // As in the other socket fixtures, use the private socket of the debug
+    // engine we just spawned. Keep this connection for the whole test.
+    let connection = loop {
         assert!(
             server.0.try_wait().unwrap().is_none(),
             "engine exited during healthy delayed startup"
         );
-        if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
-            break;
+        if let Ok(stream) = std::os::unix::net::UnixStream::connect(&socket) {
+            break stream;
         }
         assert!(Instant::now() < deadline, "engine did not open its socket");
         std::thread::sleep(Duration::from_millis(10));
-    }
+    };
     let worker_before = std::fs::read_to_string(&worker_pid).unwrap();
-    let stream = DeadlineStream::connect(Path::new(&socket), KEY_TIMEOUT).unwrap();
+    let stream = DeadlineStream::new(connection, KEY_TIMEOUT).unwrap();
     let mut client = Client::connect(stream).expect("healthy delayed session must open");
     let mut ledger = Ledger::default();
     for _ in 0..repetitions {

@@ -16,6 +16,14 @@ git clone --recurse-submodules https://github.com/owayo/kanade-ime.git
 cd kanade-ime
 ```
 
+### 依存の確認
+
+Rust の最低対応版は 1.100.1 です。CI は `mise exec -- python .github/scripts/check_msrv.py` で、`Cargo.toml` の `rust-version`、`mise.toml` の固定版、実際のコンパイラの版が一致することを確認し、`cargo check --locked --workspace` を実行します。Rust を更新するときは両ファイルの版をそろえてください。
+
+CI と毎週月曜の検査で、全機能を有効にした依存を [deny.toml](../deny.toml) と照合します。Linux と Windows では `mise run check-dependencies` で同じ検査を実行できます。取得元は crates.io と指定した Git リポジトリに限り、Git の依存はタグかコミットを指定して `Cargo.lock` に固定します。
+
+ライセンスの例外はクレート名と版を指定し、更新のたびに見直します。公開済みのセキュリティ情報を確認して一時的に対応を保留する場合は、`[advisories]` の `ignore` に ID と理由を記載します。理由には見直す条件も含めてください。
+
 ## 開発コマンド
 
 <!-- standard:dev:start -->
@@ -55,6 +63,16 @@ make ci      # CI と同じ検査 (書き換えない)
 
 `mise exec -- cargo xtask check` は整形、Clippy、ワークスペースのテストと生成物の整合性を確認します。通常の Cargo ビルドでは Bazel は起動しません。
 
+通常の CI では、Windows と macOS で設定画面と推論ワーカーの単体テストも実行します。推論モデルは不要です。macOS では固定版の Mozc ワーカーと辞書を用意し、訂正学習が編集の成功後にだけ残ることも確認します。対象のテストが 0 件なら検査は失敗します。
+
+| 手元で実行するコマンド | 初回 | 再実行 |
+|---|---:|---:|
+| `mise exec -- python .github/scripts/feature_tests.py settings` | 353 秒 | 5.5 秒 |
+| `mise exec -- python .github/scripts/feature_tests.py inference` | 142 秒 | 1.3 秒 |
+| `make learning-contract` の辞書準備後のテスト | 63 秒 | 2.4 秒 |
+
+Windows x64 で訂正学習、推論、設定画面の順に各 1 回測りました。初回はビルドも含み、後のテストはコンパイル済みの依存を再利用します。設定画面には Windows のアイコンの検査を含めています。各 CI ジョブでの所要時間はログの `took` で確認できます。
+
 実際の Mozc ワーカーで変換・確定・復旧を試すには、次のコマンドを実行します。
 
 ```bash
@@ -63,6 +81,19 @@ mise exec -- cargo run -p kanade-eval -- contract
 ```
 
 `make worker` でもワーカーをビルドできます。`make contract` はワーカーをビルドし、上の検証に加えて各クレートの結合テストを実行します。`make project-contract` はプロジェクト辞書の索引と通知を検証します。
+
+### 変換精度の低下を検出する
+
+`make input-regression` は macOS の CI と同じく、[合成入力 152 件](../eval/input-regression.jsonl)を一時プロファイルの非公開モードで変換し、[基準](../eval/input-regression-baseline.json)と照合します。件数が異なるか、基準で正解だった行が第 1 候補または上位 9 件で外れると失敗します。別の行で正解が増えても、悪化した行の番号を指標ごとに表示します。上位 9 件の判定では、選択中の文節だけを各候補に置き換えます。
+
+Windows x64 で Mozc 3.35.6354 とデバッグ版の `kanade-eval` を使い、ワーカー起動から照合まで 2 回測ると、1.53 秒と 1.80 秒でした。ビルド時間は含みません。CI ではワーカーのビルドと結合テストを含む 90 分のステップ内で、評価の所要時間をミリ秒で記録します。
+
+意図した変更で基準を更新するときは、次の手順を使います。
+
+1. `make worker` で固定版のワーカーを用意します。行番号は 1 から始まるので、合成入力に空行を入れず、新しいケースは末尾に追加します。
+2. `mise exec -- cargo run --locked -p kanade-eval -- evaluate eval/input-regression.jsonl` で集計します。`--baseline` を省くと照合は行いません。各分野の `missed_cases` と `not_in_top9_cases` を基準と比べ、変更した行を確認します。
+3. 基準の `domains` を集計結果で置き換えます。各分野の `cases`、`correct`、`top9_correct` の合計をそれぞれ基準の `cases`、`top1_correct`、`top9_correct` に記入します。Mozc を更新した場合は `worker` の版も合わせます。
+4. `make input-regression` が通ることを確認し、変更と基準を同じコミットに含めます。
 
 ## ソースからのインストール
 
@@ -115,8 +146,10 @@ mise exec -- cargo test --locked --release -p kanade-engine --lib benchmark_live
 照会が遅れて有効期限を過ぎた場合は、表示時間を出さずに `expired=true` と記録します。最後に有効期限より 1 ms 長い採点時間でも測り、期限切れの結果が表示されないことを確認します。
 
 ```bash
-mise exec -- cargo test --locked --release -p kanade-engine --lib measure_sentence_pipeline -- --ignored --nocapture --test-threads 1
+mise exec -- cargo test --locked --release -p kanade-engine --lib benchmark_sentence_pipeline -- --ignored --nocapture --test-threads 1
 ```
+
+`make contract` と `mise run contract` は `cargo xtask contract` で同じ試験を選びます。手動計測には `benchmark_` を付け、契約試験から外します。手動計測には、上の文の評価のほかに `benchmark_probe_restoration`、`benchmark_dictionary_pages`、`benchmark_private_key_suggestions`、`benchmark_enter_worker_calls_and_latency` があります。
 
 ## バージョンの管理
 

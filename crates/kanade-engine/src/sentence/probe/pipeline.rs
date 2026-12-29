@@ -425,7 +425,7 @@ fn a_completed_result_cannot_override_manual_navigation() {
 /// display by the synthetic frontend. Report durations and counts only.
 #[test]
 #[ignore = "synthetic timing comparison, run with --ignored --nocapture"]
-fn measure_sentence_pipeline() {
+fn benchmark_sentence_pipeline() {
     // 240 ms lets the first score finish before the 350 ms cutoff only
     // when the two earlier stages do not each wait for the next poll.
     // The final case must expire, even with a dedicated runner.

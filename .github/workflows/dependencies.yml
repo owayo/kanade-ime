@@ -1,0 +1,25 @@
+name: Dependencies
+on:
+  workflow_call:
+  schedule:
+    - cron: '23 4 * * 1'
+permissions:
+  contents: read
+env:
+  MISE_LOCKED: "1"
+  MISE_DISABLE_TOOLS: cargo:owayo/astro-sight,bazelisk,cmake,make,ninja,python,github:owayo/depup
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          minimum_release_age: 14d
+          cache: false
+          install_args: rust cargo-deny
+      - name: Check advisories, licenses and sources
+        run: mise run check-dependencies

@@ -4,6 +4,8 @@ lockfile_platforms = ["linux-x64", "macos-arm64", "macos-x64", "windows-x64"]
 
 [tools]
 rust = { version = "1.100.1", profile = "minimal", components = ["rustfmt", "clippy"] }
+# 依存の検査は Linux の CI と Windows の開発環境で行う。Intel Mac 用の配布物はない。
+cargo-deny = { version = "0.22.3", os = ["linux", "windows"] }
 bazelisk = "1.31.0"
 python = "3.15.3"
 make = "4.4.1"
@@ -18,6 +20,9 @@ USE_BAZEL_VERSION = "9.0.2"
 
 [tasks.check]
 run = "cargo xtask check"
+
+[tasks.check-dependencies]
+run = "cargo deny --locked --workspace --all-features check advisories licenses sources"
 
 [tasks.version]
 run = "cargo xtask version"
@@ -47,17 +52,16 @@ run = "cargo xtask generate"
 run = "make emoji-data"
 
 [tasks.contract]
-env = { RUST_TEST_THREADS = "1" }
-run = ["cargo run -p kanade-eval -- contract", "cargo test -p kanade-eval -- --ignored", "cargo test -p kanade-mozc --test learning --test symbols -- --ignored", "cargo test -p kanade-mozc --lib -- --ignored", "cargo test -p kanade-engine --lib --test contracts --test selection_learning --test sandboxed_session -- --ignored --skip dictionary_", "cargo test -p kanade-engine --test socket -- --ignored", "cargo test -p kanade-engine --test windows_pipe --test windows_supervisor --test windows_sandbox -- --ignored", "cargo test -p kanade-engine --test dictionary -- --ignored --skip project_approval_and_rebuild"]
+run = "cargo xtask contract"
 
 [tasks.learning-contract]
-run = "cargo test -p kanade-engine --test contracts dictionary_ -- --ignored"
+run = "make learning-contract"
 
 [tasks.evaluate]
 run = "cargo run -p kanade-eval -- evaluate"
 
 [tasks.input-regression]
-run = "cargo run -p kanade-eval -- evaluate eval/input-regression.jsonl"
+run = "cargo run --locked -p kanade-eval -- evaluate eval/input-regression.jsonl --baseline eval/input-regression-baseline.json"
 
 [tasks.project-contract]
 run = "make project-contract"

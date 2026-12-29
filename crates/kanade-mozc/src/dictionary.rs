@@ -693,7 +693,7 @@ mod tests {
 
     #[test]
     #[ignore = "release measurement of synthetic dictionary pages"]
-    fn measure_dictionary_pages() {
+    fn benchmark_dictionary_pages() {
         for total in [1_000u32, 10_000, 100_000] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("user_dictionary.db");

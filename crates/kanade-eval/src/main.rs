@@ -2,7 +2,11 @@ use anyhow::{Context, Result, ensure};
 use kanade_ipc::{Key, Privacy, SpecialKey};
 use kanade_mozc::{ConversionEngine, Mozc, SessionId, Snapshot};
 use serde::{Deserialize, Serialize};
-use std::{path::Path, time::Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::Instant,
+};
 
 mod candidates;
 mod romaji;
@@ -105,7 +109,7 @@ struct Case {
     #[serde(default)]
     preceding: String,
 }
-#[derive(Default, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 struct Score {
     cases: u32,
     correct: u32,
@@ -115,17 +119,95 @@ struct Score {
     missed_cases: Vec<usize>,
     not_in_top9_cases: Vec<usize>,
 }
-fn evaluate(path: &Path) -> Result<()> {
+
+type Domains = BTreeMap<String, Score>;
+
+#[derive(Deserialize)]
+struct Baseline {
+    cases: usize,
+    top1_correct: usize,
+    top9_correct: usize,
+    domains: Domains,
+}
+
+// Row numbers refer to the whole fixture, independently of domain grouping.
+fn missed_rows(domains: &Domains) -> (BTreeSet<usize>, BTreeSet<usize>) {
+    let mut top1 = BTreeSet::new();
+    let mut top9 = BTreeSet::new();
+    for score in domains.values() {
+        top1.extend(&score.missed_cases);
+        top9.extend(&score.not_in_top9_cases);
+    }
+    (top1, top9)
+}
+
+impl Baseline {
+    fn check(&self, actual: &Domains) -> Result<()> {
+        let cases: usize = actual.values().map(|s| s.cases as usize).sum();
+        ensure!(
+            cases == self.cases,
+            "case count changed: expected {}, got {cases}",
+            self.cases
+        );
+        let (prior_first, prior_nine) = missed_rows(&self.domains);
+        ensure!(
+            cases.checked_sub(prior_first.len()) == Some(self.top1_correct)
+                && cases.checked_sub(prior_nine.len()) == Some(self.top9_correct)
+                && prior_nine.is_subset(&prior_first)
+                && prior_first.iter().all(|row| (1..=cases).contains(row)),
+            "inconsistent evaluation baseline"
+        );
+        let (first, nine) = missed_rows(actual);
+        let top1: Vec<_> = first.difference(&prior_first).collect();
+        let top9: Vec<_> = nine.difference(&prior_nine).collect();
+        ensure!(
+            top1.is_empty() && top9.is_empty(),
+            "regressed rows: top1 {top1:?}, top9 {top9:?}"
+        );
+        Ok(())
+    }
+}
+
+fn evaluation_paths(args: &[String]) -> Result<(&Path, Option<&Path>)> {
+    const USAGE: &str = "usage: kanade-eval evaluate [dataset] [--baseline FILE]";
+    let mut dataset = None;
+    let mut baseline = None;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--baseline" if baseline.is_none() => {
+                baseline = Some(Path::new(args.next().context(USAGE)?));
+            }
+            path if dataset.is_none() && !path.starts_with("--") => dataset = Some(Path::new(path)),
+            _ => anyhow::bail!(USAGE),
+        }
+    }
+    Ok((
+        dataset.unwrap_or(Path::new("eval/conversion.jsonl")),
+        baseline,
+    ))
+}
+
+fn evaluate(args: &[String]) -> Result<()> {
+    let (path, baseline) = evaluation_paths(args)?;
+    let baseline: Option<Baseline> = baseline
+        .map(|path| {
+            serde_json::from_slice(&std::fs::read(path)?)
+                .map_err(|_| anyhow::anyhow!("invalid evaluation baseline"))
+        })
+        .transpose()?;
+    let started = Instant::now();
     let temp = tempfile::tempdir()?;
     let mut mozc = fresh(temp.path())?;
     mozc.set_privacy(Privacy::Private)?;
-    let mut domains = std::collections::BTreeMap::<String, Score>::new();
-    for (row, line) in std::fs::read_to_string(path)?
-        .lines()
-        .enumerate()
-        .filter(|(_, line)| !line.trim().is_empty())
-    {
-        let case: Case = serde_json::from_str(line)?;
+    let mut domains = Domains::new();
+    for (row, line) in std::fs::read_to_string(path)?.lines().enumerate() {
+        if line.trim().is_empty() {
+            ensure!(baseline.is_none(), "empty evaluation row {}", row + 1);
+            continue;
+        }
+        let case: Case = serde_json::from_str(line)
+            .map_err(|_| anyhow::anyhow!("invalid evaluation row {}", row + 1))?;
         let id = mozc.create_session()?;
         let mut committed = String::new();
         for c in case.romaji.chars() {
@@ -176,6 +258,14 @@ fn evaluate(path: &Path) -> Result<()> {
         score.top9 = score.top9_correct as f64 / score.cases as f64;
     }
     mozc.shutdown()?;
+    if let Some(baseline) = baseline {
+        baseline.check(&domains)?;
+        eprintln!(
+            "checked {} cases in {} ms",
+            baseline.cases,
+            started.elapsed().as_millis()
+        );
+    }
     println!("{}", serde_json::to_string_pretty(&domains)?);
     Ok(())
 }
@@ -221,10 +311,20 @@ fn worker_timings(times: &mut [u64], request_suggestion: bool) -> serde_json::Va
 }
 
 #[test]
+#[ignore = "requires the locked worker; make contract"]
+fn private_conversion_is_unchanged_by_suggestion_requests() -> Result<()> {
+    private_key_suggestions(false)
+}
+
+#[test]
 #[ignore = "requires the locked Mozc artifact, run in release mode with --nocapture"]
-fn private_key_suggestions() -> Result<()> {
-    const WARMUP: usize = 10;
-    const PAIRS: usize = 100;
+fn benchmark_private_key_suggestions() -> Result<()> {
+    private_key_suggestions(true)
+}
+
+#[cfg(test)]
+fn private_key_suggestions(measure: bool) -> Result<()> {
+    let (warmup, pairs) = if measure { (10, 100) } else { (0, 1) };
     let temp = tempfile::tempdir()?;
     let mut mozc = fresh(temp.path())?;
     mozc.set_privacy(Privacy::Private)?;
@@ -234,18 +334,20 @@ fn private_key_suggestions() -> Result<()> {
         let keys: Vec<_> = text.chars().map(key).collect();
         let mut times = [Vec::new(), Vec::new()];
         let mut suggestions = [0usize; 2];
-        for pair in 0..WARMUP + PAIRS {
+        for pair in 0..warmup + pairs {
             let mut first = None;
             // Alternate which run comes first. Only the romaji keys are timed.
             for request in [pair % 2 == 0, pair % 2 != 0] {
                 let slot = usize::from(request);
                 for input in &keys {
-                    let start = Instant::now();
+                    let start = measure.then(Instant::now);
                     let typed = mozc.key_with_suggestions(id, input, "", request)?;
-                    let elapsed = start.elapsed();
+                    let elapsed = start.map(|t| t.elapsed());
                     ensure!(typed.consumed && typed.commit.is_none(), "unexpected edit");
-                    if pair >= WARMUP {
-                        times[slot].push(elapsed.as_micros() as u64);
+                    if pair >= warmup {
+                        if let Some(elapsed) = elapsed {
+                            times[slot].push(elapsed.as_micros() as u64);
+                        }
                         suggestions[slot] += usize::from(typed.suggesting);
                     }
                 }
@@ -266,10 +368,13 @@ fn private_key_suggestions() -> Result<()> {
             suggestions[0] == 0 && suggestions[1] > 0,
             "unexpected suggestion counts"
         );
+        if !measure {
+            continue;
+        }
         for (slot, samples) in times.iter_mut().enumerate() {
             let mut report = worker_timings(samples, slot == 1);
             report["keys_per_sequence"] = keys.len().into();
-            report["matched_conversions"] = PAIRS.into();
+            report["matched_conversions"] = pairs.into();
             report["suggestion_replies"] = suggestions[slot].into();
             println!("{report}");
         }
@@ -300,11 +405,7 @@ fn main() -> Result<()> {
     match args.get(1).map(String::as_str) {
         Some("contract") => contract(),
         Some("bench") => bench(),
-        Some("evaluate") => evaluate(Path::new(
-            args.get(2)
-                .map(String::as_str)
-                .unwrap_or("eval/conversion.jsonl"),
-        )),
+        Some("evaluate") => evaluate(&args[2..]),
         Some("convert") => convert(args.get(2).context("romaji is required")?),
         Some("candidates") => candidates::run(
             candidates::Options::parse(&args[2..])?,
@@ -312,7 +413,95 @@ fn main() -> Result<()> {
             std::io::stdout().lock(),
         ),
         _ => anyhow::bail!(
-            "usage: kanade-eval <contract|bench|evaluate [dataset]|convert ROMAJI|candidates [--limit N] [--max-reading N] [--deadline-ms N] [--suggest]>"
+            "usage: kanade-eval <contract|bench|evaluate [dataset] [--baseline FILE]|convert ROMAJI|candidates [--limit N] [--max-reading N] [--deadline-ms N] [--suggest]>"
         ),
+    }
+}
+
+#[cfg(test)]
+mod evaluation_tests {
+    use super::*;
+
+    fn baseline() -> Baseline {
+        serde_json::from_str(
+            r#"{
+                "cases": 3, "top1_correct": 1, "top9_correct": 2,
+                "domains": {
+                    "synthetic": {
+                        "cases": 3, "correct": 1, "top1": 0.333,
+                        "top9_correct": 2, "top9": 0.667,
+                        "missed_cases": [2, 3], "not_in_top9_cases": [3]
+                    }
+                }
+            }"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn comparison_is_optional_and_requires_a_baseline_path() {
+        assert_eq!(
+            evaluation_paths(&[]).unwrap(),
+            (Path::new("eval/conversion.jsonl"), None)
+        );
+        let args = ["cases".into(), "--baseline".into(), "reference".into()];
+        assert_eq!(
+            evaluation_paths(&args[..1]).unwrap(),
+            (Path::new("cases"), None)
+        );
+        assert!(evaluation_paths(&args[..2]).is_err());
+        assert_eq!(
+            evaluation_paths(&args).unwrap(),
+            (Path::new("cases"), Some(Path::new("reference")))
+        );
+    }
+
+    #[test]
+    fn inconsistent_baseline_cannot_excuse_a_miss() {
+        let mut expected = baseline();
+        expected
+            .domains
+            .get_mut("synthetic")
+            .unwrap()
+            .missed_cases
+            .push(1);
+        assert!(expected.check(&expected.domains).is_err());
+    }
+
+    #[test]
+    fn another_improvement_cannot_hide_a_new_first_choice_miss() {
+        let mut actual = baseline().domains;
+        actual.get_mut("synthetic").unwrap().missed_cases = vec![1, 3];
+        let error = baseline().check(&actual).unwrap_err();
+        assert_eq!(error.to_string(), "regressed rows: top1 [1], top9 []");
+    }
+
+    #[test]
+    fn losing_a_top_nine_match_alone_fails() {
+        let mut actual = baseline().domains;
+        let score = actual.get_mut("synthetic").unwrap();
+        score.top9_correct -= 1;
+        score.not_in_top9_cases = vec![2, 3];
+        let error = baseline().check(&actual).unwrap_err();
+        assert_eq!(error.to_string(), "regressed rows: top1 [], top9 [2]");
+    }
+
+    #[test]
+    fn unchanged_results_and_improvements_pass() {
+        let mut actual = baseline().domains;
+        baseline().check(&actual).unwrap();
+        let score = actual.get_mut("synthetic").unwrap();
+        score.top9_correct += 1;
+        score.not_in_top9_cases.clear();
+        baseline().check(&actual).unwrap();
+    }
+
+    #[test]
+    fn changed_case_count_fails_even_if_all_matches_are_preserved() {
+        for cases in [2, 4] {
+            let mut actual = baseline().domains;
+            actual.get_mut("synthetic").unwrap().cases = cases;
+            assert!(baseline().check(&actual).is_err());
+        }
     }
 }
