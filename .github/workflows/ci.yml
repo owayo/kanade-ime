@@ -13,6 +13,8 @@ concurrency:
   group: check-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  dependencies:
+    uses: ./.github/workflows/dependencies.yml
   windows-registration:
     runs-on: windows-latest
     timeout-minutes: 10
@@ -91,6 +93,10 @@ jobs:
           cache: false
           install_args: rust bazelisk make
       - run: make setup SETUP_TOOLS="rust bazelisk python make cmake ninja"
+      - name: Check the workspace with the declared minimum Rust version
+        run: |
+          mise exec -- python .github/scripts/check_msrv.py
+          mise exec -- cargo check --locked --workspace
       - run: make ci
   build:
     needs: [windows-authoring, windows-bazel-paths, windows-registration]

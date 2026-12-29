@@ -16,6 +16,14 @@ git clone --recurse-submodules https://github.com/owayo/kanade-ime.git
 cd kanade-ime
 ```
 
+### 依存の確認
+
+Rust の最低対応版は 1.100.1 です。CI は `mise exec -- python .github/scripts/check_msrv.py` で、`Cargo.toml` の `rust-version`、`mise.toml` の固定版、実際のコンパイラの版が一致することを確認し、`cargo check --locked --workspace` を実行します。Rust を更新するときは両ファイルの版をそろえてください。
+
+CI と毎週月曜の検査で、全機能を有効にした依存を [deny.toml](../deny.toml) と照合します。Linux と Windows では `mise run check-dependencies` で同じ検査を実行できます。取得元は crates.io と指定した Git リポジトリに限り、Git の依存はタグかコミットを指定して `Cargo.lock` に固定します。
+
+ライセンスの例外はクレート名と版を指定し、更新のたびに見直します。公開済みのセキュリティ情報を確認して一時的に対応を保留する場合は、`[advisories]` の `ignore` に ID と理由を記載します。理由には見直す条件も含めてください。
+
 ## 開発コマンド
 
 <!-- standard:dev:start -->

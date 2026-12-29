@@ -16,7 +16,7 @@ INSTALL_DICTIONARY ?= 1
 ENABLE_INPUT_SOURCE ?= 0
 KANADE_DATA_DIR ?= $(HOME)/Library/Application Support/kanade-ime
 MISE_CANDIDATES ?= $(HOME)/.local/bin/mise /opt/homebrew/bin/mise /usr/local/bin/mise
-SETUP_TOOLS ?= rust bazelisk python make cmake ninja cargo:owayo/astro-sight github:owayo/depup
+SETUP_TOOLS ?= rust bazelisk python make cmake ninja cargo:owayo/astro-sight github:owayo/depup $(if $(filter Darwin,$(shell uname -s)),,cargo-deny)
 
 ifeq ($(SYSTEM_TOOLS),1)
 RUN :=
