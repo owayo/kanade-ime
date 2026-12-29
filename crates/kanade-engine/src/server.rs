@@ -4,7 +4,7 @@ mod dictionary;
 #[cfg(unix)]
 use kanade_ipc::unix::{secure_directory, verify_peer};
 #[cfg(windows)]
-use kanade_ipc::windows::Pipe as NativeStream;
+use kanade_ipc::windows::{Pipe as NativeStream, PipeDisconnect as Disconnect};
 use kanade_ipc::{
     self as ipc,
     diagnostics::{Detail, Event, Thread, record, record_with},
@@ -191,37 +191,54 @@ fn restart(
 fn sync_due(since_last: Duration, composing: bool) -> bool {
     since_last >= Duration::from_secs(30) && (!composing || since_last >= Duration::from_secs(300))
 }
-/// Bound admission without evicting an existing healthy connection. A paused
-/// composition keeps its connection even when another peer wants to connect.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg(unix)]
+type Disconnect = NativeStream;
+
+/// Only connections with an editing session depend on the live worker.
+/// Management and status requests never enter this table.
 #[derive(Default)]
 struct Connections {
-    next: u64,
-    open: Vec<(u64, Instant, NativeStream)>,
+    retired_through: u64,
+    open: Vec<(u64, Disconnect)>,
 }
-#[cfg_attr(not(unix), allow(dead_code))]
 impl Connections {
-    const LIMIT: usize = 32;
-    #[cfg(unix)]
-    fn admit(&mut self, stream: &NativeStream) -> io::Result<u64> {
+    const LIMIT: usize = Slot::LIMIT;
+    fn admit(&mut self, id: u64, stream: &NativeStream) -> io::Result<()> {
+        // The worker can be replaced between the engine handing over the
+        // session and this thread registering it to send its welcome.
+        if id <= self.retired_through {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
         if self.open.len() >= Self::LIMIT {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        let stream = stream.try_clone()?;
-        self.next += 1;
-        self.open.push((self.next, Instant::now(), stream));
-        Ok(self.next)
+        #[cfg(unix)]
+        let disconnect = stream.try_clone()?;
+        #[cfg(windows)]
+        let disconnect = stream.disconnect_handle()?;
+        self.open.push((id, disconnect));
+        Ok(())
     }
-    fn used(&mut self, token: u64) {
-        if let Some(entry) = self.open.iter_mut().find(|entry| entry.0 == token) {
-            entry.1 = Instant::now();
+    fn closed(&mut self, id: u64) {
+        self.open.retain(|entry| entry.0 != id);
+    }
+    fn retire(&mut self, through: u64) {
+        self.retired_through = through;
+        // Only the engine thread assigns epochs. It cannot open a session
+        // on the replacement until recovery finishes.
+        for (_, stream) in self.open.drain(..) {
+            #[cfg(unix)]
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            #[cfg(windows)]
+            let _ = stream.disconnect();
         }
     }
-    fn closed(&mut self, token: u64) {
-        self.open.retain(|entry| entry.0 != token);
-    }
 }
-fn recover(engine: &mut Engine<Mozc>) -> anyhow::Result<()> {
+fn recover(engine: &mut Engine<Mozc>, connections: &Mutex<Connections>) -> anyhow::Result<()> {
+    connections
+        .lock()
+        .map_err(|_| io::Error::from(io::ErrorKind::Other))?
+        .retire(engine.next_epoch);
     let pause = Duration::from_millis(200);
     Ok(restart(|| engine.recover_worker(), pause, record_with)?)
 }
@@ -230,9 +247,9 @@ fn recover(engine: &mut Engine<Mozc>) -> anyhow::Result<()> {
 /// left. This runs after the reply to the request that ended them was sent,
 /// never within a key. A worker that did not take them may type either way,
 /// so it is replaced before it is given input.
-fn settle(engine: &mut Engine<Mozc>) -> anyhow::Result<()> {
+fn settle(engine: &mut Engine<Mozc>, connections: &Mutex<Connections>) -> anyhow::Result<()> {
     if engine.settle_input() == InputChange::Failed {
-        recover(engine)?;
+        recover(engine, connections)?;
     }
     Ok(())
 }
@@ -264,11 +281,11 @@ impl Drop for Leaving<'_> {
     }
 }
 /// A connection's entry in the table, removed when its thread ends.
-struct Admitted<'a>(&'a Mutex<Connections>, Option<u64>);
+struct Admitted<'a>(&'a Mutex<Connections>, u64);
 impl Drop for Admitted<'_> {
     fn drop(&mut self) {
-        if let (Some(token), Ok(mut connections)) = (self.1, self.0.lock()) {
-            connections.closed(token);
+        if let Ok(mut connections) = self.0.lock() {
+            connections.closed(self.1);
         }
     }
 }
@@ -560,6 +577,7 @@ pub fn serve(path: &Path, worker: &Path, data: &Path) -> anyhow::Result<()> {
     }
     let active = Arc::new(AtomicUsize::new(0));
     let connections = Arc::new(Mutex::new(Connections::default()));
+    let editing = connections.clone();
     std::thread::Builder::new()
         .name(Thread::LISTENER.into())
         .spawn(move || {
@@ -605,7 +623,10 @@ pub fn serve(path: &Path, worker: &Path, data: &Path) -> anyhow::Result<()> {
     let mut storm = Storm::default();
     loop {
         let work = rx.recv_timeout(Duration::from_secs(5));
-        match contain(|| turn(&mut engine, work, &mut last_sync), &mut storm)? {
+        match contain(
+            || turn(&mut engine, work, &mut last_sync, &editing),
+            &mut storm,
+        )? {
             Some(Flow::Continue) => {}
             Some(Flow::Stop) => return Ok(()),
             None => {
@@ -613,7 +634,7 @@ pub fn serve(path: &Path, worker: &Path, data: &Path) -> anyhow::Result<()> {
                 // Dropping them all and replacing the worker is the recovery
                 // every frontend already handles: it holds its composition
                 // and restores it on a new connection.
-                recover(&mut engine)?;
+                recover(&mut engine, &editing)?;
                 record(Event::RecoveredFromPanic);
             }
         }
@@ -624,12 +645,13 @@ fn turn(
     engine: &mut Engine<Mozc>,
     work: Result<Work, mpsc::RecvTimeoutError>,
     last_sync: &mut Instant,
+    connections: &Mutex<Connections>,
 ) -> anyhow::Result<Flow> {
     match work {
         Ok(Work::Date(date)) => engine.set_calendar(date),
         Ok(Work::Dictionary(command)) => {
             if command.execute(engine) {
-                recover(engine)?;
+                recover(engine, connections)?;
             }
         }
         Ok(Work::ClearMozcLearning(kind, deadline, reply)) => {
@@ -641,7 +663,7 @@ fn turn(
             let failed = result == Err(failure::Code::Unavailable) && !engine.worker_healthy();
             let _ = reply.send(result);
             if failed {
-                recover(engine)?;
+                recover(engine, connections)?;
             }
         }
         Ok(Work::Projects(projects, ack)) => {
@@ -652,14 +674,14 @@ fn turn(
             let change = engine.configure(settings);
             let _ = ack.send(change);
             if change == InputChange::Failed {
-                recover(engine)?;
+                recover(engine, connections)?;
             }
         }
         Ok(Work::WorkerRunning(reply)) => {
             let running = engine.backend.running().ok();
             let _ = reply.send(running);
             if running == Some(false) {
-                recover(engine)?;
+                recover(engine, connections)?;
             }
         }
         Ok(Work::Open(hello, deadline, reply)) => {
@@ -680,7 +702,7 @@ fn turn(
                 engine.close(welcome.connection);
             }
             if failed {
-                recover(engine)?;
+                recover(engine, connections)?;
             }
         }
         Ok(Work::Request(id, request, deadline, reply)) => {
@@ -699,16 +721,16 @@ fn turn(
             let failed = result == Err(failure::Code::Unavailable) && !engine.worker_healthy();
             let _ = reply.send(result);
             if failed {
-                recover(engine)?;
+                recover(engine, connections)?;
             } else {
                 // The request may have ended the last composition or
                 // acknowledged the last edit that saved settings waited for.
-                settle(engine)?;
+                settle(engine, connections)?;
             }
         }
         Ok(Work::Close(id)) => {
             engine.close(id);
-            settle(engine)?;
+            settle(engine, connections)?;
         }
         Ok(Work::ListenerLost) => {
             let _ = engine.sync();
@@ -720,11 +742,11 @@ fn turn(
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
             if matches!(engine.backend.running(), Ok(false)) {
-                recover(engine)?;
+                recover(engine, connections)?;
             } else if sync_due(last_sync.elapsed(), engine.composing()) {
                 if engine.sync().is_err() {
                     record(Event::SyncFailed);
-                    recover(engine)?;
+                    recover(engine, connections)?;
                 }
                 *last_sync = Instant::now();
             }
@@ -798,16 +820,11 @@ fn serve_connection(
         .map_err(|_| io::ErrorKind::InvalidData)?;
     let id = welcome.connection;
     let _leaving = Leaving(tx, id);
-    #[cfg(unix)]
-    let token = Some(
-        connections
-            .lock()
-            .map_err(|_| io::Error::from(io::ErrorKind::Other))
-            .and_then(|mut c| c.admit(&stream))?,
-    );
-    #[cfg(windows)]
-    let token: Option<u64> = None;
-    let _admitted = Admitted(connections, token);
+    connections
+        .lock()
+        .map_err(|_| io::ErrorKind::Other)?
+        .admit(id, &stream)?;
+    let _admitted = Admitted(connections, id);
     {
         #[cfg(windows)]
         stream.begin(ipc::KEY_TIMEOUT);
@@ -828,9 +845,6 @@ fn serve_connection(
             let Some(frame) = frame else {
                 break;
             };
-            if let (Some(token), Ok(mut connections)) = (token, connections.lock()) {
-                connections.used(token);
-            }
             #[cfg(windows)]
             stream.begin(ipc::KEY_TIMEOUT);
             let request: Request = ipc::decode(&frame)?;
@@ -960,7 +974,13 @@ mod tests {
         drop(rx);
         let admitted = Instant::now() + ipc::QUEUE_TIMEOUT;
         let work = Work::Open(hello, admitted, tx);
-        turn(&mut engine, Ok(work), &mut Instant::now()).unwrap();
+        turn(
+            &mut engine,
+            Ok(work),
+            &mut Instant::now(),
+            &Mutex::default(),
+        )
+        .unwrap();
         assert!(engine.sessions.is_empty());
         // A session was opened for it, and closed when nobody took it.
         assert_eq!(engine.next_epoch, first_epoch + 1);
@@ -982,7 +1002,13 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(1);
         let expired = Instant::now() - Duration::from_millis(1);
         let work = Work::Open(hello, expired, tx);
-        turn(&mut engine, Ok(work), &mut Instant::now()).unwrap();
+        turn(
+            &mut engine,
+            Ok(work),
+            &mut Instant::now(),
+            &Mutex::default(),
+        )
+        .unwrap();
         assert_eq!(rx.try_recv(), Ok(Err(failure::Code::Unavailable)));
         // Nothing was opened for it: no connection number was used, so no
         // session was created in the worker either.
@@ -991,7 +1017,13 @@ mod tests {
         // One that is taken up in time is opened as before.
         let (tx, rx) = mpsc::sync_channel(1);
         let work = Work::Open(hello, Instant::now() + ipc::QUEUE_TIMEOUT, tx);
-        turn(&mut engine, Ok(work), &mut Instant::now()).unwrap();
+        turn(
+            &mut engine,
+            Ok(work),
+            &mut Instant::now(),
+            &Mutex::default(),
+        )
+        .unwrap();
         let welcome = rx.try_recv().unwrap().unwrap();
         assert_eq!(welcome.connection, first_epoch + 1);
         assert!(engine.sessions.contains_key(&welcome.connection));
@@ -1011,7 +1043,7 @@ mod tests {
             } else {
                 Err(mpsc::RecvTimeoutError::Timeout)
             };
-            turn(&mut engine, work, &mut last_sync).unwrap();
+            turn(&mut engine, work, &mut last_sync, &Mutex::default()).unwrap();
             if menu_open {
                 assert_eq!(rx.recv().unwrap(), Some(false));
             }
@@ -1780,7 +1812,13 @@ mod tests {
             driven
         }
         fn turn(&mut self, work: Work) {
-            turn(&mut self.engine, Ok(work), &mut self.last_sync).unwrap();
+            turn(
+                &mut self.engine,
+                Ok(work),
+                &mut self.last_sync,
+                &Mutex::default(),
+            )
+            .unwrap();
         }
         fn connect(&mut self) {
             let hello = Hello {
@@ -1933,6 +1971,7 @@ mod tests {
             &mut driven.engine,
             Err(mpsc::RecvTimeoutError::Timeout),
             &mut driven.last_sync,
+            &Mutex::default(),
         )
         .unwrap();
         assert!(driven.engine.backend.running().unwrap());
@@ -1953,10 +1992,10 @@ mod tests {
         use std::io::Read;
         let mut connections = Connections::default();
         let mut peers = Vec::new();
-        for _ in 0..Connections::LIMIT {
+        for id in 1..=Connections::LIMIT as u64 {
             let (server, client) = NativeStream::pair().unwrap();
-            let token = connections.admit(&server).unwrap();
-            peers.push((token, server, client));
+            connections.admit(id, &server).unwrap();
+            peers.push((id, server, client));
         }
         // Nothing is closed for being idle while there is room.
         for (_, _, client) in &peers {
@@ -1966,10 +2005,10 @@ mod tests {
             assert_eq!(idle.kind(), io::ErrorKind::WouldBlock);
         }
         // Capacity pressure cannot evict a paused or active composition.
-        connections.used(peers[0].0);
+        let next = Connections::LIMIT as u64 + 1;
         let (server, _client) = NativeStream::pair().unwrap();
         assert_eq!(
-            connections.admit(&server).unwrap_err().kind(),
+            connections.admit(next, &server).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
         assert_eq!(connections.open.len(), Connections::LIMIT);
@@ -1980,8 +2019,45 @@ mod tests {
         }
         connections.closed(peers[0].0);
         assert_eq!(connections.open.len(), Connections::LIMIT - 1);
-        connections.admit(&server).unwrap();
+        connections.admit(next, &server).unwrap();
         assert_eq!(connections.open.len(), Connections::LIMIT);
+    }
+    #[test]
+    fn a_welcome_delayed_past_recovery_cannot_register_a_lost_session() {
+        #[cfg(unix)]
+        let (server, client) = NativeStream::pair().unwrap();
+        #[cfg(windows)]
+        let (server, client) = {
+            use ipc::windows::{Listener, Program, instance_endpoint};
+            let name = instance_endpoint(&format!("late-welcome-{}", std::process::id())).unwrap();
+            let mut listener = Listener::bind_to(&name).unwrap();
+            let program = Program::Win32(std::env::current_exe().unwrap());
+            let client = NativeStream::connect_to(&name, &program).unwrap();
+            (listener.accept().unwrap(), client)
+        };
+        let mut connections = Connections::default();
+        // The engine has handed off welcome 7, but its connection thread
+        // has yet to run when the worker is replaced.
+        connections.retire(7);
+        assert_eq!(
+            connections.admit(7, &server).unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        assert!(connections.open.is_empty());
+        // Only an open processed on the next worker can now be admitted.
+        connections.admit(8, &server).unwrap();
+        connections.closed(7);
+        assert_eq!(connections.open.len(), 1);
+        connections.retire(8);
+        assert!(connections.open.is_empty());
+        #[cfg(unix)]
+        assert!(
+            !ipc::unix::DeadlineStream::new(client, KEY_TIMEOUT)
+                .unwrap()
+                .peer_open()
+        );
+        #[cfg(windows)]
+        assert!(!client.peer_open());
     }
     /// What the attempts in these tests took of the engine's own time.
     const OWN: OwnWork = OwnWork {

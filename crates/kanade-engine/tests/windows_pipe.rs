@@ -580,8 +580,15 @@ fn a_slow_replacement_worker_is_waited_for_and_the_reading_is_restored() {
 #[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
 fn a_worker_that_ends_is_replaced_and_the_engine_stays() {
     let engine = Engine::start("ended");
-    for _ in 0..5 {
-        assert!(fresh_frontend_converts(&engine));
+    let mut idle = engine.client().unwrap();
+    let mut first = Editor::default();
+    assert!(convert(&mut idle, &mut first));
+    let mut composing = engine.client().unwrap();
+    let mut second = Editor::default();
+    for round in 1..=5 {
+        assert!(letters(&mut composing, &mut second, "kan"));
+        assert_eq!(second.preedit, "かｎ");
+        assert!(!idle.needs_transport() && !composing.needs_transport());
         let [worker] = children(engine.id(), WORKER)[..] else {
             panic!("expected one worker");
         };
@@ -593,6 +600,22 @@ fn a_worker_that_ends_is_replaced_and_the_engine_stays() {
             engine.events()
         );
         assert!(engine.running());
+        // Both had a session on the old worker. Neither has sent a key to
+        // discover the loss. The next key belongs to the new session.
+        assert!(idle.needs_transport() && !idle.is_held());
+        idle.reattach(engine.pipe().unwrap()).unwrap();
+        assert!(letters(&mut idle, &mut first, "k"));
+        assert_eq!(first.preedit, "ｋ");
+        assert!(composing.needs_transport() && composing.is_held());
+        composing.reattach(engine.pipe().unwrap()).unwrap();
+        assert!(letters(&mut composing, &mut second, "i"));
+        assert_eq!(second.preedit, "かに");
+        assert!(!composing.is_held());
+        assert!(press(&mut composing, &mut second, SpecialKey::Enter));
+        assert_eq!(second.committed, "かに".repeat(round));
+        assert!(letters(&mut idle, &mut first, "a"));
+        assert!(press(&mut idle, &mut first, SpecialKey::Enter));
+        assert_eq!(first.committed, format!("日本{}", "か".repeat(round)));
     }
     let events = engine.events();
     assert!(
