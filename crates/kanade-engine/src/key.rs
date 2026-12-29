@@ -3,6 +3,17 @@
 //! may finish a key without dispatching it to the converter.
 use super::*;
 
+impl Session {
+    // reply まで直前の文節位置を保持し、一覧は複製せずに引き継ぐ。
+    fn take_displayed_snapshot(&mut self) -> Snapshot {
+        let candidates = std::mem::take(&mut self.snapshot.candidates);
+        Snapshot {
+            candidates,
+            ..self.snapshot.clone()
+        }
+    }
+}
+
 fn validate_key(request: &KeyRequest) -> Result<(&Key, &Context), Code> {
     let key = request.key.as_ref().ok_or(Code::Invalid)?;
     let context = request.context.as_ref().ok_or(Code::Invalid)?;
@@ -141,14 +152,11 @@ impl<C: ConversionEngine> Engine<C> {
         if passed {
             // Mozc can consume even an unbound shortcut during composition.
             // Keep the displayed selection without submitting or editing it.
-            let mut snapshot = if same_context {
-                session.snapshot.clone()
+            // 文脈が変われば合成候補を元に戻す。候補本体は reply に引き継ぐ。
+            let mut snapshot = if !same_context && let Some(base) = session.preview_base.take() {
+                base
             } else {
-                // A synthetic preview belongs only to its original app and scope.
-                session
-                    .preview_base
-                    .take()
-                    .unwrap_or_else(|| session.snapshot.clone())
+                session.take_displayed_snapshot()
             };
             snapshot.consumed = false;
             if !same_context || (snapshot.suggesting && !self.suggestions_enabled(session)) {
@@ -163,10 +171,8 @@ impl<C: ConversionEngine> Engine<C> {
             let can_page = session.displayed_page_size != 0
                 && session.choices.len() > session.displayed_page_size;
             if !composing || (input.special().is_page_key() && !can_page) {
-                let snapshot = Snapshot {
-                    consumed: composing,
-                    ..session.snapshot.clone()
-                };
+                let mut snapshot = session.take_displayed_snapshot();
+                snapshot.consumed = composing;
                 return Ok(Some((snapshot, session.automatic)));
             }
         }

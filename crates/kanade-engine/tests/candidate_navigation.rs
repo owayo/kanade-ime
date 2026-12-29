@@ -392,6 +392,52 @@ fn moving_past_a_surface_match_reuses_off_page_choices() {
 }
 
 #[test]
+fn synthetic_previews_and_shortcuts_do_not_copy_hidden_candidates() {
+    let measure = |count| {
+        let mut editor = Editor::new(vec![conversion("こんげつまつ", count, 0)], None);
+        editor.engine.set_date(Date::new(2024, 2, 1));
+        let original = editor.press(SpecialKey::Space).candidates.unwrap();
+        let shortcut = editor.send(Request {
+            body: Some(request::Body::Key(KeyRequest {
+                revision: Some(editor.revision),
+                event_seq: editor.seq + 1,
+                key: Some(Key {
+                    text: "s".into(),
+                    modifiers: MOD_CONTROL,
+                    ..Default::default()
+                }),
+                context: Some(Context {
+                    app: "com.example.Editor".into(),
+                    privacy: Privacy::Normal as i32,
+                    ..Default::default()
+                }),
+                passed_through: true,
+            })),
+        });
+        assert!(!shortcut.consumed && shortcut.commit.is_none());
+        assert_eq!(shortcut.candidates.unwrap().total, original.total);
+        let passed = editor.allocations;
+        let mut moves = [0; 2];
+        for (slot, allocations) in moves.iter_mut().enumerate() {
+            let preview = editor.press(SpecialKey::Down);
+            *allocations = editor.allocations;
+            let item = &original.items[slot + 1];
+            assert_eq!(item.source(), CandidateSource::Date);
+            assert_eq!(surface(preview.preedit.as_ref().unwrap()), item.value);
+        }
+        let commit = editor.press(SpecialKey::Enter).commit.unwrap();
+        assert!(commit.synthetic && commit.transient);
+        assert_eq!(commit.value, original.items[2].value);
+        [passed, moves[0], moves[1], editor.allocations]
+    };
+    let small = measure(9);
+    let large = measure(128);
+    for (a, b) in small.into_iter().zip(large) {
+        assert!(b < a + 119, "allocations: {small:?} -> {large:?}");
+    }
+}
+
+#[test]
 fn a_new_calendar_observation_can_add_date_choices() {
     let frame = |selected| conversion("こんげつまつ", 2, selected);
     let mut editor = Editor::new(vec![frame(0), frame(1)], None);

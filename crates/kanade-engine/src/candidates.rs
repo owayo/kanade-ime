@@ -965,7 +965,6 @@ impl<C: ConversionEngine> Engine<C> {
             };
         }
         let base = session.preview_base.as_ref().unwrap_or(&session.snapshot);
-        let mut preview = base.clone();
         let transient = matches!(
             choice.source,
             CandidateSource::Date
@@ -977,43 +976,45 @@ impl<C: ConversionEngine> Engine<C> {
         if choice.source == CandidateSource::Date && !self.settings.calculated_dates {
             return Err(Code::Stale);
         }
-        if choice.whole_reading {
-            if reading(&preview.preedit) != choice.reading {
+        // 候補一覧は session.choices から描く。元の Mozc 候補は復帰用に一組だけ残す。
+        let (preedit, focused_segment) = if choice.whole_reading {
+            if reading(&base.preedit) != choice.reading {
                 return Err(Code::Stale);
             }
-            // 複数の文節にまたがる候補は表示中の読み全体を置き換える。
-            preview.preedit.segments = vec![Segment {
-                reading: choice.reading.clone(),
-                value: choice.value.clone(),
-                focused: true,
-                value_utf16: utf16_len(&choice.value),
-            }];
-            preview.focused_segment = 0;
-        }
-        let segment = preview
-            .preedit
-            .segments
-            .get_mut(preview.focused_segment)
-            .ok_or(Code::Stale)?;
-        if segment.reading != choice.reading {
-            return Err(Code::Stale);
-        }
-        segment.value = choice.value.clone();
-        segment.value_utf16 = utf16_len(&segment.value);
-        preview.preedit.cursor_utf16 = preview.preedit.segments.iter().map(|s| s.value_utf16).sum();
-        preview.consumed = true;
-        preview.synthetic_preview = true;
-        if !submit && session.preview_base.is_none() {
-            session.preview_base = Some(session.snapshot.clone());
-        }
-        if submit {
-            let words: Vec<_> = preview
-                .preedit
+            let width = utf16_len(&choice.value);
+            (
+                Preedit {
+                    segments: vec![Segment {
+                        reading: choice.reading.clone(),
+                        value: choice.value.clone(),
+                        focused: true,
+                        value_utf16: width,
+                    }],
+                    cursor_utf16: width,
+                },
+                0,
+            )
+        } else {
+            let mut preedit = base.preedit.clone();
+            let segment = preedit
                 .segments
-                .iter()
+                .get_mut(base.focused_segment)
+                .ok_or(Code::Stale)?;
+            if segment.reading != choice.reading {
+                return Err(Code::Stale);
+            }
+            segment.value.clone_from(&choice.value);
+            segment.value_utf16 = utf16_len(&segment.value);
+            preedit.cursor_utf16 = preedit.segments.iter().map(|s| s.value_utf16).sum();
+            (preedit, base.focused_segment)
+        };
+        if submit {
+            let words: Vec<_> = preedit
+                .segments
+                .into_iter()
                 .map(|s| Word {
-                    reading: s.reading.clone(),
-                    value: s.value.clone(),
+                    reading: s.reading,
+                    value: s.value,
                 })
                 .collect();
             let commit = Commit {
@@ -1027,13 +1028,22 @@ impl<C: ConversionEngine> Engine<C> {
                 .reset(session.id)
                 .map_err(|_| Code::Unavailable)?;
             session.preview_base = None;
-            preview = Snapshot {
+            return Ok(Snapshot {
                 consumed: true,
                 commit: Some(commit),
                 ..Default::default()
-            };
+            });
         }
-        Ok(preview)
+        Ok(Snapshot {
+            preedit,
+            focused_segment,
+            selected: base.selected,
+            converting: base.converting,
+            suggesting: base.suggesting,
+            consumed: true,
+            synthetic_preview: true,
+            ..Default::default()
+        })
     }
     pub(super) fn select_slot(
         &mut self,
