@@ -733,6 +733,17 @@ fn is_clause_separator(c: char) -> bool {
     matches!(c, '、' | '。' | '，' | '．')
 }
 
+// Count the nonempty segments that clause splitting would produce. Mozc
+// can put a mark in its own segment or join two clauses in one segment.
+fn has_internal_context(parts: &[Segment]) -> bool {
+    parts
+        .iter()
+        .flat_map(|part| part.reading.split(is_clause_separator))
+        .filter(|reading| !reading.is_empty())
+        .nth(1)
+        .is_some()
+}
+
 // Mozc folds ， and ． to ASCII in conversion keys. Restoring the reading
 // requires the fullwidth forms. Only restore them when the displayed marks
 // agree, and keep the original keys for verifying the probe's conversion.
@@ -774,9 +785,6 @@ impl Pending {
         {
             return None;
         }
-        // Empty at the beginning of a field, and where the preceding text
-        // may not be sent, as behind an address or a path. The conversion is
-        // scored all the same, from its reading alone.
         let is_default = !session.automatic
             && session.choices.get(session.selected_choice)?.source == CandidateSource::Mozc;
         let year = if dates && is_default && whole.contains("ねん") {
@@ -791,7 +799,7 @@ impl Pending {
                 }
             } else if !is_default
                 || !(1..=24).contains(&parts.len())
-                || (context.is_empty() && parts.len() == 1 && !punctuation)
+                || (context.is_empty() && !has_internal_context(parts))
             {
                 return None;
             }

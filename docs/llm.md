@@ -78,7 +78,7 @@ A job is queued only when all of the following hold. Otherwise nothing leaves th
 
 - `llm` is enabled and a qualified model is being served.
 - The context is `NORMAL` after the engine applies learning exclusions. Password input is refused earlier; private and unknown contexts, excluded applications and a disabled learning switch all yield no job.
-- The frontend can read surrounding text. At the beginning of a field, a conversion of two to four segments can supply its own prefix.
+- The frontend can read surrounding text. With no confirmed text, the engine needs context within the conversion itself. A single segment followed only by punctuation supplies none.
 - The reading is 2–64 kana. To rerank the focused segment, at least two of the first nine choices must be visible Mozc candidates of at most 32 characters each.
 - No text of the job contains a marker or reserved character of the served model's profile.
 - The user has not picked a candidate in this conversion.

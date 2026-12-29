@@ -50,6 +50,14 @@ fn table(reading: &str) -> Vec<(String, Vec<&'static str>, usize)> {
             ("とります.".into(), vec!["取ります．", "撮ります．"], 0),
         ],
         "こうえん" => one(reading, vec!["公園", "講演", "公演", "後援"]),
+        "こうえん。" => one(reading, vec!["公園。", "講演。"]),
+        "こうえん．" => one("こうえん.", vec!["公園．", "講演．"]),
+        "きかん" => one(reading, vec!["期間", "機関"]),
+        "きかん。" => vec![
+            ("きかん".into(), vec!["期間", "機関"], 0),
+            ("。".into(), vec!["。"], 0),
+        ],
+        "さて、きかん。" => one(reading, vec!["さて、期間。", "さて、機関。"]),
         "さんびき" => one(reading, vec!["３匹", "三匹"]),
         "こんげつまつ" => one(reading, vec!["今月末", "今月松", "根月末"]),
         "こうえんをきく" => vec![
@@ -2221,6 +2229,39 @@ fn every_clause_is_searched_and_a_number_read_across_segments_is_a_span() {
     );
     let notation = script.jobs.last().unwrap();
     assert_eq!(notation.candidates[..2], ["八一世帯", "81世帯"]);
+}
+
+#[test]
+fn punctuation_alone_gives_a_single_word_no_context() {
+    for reading in ["きかん", "きかん。", "こうえん。", "こうえん．"] {
+        let mut f = fixture(settings(true));
+        f.engine.set_preview(SEARCHED);
+        f.context.preceding_text.clear();
+        let initial = f.convert(reading);
+        f.llm.find(&[(&[1], SHOWN + 9.0, None)]);
+        assert_eq!(previewed(&mut f, &initial), None, "{reading}");
+        assert!(!page(&initial).refinement_pending, "{reading}");
+        assert_eq!(f.calls.lock().unwrap().searches, 0, "{reading}");
+        assert_eq!(f.llm.jobs(), 0, "{reading}");
+    }
+}
+
+#[test]
+fn a_word_before_a_period_can_use_committed_text_or_a_previous_clause() {
+    for (preceding, reading, expected, context) in [
+        (CONTEXT, "こうえん。", "講演。", CONTEXT),
+        ("", "かいは、あめ。", "回は、飴。", "回は、"),
+        ("", "さて、きかん。", "さて、機関。", "さて、"),
+    ] {
+        let mut f = fixture(settings(true));
+        f.engine.set_preview(SEARCHED);
+        f.context.preceding_text = preceding.into();
+        let initial = f.convert(reading);
+        f.llm.find(&[(&[1], SHOWN + 9.0, None)]);
+        assert_eq!(previewed(&mut f, &initial).as_deref(), Some(expected));
+        let script = f.llm.0.lock().unwrap();
+        assert_eq!(script.searches.last().unwrap().context, context);
+    }
 }
 
 #[test]
