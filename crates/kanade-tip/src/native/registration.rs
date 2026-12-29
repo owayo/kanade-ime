@@ -6,6 +6,15 @@ use windows::{
 const KEY: PCWSTR = w!("Software\\Classes\\CLSID\\{6DAFA84E-C56A-42BE-983E-0D18F3DC5B21}");
 const SERVER: PCWSTR =
     w!("Software\\Classes\\CLSID\\{6DAFA84E-C56A-42BE-983E-0D18F3DC5B21}\\InprocServer32");
+const CATEGORIES: [GUID; 7] = [
+    GUID_TFCAT_TIP_KEYBOARD,
+    GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
+    GUID_TFCAT_TIPCAP_COMLESS,
+    GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
+    GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
+    GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+    GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+];
 /// Position of the brand icon among the icon groups that `build.rs` links
 /// into this DLL. Windows shows the icon in the input switcher and in the
 /// taskbar's input indicator.
@@ -89,15 +98,7 @@ pub fn register() -> Result<()> {
     }
     let categories: ITfCategoryMgr =
         unsafe { CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)? };
-    for category in [
-        GUID_TFCAT_TIP_KEYBOARD,
-        GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
-        GUID_TFCAT_TIPCAP_COMLESS,
-        GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
-        GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
-        GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
-        GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
-    ] {
+    for category in CATEGORIES {
         unsafe {
             categories.RegisterCategory(&CLSID, &category, &CLSID)?;
         }
@@ -105,7 +106,21 @@ pub fn register() -> Result<()> {
     Ok(())
 }
 pub fn unregister() -> Result<()> {
-    let _com = ComScope::new()?;
+    unregister_with(ComScope::new(), unregister_shared, delete_class)
+}
+
+fn unregister_with(
+    com: Result<ComScope>,
+    remove_shared: impl FnOnce() -> Result<()>,
+    remove_class: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let shared = com.and_then(|_com| remove_shared());
+    // The per-view key needs no COM apartment. Always try it and keep the first error.
+    let class = remove_class();
+    shared.and(class)
+}
+
+fn unregister_shared() -> Result<()> {
     let mut failure = None;
     // TSF registrations are shared by both architectures; COM classes are not.
     // Check actual membership instead of hiding every E_FAIL from a second removal.
@@ -113,15 +128,7 @@ pub fn unregister() -> Result<()> {
         unsafe { CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER) };
     match categories {
         Ok(categories) => {
-            for category in [
-                GUID_TFCAT_TIP_KEYBOARD,
-                GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
-                GUID_TFCAT_TIPCAP_COMLESS,
-                GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
-                GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
-                GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
-                GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
-            ] {
+            for category in CATEGORIES {
                 let removed = (|| unsafe {
                     if contains_class(categories.EnumItemsInCategory(&category)?)? {
                         categories.UnregisterCategory(&CLSID, &category, &CLSID)?;
@@ -148,15 +155,15 @@ pub fn unregister() -> Result<()> {
     if let Err(error) = removed {
         failure.get_or_insert(error);
     }
-    unsafe {
-        let status = RegDeleteTreeW(HKEY_LOCAL_MACHINE, KEY);
-        if status != ERROR_FILE_NOT_FOUND
-            && let Err(error) = status.ok()
-        {
-            failure.get_or_insert(error);
-        }
-    }
     failure.map_or(Ok(()), Err)
+}
+
+fn delete_class() -> Result<()> {
+    let status = unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, KEY) };
+    if status != ERROR_FILE_NOT_FOUND {
+        status.ok()?;
+    }
+    Ok(())
 }
 
 fn contains_class(entries: IEnumGUID) -> Result<bool> {
@@ -170,5 +177,59 @@ fn contains_class(entries: IEnumGUID) -> Result<bool> {
         if values.first() == Some(&CLSID) {
             return Ok(true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn com_initialization_failure_still_removes_the_class_and_takes_precedence() {
+        let mut removed_shared = false;
+        let mut removed_class = false;
+        let result = unregister_with(
+            Err(E_OUTOFMEMORY.into()),
+            || {
+                removed_shared = true;
+                Ok(())
+            },
+            || {
+                removed_class = true;
+                Err(E_ACCESSDENIED.into())
+            },
+        );
+        assert!(!removed_shared);
+        assert!(removed_class);
+        assert_eq!(result.err().map(|error| error.code()), Some(E_OUTOFMEMORY));
+    }
+
+    #[test]
+    fn class_removal_failure_surfaces_after_successful_shared_cleanup() {
+        let mut removed_shared = false;
+        let result = unregister_with(
+            Ok(ComScope(false)),
+            || {
+                removed_shared = true;
+                Ok(())
+            },
+            || Err(E_ACCESSDENIED.into()),
+        );
+        assert!(removed_shared);
+        assert_eq!(result.err().map(|error| error.code()), Some(E_ACCESSDENIED));
+    }
+
+    #[test]
+    fn registration_rehearsal_checks_the_japanese_profile_and_every_category() {
+        let script = include_str!("../../../../.github/scripts/test-windows-registration.ps1");
+        let missing: Vec<_> = [CLSID, PROFILE]
+            .into_iter()
+            .chain(CATEGORIES)
+            .filter(|id| !script.contains(&format!("{{{id:?}}}")))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "missing registry checks for {missing:?}"
+        );
     }
 }

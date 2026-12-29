@@ -27,15 +27,40 @@ function Invoke-Registration([string]$Architecture, [bool]$Remove) {
         }
     } finally { $process.Dispose() }
 }
-function Assert-Registered([bool]$Present) {
-    foreach ($view in @('Registry64', 'Registry32')) {
+function Assert-Registered([bool]$Shared, [string[]]$Architectures = @()) {
+    $tip = "Software\Microsoft\CTF\TIP\$class"
+    $sharedKeys = @("$tip\LanguageProfile\0x00000411\{A1C81465-D31B-41D4-B7C4-35641955F560}")
+    # TSF indexes the class by category and each category by class.
+    foreach ($category in @(
+        '{34745C63-B2F0-4784-8B67-5E12C8701A31}' # TIP_KEYBOARD
+        '{046B8C80-1647-40F7-9B21-B93B81AABC1B}' # DISPLAYATTRIBUTEPROVIDER
+        '{364215D9-75BC-11D7-A6EF-00065B84435C}' # TIPCAP_COMLESS
+        '{CCF05DD7-4A87-11D7-A6E2-00065B84435C}' # TIPCAP_INPUTMODECOMPARTMENT
+        '{49D2F9CF-1F5E-11D7-A6D3-00065B84435C}' # TIPCAP_UIELEMENTENABLED
+        '{13A016DF-560B-46CD-947A-4C3AF1E0E35D}' # TIPCAP_IMMERSIVESUPPORT
+        '{25504FB4-7BAB-4BC1-9C69-CF81890F0EF5}' # TIPCAP_SYSTRAYSUPPORT
+    )) {
+        $sharedKeys += "$tip\Category\Category\$category\$class"
+        $sharedKeys += "$tip\Category\Item\$class\$category"
+    }
+    foreach ($architecture in 'x64', 'x86') {
+        $view = if ($architecture -eq 'x64') { 'Registry64' } else { 'Registry32' }
         $registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', $view)
         try {
-            $key = $registry.OpenSubKey("Software\Classes\CLSID\$class\InprocServer32")
+            $present = $architecture -in $Architectures
+            $comPath = "Software\Classes\CLSID\$class"
+            if ($present) { $comPath += '\InprocServer32' }
+            $key = $registry.OpenSubKey($comPath)
             try {
-                if ([bool]$key -ne $Present) { throw "Unexpected COM state in $view" }
+                if ([bool]$key -ne $present) { throw "Unexpected COM state in $view" }
                 if ($key -and -not (Test-Path $key.GetValue(''))) { throw 'Registered DLL is missing' }
             } finally { if ($key) { $key.Dispose() } }
+            foreach ($path in $sharedKeys) {
+                $key = $registry.OpenSubKey($path)
+                try {
+                    if ([bool]$key -ne $Shared) { throw "Unexpected shared TSF state in $view for $path (expected present=$Shared)" }
+                } finally { if ($key) { $key.Dispose() } }
+            }
         } finally { $registry.Dispose() }
     }
 }
@@ -62,14 +87,18 @@ try {
     foreach ($registration in $orders) {
         foreach ($removal in $orders) {
             Invoke-Registration $registration[0] $false
+            Assert-Registered $true $registration[0]
             Invoke-Registration $registration[1] $false
-            Assert-Registered $true
+            Assert-Registered $true $registration
             $icon = Assert-BrandIcon $registration[1]
             Invoke-Registration $removal[0] $true
+            # The first DLL removes the shared TSF state and only its own COM class.
+            Assert-Registered $false $removal[1]
             Invoke-Registration $removal[1] $true
             Assert-Registered $false
             # An absent shared TSF registration is a successful no-op in either DLL.
             Invoke-Registration $removal[1] $true
+            Assert-Registered $false
             Invoke-Registration $removal[0] $true
             Assert-Registered $false
             Write-Output "Registration ($($registration -join ' then ')) and repeated removal ($($removal -join ' then ')) passed; brand icon at position $($icon.Index) of the $($registration[1]) DLL, sizes $($icon.Sizes -join ', ')"
