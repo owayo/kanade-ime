@@ -8,6 +8,7 @@ use std::{
     process::Command,
 };
 mod analyzer;
+mod contract;
 mod dictionary;
 mod emoji;
 mod install;
@@ -596,8 +597,10 @@ fn task() -> Result<()> {
             verify(&root)
         }
         Some("build-worker") => build_worker(&root),
+        Some("contract") => contract::run(&root),
         Some("check-bazel-paths") => check_bazel_paths(&root),
         Some("check") => {
+            contract::check(&root)?;
             version::check(&root)?;
             emoji::verify(&root)?;
             verify(&root)?;
@@ -621,7 +624,7 @@ fn task() -> Result<()> {
                 .current_dir(&root))
         }
         _ => bail!(
-            "usage: cargo xtask <prepare|generate|lock|mozc-latest|update-mozc [--dry-run]|verify|build-worker|check-bazel-paths|bundle-macos|version|bump-version [--dry-run]|check>"
+            "usage: cargo xtask <prepare|generate|lock|mozc-latest|update-mozc [--dry-run]|verify|build-worker|contract|check-bazel-paths|bundle-macos|version|bump-version [--dry-run]|check>"
         ),
     }
 }

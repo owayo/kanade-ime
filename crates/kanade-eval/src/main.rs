@@ -311,10 +311,20 @@ fn worker_timings(times: &mut [u64], request_suggestion: bool) -> serde_json::Va
 }
 
 #[test]
+#[ignore = "requires the locked worker; make contract"]
+fn private_conversion_is_unchanged_by_suggestion_requests() -> Result<()> {
+    private_key_suggestions(false)
+}
+
+#[test]
 #[ignore = "requires the locked Mozc artifact, run in release mode with --nocapture"]
-fn private_key_suggestions() -> Result<()> {
-    const WARMUP: usize = 10;
-    const PAIRS: usize = 100;
+fn benchmark_private_key_suggestions() -> Result<()> {
+    private_key_suggestions(true)
+}
+
+#[cfg(test)]
+fn private_key_suggestions(measure: bool) -> Result<()> {
+    let (warmup, pairs) = if measure { (10, 100) } else { (0, 1) };
     let temp = tempfile::tempdir()?;
     let mut mozc = fresh(temp.path())?;
     mozc.set_privacy(Privacy::Private)?;
@@ -324,18 +334,20 @@ fn private_key_suggestions() -> Result<()> {
         let keys: Vec<_> = text.chars().map(key).collect();
         let mut times = [Vec::new(), Vec::new()];
         let mut suggestions = [0usize; 2];
-        for pair in 0..WARMUP + PAIRS {
+        for pair in 0..warmup + pairs {
             let mut first = None;
             // Alternate which run comes first. Only the romaji keys are timed.
             for request in [pair % 2 == 0, pair % 2 != 0] {
                 let slot = usize::from(request);
                 for input in &keys {
-                    let start = Instant::now();
+                    let start = measure.then(Instant::now);
                     let typed = mozc.key_with_suggestions(id, input, "", request)?;
-                    let elapsed = start.elapsed();
+                    let elapsed = start.map(|t| t.elapsed());
                     ensure!(typed.consumed && typed.commit.is_none(), "unexpected edit");
-                    if pair >= WARMUP {
-                        times[slot].push(elapsed.as_micros() as u64);
+                    if pair >= warmup {
+                        if let Some(elapsed) = elapsed {
+                            times[slot].push(elapsed.as_micros() as u64);
+                        }
                         suggestions[slot] += usize::from(typed.suggesting);
                     }
                 }
@@ -356,10 +368,13 @@ fn private_key_suggestions() -> Result<()> {
             suggestions[0] == 0 && suggestions[1] > 0,
             "unexpected suggestion counts"
         );
+        if !measure {
+            continue;
+        }
         for (slot, samples) in times.iter_mut().enumerate() {
             let mut report = worker_timings(samples, slot == 1);
             report["keys_per_sequence"] = keys.len().into();
-            report["matched_conversions"] = PAIRS.into();
+            report["matched_conversions"] = pairs.into();
             report["suggestion_replies"] = suggestions[slot].into();
             println!("{report}");
         }

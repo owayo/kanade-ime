@@ -163,16 +163,8 @@ verify: prepare ## バージョン、生成済みデータとMozcの固定を検
 native-check: ## macOSの設定画面を検証する
 	@if [ "$$(uname -s)" = Darwin ]; then $(RUN) cargo check $(CARGO_FLAGS) -p kanade-ui --features native; fi
 
-contract: export RUST_TEST_THREADS = 1
 contract: worker ## 実ワーカーの変換・反映・復旧を検証する
-	$(RUN) cargo run $(CARGO_FLAGS) -p kanade-eval -- contract
-	$(RUN) cargo test $(CARGO_FLAGS) -p kanade-eval -- --ignored
-	$(RUN) cargo test $(CARGO_FLAGS) -p kanade-mozc --test learning --test symbols -- --ignored
-	$(RUN) cargo test $(CARGO_FLAGS) -p kanade-mozc --lib -- --ignored
-	$(RUN) cargo test $(CARGO_FLAGS) -p kanade-engine --lib --test contracts --test selection_learning -- --ignored --skip dictionary_
-	$(RUN) cargo test $(CARGO_FLAGS) -p kanade-engine --test socket -- --ignored
-	$(RUN) cargo test $(CARGO_FLAGS) -p kanade-engine --test windows_pipe --test windows_supervisor --test windows_sandbox -- --ignored
-	$(RUN) cargo test $(CARGO_FLAGS) -p kanade-engine --test dictionary -- --ignored --skip project_approval_and_rebuild
+	$(XTASK) contract
 
 learning-contract: worker dictionary ## 辞書を使う訂正学習を検証する
 	KANADE_TEST_DICT="$(KANADE_DATA_DIR)/dict/ipadic.hsd" $(RUN) cargo test $(CARGO_FLAGS) -p kanade-engine --test contracts dictionary_ -- --ignored

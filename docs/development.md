@@ -128,8 +128,10 @@ mise exec -- cargo test --locked --release -p kanade-engine --lib benchmark_live
 照会が遅れて有効期限を過ぎた場合は、表示時間を出さずに `expired=true` と記録します。最後に有効期限より 1 ms 長い採点時間でも測り、期限切れの結果が表示されないことを確認します。
 
 ```bash
-mise exec -- cargo test --locked --release -p kanade-engine --lib measure_sentence_pipeline -- --ignored --nocapture --test-threads 1
+mise exec -- cargo test --locked --release -p kanade-engine --lib benchmark_sentence_pipeline -- --ignored --nocapture --test-threads 1
 ```
+
+`make contract` と `mise run contract` は `cargo xtask contract` で同じ試験を選びます。手動計測には `benchmark_` を付け、契約試験から外します。手動計測には、上の文の評価のほかに `benchmark_probe_restoration`、`benchmark_dictionary_pages`、`benchmark_private_key_suggestions`、`benchmark_enter_worker_calls_and_latency` があります。
 
 ## バージョンの管理
 
