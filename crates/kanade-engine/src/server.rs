@@ -585,6 +585,10 @@ pub fn serve(path: &Path, worker: &Path, data: &Path) -> anyhow::Result<()> {
                         match administration.reload_projects(&tx) {
                             Ok(false) => retry = None,
                             outcome => {
+                                #[allow(
+                                    clippy::print_stderr,
+                                    reason = "fixed message without project data"
+                                )]
                                 if outcome.is_err() {
                                     eprintln!("project reload failed; vocabulary disabled");
                                 }
@@ -598,6 +602,7 @@ pub fn serve(path: &Path, worker: &Path, data: &Path) -> anyhow::Result<()> {
                 })
                 .inspect_err(|_| record(Event::FatalThread))?;
         }
+        #[allow(clippy::print_stderr, reason = "fixed message without project data")]
         Err(_) => eprintln!("project notifications unavailable; explicit reload required"),
     }
     let active = Arc::new(AtomicUsize::new(0));

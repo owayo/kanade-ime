@@ -1,4 +1,13 @@
 // SPDX-License-Identifier: MIT
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::dbg_macro,
+        clippy::disallowed_types
+    )
+)]
 //! Isolated inference worker. It speaks only the private frame protocol on its
 //! standard streams, writes no diagnostics and stores nothing.
 #[path = "worker/char_prior.rs"]

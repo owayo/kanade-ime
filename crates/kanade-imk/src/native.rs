@@ -314,6 +314,7 @@ fn open_settings_application() {
         );
         true
     });
+    #[allow(clippy::print_stderr, reason = "fixed settings launch failure message")]
     if !opened {
         settings_log(LogComponent::InputMethod, LogEvent::LaunchFailed);
         eprintln!("kanade-imk: settings could not open");
@@ -369,6 +370,7 @@ impl Controller {
         let selected = guarded(|| unsafe { TISSelectInputSource(source) == 0 });
         self.ivars().selecting_source.set(false);
         unsafe { CFRelease(source) };
+        #[allow(clippy::print_stderr, reason = "fixed input source failure message")]
         if !selected {
             eprintln!("kanade-imk: ASCII input source could not be selected");
         }
@@ -906,9 +908,12 @@ pub fn run() -> Result<()> {
             assert_eq!(item.tag(), 1001);
             assert_eq!(item.action(), Some(sel!(showPreferences:)));
             assert!(item.isEnabled());
-            println!(
-                "KanadeInputController commands, retained menu and bundle connection verified"
-            );
+            #[allow(clippy::print_stdout, reason = "fixed installer self-test result")]
+            {
+                println!(
+                    "KanadeInputController commands, retained menu and bundle connection verified"
+                );
+            }
             return Ok(());
         }
         ipc::diagnostics::start(ipc::diagnostics::Component::InputMethod, None);

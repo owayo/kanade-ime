@@ -1,4 +1,13 @@
 // SPDX-License-Identifier: MIT
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::dbg_macro,
+        clippy::disallowed_types
+    )
+)]
 use kanade_ipc::*;
 use kanade_learn::{Detector, Evidence, service::LearningService};
 use kanade_mozc::{ConversionEngine, SessionId, Snapshot};

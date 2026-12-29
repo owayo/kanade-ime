@@ -1,4 +1,13 @@
 // SPDX-License-Identifier: MIT
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::dbg_macro,
+        clippy::disallowed_types
+    )
+)]
 //! Versioned, bounded local IPC. No conversion dictionaries or async runtime.
 use prost::Message;
 use std::io::{self, Read, Write};

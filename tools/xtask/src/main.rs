@@ -15,6 +15,7 @@ mod install;
 mod mozc;
 mod notices;
 mod package;
+mod privacy;
 mod protocol;
 mod version;
 mod windows_package;
@@ -592,6 +593,7 @@ fn task() -> Result<()> {
             mozc::update(&root, mozc::UPSTREAM, !arguments.is_empty())
         }
         Some("verify") => {
+            privacy::check(&root)?;
             version::check(&root)?;
             emoji::verify(&root)?;
             verify(&root)
@@ -600,6 +602,7 @@ fn task() -> Result<()> {
         Some("contract") => contract::run(&root),
         Some("check-bazel-paths") => check_bazel_paths(&root),
         Some("check") => {
+            privacy::check(&root)?;
             contract::check(&root)?;
             version::check(&root)?;
             emoji::verify(&root)?;
