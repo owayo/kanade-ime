@@ -13,6 +13,10 @@ use windows::{
 };
 static CLASS_USERS: Mutex<usize> = Mutex::new(0);
 const CLASS: PCWSTR = w!("KanadeCandidateWindow");
+const ROW_INSET: f32 = 8.0;
+const FOOTER_INSET: f32 = 10.0;
+const BADGE_SPACE: f32 = 40.0;
+
 pub struct CandidateWindow {
     hwnd: HWND,
     owner: HWND,
@@ -30,6 +34,8 @@ struct DisplayRow {
     value: String,
     annotation: String,
     label: Vec<u16>,
+    // DirectWrite measures in DIPs. Moving to a new monitor only changes the pixel scale.
+    measured: Cell<Option<(f32, f32)>>,
     ai_recommended: bool,
     handle: Option<ipc::CandidateHandle>,
 }
@@ -55,6 +61,7 @@ impl DisplayRow {
         self.value.clone_from(&item.value);
         annotation.clone_into(&mut self.annotation);
         self.label.clear();
+        self.measured.set(None);
         if let Some(number) = number {
             self.label.extend(number.to_string().encode_utf16());
             self.label.extend("  ".encode_utf16());
@@ -86,6 +93,32 @@ impl DisplayPage {
         #[cfg(test)]
         tests::record(|stats| stats.footers += 1);
     }
+
+    fn preferred_width(&self, drawing: &CandidateDrawing) -> Result<f32> {
+        let font = drawing.font_size.get();
+        let format = drawing.text.try_borrow().map_err(|_| failure())?;
+        // Both native frontends allow up to 30 em, including padding and the badge.
+        let limit = 30.0 * font;
+        let mut width = drawing
+            .measure(&self.footer, &drawing.footer)
+            .unwrap_or(limit)
+            + 2.0 * FOOTER_INSET;
+        for row in &self.rows {
+            let label = match row.measured.get() {
+                Some((size, width)) if size == font => width,
+                _ => {
+                    let Ok(width) = drawing.measure(&row.label, &format) else {
+                        return Ok(limit);
+                    };
+                    row.measured.set(Some((font, width)));
+                    width
+                }
+            };
+            let badge = if row.ai_recommended { BADGE_SPACE } else { 0.0 };
+            width = width.max(label + 2.0 * ROW_INSET + badge);
+        }
+        Ok(width.ceil().max(200.0).min(limit))
+    }
 }
 
 struct Paint {
@@ -114,6 +147,17 @@ struct CandidateDrawing {
 }
 
 impl CandidateDrawing {
+    fn measure(&self, label: &[u16], format: &IDWriteTextFormat) -> Result<f32> {
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let layout = self
+                .fonts
+                .CreateTextLayout(label, format, f32::MAX, 100.0)?;
+            layout.GetMetrics(&mut metrics)?;
+        }
+        Ok(metrics.widthIncludingTrailingWhitespace)
+    }
+
     fn new() -> Result<Self> {
         let factory =
             unsafe { D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
@@ -230,14 +274,14 @@ impl CandidateWindow {
             *drawing.text.try_borrow_mut().map_err(|_| failure())? = text;
             drawing.font_size.set(font_size);
         }
-        self.state.update_page(page)?;
+        let width = self.state.update_page(page)?.preferred_width(drawing)?;
         let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
         let height = page.items.len() as f64 * (f64::from(font_size) + 19.0) + 34.0;
-        if self.place(caret, height, dpi)? {
+        if self.place(caret, width, height, dpi)? {
             // Moving the popup to the caret's monitor can change its effective DPI.
             let moved_dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
             if moved_dpi != dpi {
-                self.place(caret, height, moved_dpi)?;
+                self.place(caret, width, height, moved_dpi)?;
             }
         }
         unsafe {
@@ -246,9 +290,9 @@ impl CandidateWindow {
         Ok(())
     }
 
-    fn place(&self, caret: RECT, height: f64, dpi: u32) -> Result<bool> {
+    fn place(&self, caret: RECT, width: f32, height: f64, dpi: u32) -> Result<bool> {
         let scale = f64::from(dpi) / 96.0;
-        let width = (520.0 * scale) as i32;
+        let mut width = (f64::from(width) * scale).ceil() as i32;
         let height = (height * scale) as i32;
         let mut x = caret.left;
         let mut y = caret.bottom + 4;
@@ -258,6 +302,7 @@ impl CandidateWindow {
             ..Default::default()
         };
         if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            width = width.min((info.rcWork.right - info.rcWork.left).max(1));
             x = x
                 .max(info.rcWork.left)
                 .min((info.rcWork.right - width).max(info.rcWork.left));
@@ -438,11 +483,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }
 impl Paint {
-    fn update_page(&self, page: &ipc::CandidatePage) -> Result<()> {
+    fn update_page(&self, page: &ipc::CandidatePage) -> Result<Rc<DisplayPage>> {
         let mut current = self.page.try_borrow_mut().map_err(|_| failure())?;
-        Rc::make_mut(current.get_or_insert_default()).update(page);
+        let display = current.get_or_insert_default();
+        Rc::make_mut(display).update(page);
         self.paint_failed.set(false);
-        Ok(())
+        Ok(display.clone())
     }
 
     fn clear_page(&self) {
@@ -544,6 +590,7 @@ impl Paint {
             accent,
         } = resources;
         let row_height = self.drawing.font_size.get() + 19.0;
+        let width = unsafe { rt.GetSize() }.width;
         unsafe {
             rt.Clear(Some(&D2D1_COLOR_F {
                 r: 0.99,
@@ -555,9 +602,9 @@ impl Paint {
         for (row, item) in page.rows.iter().enumerate() {
             let top = row as f32 * row_height;
             let mut rect = D2D_RECT_F {
-                left: 8.0,
+                left: ROW_INSET,
                 top,
-                right: 512.0,
+                right: width - ROW_INSET,
                 bottom: top + row_height - 1.0,
             };
             if page.highlighted == Some(row as u32) {
@@ -588,7 +635,7 @@ impl Paint {
                         DWRITE_MEASURING_MODE_NATURAL,
                     );
                 }
-                rect.right = badge.rect.left - 6.0;
+                rect.right -= BADGE_SPACE;
             }
             unsafe {
                 rt.DrawText(
@@ -607,9 +654,9 @@ impl Paint {
                 &page.footer,
                 &self.drawing.footer,
                 &D2D_RECT_F {
-                    left: 10.0,
+                    left: FOOTER_INSET,
                     top,
-                    right: 510.0,
+                    right: width - FOOTER_INSET,
                     bottom: top + 32.0,
                 },
                 ink,
@@ -689,6 +736,80 @@ mod tests {
             font_size: 17.0,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn popup_fits_the_longest_label_and_badge_at_the_work_area_edge() -> Result<()> {
+        host::hidden_desktop(|| unsafe {
+            let mut window = CandidateWindow::new(HWND::default(), None, |_| {}, |_| {})?;
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let monitor = MonitorFromRect(&RECT::default(), MONITOR_DEFAULTTONEAREST);
+            GetMonitorInfoW(monitor, &mut info).ok()?;
+            let work = info.rcWork;
+            let caret = RECT {
+                left: work.right - 2,
+                right: work.right - 1,
+                top: work.top,
+                bottom: work.top + 20,
+            };
+            let mut page = nine_rows();
+            let mut rect = RECT::default();
+            window.show(&page, caret)?;
+            GetWindowRect(window.hwnd, &mut rect)?;
+            let scale = f64::from(GetDpiForWindow(window.hwnd).max(96)) / 96.0;
+            let available = work.right - work.left;
+            assert_eq!(
+                rect.right - rect.left,
+                ((200.0 * scale).ceil() as i32).min(available)
+            );
+
+            let last = page.items.last_mut().ok_or_else(failure)?;
+            last.value = "あ".repeat(20);
+            last.ai_recommended = true;
+            for size in [12.0, 17.0, 40.0] {
+                page.font_size = size;
+                window.show(&page, caret)?;
+                window.state.draw(window.hwnd)?;
+                GetWindowRect(window.hwnd, &mut rect)?;
+                assert_eq!(rect.right, work.right);
+                assert!(rect.left >= work.left);
+                let drawing = &window.state.drawing;
+                let current = window.state.page.borrow();
+                let row = current
+                    .as_ref()
+                    .and_then(|p| p.rows.last())
+                    .ok_or_else(failure)?;
+                let layout = drawing.fonts.CreateTextLayout(
+                    &row.label,
+                    &*drawing.text.borrow(),
+                    4096.0,
+                    100.0,
+                )?;
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                layout.GetMetrics(&mut metrics)?;
+                // Two 8-DIP insets plus 40 DIPs for the AI badge and its gap.
+                let needed = (metrics.widthIncludingTrailingWhitespace + 56.0).ceil();
+                let expected = (f64::from(needed) * scale).ceil() as i32;
+                assert_eq!(rect.right - rect.left, expected.min(available));
+            }
+
+            page.items.last_mut().ok_or_else(failure)?.value = "あ".repeat(100);
+            window.show(&page, caret)?;
+            GetWindowRect(window.hwnd, &mut rect)?;
+            assert_eq!(
+                rect.right - rect.left,
+                ((1200.0 * scale).ceil() as i32).min(available)
+            );
+            // Emulate a popup wider than the work area even on a large monitor.
+            let dpi = GetDpiForWindow(window.hwnd).max(96);
+            window.place(caret, available as f32 + 1.0, 80.0, dpi)?;
+            GetWindowRect(window.hwnd, &mut rect)?;
+            assert_eq!((rect.left, rect.right), (work.left, work.right));
+            Ok(())
+        })
     }
 
     #[test]
@@ -1052,6 +1173,53 @@ mod tests {
     }
 
     #[test]
+    fn popup_paints_the_twentieth_character_next_to_the_badge() -> Result<()> {
+        host::hidden_desktop(|| {
+            let mut page = nine_rows();
+            page.items.truncate(2);
+            page.suggestion = true;
+            for (item, ending) in page.items.iter_mut().zip(['い', 'う']) {
+                item.value = format!("{}{ending}", "漢".repeat(19));
+                item.ai_recommended = true;
+            }
+            let mut window = CandidateWindow::new(HWND::default(), None, |_| {}, |_| {})?;
+            let properties = D2D1_RENDER_TARGET_PROPERTIES {
+                usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
+                ..Paint::target_properties(96.0)
+            };
+            for size in [12, 17, 40] {
+                page.font_size = size as f32;
+                window.show(&page, RECT::default())?;
+                let state = &window.state;
+                let width = state
+                    .page
+                    .borrow()
+                    .as_ref()
+                    .ok_or_else(failure)?
+                    .preferred_width(&state.drawing)? as i32;
+                let height = (size + 19) * 2;
+                // Give the synthetic 96-DPI surface enough room even on a narrow monitor.
+                unsafe {
+                    SetWindowPos(
+                        window.hwnd,
+                        None,
+                        0,
+                        0,
+                        width,
+                        height,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
+                    )?;
+                }
+                let image = popup_pixels(&window, properties, width, height)?;
+                let (first, second) = image.split_at(image.len() / 2);
+                // Only the last glyph differs. Ellipsis would make the rows identical.
+                assert!(first != second);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     #[ignore = "compares default and software Direct2D rendering on a hidden Windows desktop"]
     fn compare_popup_pixels() -> Result<()> {
         host::hidden_desktop(|| {
@@ -1068,6 +1236,7 @@ mod tests {
                 window.show(&page, RECT::default())?;
                 for scale in [1, 2] {
                     let row = (size + 19) * scale;
+                    // Keep the comparison surface fixed for the pixel-difference threshold.
                     let width = 520 * scale;
                     let height = 2 * row + 34 * scale;
                     unsafe {
