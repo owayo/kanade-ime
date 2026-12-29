@@ -1,3 +1,4 @@
+use crate::settings_save::{self, Edit, Outcome};
 use anyhow::Result;
 use gpui::{
     App, Bounds, Context, QuitMode, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
@@ -107,7 +108,7 @@ impl Settings {
         }
         self.loading = true;
         self.status = "設定を取得しています。".into();
-        let task = cx.background_spawn(async { crate::settings_with_stores() });
+        let task = cx.background_spawn(async { settings_save::read(settings_save::exchange) });
         cx.spawn(async move |view, cx| {
             let config = task.await;
             let _ = view.update(cx, |this, cx| {
@@ -121,44 +122,58 @@ impl Settings {
                         LogEvent::LoadFailed
                     },
                 );
-                match config {
-                    Ok((config, stores)) => {
-                        this.config = config;
-                        this.stores = stores;
-                        this.settings_loaded = true;
-                        this.status.clear();
-                    }
-                    Err(_) => {
-                        this.settings_loaded = false;
-                        this.status =
-                            "設定を取得できませんでした。エンジンの接続を確認してください。".into();
-                    }
-                }
+                this.status = if config.is_ok() {
+                    String::new()
+                } else {
+                    "設定を取得できませんでした。エンジンの接続を確認してください。".into()
+                };
+                this.replace_settings(config.ok());
                 cx.notify();
             });
         })
         .detach();
         cx.notify();
     }
-    fn update(&mut self, change: impl FnOnce(&mut Config)) {
-        if self.loading || self.learning_busy {
+    fn replace_settings(&mut self, current: Option<(Config, crate::Stores)>) {
+        self.settings_loaded = false;
+        if let Some((config, stores)) = current {
+            self.settings_loaded = stores.settings != StoreState::Unreadable;
+            self.config = config;
+            self.stores = stores;
+        }
+    }
+    fn update(&mut self, change: impl FnOnce(&mut Config), cx: &mut Context<Self>) {
+        if !self.ready() || self.learning_editor.is_some() {
             return;
         }
-        if !self.settings_loaded {
-            // Unloaded defaults must not overwrite the saved settings.
-            self.status =
-                "設定を取得できていないため変更できません。「更新」を押してください。".into();
-            return;
-        }
-        if self.stores.settings == StoreState::Unreadable {
-            // The engine refuses too: the file it could not read stays as it is.
-            self.status = "設定ファイルを読めないため、変更を保存できません。".into();
-            return;
-        }
+        let mut next = self.config.clone();
+        change(&mut next);
+        self.save_settings(Edit::Settings(next), cx);
+    }
+    fn save_settings(&mut self, edit: Edit, cx: &mut Context<Self>) {
         let before = self.config.clone();
-        change(&mut self.config);
-        match crate::save_changes(&before, &self.config) {
-            Ok(reach) => {
+        self.loading = true;
+        let epoch = matches!(edit, Edit::Exclusions(_)).then_some(self.learning_epoch);
+        self.learning_busy = epoch.is_some();
+        self.status = "設定を保存しています。".into();
+        let task = cx.background_spawn(async move { edit.save(&before, settings_save::exchange) });
+        cx.spawn(async move |view, cx| {
+            let outcome = task.await;
+            let _ = view.update(cx, |this, cx| {
+                this.loading = false;
+                if let Some(epoch) = epoch {
+                    this.finish_learning_apps(epoch, matches!(outcome, Outcome::Rejected), cx);
+                }
+                this.apply_save(outcome);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn apply_save(&mut self, outcome: Outcome) {
+        match outcome {
+            Outcome::Saved(config, reach) => {
                 // The file is saved in every case. The input settings can
                 // reach the conversion worker later than that.
                 self.status = match reach {
@@ -171,20 +186,20 @@ impl Settings {
                     crate::Reach::Unconfirmed => {
                         "保存しました。変換エンジンへの反映は確認できていません。"
                     }
-                    crate::Reach::Applied
-                        if before.learning != self.config.learning
-                            || before.learning_excluded_apps
-                                != self.config.learning_excluded_apps =>
-                    {
+                    crate::Reach::Applied if config.learning != self.config.learning => {
                         "保存しました。学習設定の変更後は入力ソースを切り替えてください。"
                     }
                     crate::Reach::Applied => "保存しました。",
                 }
-                .into()
+                .into();
+                self.config = config;
             }
-            Err(_) => {
-                self.config = before;
+            Outcome::Rejected => {
                 self.status = "保存できませんでした。エンジンの接続を確認してください。".into();
+            }
+            Outcome::ReadBack(current, notice) => {
+                self.replace_settings(current);
+                self.status = notice.into();
             }
         }
     }
@@ -417,6 +432,7 @@ impl Settings {
         } else {
             ("オフ", false)
         };
+        let editable = self.ready() && self.learning_editor.is_none();
         control::Control::new(id, div().id(id))
             .role(gpui::Role::Switch)
             .aria_label(label)
@@ -432,11 +448,10 @@ impl Settings {
             .p_3()
             .cursor_pointer()
             .hover(|style| style.bg(rgb(HOVER)))
-            .when(!self.ready(), |row| row.opacity(0.5))
-            .inactive(!self.ready())
+            .when(!editable, |row| row.opacity(0.5))
+            .inactive(!editable)
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.update(change);
-                cx.notify();
+                this.update(change, cx);
             }))
             .child(caption(label, detail))
             .child(
@@ -478,8 +493,7 @@ impl Settings {
                 radio_button(format!("{id}-{index}"), label, name, chosen)
                     .inactive(!ready)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.update(|config| change(config, value));
-                        cx.notify();
+                        this.update(|config| change(config, value), cx);
                     }))
             });
         div()
@@ -518,8 +532,7 @@ impl Settings {
                         button(smaller.0, "−", smaller.1)
                             .inactive(!self.ready())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.update(smaller.2);
-                                cx.notify();
+                                this.update(smaller.2, cx);
                             })),
                     )
                     .child(
@@ -536,8 +549,7 @@ impl Settings {
                         button(larger.0, "＋", larger.1)
                             .inactive(!self.ready())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.update(larger.2);
-                                cx.notify();
+                                this.update(larger.2, cx);
                             })),
                     ),
             )

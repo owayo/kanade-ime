@@ -8,6 +8,8 @@ mod edit_buffer;
 pub mod models;
 pub mod placement;
 pub mod projects;
+#[cfg(any(test, all(feature = "native", any(windows, target_os = "macos"))))]
+mod settings_save;
 pub mod user_dictionary;
 pub mod writing;
 #[cfg(unix)]
@@ -44,11 +46,16 @@ pub fn manage(request: Manage) -> Result<serde_json::Value> {
 }
 /// Like `manage`, also reporting what the engine could read.
 pub fn manage_with_stores(request: Manage) -> Result<(serde_json::Value, Stores)> {
-    let timeout = Duration::from_secs(match Action::try_from(request.action) {
+    let (stream, close) = connect_management(request.action)?;
+    send_management(stream, close, request)?.context("engine rejected the management request")
+}
+/// Failures up to and including the handshake leave the request unsent.
+fn connect_management(action: i32) -> Result<(Stream, bool)> {
+    let timeout = Duration::from_secs(match Action::try_from(action) {
         Ok(Action::EditProject) => 15,
         // The server waits up to five seconds after saving. Allow the file
         // write and delivery of the answer on either side of that wait.
-        Ok(Action::SetSettings) => 10,
+        Ok(Action::SetSettings | Action::SetLearningExclusions) => 10,
         _ => 5,
     });
     #[cfg(unix)]
@@ -75,14 +82,23 @@ pub fn manage_with_stores(request: Manage) -> Result<(serde_json::Value, Stores)
         bail!("engine rejected the protocol version");
     };
     stream.begin(timeout);
+    Ok((stream, welcome.connection != 0))
+}
+/// Once the write begins, even a failed flush can mean the request arrived.
+/// Only an explicit refusal is known to have left the settings unchanged.
+fn send_management(
+    mut stream: Stream,
+    close: bool,
+    request: Manage,
+) -> Result<Option<(serde_json::Value, Stores)>> {
     ipc::send(
         &mut stream,
         &Request {
             body: Some(request::Body::Manage(request)),
         },
     )?;
-    let response: Response = ipc::receive(&mut stream)?;
-    if welcome.connection != 0 {
+    let response = receive_management(&mut stream)?;
+    if close {
         // An older engine created a conversion session for this connection.
         let _ = ipc::send(
             &mut stream,
@@ -91,8 +107,15 @@ pub fn manage_with_stores(request: Manage) -> Result<(serde_json::Value, Stores)
             },
         );
     }
-    let Some(response::Body::Management(result)) = response.body else {
-        bail!("engine rejected the management request");
+    Ok(response)
+}
+fn receive_management(
+    stream: &mut impl std::io::Read,
+) -> Result<Option<(serde_json::Value, Stores)>> {
+    let result = match ipc::receive::<Response, _>(stream)?.body {
+        Some(response::Body::Management(result)) => result,
+        Some(response::Body::Failure(_)) => return Ok(None),
+        _ => bail!("unexpected management response"),
     };
     let state = |value| StoreState::try_from(value).unwrap_or(StoreState::Unspecified);
     let stores = Stores {
@@ -102,7 +125,7 @@ pub fn manage_with_stores(request: Manage) -> Result<(serde_json::Value, Stores)
         learning_file: result.learning_file,
         settings_fields: Vec::new(),
     };
-    Ok((serde_json::from_str(&result.json)?, stores))
+    Ok(Some((serde_json::from_str(&result.json)?, stores)))
 }
 pub fn settings() -> Result<Config> {
     Ok(settings_with_stores()?.0)
@@ -206,17 +229,6 @@ fn changes(
     let mut changes = settings.fields()?;
     changes.retain(|key, value| previous.get(key) != Some(value));
     Ok(changes)
-}
-#[cfg(all(feature = "native", any(windows, target_os = "macos")))]
-fn save_changes(previous: &Config, settings: &Config) -> Result<Reach> {
-    settings.validate()?;
-    let changes = changes(previous, settings)?;
-    let reply = manage(Manage {
-        action: Action::SetSettings as i32,
-        json: serde_json::json!({"changes": changes}).to_string(),
-        ..Default::default()
-    })?;
-    Ok(Reach::of(&reply))
 }
 #[cfg(all(feature = "native", any(windows, target_os = "macos")))]
 pub mod native;
