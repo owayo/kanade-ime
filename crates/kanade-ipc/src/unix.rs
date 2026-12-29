@@ -297,10 +297,13 @@ mod tests {
     #[test]
     fn a_closed_peer_is_noticed_without_sending() {
         let (a, b) = UnixStream::pair().unwrap();
-        let io = DeadlineStream::new(a, Duration::from_millis(5)).unwrap();
+        let io = DeadlineStream::new(a, Duration::from_secs(1)).unwrap();
         assert!(io.peer_open());
         assert!(io.peer_open());
         drop(b);
+        // Closing the other descriptor need not make EOF visible immediately.
+        // Wait for readiness without sending or consuming anything.
+        io.wait(libc::POLLIN).unwrap();
         assert!(!io.peer_open());
     }
     #[test]
