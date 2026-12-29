@@ -1422,6 +1422,7 @@ fn alternatives<C: ConversionEngine>(
     context: &str,
     years: bool,
     policy: &Preview,
+    cleanup_timeout: Option<Duration>,
     check: impl Fn() -> Option<()>,
 ) -> Option<Vec<Proposal>> {
     let parts = &original.segments;
@@ -1515,6 +1516,14 @@ fn alternatives<C: ConversionEngine>(
         (!found.is_empty()).then_some(found)
     };
     let result = collect(backend);
+    if !backend.healthy() {
+        return None;
+    }
+    // Only a background search can spend extra time releasing its session.
+    // An inline scan remains under the input request's original deadline.
+    if let Some(timeout) = cleanup_timeout {
+        backend.set_deadline(Some(Instant::now() + timeout));
+    }
     backend.delete_session(probe).ok()?;
     result
 }
@@ -1671,7 +1680,9 @@ impl Pending {
             }
             let years = self.year.is_some();
             let proposals =
-                alternatives(backend, preedit, &self.context, years, policy, || Some(()));
+                alternatives(backend, preedit, &self.context, years, policy, None, || {
+                    Some(())
+                });
             self.inline = proposals
                 .and_then(|items| Scoring::new(items, self.started, &self.context, years))
                 .map(Box::new);

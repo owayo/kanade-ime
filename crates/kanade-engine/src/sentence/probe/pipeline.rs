@@ -128,6 +128,7 @@ impl Model {
             &input.context,
             input.years,
             &input.policy,
+            None,
             || Some(()),
         );
         self.trace.lock().unwrap().found = Some(Instant::now());

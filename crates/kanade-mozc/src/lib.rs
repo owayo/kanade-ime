@@ -575,14 +575,10 @@ impl Process {
     ) -> std::result::Result<(Vec<u8>, Duration), Fault> {
         let started = Instant::now();
         if limit.is_zero() {
+            // Nothing was sent. A search can still delete its temporary
+            // session on a separate deadline before reusing this process.
             let expired = (REQUEST_EXPIRED, Outcome::Expired, Error::Timeout);
-            let fault = self.fault(step, expired, Duration::ZERO, limit);
-            // No call is in flight. Other input sessions can keep their state.
-            if self.probe {
-                // An interrupted probe can own a temporary session awaiting deletion.
-                self.stop();
-            }
-            return Err(fault);
+            return Err(self.fault(step, expired, Duration::ZERO, limit));
         }
         let broken = || Error::Io(io::ErrorKind::BrokenPipe.into());
         let (tx, rx) = mpsc::sync_channel(1);
@@ -1572,14 +1568,21 @@ impl ConversionEngine for Mozc {
         Ok(id)
     }
     fn delete_session(&mut self, id: SessionId) -> Result<()> {
-        self.call(
+        if let Err(error) = self.call(
             Step::DeleteSession,
             pb::Input {
                 r#type: Op::DeleteSession as i32,
                 id: Some(id.0),
                 ..Default::default()
             },
-        )?;
+        ) {
+            // Even a refusal or expiry before send leaves the temporary
+            // session behind. Never reuse a probe in that state.
+            if self.process.probe && self.healthy() {
+                self.process.stop();
+            }
+            return Err(error);
+        }
         self.sessions.remove(&id);
         Ok(())
     }
@@ -2428,6 +2431,24 @@ mod deadline_tests {
     }
 
     #[test]
+    fn a_probe_that_fails_to_delete_its_session_cannot_be_reused() {
+        for (steps, silent) in [("answer 1; request", true), ("answer 1; answer 2", false)] {
+            let temp = tempfile::tempdir().unwrap();
+            let binary = scripted(temp.path(), &[version(), session(7), refused()], steps);
+            let mut probe = Mozc::start_probe(&binary, &temp.path().join("search")).unwrap();
+            let id = probe.create_session().unwrap();
+            if silent {
+                probe.set_deadline(Some(Instant::now() + Duration::from_millis(100)));
+                assert!(matches!(probe.delete_session(id), Err(Error::Timeout)));
+            } else {
+                assert!(matches!(probe.delete_session(id), Err(Error::Protocol)));
+            }
+            assert!(!probe.healthy());
+            assert!(!probe.running().unwrap());
+        }
+    }
+
+    #[test]
     fn a_silent_worker_is_stopped_at_the_request_deadline() {
         let temp = tempfile::tempdir().unwrap();
         let binary = worker(temp.path(), &[version()], "");
@@ -3030,6 +3051,27 @@ mod evaluation_settings_tests {
         let session = mozc.create_session().unwrap();
         mozc.delete_session(session).unwrap();
         mozc.shutdown().unwrap();
+    }
+    #[test]
+    #[ignore = "requires the locked worker; make contract"]
+    fn a_probe_can_release_its_session_after_expiry_before_send() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut probe = Mozc::start_probe(&default_worker(), profile.path()).unwrap();
+        let session = probe.create_session().unwrap();
+        probe.restore(session, "あした").unwrap();
+        probe.set_deadline(Some(Instant::now()));
+        assert!(matches!(probe.reset(session), Err(Error::Timeout)));
+        assert!(probe.healthy() && probe.running().unwrap());
+        probe.set_deadline(Some(Instant::now() + Duration::from_millis(100)));
+        probe.delete_session(session).unwrap();
+        assert!(probe.sessions.is_empty());
+        probe.set_deadline(None);
+        let next = probe.create_session().unwrap();
+        // An expired deletion, on the other hand, cannot leave a reusable
+        // process with the temporary session still open.
+        probe.set_deadline(Some(Instant::now()));
+        assert!(matches!(probe.delete_session(next), Err(Error::Timeout)));
+        assert!(!probe.healthy() && !probe.running().unwrap());
     }
     #[test]
     #[ignore = "requires the locked worker; make contract"]
