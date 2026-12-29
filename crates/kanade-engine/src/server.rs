@@ -1,4 +1,4 @@
-use crate::{Engine, InputChange, config};
+use crate::{Engine, InputChange, Origin, config};
 mod admin;
 mod dictionary;
 #[cfg(unix)]
@@ -74,7 +74,12 @@ enum Work {
     /// have reached the worker.
     Configure(config::Config, SyncSender<InputChange>),
     WorkerRunning(SyncSender<Option<bool>>),
-    Open(Hello, Instant, SyncSender<Result<Welcome, failure::Code>>),
+    Open(
+        Hello,
+        Origin,
+        Instant,
+        SyncSender<Result<Welcome, failure::Code>>,
+    ),
     Request(
         u64,
         Request,
@@ -717,7 +722,7 @@ fn turn(
                 recover(engine, connections, last_sync)?;
             }
         }
-        Ok(Work::Open(hello, deadline, reply)) => {
+        Ok(Work::Open(hello, origin, deadline, reply)) => {
             if Instant::now() > deadline {
                 // The connection has given up or is about to: while a worker
                 // is replaced this thread serves nobody. A session opened now
@@ -726,7 +731,7 @@ fn turn(
                 let _ = reply.send(Err(failure::Code::Unavailable));
                 return Ok(Flow::Continue);
             }
-            let result = engine.open(&hello);
+            let result = engine.open_from(&hello, origin);
             if let Err(mpsc::SendError(Ok(welcome))) = reply.send(result) {
                 // The handshake timed out while waiting for the engine.
                 // No connection took ownership of the session.
@@ -842,11 +847,20 @@ fn serve_connection(
         };
         return serve_management(&mut stream, &manage, tx, admin);
     }
+    #[cfg(windows)]
+    let origin = if stream.peer_is_sandboxed() {
+        Origin::Sandbox
+    } else {
+        Origin::Desktop
+    };
+    #[cfg(unix)]
+    let origin = Origin::Desktop;
     // Transfer ownership directly to the waiting connection. A buffered
     // welcome could be dropped after recv_timeout without closing its session.
     let (reply, response) = mpsc::sync_channel(0);
     tx.try_send(Work::Open(
         hello,
+        origin,
         Instant::now() + ipc::QUEUE_TIMEOUT,
         reply,
     ))
@@ -1012,7 +1026,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(0);
         drop(rx);
         let admitted = Instant::now() + ipc::QUEUE_TIMEOUT;
-        let work = Work::Open(hello, admitted, tx);
+        let work = Work::Open(hello, Origin::Desktop, admitted, tx);
         turn(
             &mut engine,
             Ok(work),
@@ -1062,7 +1076,7 @@ mod tests {
         // work, as it does while that thread replaces a worker.
         let (tx, rx) = mpsc::sync_channel(1);
         let expired = Instant::now() - Duration::from_millis(1);
-        let work = Work::Open(hello, expired, tx);
+        let work = Work::Open(hello, Origin::Desktop, expired, tx);
         turn(
             &mut engine,
             Ok(work),
@@ -1077,7 +1091,8 @@ mod tests {
         assert_eq!(engine.next_epoch, first_epoch);
         // One that is taken up in time is opened as before.
         let (tx, rx) = mpsc::sync_channel(1);
-        let work = Work::Open(hello, Instant::now() + ipc::QUEUE_TIMEOUT, tx);
+        let deadline = Instant::now() + ipc::QUEUE_TIMEOUT;
+        let work = Work::Open(hello, Origin::Desktop, deadline, tx);
         turn(
             &mut engine,
             Ok(work),
@@ -1900,7 +1915,8 @@ mod tests {
                 ..Default::default()
             };
             let (tx, rx) = mpsc::sync_channel(1);
-            self.turn(Work::Open(hello, Instant::now() + ipc::QUEUE_TIMEOUT, tx));
+            let deadline = Instant::now() + ipc::QUEUE_TIMEOUT;
+            self.turn(Work::Open(hello, Origin::Desktop, deadline, tx));
             let welcome = rx.try_recv().unwrap().unwrap();
             self.connection = welcome.connection;
             self.revision = Revision {
@@ -2088,6 +2104,7 @@ mod tests {
                 queue
                     .try_send(Work::Open(
                         Hello::for_input(),
+                        Origin::Desktop,
                         Instant::now() + QUEUE_TIMEOUT,
                         reply.clone(),
                     ))

@@ -294,7 +294,9 @@ const MEDIUM_INTEGRITY: u32 = 0x2000;
 /// its user, its logon session and the path of its image, so none of those
 /// tells it from the same program on the desktop.
 fn sandboxed(process: Handle) -> io::Result<bool> {
-    let token = token(process)?;
+    confined(&token(process)?)
+}
+fn confined(token: &Owned) -> io::Result<bool> {
     let mut len = 0;
     let mut container = 0u32;
     // TokenIsAppContainer.
@@ -645,6 +647,8 @@ pub struct Pipe {
     handle: Owned,
     completion: Completion,
     deadline: Option<Instant>,
+    /// The listener found the peer in a sandbox.
+    sandboxed: bool,
 }
 impl Pipe {
     /// Duplicate the accepted handle so a concurrent close cannot cause a
@@ -653,6 +657,13 @@ impl Pipe {
         // SAFETY: this pipe owns the handle for the duration of the borrow.
         let handle = unsafe { BorrowedHandle::borrow_raw(self.handle.0) };
         handle.try_clone_to_owned().map(PipeDisconnect)
+    }
+
+    /// Whether the peer runs in a sandbox, as the listener found when it
+    /// accepted the connection. Always false on a frontend's end, whose peer
+    /// is the engine.
+    pub fn peer_is_sandboxed(&self) -> bool {
+        self.sandboxed
     }
 
     /// Management is restricted to the installed settings executable. Input hosts
@@ -718,6 +729,7 @@ impl Pipe {
             handle,
             completion: Completion::default(),
             deadline: Some(Instant::now() + crate::KEY_TIMEOUT),
+            sandboxed: false,
         })
     }
     pub fn begin(&mut self, timeout: Duration) {
@@ -900,11 +912,14 @@ impl Listener {
             Err(_) => self.next.take(),
         }
         .ok_or_else(|| Refusal::Listener(io::ErrorKind::NotFound.into()))?;
-        verify(connected.0, false, None).map_err(Refusal::Peer)?;
+        let peer = verify(connected.0, false, None).map_err(Refusal::Peer)?;
         Ok(Pipe {
             handle: connected,
             completion: Completion::default(),
             deadline: None,
+            // A peer whose token cannot be read is not taken for more than a
+            // sandboxed one. It still converts.
+            sandboxed: sandboxed(peer.0).unwrap_or(true),
         })
     }
 }
@@ -1372,6 +1387,60 @@ mod tests {
         assert!(matches!(listener.accept(), Err(Refusal::Peer(_))));
         let _client = Pipe::connect_to(&name, &this_process()).unwrap();
         assert!(listener.accept().is_ok());
+    }
+    #[test]
+    fn less_integrity_than_that_of_the_desktop_counts_as_a_sandbox() {
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn DuplicateTokenEx(
+                token: Handle,
+                access: u32,
+                attributes: *const c_void,
+                level: i32,
+                kind: i32,
+                duplicate: *mut Handle,
+            ) -> i32;
+            fn SetTokenInformation(
+                token: Handle,
+                class: u32,
+                information: *const c_void,
+                len: u32,
+            ) -> i32;
+        }
+        /// `TOKEN_MANDATORY_LABEL`
+        #[repr(C)]
+        struct MandatoryLabel {
+            sid: *mut c_void,
+            attributes: u32,
+        }
+        assert!(!sandboxed(unsafe { GetCurrentProcess() }).unwrap());
+        // A copy of this process's token is lowered; the process keeps its own.
+        let (mut own, mut copy) = (null_mut(), null_mut());
+        // TOKEN_DUPLICATE, then TOKEN_QUERY | TOKEN_ADJUST_DEFAULT on an
+        // impersonation token.
+        let opened = unsafe { OpenProcessToken(GetCurrentProcess(), 0x02, &mut own) };
+        assert_ne!(opened, 0);
+        let own = owned(own).unwrap();
+        let copied = unsafe { DuplicateTokenEx(own.0, 0x88, null(), 2, 2, &mut copy) };
+        assert_ne!(copied, 0);
+        let copy = owned(copy).unwrap();
+        for (level, expected) in [("S-1-16-8192", false), ("S-1-16-4096", true)] {
+            let mut sid = null_mut();
+            assert_ne!(
+                unsafe { ConvertStringSidToSidW(wide(level).as_ptr(), &mut sid) },
+                0
+            );
+            // SE_GROUP_INTEGRITY
+            let label = MandatoryLabel {
+                sid,
+                attributes: 0x20,
+            };
+            let size = std::mem::size_of_val(&label) as u32;
+            let set = unsafe { SetTokenInformation(copy.0, 25, (&raw const label).cast(), size) };
+            assert_ne!(set, 0, "{}", io::Error::last_os_error());
+            unsafe { LocalFree(sid) };
+            assert_eq!(confined(&copy).unwrap(), expected, "{level}");
+        }
     }
     #[test]
     fn a_peer_is_checked_by_its_native_image_name() {

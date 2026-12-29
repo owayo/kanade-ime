@@ -13,6 +13,8 @@
 //! an idle Space. Its test server supplies its full native executable path.
 //! `manage <endpoint> <engine>` asks for the settings, as the settings program
 //! does; a test copies this program to the name and place of that one.
+//! `look <endpoint> <engine> <value>` looks for a value that was chosen in
+//! another application.
 
 /// A command line this program does not know.
 const USAGE: i32 = 64;
@@ -20,8 +22,10 @@ const USAGE: i32 = 64;
 #[cfg(windows)]
 mod frontend {
     use kanade_ipc::{
-        Context, Key, KeyReply, Privacy, SpecialKey,
+        Ack, Context, Hello, Key, KeyReply, KeyRequest, Manage, Privacy, Request, Response,
+        Revision, SpecialKey,
         frontend::{Client, Document},
+        manage, request, response,
         windows::{Pipe, Program, native_executable},
     };
     use std::{ffi::OsStr, path::Path};
@@ -81,17 +85,18 @@ mod frontend {
         }
     }
 
+    /// One exchange without the checks of a frontend.
+    fn ask(pipe: &mut Pipe, body: request::Body) -> Option<response::Body> {
+        pipe.begin(kanade_ipc::REQUEST_TIMEOUT);
+        kanade_ipc::send(pipe, &Request { body: Some(body) }).ok()?;
+        kanade_ipc::receive::<Response, _>(pipe).ok()?.body
+    }
     /// 0 when the engine answered a management request and 2 when it did not.
     /// The request changes nothing, and nothing of the answer is kept.
     pub fn manage(endpoint: &OsStr, engine: &OsStr) -> i32 {
-        use kanade_ipc::{Hello, Manage, Request, Response, manage, request, response};
         let mut pipe = match connect(endpoint, engine) {
             Ok(pipe) => pipe,
             Err(code) => return code,
-        };
-        let mut ask = |body| {
-            kanade_ipc::send(&mut pipe, &Request { body: Some(body) })?;
-            kanade_ipc::receive::<Response, _>(&mut pipe).map(|response| response.body)
         };
         let hello = Hello {
             min_version: 2,
@@ -99,8 +104,8 @@ mod frontend {
             management_only: true,
         };
         if !matches!(
-            ask(request::Body::Hello(hello)),
-            Ok(Some(response::Body::Welcome(_)))
+            ask(&mut pipe, request::Body::Hello(hello)),
+            Some(response::Body::Welcome(_))
         ) {
             return 3;
         }
@@ -108,10 +113,76 @@ mod frontend {
             action: manage::Action::GetSettings as i32,
             ..Default::default()
         };
-        match ask(request::Body::Manage(settings)) {
-            Ok(Some(response::Body::Management(_))) => 0,
+        match ask(&mut pipe, request::Body::Manage(settings)) {
+            Some(response::Body::Management(_)) => 0,
             _ => 2,
         }
+    }
+    /// Types a word and claims an ordinary field of an application that
+    /// learns. Answers 100 times the place of `wanted` in the conversion, and
+    /// adds 1 if it was suggested before, 2 if the engine said that the
+    /// application learns and 4 if it told which ones are excluded.
+    pub fn look(endpoint: &OsStr, engine: &OsStr, wanted: &OsStr) -> i32 {
+        let mut pipe = match connect(endpoint, engine) {
+            Ok(pipe) => pipe,
+            Err(code) => return code,
+        };
+        let hello = request::Body::Hello(Hello::for_input());
+        let Some(response::Body::Welcome(welcome)) = ask(&mut pipe, hello) else {
+            return 3;
+        };
+        let policy = welcome.learning_policy.unwrap_or_default();
+        let mut found = if policy.enabled { 2 } else { 0 };
+        if !policy.excluded_apps.is_empty() {
+            found |= 4;
+        }
+        let mut revision = Some(Revision {
+            connection: welcome.connection,
+            context: 1,
+            composition: 0,
+        });
+        for (seq, letter) in (1..).zip("kami ".chars()) {
+            let mut key = Key::default();
+            if letter == ' ' {
+                key.special = SpecialKey::Space as i32;
+            } else {
+                key.text = letter.into();
+            }
+            let request = request::Body::Key(KeyRequest {
+                revision,
+                event_seq: seq,
+                key: Some(key),
+                context: Some(Context {
+                    privacy: Privacy::Normal as i32,
+                    app: r"C:\apps\editor.exe".into(),
+                    ..Default::default()
+                }),
+                passed_through: false,
+            });
+            let Some(response::Body::Key(reply)) = ask(&mut pipe, request) else {
+                return 4;
+            };
+            revision = reply.revision;
+            let page = reply.candidates.unwrap_or_default();
+            let place = page
+                .items
+                .iter()
+                .position(|item| wanted == item.value.as_str());
+            match (place, page.suggestion) {
+                (Some(_), true) => found |= 1,
+                (Some(place), false) => found += 100 * (place as i32 + 1),
+                (None, _) => {}
+            }
+            let ack = request::Body::Ack(Ack {
+                revision,
+                event_seq: seq,
+                applied: true,
+            });
+            if kanade_ipc::send(&mut pipe, &Request { body: Some(ack) }).is_err() {
+                return 5;
+            }
+        }
+        found
     }
 
     /// Two idle presses, using the TSF Test/Down decisions on a single connection.
@@ -166,6 +237,10 @@ fn main() {
         [mode, endpoint, engine] if mode == "space" => frontend::space_changes(endpoint, engine),
         #[cfg(windows)]
         [mode, endpoint, engine] if mode == "manage" => frontend::manage(endpoint, engine),
+        #[cfg(windows)]
+        [mode, endpoint, engine, wanted] if mode == "look" => {
+            frontend::look(endpoint, engine, wanted)
+        }
         _ => USAGE,
     };
     std::process::exit(code);

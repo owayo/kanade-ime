@@ -150,6 +150,7 @@ struct Session {
     pending: Option<Pending>,
     snapshot: Snapshot,
     candidate_revision: u64,
+    origin: Origin,
     /// Numbered slots in this revision, including unused ones on the last page.
     /// A refinement reorders the same page. Only the next key reply resizes it.
     displayed_page_size: usize,
@@ -170,6 +171,19 @@ struct Session {
     applied: Option<refine::Applied>,
     frozen: Option<refine::Frozen>,
     selection_intents: Vec<Word>,
+}
+/// Where a connection comes from. The server learns this from the system; a
+/// frontend has no say in it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Origin {
+    /// An application of the desktop, or the macOS input method, which serves
+    /// every application.
+    #[default]
+    Desktop,
+    /// A process in a sandbox. It converts, and gets nothing that the user
+    /// typed or registered elsewhere: such a process is kept from reading the
+    /// user's files, and is not to learn of them from here.
+    Sandbox,
 }
 pub struct Engine<C> {
     spellings: &'static english::Spellings,
@@ -375,6 +389,10 @@ impl<C: ConversionEngine> Engine<C> {
         }
     }
     pub fn open(&mut self, hello: &Hello) -> Result<Welcome, Code> {
+        self.open_from(hello, Origin::Desktop)
+    }
+    /// Opens a session for a connection from `origin`.
+    pub fn open_from(&mut self, hello: &Hello, origin: Origin) -> Result<Welcome, Code> {
         let version = negotiate(hello).ok_or(Code::Invalid)?;
         if self.sessions.len() >= 32 {
             return Err(Code::Unavailable);
@@ -408,6 +426,7 @@ impl<C: ConversionEngine> Engine<C> {
                 pending: None,
                 snapshot: Snapshot::default(),
                 candidate_revision: 0,
+                origin,
                 displayed_page_size: 0,
                 detector: Detector::default(),
                 visible: None,
@@ -430,9 +449,14 @@ impl<C: ConversionEngine> Engine<C> {
             version,
             connection,
             learning_apps: vec![],
-            learning_policy: Some(LearningPolicy {
-                enabled: self.settings.learning,
-                excluded_apps: self.settings.learning_excluded_apps.clone(),
+            learning_policy: Some(match origin {
+                Origin::Desktop => LearningPolicy {
+                    enabled: self.settings.learning,
+                    excluded_apps: self.settings.learning_excluded_apps.clone(),
+                },
+                // Which applications the user has and excludes is not for a
+                // sandbox either.
+                Origin::Sandbox => LearningPolicy::default(),
             }),
             // Before the first key: who owns a Space with nothing composed.
             key_policy: Some(self.key_policy(false, false)),
@@ -575,7 +599,14 @@ impl<C: ConversionEngine> Engine<C> {
     /// restoring a reading. Only the same app and scope may keep a preview.
     fn begin_input(&mut self, session: &mut Session, context: &Context) -> Result<bool, Code> {
         let mut privacy = Privacy::try_from(context.privacy).map_err(|_| Code::Privacy)?;
-        if privacy == Privacy::Normal && !self.settings.learning_allowed(&context.app) {
+        // A sandboxed process can call itself any application. It is taken
+        // for none, which makes its fields unknown ones and keeps the terms
+        // of every project from it.
+        let app = match session.origin {
+            Origin::Desktop => context.app.as_str(),
+            Origin::Sandbox => "",
+        };
+        if privacy == Privacy::Normal && !self.settings.learning_allowed(app) {
             privacy = Privacy::Unknown;
         }
         if privacy == Privacy::Password {
@@ -591,7 +622,7 @@ impl<C: ConversionEngine> Engine<C> {
         self.backend
             .set_privacy(privacy)
             .map_err(|_| Code::Unavailable)?;
-        let same_context = session.privacy == privacy && session.app == context.app;
+        let same_context = session.privacy == privacy && session.app == app;
         if privacy != Privacy::Normal || !same_context {
             session.selection_intents.clear();
             session.frozen = None;
@@ -604,7 +635,7 @@ impl<C: ConversionEngine> Engine<C> {
             }
         }
         session.privacy = privacy;
-        session.app.clone_from(&context.app);
+        app.clone_into(&mut session.app);
         session.preceding = if privacy == Privacy::Normal {
             context.preceding_text.clone()
         } else {
