@@ -75,7 +75,7 @@ impl<C: ConversionEngine> Engine<C> {
                 return Ok(snapshot);
             }
         }
-        let mut snapshot = session.snapshot.clone();
+        let mut snapshot = session.take_displayed_snapshot();
         snapshot.consumed = true;
         Ok(snapshot)
     }

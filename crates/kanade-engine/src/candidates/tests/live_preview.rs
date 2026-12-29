@@ -227,6 +227,40 @@ fn many_candidates(count: usize) -> Snapshot {
 }
 
 #[test]
+fn live_keys_keep_the_candidate_buffer_when_preserving_or_opening_the_preview() {
+    let mut editor = LiveEditor::new(&[]);
+    let shown = editor.preview(many_candidates(128));
+    let buffer = editor.session().snapshot.candidates.as_ptr();
+    let mut shortcut = editor.key_request(Key {
+        text: "s".into(),
+        modifiers: MOD_CONTROL,
+        ..Default::default()
+    });
+    let Some(request::Body::Key(key)) = &mut shortcut.body else {
+        unreachable!()
+    };
+    key.passed_through = true;
+    let passed = editor.send(shortcut);
+    assert!(!passed.consumed && passed.candidates.is_none());
+    assert_eq!(surface(passed.preedit.as_ref().unwrap()), shown);
+    assert_eq!(editor.session().snapshot.candidates.as_ptr(), buffer);
+    let page = editor.press("", SpecialKey::PageDown);
+    assert!(page.consumed && page.candidates.is_none());
+    assert_eq!(editor.session().snapshot.candidates.as_ptr(), buffer);
+
+    let open = editor.key_request(Key {
+        special: SpecialKey::Space as i32,
+        ..Default::default()
+    });
+    let reply = editor.send(open.clone());
+    assert_eq!(editor.send(open), reply);
+    let page = reply.candidates.unwrap();
+    assert_eq!(page.items[0].value, shown);
+    assert_eq!(page.selected, 0);
+    assert_eq!(editor.session().snapshot.candidates.as_ptr(), buffer);
+}
+
+#[test]
 fn paging_keeps_the_live_preview_until_henkan_opens_the_list() {
     let mut editor = LiveEditor::new(&[]);
     let shown = editor.preview(many_candidates(12));

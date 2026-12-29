@@ -794,7 +794,9 @@ const SETTINGS_COMMAND_DESCRIPTION: &str = "設定を変更します";
 
 #[derive(Default)]
 struct Session {
-    last: Snapshot,
+    // 表示候補は ID 照合用の候補から作る。確定はその応答だけに載せる。
+    preedit: Preedit,
+    selected: usize,
     candidates: Vec<pb::CandidateWord>,
     focused_id: Option<i32>,
     suggestion_sources: Option<SuggestionSettings>,
@@ -840,10 +842,53 @@ impl Session {
             .filter(|&id| id >= 0)
     }
 
-    fn conversion_id(&self, value: &str) -> Option<i32> {
-        if !self.last.converting {
-            return None;
+    fn focused_segment(&self) -> Option<usize> {
+        self.preedit.segments.iter().position(|s| s.focused)
+    }
+
+    fn suggesting(&self) -> bool {
+        self.suggestion_sources.is_some() && !self.candidates.is_empty()
+    }
+
+    fn displayed_snapshot(&self) -> Snapshot {
+        let focus = self.focused_segment();
+        let suggesting = self.suggesting();
+        let candidates = self
+            .candidates
+            .iter()
+            .map(|c| FocusCandidate {
+                value: c.value.clone().unwrap_or_default(),
+                reading: c.key.clone().unwrap_or_else(|| {
+                    if suggesting {
+                        ipc::reading(&self.preedit)
+                    } else {
+                        focus
+                            .map(|i| self.preedit.segments[i].reading.clone())
+                            .unwrap_or_default()
+                    }
+                }),
+                annotation: c
+                    .annotation
+                    .as_ref()
+                    .and_then(|a| a.description.clone())
+                    .unwrap_or_default(),
+                transliteration: c.id.is_some_and(|id| id < 0),
+                history_deletable: !suggesting && c.id == Some(0),
+            })
+            .collect();
+        Snapshot {
+            focused_segment: focus.unwrap_or(0),
+            converting: focus.is_some(),
+            suggesting,
+            preedit: self.preedit.clone(),
+            candidates,
+            selected: self.selected,
+            ..Default::default()
         }
+    }
+
+    fn conversion_id(&self, value: &str) -> Option<i32> {
+        self.focused_segment()?;
         // The engine keeps the first occurrence of each spelling, even
         // when preferences or the model change the displayed row order.
         self.candidates
@@ -856,25 +901,15 @@ impl Session {
         let Some(id) = self.focused_id else {
             return false;
         };
-        let index = self.last.focused_segment;
         displayed.converting
             && !displayed.synthetic_preview
-            && displayed.focused_segment == index
-            && displayed.preedit == self.last.preedit
+            && displayed.preedit == self.preedit
             && self
-                .last
                 .preedit
                 .segments
-                .get(index)
+                .get(displayed.focused_segment)
                 .is_some_and(|segment| segment.focused && segment.value == value)
-            && self
-                .last
-                .preedit
-                .segments
-                .iter()
-                .filter(|s| s.focused)
-                .count()
-                == 1
+            && self.preedit.segments.iter().filter(|s| s.focused).count() == 1
             && self.conversion_id(value) == Some(id)
     }
 }
@@ -1348,18 +1383,11 @@ impl Mozc {
             // System chords and keypad events owned by the application
             // cannot edit or disturb the worker's current composition.
             let session = self.sessions.get_mut(&id).ok_or(Error::Protocol)?;
-            if session.last.suggesting && session.suggestion_sources != sources {
-                session.last.suggesting = false;
-                session.last.candidates.clear();
+            if session.suggesting() && session.suggestion_sources != sources {
                 session.candidates.clear();
                 session.suggestion_sources = None;
             }
-            return Ok(Snapshot {
-                consumed: false,
-                commit: None,
-                undo_mozc_commit: false,
-                ..session.last.clone()
-            });
+            return Ok(session.displayed_snapshot());
         }
         let special = match SpecialKey::try_from(key.special).map_err(|_| Error::Protocol)? {
             SpecialKey::None
@@ -1403,10 +1431,14 @@ impl Mozc {
         // inserting it during conversion. Send just its normalized text and
         // input style in that state, so a keypad digit types while number-row
         // shortcuts and the worker's selection configuration keep working.
-        if self.sessions.get(&id).is_some_and(|s| s.last.converting)
-            && ipc::frontend::is_keypad(key)
+        if ipc::frontend::is_keypad(key)
             && let [digit @ b'1'..=b'9'] = key.text.as_bytes()
             && self.input.numpad != NumpadCharacterForm::PlatformDefault
+            && self
+                .sessions
+                .get(&id)
+                .and_then(Session::focused_segment)
+                .is_some()
         {
             use pb::key_event::InputStyle;
             let (text, style) = match self.input.numpad {
@@ -1481,7 +1513,7 @@ impl Mozc {
         let suggestion_list = words.category() == pb::Category::Suggestion;
         // The worker emits all_candidate_words for every active conversion or
         // suggestion. IDs from an older reply cannot identify a current row.
-        let selected = session.set_candidates(words, selected);
+        session.selected = session.set_candidates(words, selected);
         session.suggestion_sources =
             sources.filter(|_| suggestion_list && output.preedit.is_some());
         if suggestion_list {
@@ -1494,22 +1526,20 @@ impl Mozc {
                 session.candidates.clear();
             }
         }
-        let suggesting = suggestion_list && !session.candidates.is_empty();
-        let preedit = output
+        session.preedit = output
             .preedit
-            .as_ref()
             .map(|p| {
                 let text: String = p.segment.iter().map(|s| s.value.as_str()).collect();
                 Preedit {
                     cursor_utf16: ipc::scalar_to_utf16(&text, p.cursor as usize),
                     segments: p
                         .segment
-                        .iter()
+                        .into_iter()
                         .map(|s| Segment {
-                            reading: s.key.clone().unwrap_or_else(|| s.value.clone()),
-                            value: s.value.clone(),
+                            reading: s.key.unwrap_or_else(|| s.value.clone()),
                             focused: s.annotation == 2,
                             value_utf16: ipc::utf16_len(&s.value),
+                            value: s.value,
                         })
                         .collect(),
                 }
@@ -1521,54 +1551,21 @@ impl Mozc {
             value: r.value,
             words: r
                 .tokens
-                .iter()
+                .into_iter()
                 .map(|t| Word {
-                    reading: t.key.clone().unwrap_or_default(),
-                    value: t.value.clone().unwrap_or_default(),
+                    reading: t.key.unwrap_or_default(),
+                    value: t.value.unwrap_or_default(),
                 })
                 .collect(),
             synthetic: false,
             transient: false,
         });
-        let candidates = session
-            .candidates
-            .iter()
-            .map(|c| FocusCandidate {
-                value: c.value.clone().unwrap_or_default(),
-                reading: c.key.clone().unwrap_or_else(|| {
-                    if suggesting {
-                        return ipc::reading(&preedit);
-                    }
-                    preedit
-                        .segments
-                        .iter()
-                        .find(|s| s.focused)
-                        .map(|s| s.reading.clone())
-                        .unwrap_or_default()
-                }),
-                annotation: c
-                    .annotation
-                    .as_ref()
-                    .and_then(|a| a.description.clone())
-                    .unwrap_or_default(),
-                transliteration: c.id.is_some_and(|id| id < 0),
-                history_deletable: !suggesting && c.id == Some(0),
-            })
-            .collect();
-        let snapshot = Snapshot {
-            synthetic_preview: false,
+        Ok(Snapshot {
             undo_mozc_commit,
             consumed: output.consumed.unwrap_or(false),
-            focused_segment: preedit.segments.iter().position(|s| s.focused).unwrap_or(0),
-            converting: preedit.segments.iter().any(|s| s.focused),
-            suggesting,
-            preedit,
             commit,
-            candidates,
-            selected,
-        };
-        session.last = snapshot.clone();
-        Ok(snapshot)
+            ..session.displayed_snapshot()
+        })
     }
     /// Flush before reload: reloading first can discard unsaved Mozc learning.
     pub fn reload(&mut self) -> Result<()> {
@@ -1724,7 +1721,7 @@ impl ConversionEngine for Mozc {
         let candidate = self
             .sessions
             .get(&id)
-            .filter(|s| s.last.suggesting && s.suggestion_sources == sources)
+            .filter(|s| s.suggesting() && s.suggestion_sources == sources)
             .and_then(|s| {
                 s.candidates
                     .iter()
@@ -1767,7 +1764,7 @@ impl ConversionEngine for Mozc {
         // 未確定文字があるときの REVERT はその読みを消すだけ。
         // 入力待ちに戻してから、反映されなかった確定の学習を戻す。
         let session = self.sessions.get(&id).ok_or(Error::Protocol)?;
-        if !session.last.preedit.segments.is_empty() {
+        if !session.preedit.segments.is_empty() {
             self.command(Step::Revert, id, SessionOp::Revert, None)?;
         }
         self.command(Step::Revert, id, SessionOp::Revert, None)?;
@@ -1811,7 +1808,7 @@ impl Mozc {
             || self
                 .sessions
                 .get(&id)
-                .is_none_or(|session| !session.last.preedit.segments.is_empty())
+                .is_none_or(|session| !session.preedit.segments.is_empty())
         {
             return Err(Error::Protocol);
         }
@@ -1994,7 +1991,10 @@ mod selection_tests {
             ..Default::default()
         };
         let mut session = Session::default();
-        session.last.converting = true;
+        session.preedit.segments.push(Segment {
+            focused: true,
+            ..Default::default()
+        });
         assert_eq!(session.set_candidates(words.clone(), 3), 1);
         assert_eq!(
             session.candidates,
@@ -2041,25 +2041,20 @@ mod selection_tests {
         let mut current = Session {
             candidates: vec![word(4, "構成"), word(7, "校正"), word(9, "校正")],
             focused_id: Some(7),
-            last: Snapshot {
-                converting: true,
-                focused_segment: 1,
-                preedit: Preedit {
-                    segments: [false, true]
-                        .map(|focused| Segment {
-                            focused,
-                            value: "校正".into(),
-                            reading: "こうせい".into(),
-                            value_utf16: 2,
-                        })
-                        .into(),
-                    ..Default::default()
-                },
+            preedit: Preedit {
+                segments: [false, true]
+                    .map(|focused| Segment {
+                        focused,
+                        value: "校正".into(),
+                        reading: "こうせい".into(),
+                        value_utf16: 2,
+                    })
+                    .into(),
                 ..Default::default()
             },
             ..Default::default()
         };
-        let displayed = current.last.clone();
+        let displayed = current.displayed_snapshot();
         assert!(current.is_selected(&displayed, "校正"));
         assert!(!current.is_selected(&displayed, "構成"));
         current.focused_id = Some(9);
@@ -2073,7 +2068,7 @@ mod selection_tests {
         changed = displayed.clone();
         changed.synthetic_preview = true;
         assert!(!current.is_selected(&changed, "校正"));
-        current.last.preedit.segments[1].reading = "こうしょう".into();
+        current.preedit.segments[1].reading = "こうしょう".into();
         assert!(!current.is_selected(&displayed, "校正"));
     }
 }
@@ -2511,6 +2506,79 @@ mod deadline_tests {
             error_code: Some(1),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_system_chord_keeps_the_page_without_repeating_a_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let binary = worker(temp.path(), &[version(), session(1)], "answer 1");
+        let mut mozc = Mozc::launch(
+            &binary,
+            &temp.path().join("profile"),
+            false,
+            PATIENT,
+            plain(),
+        )
+        .unwrap();
+        let id = mozc.create_session().unwrap();
+        let chord = Key {
+            text: "s".into(),
+            modifiers: ipc::MOD_META,
+            ..Default::default()
+        };
+        let mut output = done();
+        output.consumed = Some(true);
+        output.result = Some(pb::Result {
+            value: "前".into(),
+            ..Default::default()
+        });
+        output.preedit = Some(pb::Preedit {
+            cursor: 2,
+            segment: vec![pb::preedit::Segment {
+                annotation: 2,
+                key: Some("こうせい".into()),
+                value: "校正".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut words = pb::CandidateList {
+            focused_index: Some(1),
+            category: Some(pb::Category::Conversion as i32),
+            ..Default::default()
+        };
+        for (id, value) in [(0, "構成"), (7, "校正"), (-1, "コウセイ")] {
+            words.candidates.push(pb::CandidateWord {
+                id: Some(id),
+                value: Some(value.into()),
+                ..Default::default()
+            });
+        }
+        words.candidates[1].annotation = Some(pb::Annotation {
+            description: Some("注釈".into()),
+            ..Default::default()
+        });
+        output.all_candidate_words = Some(words);
+        let mut page = mozc.snapshot(id, output.clone(), None).unwrap();
+        assert!(page.consumed && page.undo_mozc_commit && page.commit.take().is_some());
+        assert_eq!(page.selected, 1);
+        assert_eq!(page.candidates[1].reading, "こうせい");
+        assert_eq!(page.candidates[1].annotation, "注釈");
+        assert!(page.candidates[0].history_deletable && page.candidates[2].transliteration);
+        page.consumed = false;
+        page.undo_mozc_commit = false;
+        assert_eq!(mozc.key(id, &chord, "").unwrap(), page);
+
+        output.all_candidate_words.as_mut().unwrap().category =
+            Some(pb::Category::Suggestion as i32);
+        output.preedit.as_mut().unwrap().segment[0].annotation = 0;
+        let suggestions = mozc
+            .snapshot(id, output, Some(plain().suggestions))
+            .unwrap();
+        assert!(suggestions.suggesting && !suggestions.candidates[0].history_deletable);
+        let hidden = mozc.key_with_suggestions(id, &chord, "", false).unwrap();
+        assert!(!hidden.suggesting && hidden.candidates.is_empty() && hidden.commit.is_none());
+        assert_eq!(mozc.key(id, &chord, "").unwrap(), hidden);
     }
 
     #[test]
