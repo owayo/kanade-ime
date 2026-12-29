@@ -577,6 +577,68 @@ fn english_spellings_appear_on_the_first_page_and_commit() {
 
 #[test]
 #[ignore = "requires the locked worker; make contract"]
+fn spoken_amounts_offer_kanji_and_ascii_from_the_keyboard() {
+    let (_temp, engine, id, revision) = engine();
+    let mut editor = Editor {
+        engine,
+        id,
+        revision,
+        seq: 0,
+        document: String::new(),
+        last: Default::default(),
+    };
+    for (keys, kanji, digits) in [
+        ("hyakuenn", "百円", "100円"),
+        ("nihyakuenn", "二百円", "200円"),
+        ("sanbyakuenn", "三百円", "300円"),
+        ("yonhyakuenn", "四百円", "400円"),
+        ("gohyakuenn", "五百円", "500円"),
+        ("roppyakuenn", "六百円", "600円"),
+        ("nanahyakuenn", "七百円", "700円"),
+        ("happyakuenn", "八百円", "800円"),
+        ("kyuuhyakuenn", "九百円", "900円"),
+        ("sennenn", "千円", "1000円"),
+        ("nisennenn", "二千円", "2000円"),
+        ("sanzennenn", "三千円", "3000円"),
+        ("yonsennenn", "四千円", "4000円"),
+        ("gosennenn", "五千円", "5000円"),
+        ("rokusennenn", "六千円", "6000円"),
+        ("nanasennenn", "七千円", "7000円"),
+        ("hassennenn", "八千円", "8000円"),
+        ("kyuusennenn", "九千円", "9000円"),
+        ("gohyakuninn", "五百人", "500人"),
+        ("ichimannnisennenn", "一万二千円", "12000円"),
+        ("sanmanngosennenn", "三万五千円", "35000円"),
+    ] {
+        for expected in [kanji, digits] {
+            for ch in keys.chars() {
+                editor.key(&ch.to_string(), SpecialKey::None);
+            }
+            editor.key("", SpecialKey::Space);
+            let preedit = editor.last.preedit.as_ref().unwrap();
+            let page = editor.last.candidates.as_ref().unwrap();
+            let suffix: String = preedit
+                .segments
+                .iter()
+                .skip(1)
+                .map(|s| s.value.as_str())
+                .collect();
+            let item = page
+                .items
+                .iter()
+                .find(|item| {
+                    item.value == expected || format!("{}{suffix}", item.value) == expected
+                })
+                .expect("missing amount on the first page");
+            let number = item.number.to_string();
+            editor.key(&number, SpecialKey::None);
+            assert_eq!(editor.last.commit.as_ref().unwrap().value, expected);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
 fn standard_character_conversions_preserve_composition_and_commit() {
     for convert in [None, Some(SpecialKey::Space), Some(SpecialKey::Tab)] {
         for (control, expected) in [

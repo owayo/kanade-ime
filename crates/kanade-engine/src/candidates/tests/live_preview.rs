@@ -167,11 +167,16 @@ impl LiveEditor {
         })
     }
 
-    fn arm(&mut self, mut snapshot: Snapshot) -> Request {
+    fn compose(&mut self, mut snapshot: Snapshot) -> KeyReply {
         let reply = self.press(&reading(&snapshot.preedit), SpecialKey::None);
         snapshot.consumed = true;
         self.engine.backend.selected = Some(snapshot.clone());
         self.engine.backend.next = Some(snapshot);
+        reply
+    }
+
+    fn arm(&mut self, snapshot: Snapshot) -> Request {
+        let reply = self.compose(snapshot);
         Request {
             body: Some(request::Body::Poll(CandidatePoll {
                 revision: reply.revision,
@@ -212,6 +217,132 @@ fn many_candidates(count: usize) -> Snapshot {
         &[("こうせい", &values[0])],
         &values.iter().map(String::as_str).collect::<Vec<_>>(),
     )
+}
+
+#[test]
+fn spoken_amounts_are_selectable_without_a_model_and_commit_once() {
+    for (reading, shown, kanji, digits) in [
+        ("ごひゃくえん", "御百円", "五百円", "500円"),
+        ("さんぜんえん", "産前円", "三千円", "3000円"),
+        ("ごひゃくにん", "御百人", "五百人", "500人"),
+        ("ごひゃっこ", "御百個", "五百個", "500個"),
+        (
+            "いちまんにせんえん",
+            "一万にせん円",
+            "一万二千円",
+            "12000円",
+        ),
+    ] {
+        let mut editor = LiveEditor::new(&[]);
+        editor.compose(conversion(&[(reading, shown)], &[shown, reading]));
+        let reply = editor.press("", SpecialKey::Space);
+        let page = reply.candidates.unwrap();
+        assert_eq!(surface(reply.preedit.as_ref().unwrap()), kanji);
+        assert_eq!(page.selected, 0);
+        assert_eq!(page.items[0].value, kanji);
+        assert_eq!(page.items[1].value, digits);
+        assert!(!page.items[0].ai_recommended);
+        assert_eq!(page.items[2].value, shown);
+        let commit = editor.press("2", SpecialKey::None).commit.unwrap();
+        assert_eq!(commit.value, digits);
+        assert_eq!(commit.reading, reading);
+        assert!(commit.synthetic && commit.transient);
+        let retry = editor
+            .session()
+            .last_event
+            .as_ref()
+            .unwrap()
+            .request
+            .clone();
+        assert_eq!(editor.send(retry).commit, Some(commit));
+        assert_eq!(editor.engine.backend.submits, 0);
+    }
+}
+
+#[test]
+fn numbers_keep_ordinary_words_and_existing_candidates() {
+    for (reading, shown) in [
+        ("にじゅう", "二重"),
+        ("いちご", "苺"),
+        ("ごご", "午後"),
+        ("ごひゃく", "御百"),
+        ("せん", "線"),
+    ] {
+        let mut editor = LiveEditor::new(&[]);
+        editor.compose(conversion(&[(reading, shown)], &[shown, reading]));
+        let reply = editor.press("", SpecialKey::Space);
+        assert_eq!(surface(reply.preedit.as_ref().unwrap()), shown);
+        let page = reply.candidates.unwrap();
+        assert_eq!(page.items[0].value, shown);
+        if reading == "ごひゃく" {
+            assert_eq!(page.items[1].value, "五百");
+            assert_eq!(page.items[2].value, "500");
+        }
+    }
+    let mut editor = LiveEditor::new(&[]);
+    editor.compose(conversion(
+        &[("さんびゃくえん", "三百円")],
+        &["三百円", "参百円"],
+    ));
+    let reply = editor.press("", SpecialKey::Space);
+    let page = reply.candidates.unwrap();
+    assert_eq!(page.items[0].source, CandidateSource::Mozc as i32);
+    assert_eq!(page.items[1].value, "300円");
+    assert_eq!(page.items.iter().filter(|c| c.value == "三百円").count(), 1);
+}
+
+#[test]
+fn a_separate_counter_survives_without_learning_and_explicit_preferences_win() {
+    for learning in [false, true] {
+        let mut editor = LiveEditor::new(&[("ごひゃく", "ご百", false)]);
+        editor.engine.configure(config::Config {
+            learning,
+            ..Default::default()
+        });
+        let mut snapshot = conversion(&[("ごひゃく", "御百"), ("えん", "円")], &["御百", "ご百"]);
+        snapshot.focused_segment = 0;
+        snapshot.preedit.segments[0].focused = true;
+        snapshot.preedit.segments[1].focused = false;
+        editor.compose(snapshot);
+        let reply = editor.press("", SpecialKey::Space);
+        let page = reply.candidates.unwrap();
+        let expected = if learning { "ご百" } else { "五百" };
+        assert_eq!(page.items[0].value, expected);
+        assert_eq!(page.selected, 0);
+        assert_eq!(
+            surface(reply.preedit.as_ref().unwrap()),
+            format!("{expected}円")
+        );
+        let digits = page.items.iter().find(|item| item.value == "500").unwrap();
+        assert_eq!(digits.source(), CandidateSource::Numeral);
+        let commit = editor
+            .press(&digits.number.to_string(), SpecialKey::None)
+            .commit
+            .unwrap();
+        assert_eq!(commit.value, "500円");
+        assert_eq!(commit.reading, "ごひゃくえん");
+    }
+}
+
+#[test]
+fn a_number_crossing_segments_can_return_to_the_original_conversion() {
+    let mut editor = LiveEditor::new(&[]);
+    let mut snapshot = conversion(
+        &[("さんまん", "三万"), ("ごせんえん", "誤千円")],
+        &["三万", "さんまん"],
+    );
+    snapshot.focused_segment = 0;
+    snapshot.preedit.segments[0].focused = true;
+    snapshot.preedit.segments[1].focused = false;
+    editor.compose(snapshot);
+    let preview = |reply: KeyReply| surface(reply.preedit.as_ref().unwrap());
+    assert_eq!(preview(editor.press("", SpecialKey::Space)), "三万五千円");
+    assert_eq!(preview(editor.press("", SpecialKey::Space)), "35000円");
+    assert_eq!(preview(editor.press("", SpecialKey::Space)), "三万誤千円");
+    assert_eq!(preview(editor.press("", SpecialKey::Up)), "35000円");
+    let commit = editor.press("", SpecialKey::Enter).commit.unwrap();
+    assert_eq!(commit.value, "35000円");
+    assert_eq!(commit.reading, "さんまんごせんえん");
 }
 
 #[test]

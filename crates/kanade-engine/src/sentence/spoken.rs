@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
-//! Numbers that the converter read as separate words.
+//! Spoken numbers missing from the converter's candidates.
 //!
 //! せんきゅうひゃくろくじゅうきゅう can come back as four segments, none of them a
 //! number. This module finds two or more numeral words in the kana of
 //! consecutive segments and cuts that range again with the number as one
-//! segment, written with kanji numerals and with ASCII digits. It only offers
-//! the cut; the model compares it with the displayed text.
+//! segment, written with kanji numerals and with ASCII digits. The same
+//! grammar supplies exact amount candidates without a model or a probe.
 use super::{FocusCandidate, Segment, numerals};
 use std::ops::Range;
 
@@ -82,7 +82,7 @@ const CONTINUING: &str = "んゃゅょっぁぃぅぇぉゎー";
 /// word ends, and its kanji numeral.
 struct Parse {
     words: Vec<(usize, char)>,
-    /// With 千, 百 or 十, as opposed to a row of digits.
+    /// With 億, 万, 千, 百 or 十, as opposed to a row of digits.
     positional: bool,
 }
 
@@ -109,12 +109,14 @@ impl Parse {
     }
 }
 
-// Every number of two or more numeral words that starts at `at`, the longest
-// first. にじゅうに is 22 and, without its last word, 20; はちいち is 81.
-fn parses(text: &str, at: usize) -> Vec<Parse> {
-    let mut found = Vec::new();
-    let mut words = Vec::new();
-    let mut pos = at;
+// Read a group up to 9999. Report each complete prefix to the sentence
+// search. The synchronous path only needs the final group.
+fn read_group(
+    text: &str,
+    mut pos: usize,
+    words: &mut Vec<(usize, char)>,
+    offer: &mut impl FnMut(&[(usize, char)]),
+) -> usize {
     for unit in &UNITS {
         let rest = &text[pos..];
         let multiple = unit.multiples.iter().find(|(multiplier, spoken, _)| {
@@ -131,30 +133,96 @@ fn parses(text: &str, at: usize) -> Vec<Parse> {
             continue;
         }
         words.push((pos, unit.mark));
+        offer(words);
+    }
+    let rest = &text[pos..];
+    let digit = DIGITS
+        .iter()
+        .chain([&("しち", '七')])
+        .find(|(word, _)| rest.starts_with(word))
+        .map(|(word, numeral)| (word.len(), *numeral))
+        // Four is よ before 年.
+        .or_else(|| rest.starts_with("よねん").then_some(("よ".len(), '四')));
+    if let Some((len, numeral)) = digit {
+        pos += len;
+        words.push((pos, numeral));
+        offer(words);
+    }
+    pos
+}
+
+fn places(
+    text: &str,
+    mut pos: usize,
+    mut offer: impl FnMut(&[(usize, char)]),
+) -> Vec<(usize, char)> {
+    let mut words = Vec::new();
+    let mut scales = &[("おく", '億'), ("まん", '万')][..];
+    loop {
+        let end = read_group(text, pos, &mut words, &mut offer);
+        if end == pos {
+            break;
+        }
+        let Some(index) = scales
+            .iter()
+            .position(|(name, _)| text[end..].starts_with(name))
+        else {
+            break;
+        };
+        let (name, mark) = scales[index];
+        pos = end + name.len();
+        words.push((pos, mark));
+        offer(&words);
+        scales = &scales[index + 1..];
+    }
+    words
+}
+
+const COUNTERS: [(&str, &str); 3] = [("えん", "円"), ("にん", "人"), ("こ", "個")];
+
+/// Exact readings only. Do not turn a row of digit sounds such as いちご or
+/// ごご into a number. The grammar consumes at most three four-place groups.
+pub(crate) fn amount(reading: &str) -> Option<([String; 2], &'static str)> {
+    let (root, counter) = COUNTERS
+        .iter()
+        .find_map(|(kana, counter)| reading.strip_suffix(kana).map(|root| (root, *counter)))
+        .unwrap_or((reading, ""));
+    // The longest group is 9999. Limit work before expanding ひゃっこ.
+    const MAX_BYTES: usize =
+        3 * "きゅうせんきゅうひゃくきゅうじゅうきゅう".len() + "おくまん".len();
+    if root.len() > MAX_BYTES {
+        return None;
+    }
+    let contracted;
+    let root = if counter == "個"
+        && let Some(head) = root.strip_suffix("ゃっ")
+    {
+        contracted = format!("{head}ゃく");
+        &contracted
+    } else {
+        root
+    };
+    let words = places(root, 0, |_| {});
+    if words.last()?.0 != root.len() || !words.iter().any(|w| "十百千万億".contains(w.1)) {
+        return None;
+    }
+    let kanji: String = words.iter().map(|w| w.1).collect();
+    let digits = numerals::value(&kanji)?;
+    Some(([kanji, digits], counter))
+}
+
+// Every number of two or more numeral words that starts at `at`, the longest
+// first. にじゅうに is 22 and, without its last word, 20; はちいち is 81.
+fn parses(text: &str, at: usize) -> Vec<Parse> {
+    let mut found = Vec::new();
+    places(text, at, |words| {
         if words.len() >= 2 {
             found.push(Parse {
-                words: words.clone(),
+                words: words.to_vec(),
                 positional: true,
             });
         }
-    }
-    if !words.is_empty() {
-        let rest = &text[pos..];
-        let digit = DIGITS
-            .iter()
-            .chain([&("しち", '七')])
-            .find(|(word, _)| rest.starts_with(word))
-            .map(|(word, numeral)| (word.len(), *numeral))
-            // Four is よ before 年.
-            .or_else(|| rest.starts_with("よねん").then_some(("よ".len(), '四')));
-        if let Some((len, numeral)) = digit {
-            words.push((pos + len, numeral));
-            found.push(Parse {
-                words,
-                positional: true,
-            });
-        }
-    }
+    });
     let mut words = Vec::new();
     let mut pos = at;
     while let Some((word, numeral)) = DIGITS
@@ -273,16 +341,21 @@ impl Reading<'_> {
         let (Some(a), Some(b)) = (first, last) else {
             return Err(Refusal::Whole);
         };
-        // A number inside one segment is the converter's own word and has its
-        // candidates. Without a segment that is all number, the kana around
-        // two words only look like one: ひんぱんに, then せんしゅを.
+        // Without a whole segment the kana around two words only look like
+        // one number: ひんぱんに, then せんしゅを. A counter can share its
+        // segment with a number even when no candidate writes it correctly.
+        let after = &text[end..bounds[b].end];
+        let counter = COUNTERS.iter().find_map(|&(kana, mark)| {
+            (after == kana && parts[b].value.ends_with(mark) && parts[b].value != mark)
+                .then_some(mark)
+        });
         let whole = |index: usize| start <= bounds[index].start && bounds[index].end <= end;
-        if a == b || !(a..=b).any(whole) || text[..start].ends_with('っ') {
+        let counted = start == bounds[a].start && counter.is_some();
+        if (!counted && !(a..=b).any(whole)) || text[..start].ends_with('っ') {
             return Err(Refusal::Whole);
         }
         let head = &text[start..bounds[a].end];
         let before = &text[bounds[a].start..start];
-        let after = &text[end..bounds[b].end];
         // に and さん that the converter left in kana at the end are a
         // particle and a title: 八三三に, 一さんという.
         let word = &text[parse.words[parse.words.len() - 2].0..end];
@@ -310,7 +383,9 @@ impl Reading<'_> {
         let mut right = None;
         if !after.is_empty() {
             let shown = parts[b].value.as_str();
-            let value = if shown.len() > after.len() && shown.ends_with(after) {
+            let value = if let Some(counter) = counter {
+                counter.to_owned()
+            } else if shown.len() > after.len() && shown.ends_with(after) {
                 after.to_owned()
             } else {
                 self.beside_numeral(parse, b, true).ok_or(Refusal::Whole)?
@@ -558,6 +633,34 @@ mod tests {
         // Four is よ only before 年.
         assert_eq!(parses("にじゅうよねん", 0)[0].kanji(0..3), "二十四");
         assert_eq!(parses("にじゅうよじ", 0)[0].kanji(0..2), "二十");
+    }
+
+    #[test]
+    fn missing_single_segment_numbers_and_large_amounts_are_scored_whole() {
+        assert_eq!(
+            offered(&[("ごひゃく", "御百"), ("えん", "円")]),
+            one(0..1, "五百", "500")
+        );
+        assert_eq!(
+            offered(&[("さんぜんえん", "産前円")]),
+            one(0..1, "三千円", "3000円")
+        );
+        assert_eq!(
+            offered(&[("いちまん", "一万"), ("にせん", "にせん"), ("えん", "円")]),
+            one(0..2, "一万二千", "12000")
+        );
+        assert_eq!(
+            offered(&[
+                ("さんおく", "三億"),
+                ("にまん", "二万"),
+                ("ごせんえん", "誤千円")
+            ]),
+            one(0..3, "三億二万五千円", "300025000円")
+        );
+        for (reading, value) in [("ごご", "午後"), ("いちご", "苺"), ("にじゅう", "二重")]
+        {
+            assert!(offered(&[(reading, value)]).is_empty());
+        }
     }
 
     #[test]

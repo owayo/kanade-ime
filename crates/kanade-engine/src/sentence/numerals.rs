@@ -8,7 +8,7 @@ use std::ops::Range;
 
 const DIGITS: &str = "〇一二三四五六七八九";
 /// Words counted with a preceding number.
-const COUNTERS: &str = "年月日時分秒人回度番位号本枚個台冊巻話作曲歳才世代階点種部社校名着勝敗戦区週周倍割件組両編章節条項期次等級段票店駅線面塁打球機隻門発頭匹羽足棟軒室席床基体行列桁歩例類品弾版刷団艦連隊万億兆丁";
+const COUNTERS: &str = "年月日時分秒円人回度番位号本枚個台冊巻話作曲歳才世代階点種部社校名着勝敗戦区週周倍割件組両編章節条項期次等級段票店駅線面塁打球機隻門発頭匹羽足棟軒室席床基体行列桁歩例類品弾版刷団艦連隊兆丁";
 /// Words that begin with a numeral and a counter but are not written with digits.
 const WORDS: &[&str] = &[
     "十分",
@@ -46,7 +46,7 @@ fn unit(c: char) -> Option<u32> {
 }
 
 pub(super) fn numeral(c: char) -> bool {
-    DIGITS.contains(c) || unit(c).is_some()
+    DIGITS.contains(c) || unit(c).is_some() || matches!(c, '万' | '億')
 }
 
 fn wide(c: char) -> bool {
@@ -64,10 +64,27 @@ pub(super) fn value(word: &str) -> Option<String> {
                 .collect(),
         );
     }
+    // Each scale starts a fresh four-place group. A scale must have a
+    // coefficient, and may appear only once, in descending order.
+    let mut rest = word;
+    let mut total = 0u64;
+    for (mark, scale) in [('億', 100_000_000), ('万', 10_000)] {
+        if let Some((head, tail)) = rest.split_once(mark) {
+            total += group(head)? * scale;
+            rest = tail;
+        }
+    }
+    if !rest.is_empty() {
+        total += group(rest)?;
+    }
+    Some(total.to_string())
+}
+
+fn group(word: &str) -> Option<u64> {
     let mut total = 0u32;
     let mut pending = None;
     for c in word.chars() {
-        if let Some(d) = digit(c) {
+        if let Some(d) = DIGITS.chars().position(|d| d == c) {
             if pending.is_some() || d == 0 {
                 return None;
             }
@@ -81,7 +98,7 @@ pub(super) fn value(word: &str) -> Option<String> {
             total += pending.take().unwrap_or(1) * u;
         }
     }
-    Some((total + pending.unwrap_or(0)).to_string())
+    (!word.is_empty()).then(|| u64::from(total + pending.unwrap_or(0)))
 }
 
 fn counted(rest: &str) -> bool {
@@ -100,17 +117,15 @@ fn counted(rest: &str) -> bool {
 fn runs(text: &str, following: &str, spoken: &[String]) -> Vec<Run> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut found = Vec::new();
+    let member = |c: char| numeral(c) || wide(c) || c.is_ascii_digit();
     let mut i = 0;
     while i < chars.len() {
         let (start, c) = chars[i];
-        let member: fn(char) -> bool = if wide(c) {
-            wide
-        } else if numeral(c) {
-            numeral
-        } else {
+        if !member(c) {
             i += 1;
             continue;
-        };
+        }
+        let before = &chars[..i];
         let mut j = i;
         while j < chars.len() && member(chars[j].1) {
             j += 1;
@@ -118,7 +133,15 @@ fn runs(text: &str, following: &str, spoken: &[String]) -> Vec<Run> {
         let end = chars.get(j).map_or(text.len(), |x| x.0);
         let word = &text[start..end];
         i = j;
-        if wide(c) {
+        // A scoring window can end inside an amount. A misread multiplier
+        // just after a scale (三万誤千円) also leaves an incomplete group.
+        let broken_group = matches!(before, [.., (_, '万' | '億'), (_, '一'..='鿿')])
+            && matches!(c, '十' | '百' | '千');
+        if broken_group || (end == text.len() && following.starts_with(member)) {
+            continue;
+        }
+        // Mixed notations cannot be rewritten one part at a time.
+        if wide(c) && word.chars().all(wide) {
             let digits = word
                 .chars()
                 .map(|c| char::from(b'0' + (u32::from(c) - u32::from('０')) as u8))
@@ -127,7 +150,7 @@ fn runs(text: &str, following: &str, spoken: &[String]) -> Vec<Run> {
             continue;
         }
         let rest = format!("{}{following}", &text[end..]);
-        let before = text[..start].chars().next_back();
+        let before = before.last().map(|&(_, c)| c);
         let fixed = WORDS.iter().any(|w| {
             w.strip_prefix(word)
                 .is_some_and(|tail| rest.starts_with(tail))
@@ -247,6 +270,28 @@ mod tests {
         );
         assert_eq!(digits_within("四季から三段まで", "", part), None);
         assert_eq!(digits_within("約二語", "", 0.."約二語".len()), None);
+    }
+
+    #[test]
+    fn yen_and_large_units_are_rewritten_as_one_number() {
+        for (text, expected) in [
+            ("三百円", "300円"),
+            ("一万二千円", "12000円"),
+            ("三万五千人", "35000人"),
+            ("二億三万五百個", "200030500個"),
+            ("九千億円", "900000000000円"),
+        ] {
+            assert_eq!(variants(text, "", &[]), [expected]);
+        }
+        assert_eq!(variants("一万二千", "円", &[]), ["12000"]);
+        assert!(variants("一万", "二千円", &[]).is_empty());
+        assert!(variants("１万二千円", "", &[]).is_empty());
+        assert!(variants("一万２千円", "", &[]).is_empty());
+        assert!(variants("三万誤千円", "", &[]).is_empty());
+        assert!(digits_within("一万二千円", "", 0.."一万".len()).is_none());
+        for invalid in ["万", "万二千", "一万万", "一万二億", "三億五億"] {
+            assert!(value(invalid).is_none());
+        }
     }
 
     #[test]

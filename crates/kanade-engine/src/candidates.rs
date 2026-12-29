@@ -154,6 +154,64 @@ fn insert_terms(
     }
 }
 
+/// Only an exact amount can displace the converter's default. A bare number
+/// can also be a word. Keep both spellings just behind that word.
+fn insert_numerals(choices: &mut Vec<Choice>, snapshot: &Snapshot, whole: &str) {
+    if snapshot.focused_segment != 0 || choices.is_empty() {
+        return;
+    }
+    let Some((mut values, counter)) = sentence::amount(whole) else {
+        return;
+    };
+    let segments = &snapshot.preedit.segments;
+    // A separate counter stays with Mozc. A number split across several
+    // words needs a whole-reading choice to avoid a partial replacement.
+    let separate =
+        matches!(segments.as_slice(), [_, unit] if !counter.is_empty() && unit.value == counter);
+    let whole_reading = !separate && segments.len() > 1;
+    let reading = if separate {
+        &segments[0].reading
+    } else {
+        whole
+    };
+    if !separate {
+        for value in &mut values {
+            value.push_str(counter);
+        }
+    }
+    let displayed = if whole_reading {
+        surface(&snapshot.preedit)
+    } else {
+        segments[0].value.clone()
+    };
+    let counted = !counter.is_empty() && !values.contains(&displayed);
+    // Reuse existing Mozc rows, including their selection and learning
+    // semantics. A missing counted form can be previewed immediately.
+    let mut missing = Vec::new();
+    for value in values {
+        if whole_reading && value == displayed {
+            continue;
+        }
+        if let Some(index) = choices.iter().position(|c| c.value == value) {
+            if index > 1 {
+                choices[1..=index].rotate_right(1);
+            }
+            continue;
+        }
+        missing.push(Choice {
+            value,
+            reading: reading.into(),
+            annotation: "数詞".into(),
+            source: CandidateSource::Numeral,
+            history_deletable: false,
+            whole_reading,
+            transliteration: false,
+        });
+    }
+    let at = usize::from(!counted);
+    choices.splice(at..at, missing);
+}
+
 fn emoji_matches<'a>(
     catalog: &'a kanade_emoji::Catalog,
     reading: &str,
@@ -308,6 +366,11 @@ fn apply_preferences(choices: &mut [Choice], preferences: &[String]) -> Option<S
                 choices.swap(i, slot);
                 slot = i;
             }
+        }
+        // An explicit preference still outranks an inferred amount.
+        if next == 0 && choices[0].source == CandidateSource::Numeral {
+            choices[..=slot].rotate_right(1);
+            slot = 0;
         }
         next = slot + 1;
     }
@@ -494,6 +557,9 @@ impl<C: ConversionEngine> Engine<C> {
         if sources.emoji {
             insert_emoji(&mut choices, self.emoji, snapshot, &whole);
         }
+        if focused.is_some() {
+            insert_numerals(&mut choices, snapshot, &whole);
+        }
         choices
     }
 
@@ -570,6 +636,8 @@ impl<C: ConversionEngine> Engine<C> {
     ) -> Result<(), Code> {
         let preferred = self.refresh_choices(session, snapshot);
         if prefer_initial
+            && self.settings.learning
+            && session.privacy == Privacy::Normal
             && let Some(value) = preferred
             && let Some(focused) = snapshot.preedit.segments.get(snapshot.focused_segment)
         {
@@ -581,6 +649,15 @@ impl<C: ConversionEngine> Engine<C> {
                 let _ = self.refresh_choices(session, snapshot);
             }
             // Mozc の初期表示と一致しても、学習で優先した表記は再採点で置き換えない。
+            session.automatic = true;
+        } else if prefer_initial
+            && let Some(first) = session.choices.first()
+            && first.source == CandidateSource::Numeral
+        {
+            let choice = first.clone();
+            session.preview_base = Some(std::mem::take(snapshot));
+            *snapshot = self.choose(session, &choice, false)?;
+            session.selected_choice = 0;
             session.automatic = true;
         }
         Ok(())
@@ -736,6 +813,7 @@ impl<C: ConversionEngine> Engine<C> {
                 | CandidateSource::Emoji
                 | CandidateSource::Llm
                 | CandidateSource::English
+                | CandidateSource::Numeral
         );
         if choice.source == CandidateSource::Date && !self.settings.calculated_dates {
             return Err(Code::Stale);

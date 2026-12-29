@@ -12,6 +12,8 @@ mod search;
 mod spelling_data;
 mod spoken;
 
+pub(super) use spoken::amount;
+
 use super::*;
 use kanade_llm::{
     Job, Lattice as Spellings, Path, Poll, Rerank, SPAN_STEP, Span, limits, profile::Preview,
