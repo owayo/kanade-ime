@@ -185,11 +185,24 @@ fn restart(
         round += 1;
     }
 }
-/// History is written while input is idle. A composition on screen waits for
-/// it: a slow or failed write must not cost the user that composition. One
-/// left open for a long time does not postpone the write for ever.
-fn sync_due(since_last: Duration, composing: bool) -> bool {
-    since_last >= Duration::from_secs(30) && (!composing || since_last >= Duration::from_secs(300))
+/// Keep the usual interval even when there was no input to flush. Otherwise
+/// the first composition after a long idle period would immediately reach
+/// the five-minute limit and risk being lost to a slow sync.
+fn sync_due(
+    last_sync: &mut Instant,
+    last_activity: Instant,
+    composing: bool,
+    now: Instant,
+) -> bool {
+    let elapsed = now.duration_since(*last_sync);
+    if elapsed < Duration::from_secs(30) {
+        return false;
+    }
+    if last_activity <= *last_sync {
+        *last_sync = now;
+        return false;
+    }
+    !composing || elapsed >= Duration::from_secs(300)
 }
 #[cfg(unix)]
 type Disconnect = NativeStream;
@@ -234,13 +247,20 @@ impl Connections {
         }
     }
 }
-fn recover(engine: &mut Engine<Mozc>, connections: &Mutex<Connections>) -> anyhow::Result<()> {
+fn recover(
+    engine: &mut Engine<Mozc>,
+    connections: &Mutex<Connections>,
+    last_sync: &mut Instant,
+) -> anyhow::Result<()> {
     connections
         .lock()
         .map_err(|_| io::Error::from(io::ErrorKind::Other))?
         .retire(engine.next_epoch);
     let pause = Duration::from_millis(200);
-    Ok(restart(|| engine.recover_worker(), pause, record_with)?)
+    restart(|| engine.recover_worker(), pause, record_with)?;
+    // The new worker synced its own history during startup.
+    *last_sync = Instant::now();
+    Ok(())
 }
 /// Hands the worker input settings that were saved while a composition was
 /// displayed or a document edit awaited its acknowledgement, once neither is
@@ -251,9 +271,10 @@ fn settle(
     engine: &mut Engine<Mozc>,
     connections: &Mutex<Connections>,
     until: Instant,
+    last_sync: &mut Instant,
 ) -> anyhow::Result<()> {
     if !engine.worker_healthy() || engine.settle_input_by(until) == InputChange::Failed {
-        recover(engine, connections)?;
+        recover(engine, connections, last_sync)?;
     }
     Ok(())
 }
@@ -638,7 +659,7 @@ pub fn serve(path: &Path, worker: &Path, data: &Path) -> anyhow::Result<()> {
                 // Dropping them all and replacing the worker is the recovery
                 // every frontend already handles: it holds its composition
                 // and restores it on a new connection.
-                recover(&mut engine, &editing)?;
+                recover(&mut engine, &editing, &mut last_sync)?;
                 record(Event::RecoveredFromPanic);
             }
         }
@@ -655,11 +676,12 @@ fn turn(
     // before the next queued peer gets a turn. It has only the time left
     // from this turn, even when the first reply was already sent.
     let until = Instant::now() + ipc::WORKER_TIMEOUT;
+    let input = engine.input;
     match work {
         Ok(Work::Date(date)) => engine.set_calendar(date),
         Ok(Work::Dictionary(command)) => {
             if engine.with_worker_deadline(until, |engine| command.execute(engine)) {
-                recover(engine, connections)?;
+                recover(engine, connections, last_sync)?;
             }
         }
         Ok(Work::ClearMozcLearning(kind, deadline, reply)) => {
@@ -668,10 +690,13 @@ fn turn(
                 return Ok(Flow::Continue);
             }
             let result = engine.clear_mozc_learning(kind);
+            if result.is_ok() {
+                *last_sync = Instant::now();
+            }
             let failed = result == Err(failure::Code::Unavailable) && !engine.worker_healthy();
             let _ = reply.send(result);
             if failed {
-                recover(engine, connections)?;
+                recover(engine, connections, last_sync)?;
             }
         }
         Ok(Work::Projects(projects, ack)) => {
@@ -682,14 +707,14 @@ fn turn(
             let change = engine.configure(settings);
             let _ = ack.send(change);
             if change == InputChange::Failed {
-                recover(engine, connections)?;
+                recover(engine, connections, last_sync)?;
             }
         }
         Ok(Work::WorkerRunning(reply)) => {
             let running = engine.backend.running().ok();
             let _ = reply.send(running);
             if running == Some(false) {
-                recover(engine, connections)?;
+                recover(engine, connections, last_sync)?;
             }
         }
         Ok(Work::Open(hello, deadline, reply)) => {
@@ -709,7 +734,7 @@ fn turn(
                 engine.close_by(welcome.connection, until);
             }
             if !engine.worker_healthy() {
-                recover(engine, connections)?;
+                recover(engine, connections, last_sync)?;
             }
         }
         Ok(Work::Request(id, request, deadline, reply)) => {
@@ -728,11 +753,11 @@ fn turn(
             let _ = reply.send(result);
             // The request may have ended the last composition or
             // acknowledged the last edit that saved settings waited for.
-            settle(engine, connections, until)?;
+            settle(engine, connections, until, last_sync)?;
         }
         Ok(Work::Close(id)) => {
             engine.close_by(id, until);
-            settle(engine, connections, until)?;
+            settle(engine, connections, until, last_sync)?;
         }
         Ok(Work::ListenerLost) => {
             let _ = engine.sync();
@@ -744,11 +769,16 @@ fn turn(
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
             if matches!(engine.backend.running(), Ok(false)) {
-                recover(engine, connections)?;
-            } else if sync_due(last_sync.elapsed(), engine.composing()) {
+                recover(engine, connections, last_sync)?;
+            } else if sync_due(
+                last_sync,
+                engine.last_activity,
+                engine.composing(),
+                Instant::now(),
+            ) {
                 if engine.sync().is_err() {
                     record(Event::SyncFailed);
-                    recover(engine, connections)?;
+                    recover(engine, connections, last_sync)?;
                 }
                 *last_sync = Instant::now();
             }
@@ -758,6 +788,11 @@ fn turn(
             fatal(Event::FatalLearningFlush, engine.flush_learning())?;
             return Ok(Flow::Stop);
         }
+    }
+    // Applying input settings, immediately or after a composition, syncs
+    // the worker. A settings edit that leaves the input unchanged does not.
+    if engine.input != input {
+        *last_sync = Instant::now();
     }
     Ok(Flow::Continue)
 }
@@ -1084,12 +1119,24 @@ mod tests {
     }
     #[test]
     fn history_sync_waits_for_an_open_composition_but_not_for_ever() {
-        let seconds = Duration::from_secs;
-        assert!(!sync_due(seconds(29), false));
-        assert!(sync_due(seconds(30), false));
-        assert!(!sync_due(seconds(30), true));
-        assert!(!sync_due(seconds(299), true));
-        assert!(sync_due(seconds(300), true));
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut last = start;
+        assert!(!sync_due(&mut last, at(1), false, at(29)));
+        assert!(sync_due(&mut last, at(1), false, at(30)));
+        assert!(!sync_due(&mut last, at(1), true, at(30)));
+        assert!(!sync_due(&mut last, at(1), true, at(299)));
+        assert!(sync_due(&mut last, at(1), true, at(300)));
+    }
+    #[test]
+    fn idle_periods_need_no_sync_and_do_not_age_the_next_composition() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut last = start;
+        assert!(!sync_due(&mut last, start, false, at(30)));
+        assert!(!sync_due(&mut last, start, false, at(600)));
+        assert!(!sync_due(&mut last, at(601), true, at(630)));
+        assert!(sync_due(&mut last, at(601), false, at(635)));
     }
     #[test]
     fn what_an_ended_engine_left_of_its_sentence_search_is_removed_at_the_next_start() {
@@ -1925,6 +1972,87 @@ mod tests {
     }
     fn inserted(reply: &KeyReply) -> Option<&str> {
         reply.commit.as_ref().map(|commit| commit.value.as_str())
+    }
+    #[test]
+    #[ignore = "requires the locked Mozc worker"]
+    fn idle_history_sync_runs_once_after_input() {
+        let profile = tempfile::tempdir().unwrap();
+        let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
+        let mut driven = Driven::start(Engine::new(worker, None));
+        let (tx, rx) = mpsc::channel();
+        kanade_mozc::fault::on_reply(&mut driven.engine.backend, move |step, _| {
+            if step == Step::Sync {
+                tx.send(()).unwrap();
+            }
+        });
+        let idle = |driven: &mut Driven, seconds| {
+            // Age both timestamps, preserving the order of the input and sync.
+            let interval = Duration::from_secs(seconds);
+            driven.engine.last_activity -= interval;
+            driven.last_sync -= interval;
+            turn(
+                &mut driven.engine,
+                Err(mpsc::RecvTimeoutError::Timeout),
+                &mut driven.last_sync,
+                &Mutex::default(),
+            )
+            .unwrap();
+        };
+        idle(&mut driven, 30);
+        assert_eq!(rx.try_iter().count(), 0);
+
+        driven.typed("a");
+        idle(&mut driven, 30);
+        assert_eq!(rx.try_iter().count(), 0);
+        driven.special(SpecialKey::Enter);
+        idle(&mut driven, 5);
+        assert_eq!(rx.try_iter().count(), 1);
+
+        idle(&mut driven, 30);
+        assert_eq!(rx.try_iter().count(), 0);
+        driven.typed("b");
+        driven.special(SpecialKey::Enter);
+        // Saving unchanged settings did not sync this input.
+        assert_eq!(
+            driven.configure(config::Config::default()),
+            InputChange::Applied
+        );
+        idle(&mut driven, 30);
+        assert_eq!(rx.try_iter().count(), 1);
+
+        // Applying deferred input settings already synchronized the history.
+        driven.typed("a");
+        let settings = config::Config {
+            punctuation_method: kanade_mozc::PunctuationMethod::CommaPeriod,
+            ..Default::default()
+        };
+        assert_eq!(driven.configure(settings), InputChange::Deferred);
+        driven.special(SpecialKey::Enter);
+        idle(&mut driven, 30);
+        assert_eq!(rx.try_iter().count(), 0);
+
+        // An explicit clear flushes immediately and needs no idle repeat.
+        driven.typed("a");
+        driven.special(SpecialKey::Enter);
+        let (reply, cleared) = mpsc::sync_channel(1);
+        driven.turn(Work::ClearMozcLearning(
+            kanade_mozc::LearningKind::Conversion,
+            Instant::now() + QUEUE_TIMEOUT,
+            reply,
+        ));
+        assert_eq!(cleared.try_recv().unwrap(), Ok(()));
+        assert_eq!(rx.try_iter().count(), 1);
+        idle(&mut driven, 30);
+        assert_eq!(rx.try_iter().count(), 0);
+
+        turn(
+            &mut driven.engine,
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            &mut driven.last_sync,
+            &Mutex::default(),
+        )
+        .unwrap();
+        assert_eq!(rx.try_iter().count(), 1);
     }
     #[test]
     #[ignore = "requires the locked Mozc worker"]
