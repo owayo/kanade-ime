@@ -14,10 +14,12 @@ no console window when the shortcut starts this console program. It needs `mt.ex
 from the Windows SDK and stops the packaging when a setting is missing afterwards.
 Current Microsoft Visual C++ Redistributables for x64 and x86 are prerequisites.
 
-The disposable-runner rehearsal forces an error after registration, checks its
-rollback, installs normally, verifies both COM views and engine management, and
-uninstalls. The first Windows CI run linked both frontends but stopped during the worker build.
-The complete installer rehearsal still needs a successful CI result.
+The disposable Windows runner forces an error after registration during both
+installation and repair. A failed first installation must leave no registration.
+A failed repair must restore both COM views, the shared input profile and its
+icon, and the logon task. The runner checks the EXE's uninstall result before
+any fallback MSI cleanup. A separate DLL rehearsal checks both registration
+orders, both removal orders, all seven TSF categories and repeated removals.
 Physical TSF input, AppContainer hosts, upgrades with loaded DLLs, interruption and
 repair remain native release gates. See [distribution details](../../docs/distribution.md).
 
