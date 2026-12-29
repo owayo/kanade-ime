@@ -343,8 +343,9 @@ struct Shared {
     preedit: RefCell<Preedit>,
     window: RefCell<Option<CandidateWindow>>,
     mode_hint: RefCell<Option<mode_hint::Hint>>,
-    caret: Cell<RECT>,
+    anchor: Cell<CandidateAnchor>,
     owner: Cell<HWND>,
+    layout: RefCell<Option<LayoutSubscription>>,
 }
 impl Shared {
     fn new() -> Rc<Self> {
@@ -380,8 +381,9 @@ impl Shared {
             preedit: RefCell::new(Preedit::default()),
             window: RefCell::new(None),
             mode_hint: RefCell::new(None),
-            caret: Cell::new(RECT::default()),
+            anchor: Cell::default(),
             owner: Cell::new(HWND::default()),
+            layout: RefCell::new(None),
         })
     }
     fn session_pipe(&self, pipe: Pipe) -> SessionPipe {
@@ -874,6 +876,8 @@ impl Shared {
                 .is_ok_and(|slot| slot.as_ref().is_none_or(Client::can_start_offline))
     }
     fn hide(&self) {
+        self.layout.take();
+        self.anchor.take();
         *self.page.borrow_mut() = ipc::CandidatePage::default();
         self.ui_selection.set(None);
         self.stop_refinement();
@@ -1005,6 +1009,9 @@ impl Shared {
                 }
             }
         }
+        if !self.ui_native.get() {
+            self.layout.take();
+        }
         if !self.ui_native.get() && page.poll_interval_ms().is_none() {
             if let Ok(window) = self.window.try_borrow()
                 && let Some(window) = window.as_ref()
@@ -1039,7 +1046,7 @@ impl Shared {
             }
             if let Some(window) = window.as_mut() {
                 if self.ui_native.get() && !page.items.is_empty() {
-                    let _ = window.show(page, self.caret.get());
+                    let _ = window.show(page, self.anchor.get().position());
                 } else {
                     window.hide();
                 }
@@ -2015,6 +2022,189 @@ impl ITfCompositionSink_Impl for CompositionObserver_Impl {
         Ok(())
     }
 }
+
+struct LayoutSubscription {
+    source: ITfSource,
+    cookie: u32,
+    observer: windows_core::ComObject<LayoutObserver>,
+}
+
+impl Drop for LayoutSubscription {
+    fn drop(&mut self) {
+        // A read session already queued by TSF can outlive UnadviseSink.
+        self.observer.active.set(false);
+        let result = unsafe { self.source.UnadviseSink(self.cookie) };
+        #[cfg(test)]
+        if result.is_ok() {
+            host::LAYOUT_UNADVISES.set(host::LAYOUT_UNADVISES.get() + 1);
+        }
+        let _ = result;
+    }
+}
+
+impl Shared {
+    fn watch_layout(self: &Rc<Self>, context: &ITfContext) -> Result<()> {
+        let generation = self.composition_generation.get();
+        if self
+            .layout
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| s.observer.generation == generation)
+        {
+            return Ok(());
+        }
+        self.layout.take();
+        let source: ITfSource = context.cast()?;
+        let observer = windows_core::ComObject::new(LayoutObserver {
+            shared: Rc::downgrade(self),
+            generation,
+            active: Cell::new(true),
+            reading: Cell::new(false),
+            _guard: ModuleGuard::new(),
+        });
+        let sink: ITfTextLayoutSink = observer.to_interface();
+        let cookie = unsafe { source.AdviseSink(&ITfTextLayoutSink::IID, &sink)? };
+        #[cfg(test)]
+        host::LAYOUT_ADVISES.set(host::LAYOUT_ADVISES.get() + 1);
+        self.layout.replace(Some(LayoutSubscription {
+            source,
+            cookie,
+            observer,
+        }));
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum CandidateAnchor {
+    Text(RECT),
+    View(RECT),
+    #[default]
+    Pending,
+}
+
+impl CandidateAnchor {
+    fn read(view: Option<&ITfContextView>, cookie: u32, range: &ITfRange) -> Self {
+        let Some(view) = view else {
+            return Self::Pending;
+        };
+        let mut rect = RECT::default();
+        let mut clipped = BOOL::default();
+        if unsafe { view.GetTextExt(cookie, range, &mut rect, &mut clipped) }.is_ok()
+            && rect.bottom > rect.top
+        {
+            return Self::Text(rect);
+        }
+        // TSF can have a focused document without a Win32 focus window.
+        if unsafe { GetFocus() }.is_invalid()
+            && let Ok(bounds) = unsafe { view.GetScreenExt() }
+            && bounds.bottom > bounds.top
+            && bounds.right > bounds.left
+        {
+            let x = bounds.left.midpoint(bounds.right);
+            let y = bounds.top.midpoint(bounds.bottom);
+            return Self::View(RECT {
+                left: x,
+                top: y,
+                right: x,
+                bottom: y,
+            });
+        }
+        Self::Pending
+    }
+
+    fn position(self) -> RECT {
+        match self {
+            Self::Text(rect) | Self::View(rect) => rect,
+            Self::Pending => mode_hint::input_rect(),
+        }
+    }
+}
+
+#[implement(ITfTextLayoutSink, ITfEditSession)]
+struct LayoutObserver {
+    shared: Weak<Shared>,
+    generation: u64,
+    active: Cell<bool>,
+    reading: Cell<bool>,
+    _guard: ModuleGuard,
+}
+
+impl ITfTextLayoutSink_Impl for LayoutObserver_Impl {
+    fn OnLayoutChange(
+        &self,
+        context: Ref<ITfContext>,
+        code: TfLayoutCode,
+        _: Ref<ITfContextView>,
+    ) -> Result<()> {
+        if code != TF_LC_DESTROY
+            && self.active.get()
+            && !self.reading.get()
+            && let Some(shared) = self.shared.upgrade()
+            && let Some(context) = context.as_ref()
+            && shared
+                .context
+                .try_borrow()
+                .is_ok_and(|c| c.as_ref() == Some(context))
+        {
+            let edit: ITfEditSession = self.to_interface();
+            let _ = unsafe {
+                context.RequestEditSession(shared.tid.get(), &edit, TF_ES_READ | TF_ES_ASYNC)
+            };
+        }
+        Ok(())
+    }
+}
+
+impl ITfEditSession_Impl for LayoutObserver_Impl {
+    fn DoEditSession(&self, cookie: u32) -> Result<()> {
+        if !self.active.get() || self.reading.replace(true) {
+            return Ok(());
+        }
+        self.update_position(cookie);
+        self.reading.set(false);
+        Ok(())
+    }
+}
+
+impl LayoutObserver {
+    fn update_position(&self, cookie: u32) -> Option<()> {
+        let shared = self.shared.upgrade()?;
+        let context = shared.context.try_borrow().ok()?.clone()?;
+        let composition = shared.composition.try_borrow().ok()?.clone()?;
+        let current = || {
+            self.active.get()
+                && shared.composition_generation.get() == self.generation
+                && shared.active_edit().is_none_or(|e| e.active())
+        };
+        if !shared.focused(&context) || !current() {
+            return None;
+        }
+        let range = unsafe { composition.GetRange() }.ok()?;
+        let view = unsafe { context.GetActiveView() }.ok();
+        let anchor = CandidateAnchor::read(view.as_ref(), cookie, &range);
+        if !current() {
+            return None;
+        }
+        if let (CandidateAnchor::Text(before), CandidateAnchor::Text(after)) =
+            (shared.anchor.replace(anchor), anchor)
+            && before == after
+        {
+            return Some(());
+        }
+        // Only move the popup. Re-publishing the page would notify UILess
+        // hosts and restart the timer for live conversion or refinement.
+        if shared.ui_native.get() && !shared.busy() {
+            let page = shared.page.try_borrow().ok()?.clone();
+            if !page.items.is_empty() {
+                let mut window = shared.window.try_borrow_mut().ok()?;
+                let _ = window.as_mut()?.show(&page, anchor.position());
+            }
+        }
+        Some(())
+    }
+}
+
 fn is_enter(key: &Key) -> bool {
     key.special == SpecialKey::Enter as i32 && key.modifiers == 0 && key.text.is_empty()
 }
@@ -2396,16 +2586,23 @@ impl ApplyEdit {
             }
             // SetText succeeded. Layout and selection are best effort.
             let _ = set_preedit_caret(&self.context, &range, cookie, preedit.cursor_utf16);
-            if let Ok(view) = unsafe { self.context.GetActiveView() } {
-                let mut rect = RECT::default();
-                let mut clipped = BOOL::default();
-                if unsafe { view.GetTextExt(cookie, &range, &mut rect, &mut clipped) }.is_ok() {
-                    self.shared.caret.set(rect);
-                }
-                if let Ok(owner) = unsafe { view.GetWnd() } {
-                    self.shared.owner.set(owner);
-                }
+            // The store may announce layout before RequestEditSession returns.
+            if self
+                .reply
+                .candidates
+                .as_ref()
+                .is_some_and(|p| !p.items.is_empty())
+            {
+                let _ = self.shared.watch_layout(&self.context);
             }
+            let view = unsafe { self.context.GetActiveView() }.ok();
+            self.shared
+                .anchor
+                .set(CandidateAnchor::read(view.as_ref(), cookie, &range));
+            self.shared.owner.set(
+                view.and_then(|v| unsafe { v.GetWnd() }.ok())
+                    .unwrap_or_default(),
+            );
         } else if self.reply.commit.is_none() {
             let composition = self.shared.composition.borrow().clone();
             if let Some(composition) = composition {

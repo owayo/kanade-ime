@@ -95,6 +95,8 @@ struct Store {
     compositions: Cell<u32>,
     ends: Cell<u32>,
     no_layout: Cell<bool>,
+    text_rect: Cell<RECT>,
+    layout_locks: RefCell<Vec<u32>>,
     busy: Cell<bool>,
     readonly: Cell<bool>,
 }
@@ -540,16 +542,12 @@ impl ITextStoreACP_Impl for Store_Impl {
         rect: *mut RECT,
         clipped: *mut BOOL,
     ) -> Result<()> {
+        self.layout_locks.borrow_mut().push(self.lock.get());
         if self.no_layout.get() {
             return Err(TS_E_NOLAYOUT.into());
         }
         unsafe {
-            *rect = RECT {
-                left: 10,
-                top: 10,
-                right: 20,
-                bottom: 30,
-            };
+            *rect = self.text_rect.get();
             *clipped = false.into();
         }
         Ok(())
@@ -579,6 +577,8 @@ thread_local! {
     static FAIL_ACK: Cell<bool> = const { Cell::new(false) };
     static CLOSE_AFTER_PROBE: Cell<bool> = const { Cell::new(false) };
     static HELLOS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static LAYOUT_ADVISES: Cell<usize> = const { Cell::new(0) };
+    pub(super) static LAYOUT_UNADVISES: Cell<usize> = const { Cell::new(0) };
 }
 
 /// A real pipe whose peer can disappear immediately after a successful probe.
@@ -770,6 +770,13 @@ fn test_document(
             compositions: Cell::new(0),
             ends: Cell::new(0),
             no_layout: Cell::new(false),
+            text_rect: Cell::new(RECT {
+                left: 10,
+                top: 10,
+                right: 20,
+                bottom: 30,
+            }),
+            layout_locks: RefCell::default(),
             busy: Cell::new(false),
             readonly: Cell::new(false),
         });
@@ -3220,6 +3227,153 @@ fn test_candidate() -> ipc::CandidateHandle {
         candidate_revision: 1,
         slot: 0,
     }
+}
+
+#[test]
+fn candidate_layout_uses_the_view_when_only_tsf_has_focus() -> Result<()> {
+    with_host(|host| unsafe {
+        let server = serve(&[Reply::Candidates, Reply::Cancel])?;
+        let shared = &host.tip.shared;
+        host.store.no_layout.set(true);
+        press(&host.tip, &host.context, starter()?)?;
+        shared.stop_refinement();
+        let anchor = shared.anchor.get().position();
+        assert_eq!((anchor.left, anchor.top), (400, 300));
+        let deferred = shared
+            .layout
+            .borrow()
+            .as_ref()
+            .ok_or_else(failure)?
+            .observer
+            .to_interface::<ITfEditSession>();
+        press(&host.tip, &host.context, usize::from(VK_ESCAPE.0))?;
+        assert!(shared.layout.borrow().is_none());
+        host.store.layout_locks.borrow_mut().clear();
+        deferred.DoEditSession(host.owner_cookie)?;
+        assert!(host.store.layout_locks.borrow().is_empty());
+        shared.client.borrow_mut().take();
+        finish(server)
+    })
+}
+
+#[test]
+fn candidate_layout_rechecks_the_view_when_the_store_releases_its_lock() -> Result<()> {
+    with_host(|host| unsafe {
+        let server = serve(&[Reply::Candidates, Reply::Commit])?;
+        let shared = &host.tip.shared;
+        let store = host.store.clone();
+        store.no_layout.set(true);
+        let sink = store.sink.borrow().clone().ok_or_else(failure)?;
+        host.store.callback.set(Some((
+            DuringEdit::AfterWriteLock,
+            Box::new(move || {
+                store.no_layout.set(false);
+                sink.OnLayoutChange(TS_LC_CHANGE, 1)
+            }),
+        )));
+        press(&host.tip, &host.context, starter()?)?;
+        shared.stop_refinement();
+        dispatch_pending();
+        assert_eq!(shared.anchor.get().position(), host.store.text_rect.get());
+        assert_eq!(
+            *host.store.layout_locks.borrow(),
+            [TS_LF_READWRITE.0, TS_LF_READ.0]
+        );
+        press(&host.tip, &host.context, 0x0d)?;
+        shared.client.borrow_mut().take();
+        finish(server)
+    })
+}
+
+#[test]
+fn candidate_layout_follows_late_and_moving_text_until_commit_or_focus_loss() -> Result<()> {
+    for delayed in [false, true] {
+        with_hint_host(|host| unsafe {
+            LAYOUT_ADVISES.set(0);
+            LAYOUT_UNADVISES.set(0);
+            SetWindowPos(GetFocus(), None, 60, 80, 120, 60, SWP_NOACTIVATE)?;
+            let server = serve(if delayed {
+                &[Reply::Candidates, Reply::Candidates]
+            } else {
+                &[Reply::Candidates, Reply::Candidates, Reply::Commit]
+            })?;
+            let shared = &host.tip.shared;
+            let store = &host.store;
+            let key = starter()?;
+            store.no_layout.set(delayed);
+            press(&host.tip, &host.context, key)?;
+            shared.stop_refinement();
+            // Parallel hosts have the same class but a different UI thread.
+            let mut after = None;
+            let popup = loop {
+                let hwnd = FindWindowExW(
+                    None,
+                    after,
+                    windows::core::w!("KanadeCandidateWindow"),
+                    None,
+                )?;
+                if GetWindowThreadProcessId(hwnd, None)
+                    == windows::Win32::System::Threading::GetCurrentThreadId()
+                {
+                    break hwnd;
+                }
+                after = Some(hwnd);
+            };
+            let position = || -> Result<_> {
+                assert!(IsWindowVisible(popup).as_bool());
+                let mut rect = RECT::default();
+                GetWindowRect(popup, &mut rect)?;
+                Ok((rect.left, rect.top))
+            };
+            assert_eq!(position()?, if delayed { (60, 144) } else { (10, 34) });
+            let sink = store.sink.borrow().clone().ok_or_else(failure)?;
+            let notify = || -> Result<()> {
+                sink.OnLayoutChange(TS_LC_CHANGE, 1)?;
+                dispatch_pending();
+                Ok(())
+            };
+            store.no_layout.set(false);
+            let reads = store.preceding_reads.get();
+            store.layout_locks.borrow_mut().clear();
+            notify()?;
+            assert_eq!(position()?, (10, 34));
+            store.text_rect.set(RECT {
+                left: 100,
+                top: 110,
+                right: 110,
+                bottom: 130,
+            });
+            notify()?;
+            assert_eq!(position()?, (100, 134));
+            assert_eq!(*store.layout_locks.borrow(), [TS_LF_READ.0; 2]);
+            assert_eq!(store.preceding_reads.get(), reads);
+            assert_eq!(store.ends.get(), 0);
+
+            // Another page on the same composition must reuse the sink,
+            // but must not reuse the previous position after a failed read.
+            store.no_layout.set(true);
+            press(&host.tip, &host.context, key)?;
+            shared.stop_refinement();
+            assert_eq!(position()?, (60, 144));
+            assert_eq!((LAYOUT_ADVISES.get(), LAYOUT_UNADVISES.get()), (1, 0));
+            if delayed {
+                host.tip
+                    .to_interface::<ITfKeyEventSink>()
+                    .OnSetFocus(false)?;
+            } else {
+                press(&host.tip, &host.context, 0x0d)?;
+            }
+            assert_eq!((LAYOUT_ADVISES.get(), LAYOUT_UNADVISES.get()), (1, 1));
+            store.layout_locks.borrow_mut().clear();
+            store.no_layout.set(false);
+            notify()?;
+            assert!(store.layout_locks.borrow().is_empty());
+            assert!(!IsWindowVisible(popup).as_bool());
+            shared.client.borrow_mut().take();
+            finish(server)
+        })?;
+    }
+    Ok(())
 }
 
 fn check_refused_candidate_read(action: fn(&Rc<Shared>), expected_discards: usize) -> Result<()> {
