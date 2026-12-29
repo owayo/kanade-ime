@@ -119,6 +119,31 @@ impl Administration {
             patience: Duration::from_secs(5),
         }
     }
+    /// A missing record or exclusion is a rejected edit. Report it explicitly
+    /// so the client can distinguish it from a lost reply after a save.
+    pub(super) fn response(
+        self: &Arc<Self>,
+        request: &Manage,
+        tx: &SyncSender<Work>,
+    ) -> io::Result<response::Body> {
+        use manage::Action;
+        match self.handle(request, tx) {
+            Ok(reply) => Ok(response::Body::Management(reply)),
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && error.raw_os_error().is_none()
+                    && matches!(
+                        request.action(),
+                        Action::DeleteLearning | Action::UnblockReading
+                    ) =>
+            {
+                Ok(response::Body::Failure(Failure {
+                    code: failure::Code::Stale as i32,
+                }))
+            }
+            Err(error) => Err(error),
+        }
+    }
     /// Answers a request, with whether the settings file and the learning
     /// store could be read.
     pub(super) fn handle(
@@ -287,6 +312,14 @@ impl Administration {
                     "total":store.records().count(), "offset":request.offset
                 })
             })).unwrap_or_else(|| serde_json::json!({"records":[],"total":0,"offset":0})),
+            Action::ListBlockedReadings => self.learner()?.read(|store| {
+                let readings = store.blocked_readings();
+                let start = (request.offset as usize).min(readings.len());
+                let end = (start + 50).min(readings.len());
+                serde_json::json!({
+                    "blocked": &readings[start..end], "total": readings.len(), "offset": request.offset
+                })
+            }).ok_or(io::ErrorKind::WouldBlock)?,
             Action::ListMozcDictionary => serde_json::to_value(
                 self.dictionary_pages.read(&self.data.join("mozc"), request.offset)
                     .map_err(|_| io::ErrorKind::InvalidData)?
@@ -347,14 +380,19 @@ impl Administration {
                 self.learner()?.manage(AdminAction::Clear)?;
                 serde_json::json!({"cleared":true})
             }
-            Action::BlockReading => {
+            Action::BlockReading | Action::UnblockReading => {
                 let reading: String = serde_json::from_str(&request.json)
                     .map_err(|_| io::ErrorKind::InvalidInput)?;
                 if reading.len() > 256 {
                     return Err(io::ErrorKind::InvalidInput.into());
                 }
-                self.learner()?.manage(AdminAction::Block(reading))?;
-                serde_json::json!({"blocked":true})
+                if action == Action::BlockReading {
+                    self.learner()?.manage(AdminAction::Block(reading))?;
+                    serde_json::json!({"blocked":true})
+                } else {
+                    self.learner()?.manage(AdminAction::Unblock(reading))?;
+                    serde_json::json!({"unblocked":true})
+                }
             }
             Action::ClearMozcConversion | Action::ClearMozcPrediction => {
                 let kind = if action == Action::ClearMozcConversion {
@@ -567,6 +605,97 @@ fn reload_catalog(
 fn project_summary(registry: kanade_indexer::Registry) -> serde_json::Value {
     // Management lists metadata only; large reading overrides stay on disk.
     serde_json::json!(kanade_indexer::management::Listing::from(&registry))
+}
+
+#[test]
+fn learning_exclusion_pages_and_edits_do_not_enqueue_input_work() {
+    use manage::Action;
+    use serde_json::json;
+    let data = tempfile::tempdir().unwrap();
+    let path = data.path().join("kanade/learning.json");
+    let mut store = kanade_learn::Store::default();
+    for i in 0..50 {
+        store
+            .block_reading(&format!("あ{}", "い".repeat(i)))
+            .unwrap();
+    }
+    let learning =
+        LearningService::with_store(store, path.clone(), data.path().join("absent.hsd")).unwrap();
+    let admin = Arc::new(Administration::new(
+        data.path().to_owned(),
+        Some(config::Config::default()),
+        Some(learning),
+        Arc::default(),
+        kanade_llm::Manager::open(
+            data.path().join("kanade/llm"),
+            data.path().join("no-worker"),
+            false,
+        ),
+    ));
+    let (tx, rx) = mpsc::sync_channel(1);
+    let ask = |action: Action, json: &str, offset| -> io::Result<serde_json::Value> {
+        let reply = admin.handle(
+            &Manage {
+                action: action as i32,
+                json: json.into(),
+                offset,
+                ..Default::default()
+            },
+            &tx,
+        )?;
+        Ok(serde_json::from_str(&reply.json)?)
+    };
+    for reading in [r#""kousei""#, r#""""#, "null"] {
+        for action in [Action::BlockReading, Action::UnblockReading] {
+            assert_eq!(
+                ask(action, reading, 0).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+    let missing = Manage {
+        action: Action::DeleteLearning as i32,
+        record_id: 42,
+        ..Default::default()
+    };
+    assert_eq!(
+        admin.handle(&missing, &tx).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert!(
+        matches!(admin.response(&missing, &tx).unwrap(), response::Body::Failure(error) if error.code() == failure::Code::Stale)
+    );
+    assert!(!path.exists());
+    assert_eq!(
+        ask(Action::BlockReading, r#""ｺｳｾｲ""#, 0).unwrap(),
+        json!({"blocked":true})
+    );
+    let page = |offset| ask(Action::ListBlockedReadings, "", offset).unwrap();
+    assert_eq!(page(0)["blocked"].as_array().unwrap().len(), 50);
+    assert_eq!(
+        page(50),
+        json!({"blocked":["コウセイ"],"total":51,"offset":50})
+    );
+    assert_eq!(
+        ask(Action::UnblockReading, r#""こうせい""#, 0).unwrap(),
+        json!({"unblocked":true})
+    );
+    assert_eq!(page(50), json!({"blocked":[],"total":50,"offset":50}));
+    assert_eq!(
+        ask(Action::UnblockReading, r#""こうせい""#, 0)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(
+        kanade_learn::Store::load(&path)
+            .unwrap()
+            .blocked_readings()
+            .len(),
+        50
+    );
+    assert!(!admin.settings_file().exists());
+    assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
 }
 
 #[test]

@@ -280,8 +280,32 @@ mod tests {
             },
         )
         .unwrap();
-        let refused = crate::receive_management(&mut response.as_slice()).unwrap();
+        let refused =
+            crate::receive_management(&mut response.as_slice(), Action::SetSettings).unwrap();
         assert!(refused.is_none());
-        assert!(crate::receive_management(&mut std::io::empty()).is_err());
+        assert!(crate::receive_management(&mut std::io::empty(), Action::SetSettings).is_err());
+    }
+
+    #[test]
+    fn missing_learning_targets_are_reported_without_echoing_input() {
+        let mut reply = Vec::new();
+        kanade_ipc::send(
+            &mut reply,
+            &Response {
+                body: Some(response::Body::Failure(Failure {
+                    code: kanade_ipc::failure::Code::Stale as i32,
+                })),
+            },
+        )
+        .unwrap();
+        for (action, expected) in [
+            (Action::DeleteLearning, "learning record not found"),
+            (Action::UnblockReading, "reading is not blocked"),
+        ] {
+            let error = crate::receive_management(&mut reply.as_slice(), action)
+                .err()
+                .unwrap();
+            assert_eq!(error.to_string(), expected);
+        }
     }
 }

@@ -578,8 +578,11 @@ impl Store {
         self.records.retain(|_, r| r.correction.reading != key);
         self.rebuild_index();
     }
+    pub fn blocked_readings(&self) -> &[String] {
+        &self.blocked
+    }
     pub fn block_reading(&mut self, reading: &str) -> io::Result<()> {
-        let key = reading_key(reading);
+        let key = block_reading_key(reading)?;
         if !self.blocked.contains(&key) {
             // 登録できないときは、対象の学習記録も削除しない。
             if self.blocked.len() >= MAX_BLOCKED_READINGS {
@@ -588,6 +591,15 @@ impl Store {
             self.blocked.push(key);
         }
         self.delete_reading(reading);
+        Ok(())
+    }
+    pub fn unblock_reading(&mut self, reading: &str) -> io::Result<()> {
+        let key = block_reading_key(reading)?;
+        let before = self.blocked.len();
+        self.blocked.retain(|entry| entry != &key);
+        if self.blocked.len() == before {
+            return Err(io::ErrorKind::NotFound.into());
+        }
         Ok(())
     }
     pub fn clear(&mut self) {
@@ -655,12 +667,26 @@ impl Store {
         Ok(data.len())
     }
 }
-fn valid_selection(reading: &str, value: &str) -> bool {
+/// 除外と解除は、候補選択を記録するときと同じかなの読みで照合する。
+pub fn block_reading_key(reading: &str) -> io::Result<String> {
+    if reading.len() > 256 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let key = reading_key(reading);
+    if !valid_reading(&key) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(key)
+}
+fn valid_reading(reading: &str) -> bool {
     !reading.is_empty()
         && reading.len() <= 256
         && reading
             .chars()
             .all(|c| matches!(c, 'ぁ'..='ゖ' | 'ァ'..='ヶ' | 'ー'))
+}
+fn valid_selection(reading: &str, value: &str) -> bool {
+    valid_reading(reading)
         && !value.is_empty()
         && value.len() <= 256
         && value.chars().count() <= 64

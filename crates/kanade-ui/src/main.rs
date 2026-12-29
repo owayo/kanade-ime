@@ -120,23 +120,31 @@ fn main() -> Result<()> {
     }
 }
 
-const LEARNING_USAGE: &str = "learning [list [OFFSET]|delete ID|clear|clear-mozc-conversion|clear-mozc-prediction|block READING]";
+const LEARNING_USAGE: &str = "learning [list [OFFSET]|delete ID|clear|clear-mozc-conversion|clear-mozc-prediction|block READING|blocked [OFFSET]|unblock READING]";
 
 enum LearningCommand<'a> {
-    List(u32),
+    List(Action, u32),
     Delete(NonZeroU64),
     Clear(Action),
-    Block(&'a str),
+    Reading(Action, &'a str),
 }
 
 fn parse_learning<'a>(args: &[&'a str]) -> Result<LearningCommand<'a>> {
     Ok(match args {
-        [] | ["list"] => LearningCommand::List(0),
-        ["list", offset] => LearningCommand::List(
-            offset
-                .parse()
-                .map_err(|_| anyhow!("invalid learning page offset"))?,
-        ),
+        [] | ["list"] | ["list", _] | ["blocked"] | ["blocked", _] => {
+            let action = if args.first() == Some(&"blocked") {
+                Action::ListBlockedReadings
+            } else {
+                Action::ListLearning
+            };
+            let offset = args
+                .get(1)
+                .map(|value| value.parse())
+                .transpose()
+                .map_err(|_| anyhow!("invalid learning page offset"))?
+                .unwrap_or(0);
+            LearningCommand::List(action, offset)
+        }
         ["delete", id] => LearningCommand::Delete(
             id.parse()
                 .map_err(|_| anyhow!("a nonzero record ID is required"))?,
@@ -144,12 +152,15 @@ fn parse_learning<'a>(args: &[&'a str]) -> Result<LearningCommand<'a>> {
         ["clear"] => LearningCommand::Clear(Action::ClearLearning),
         ["clear-mozc-conversion"] => LearningCommand::Clear(Action::ClearMozcConversion),
         ["clear-mozc-prediction"] => LearningCommand::Clear(Action::ClearMozcPrediction),
-        ["block", reading]
-            if !reading.trim().is_empty()
-                && !matches!(*reading, "-h" | "--help")
-                && reading.len() <= 256 =>
-        {
-            LearningCommand::Block(reading)
+        [command @ ("block" | "unblock"), reading] => {
+            kanade_engine::server::block_reading_key(reading)
+                .map_err(|_| anyhow!("a kana reading of at most 256 bytes is required"))?;
+            let action = if *command == "block" {
+                Action::BlockReading
+            } else {
+                Action::UnblockReading
+            };
+            LearningCommand::Reading(action, reading)
         }
         _ => bail!("usage: kanade-ui {LEARNING_USAGE}"),
     })
@@ -157,8 +168,8 @@ fn parse_learning<'a>(args: &[&'a str]) -> Result<LearningCommand<'a>> {
 
 fn learning_request(args: &[&str]) -> Result<Manage> {
     Ok(match parse_learning(args)? {
-        LearningCommand::List(offset) => Manage {
-            action: Action::ListLearning as i32,
+        LearningCommand::List(action, offset) => Manage {
+            action: action as i32,
             offset,
             ..Default::default()
         },
@@ -171,8 +182,8 @@ fn learning_request(args: &[&str]) -> Result<Manage> {
             action: action as i32,
             ..Default::default()
         },
-        LearningCommand::Block(reading) => Manage {
-            action: Action::BlockReading as i32,
+        LearningCommand::Reading(action, reading) => Manage {
+            action: action as i32,
             json: serde_json::to_string(reading)?,
             ..Default::default()
         },
@@ -231,6 +242,42 @@ fn learning_list_passes_the_offset_for_each_page() {
         assert!(learning_request(&["list", offset]).is_err());
     }
     assert!(learning_request(&["list", "50", "extra"]).is_err());
+}
+
+#[test]
+fn learning_blocked_and_unblock_require_exact_arguments() {
+    for (args, offset) in [(&["blocked"][..], 0), (&["blocked", "50"], 50)] {
+        let request = learning_request(args).unwrap();
+        assert_eq!(request.action(), Action::ListBlockedReadings);
+        assert_eq!(request.offset, offset);
+    }
+    let unblock = learning_request(&["unblock", "ｶﾅ"]).unwrap();
+    assert_eq!(unblock.action(), Action::UnblockReading);
+    assert_eq!(unblock.json, r#""ｶﾅ""#);
+    for args in [
+        &["blocked", "50", "extra"][..],
+        &["blocked", "--help"],
+        &["blocked", "-1"],
+        &["blocked", "4294967296"],
+        &["unblock"],
+        &["unblock", "かな", "extra"],
+    ] {
+        assert!(learning_request(args).is_err());
+    }
+    for action in ["block", "unblock"] {
+        for reading in [
+            "",
+            " ",
+            "--help",
+            "kousei",
+            "かなa",
+            "構成",
+            &"あ".repeat(86),
+        ] {
+            let error = learning_request(&[action, reading]).unwrap_err();
+            assert!(!error.to_string().contains("kousei"));
+        }
+    }
 }
 
 #[test]

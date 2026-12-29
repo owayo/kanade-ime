@@ -91,13 +91,14 @@ fn send_management(
     close: bool,
     request: Manage,
 ) -> Result<Option<(serde_json::Value, Stores)>> {
+    let action = request.action();
     ipc::send(
         &mut stream,
         &Request {
             body: Some(request::Body::Manage(request)),
         },
     )?;
-    let response = receive_management(&mut stream)?;
+    let response = receive_management(&mut stream, action)?;
     if close {
         // An older engine created a conversion session for this connection.
         let _ = ipc::send(
@@ -111,10 +112,20 @@ fn send_management(
 }
 fn receive_management(
     stream: &mut impl std::io::Read,
+    action: Action,
 ) -> Result<Option<(serde_json::Value, Stores)>> {
     let result = match ipc::receive::<Response, _>(stream)?.body {
         Some(response::Body::Management(result)) => result,
-        Some(response::Body::Failure(_)) => return Ok(None),
+        Some(response::Body::Failure(error)) => {
+            if error.code() == failure::Code::Stale {
+                match action {
+                    Action::DeleteLearning => bail!("learning record not found"),
+                    Action::UnblockReading => bail!("reading is not blocked"),
+                    _ => {}
+                }
+            }
+            return Ok(None);
+        }
         _ => bail!("unexpected management response"),
     };
     let state = |value| StoreState::try_from(value).unwrap_or(StoreState::Unspecified);

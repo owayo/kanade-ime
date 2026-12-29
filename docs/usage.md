@@ -314,8 +314,11 @@ KANADE_UI="$HOME/Library/Input Methods/Kanade.app/Contents/Helpers/Settings.app/
 "$KANADE_UI" settings
 "$KANADE_UI" settings set settings.json
 "$KANADE_UI" learning list
+"$KANADE_UI" learning list 50
 "$KANADE_UI" learning delete 1
 "$KANADE_UI" learning block こうせい
+"$KANADE_UI" learning blocked
+"$KANADE_UI" learning unblock こうせい
 "$KANADE_UI" learning clear
 "$KANADE_UI" learning clear-mozc-conversion
 "$KANADE_UI" learning clear-mozc-prediction
@@ -346,7 +349,9 @@ KANADE_UI="$HOME/Library/Input Methods/Kanade.app/Contents/Helpers/Settings.app/
 
 ### 読みを指定して学習を止める
 
-`"$KANADE_UI" learning block こうせい` を実行すると、その読みの候補選択と訂正の記録を削除し、以後の Kanade の学習から除外します。Mozc の履歴は残ります。
+`learning block こうせい` を実行すると、その読みの候補選択と訂正の記録を削除し、以後の Kanade の学習から除外します。Mozc の履歴は残ります。`learning unblock こうせい` で除外を解除すると、次の選択から学習を再開します。削除した記録は戻りません。読みはかなで指定してください。
+
+`learning list` は記録を、`learning blocked` は除外した読みを 50 件ずつ表示します。続きは `learning list 50` や `learning blocked 50` のように、先頭から飛ばす件数を指定します。存在しない記録の削除や、除外していない読みの解除は、データを変更せずにエラーを返します。
 
 除外できる読みは 4,096 件までです。「こうせい」と「コウセイ」のように正規化すると同じになる読みは 1 件と数えます。新しい読みを追加すると件数の上限や学習ファイルの上限（4 MiB）を超える場合は、エラーを返し、既存の記録と除外一覧をそのまま残します。
 

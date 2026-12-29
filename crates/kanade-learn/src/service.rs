@@ -71,38 +71,18 @@ impl LearningService {
                 while let Ok(job) = rx.recv() {
                     match job {
                         Job::Manage(action, reply) => {
-                            let clear = matches!(action, AdminAction::Clear);
-                            let mut removed = std::collections::BTreeSet::new();
-                            match action {
-                                AdminAction::Delete(id) => {
-                                    removed.insert(id);
-                                    store.undo(id);
-                                }
-                                AdminAction::Clear => store.clear(),
-                                AdminAction::Block(reading) => {
-                                    let key = reading_key(&reading);
-                                    removed.extend(
-                                        store
-                                            .records()
-                                            .filter(|r| r.correction.reading == key)
-                                            .map(|r| r.id),
-                                    );
-                                    if let Err(error) = store.block_reading(&reading) {
-                                        let _ = reply.send(Err(error));
-                                        continue;
-                                    }
-                                }
-                            }
-                            if let Err(error) = persist(&mut store, &mut saved_len) {
+                            if let Err(error) = action
+                                .apply(&mut store)
+                                .and_then(|()| persist(&mut store, &mut saved_len))
+                            {
                                 let _ = reply.send(Err(error));
                                 continue;
                             }
-                            if clear {
-                                source_ids.clear();
-                            }
+                            // 保存できた記録だけを取り消しの対象に残す。削除した
+                            // ID は再利用しないので、除外を外しても元の語は戻らない。
                             source_ids.retain(|_, changes| {
                                 changes.retain(|change| {
-                                    !removed.contains(&match change {
+                                    store.records.contains_key(&match change {
                                         Change::Correction(id) => *id,
                                         Change::Selection(undo) => undo.id,
                                     })
@@ -231,6 +211,22 @@ pub enum AdminAction {
     Delete(u64),
     Clear,
     Block(String),
+    Unblock(String),
+}
+impl AdminAction {
+    fn apply(self, store: &mut Store) -> io::Result<()> {
+        match self {
+            Self::Delete(id) => {
+                if !store.undo(id) {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+            }
+            Self::Clear => store.clear(),
+            Self::Block(reading) => store.block_reading(&reading)?,
+            Self::Unblock(reading) => store.unblock_reading(&reading)?,
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -253,6 +249,88 @@ mod tests {
         })
         .unwrap();
         (service, calls)
+    }
+
+    #[test]
+    fn missing_records_and_invalid_readings_never_save_or_retire_receipts() {
+        let (learning, calls) = counting_worker(Store::default(), None);
+        assert!(learning.learned(1, vec![], vec![term()], 0));
+        let error = learning.manage(AdminAction::Delete(2)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        for reading in ["", " ", "kousei", "こうsei", "構成", &"あ".repeat(86)] {
+            for action in [AdminAction::Block, AdminAction::Unblock] {
+                let error = learning.manage(action(reading.into())).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            }
+        }
+        let error = learning
+            .manage(AdminAction::Unblock(term().reading))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(learning.read(|s| s.blocked.is_empty()), Some(true));
+        assert_eq!(
+            learning.read(|s| s.preferences("こうせい")),
+            Some(vec!["校正".into()])
+        );
+        assert!(learning.undo(1));
+        learning.flush().unwrap();
+        assert_eq!(learning.read(|s| s.records.len()), Some(0));
+    }
+
+    #[test]
+    fn unblocking_resumes_learning_without_restoring_old_choices() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("learning.json");
+        let learning =
+            LearningService::start(path.clone(), temp.path().join("absent.hsd")).unwrap();
+        assert!(learning.learned(1, vec![], vec![term()], 0));
+        learning.manage(AdminAction::Block("ｺｳｾｲ".into())).unwrap();
+        learning.manage(AdminAction::Block("べつ".into())).unwrap();
+        learning.manage(AdminAction::Clear).unwrap();
+        assert!(learning.learned(2, vec![], vec![term()], 0));
+        learning.flush().unwrap();
+        let blocked = Store::load(&path).unwrap();
+        assert_eq!(
+            blocked.blocked_readings(),
+            &[reading_key("こうせい"), reading_key("べつ")]
+        );
+        assert_eq!(blocked.records().count(), 0);
+        learning
+            .manage(AdminAction::Unblock("こうせい".into()))
+            .unwrap();
+        let unblocked = Store::load(&path).unwrap();
+        assert_eq!(unblocked.blocked_readings(), &[reading_key("べつ")]);
+        assert_eq!(unblocked.records().count(), 0);
+        assert!(learning.learned(3, vec![], vec![term()], 0));
+        assert!(learning.undo(1));
+        learning.flush().unwrap();
+        let saved = Store::load(&path).unwrap();
+        let id = saved.records().next().unwrap().id;
+        assert_eq!(saved.preferences("コウセイ"), ["校正"]);
+        assert_eq!(saved.records[&id].selection_count, 1);
+        learning.manage(AdminAction::Delete(id)).unwrap();
+        assert_eq!(Store::load(&path).unwrap().records().count(), 0);
+        assert_eq!(
+            learning.manage(AdminAction::Delete(id)).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn failed_unblock_keeps_the_exclusion_until_a_successful_retry() {
+        let (learning, calls) = counting_worker(Store::default(), Some(2));
+        learning.manage(AdminAction::Block(term().reading)).unwrap();
+        let unblock = || learning.manage(AdminAction::Unblock("コウセイ".into()));
+        assert_eq!(unblock().unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(learning.read(|s| s.blocked_readings().len()), Some(1));
+        assert!(learning.learned(1, vec![], vec![term()], 0));
+        unblock().unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            learning.read(|s| s.blocked_readings().is_empty() && s.records.is_empty()),
+            Some(true)
+        );
     }
 
     #[test]

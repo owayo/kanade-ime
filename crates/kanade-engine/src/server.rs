@@ -10,6 +10,7 @@ use kanade_ipc::{
     diagnostics::{Detail, Event, Thread, record, record_with},
     *,
 };
+pub use kanade_learn::block_reading_key;
 use kanade_mozc::{Mozc, OwnWork, StartError};
 #[cfg(unix)]
 use std::fs;
@@ -895,15 +896,10 @@ fn serve_management(
 ) -> io::Result<()> {
     #[cfg(windows)]
     stream.verify_management_peer(&std::env::current_exe()?.with_file_name("kanade-ui.exe"))?;
-    let management = admin.handle(manage, tx)?;
+    let body = admin.response(manage, tx)?;
     #[cfg(windows)]
     stream.begin(Duration::from_secs(5));
-    ipc::send(
-        stream,
-        &Response {
-            body: Some(response::Body::Management(management)),
-        },
-    )
+    ipc::send(stream, &Response { body: Some(body) })
 }
 
 #[cfg(test)]
