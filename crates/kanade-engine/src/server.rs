@@ -946,7 +946,9 @@ fn serve_management(
     admin: &Arc<admin::Administration>,
 ) -> io::Result<()> {
     #[cfg(windows)]
-    stream.verify_management_peer(&std::env::current_exe()?.with_file_name("kanade-ui.exe"))?;
+    stream
+        .verify_management_peer(&std::env::current_exe()?.with_file_name("kanade-ui.exe"))
+        .inspect_err(|_| record(Event::ManagementRefused))?;
     let body = admin.response(manage, tx)?;
     #[cfg(windows)]
     stream.begin(Duration::from_secs(5));

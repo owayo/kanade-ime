@@ -284,7 +284,10 @@ pub fn stand_in_binary() -> PathBuf {
 }
 /// An engine command on a private endpoint with its own data directory.
 pub fn engine_command(label: &str, data: &Path) -> Command {
-    let mut command = Command::new(engine_binary());
+    program_command(&engine_binary(), label, data)
+}
+fn program_command(program: &Path, label: &str, data: &Path) -> Command {
+    let mut command = Command::new(program);
     command
         .env("KANADE_INSTANCE", label)
         .env("KANADE_DATA_DIR", data)
@@ -328,6 +331,14 @@ impl Engine {
         engine.wait_for_start(1);
         engine
     }
+    /// Starts a copy of the engine, whose neighbours are not those of the build.
+    pub fn start_copy(program: &Path, name: &str) -> Self {
+        let (label, data) = (label(name), tempfile::tempdir().unwrap());
+        let command = program_command(program, &label, data.path());
+        let mut engine = Self::spawn(command, &label, data);
+        engine.wait_for_start(1);
+        engine
+    }
     /// Starts with these files in its data directory: a path relative to the
     /// directory and the file's contents.
     pub fn start_with_files(name: &str, files: &[(&str, &str)]) -> Self {
@@ -361,6 +372,9 @@ impl Engine {
     fn spawn_in(label: &str, data: tempfile::TempDir, prepare: impl FnOnce(&mut Command)) -> Self {
         let mut command = engine_command(label, data.path());
         prepare(&mut command);
+        Self::spawn(command, label, data)
+    }
+    fn spawn(mut command: Command, label: &str, data: tempfile::TempDir) -> Self {
         Self {
             child: command.spawn().unwrap(),
             endpoint: kanade_ipc::windows::instance_endpoint(label).unwrap(),

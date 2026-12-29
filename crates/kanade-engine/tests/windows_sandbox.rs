@@ -9,8 +9,8 @@
 #![cfg(all(windows, feature = "fault-injection"))]
 mod windows_support;
 
-use std::{ffi::OsStr, time::Duration};
-use windows_support::{Engine, sandbox, stand_in_binary};
+use std::{ffi::OsStr, process::Command, time::Duration};
+use windows_support::{Engine, engine_binary, sandbox, stand_in_binary};
 
 #[test]
 #[ignore = "requires the locked Mozc worker and the sandbox frontend"]
@@ -114,6 +114,50 @@ fn a_connected_app_container_uses_each_new_width_on_its_first_space() {
     let served = server.join();
     assert_eq!(observed.unwrap(), Some(0));
     served.unwrap();
+}
+
+/// A sandboxed program may start the settings program where that one is
+/// installed. It then runs in the same sandbox, under the very path that the
+/// engine expects of a peer that manages settings and stored learning.
+#[test]
+#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+fn a_settings_program_inside_an_app_container_manages_nothing() {
+    let folder = tempfile::tempdir().unwrap();
+    let place = |program: std::path::PathBuf, name: &str| {
+        let copy = folder.path().join(name);
+        std::fs::copy(program, &copy).unwrap();
+        copy
+    };
+    let engine = Engine::start_copy(
+        &place(engine_binary(), "kanade-engine.exe"),
+        "sandboxed-settings",
+    );
+    // The stand-in has the name and the place of the settings program.
+    let settings = place(stand_in_binary(), "kanade-ui.exe");
+    let mode = |mode| {
+        [
+            OsStr::new(mode),
+            OsStr::new(&engine.endpoint),
+            OsStr::new("kanade-engine.exe"),
+        ]
+    };
+    let refused = || {
+        let events = engine.events();
+        events
+            .iter()
+            .any(|event| event.starts_with("management-refused"))
+    };
+    let outside = Command::new(&settings).args(mode("manage")).status();
+    assert_eq!(outside.unwrap().code(), Some(0));
+    assert!(!refused());
+
+    let limit = Duration::from_secs(20);
+    let inside = sandbox::run(&settings, &mode("manage"), limit).unwrap();
+    assert_eq!(inside, Some(2), "events: {:?}", engine.events());
+    assert!(windows_support::wait_until(limit, refused));
+    // A sandboxed program converts as before, whatever its name is.
+    let typed = sandbox::run(&settings, &mode("type"), limit).unwrap();
+    assert_eq!(typed, Some(0), "events: {:?}", engine.events());
 }
 
 /// Runs the stand-in frontend in an AppContainer against `engine`, which

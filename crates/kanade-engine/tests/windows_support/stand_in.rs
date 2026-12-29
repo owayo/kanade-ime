@@ -11,6 +11,8 @@
 //! path next to its own, which needs no drive letter.
 //! `space <endpoint> <engine>` exercises successive changes to the width of
 //! an idle Space. Its test server supplies its full native executable path.
+//! `manage <endpoint> <engine>` asks for the settings, as the settings program
+//! does; a test copies this program to the name and place of that one.
 
 /// A command line this program does not know.
 const USAGE: i32 = 64;
@@ -79,6 +81,39 @@ mod frontend {
         }
     }
 
+    /// 0 when the engine answered a management request and 2 when it did not.
+    /// The request changes nothing, and nothing of the answer is kept.
+    pub fn manage(endpoint: &OsStr, engine: &OsStr) -> i32 {
+        use kanade_ipc::{Hello, Manage, Request, Response, manage, request, response};
+        let mut pipe = match connect(endpoint, engine) {
+            Ok(pipe) => pipe,
+            Err(code) => return code,
+        };
+        let mut ask = |body| {
+            kanade_ipc::send(&mut pipe, &Request { body: Some(body) })?;
+            kanade_ipc::receive::<Response, _>(&mut pipe).map(|response| response.body)
+        };
+        let hello = Hello {
+            min_version: 2,
+            max_version: 2,
+            management_only: true,
+        };
+        if !matches!(
+            ask(request::Body::Hello(hello)),
+            Ok(Some(response::Body::Welcome(_)))
+        ) {
+            return 3;
+        }
+        let settings = Manage {
+            action: manage::Action::GetSettings as i32,
+            ..Default::default()
+        };
+        match ask(request::Body::Manage(settings)) {
+            Ok(Some(response::Body::Management(_))) => 0,
+            _ => 2,
+        }
+    }
+
     /// Two idle presses, using the TSF Test/Down decisions on a single connection.
     pub fn space_changes(endpoint: &OsStr, engine: &OsStr) -> i32 {
         let pipe = match connect(endpoint, engine) {
@@ -129,6 +164,8 @@ fn main() {
         [mode, endpoint, engine] if mode == "type" => frontend::type_word(endpoint, engine),
         #[cfg(windows)]
         [mode, endpoint, engine] if mode == "space" => frontend::space_changes(endpoint, engine),
+        #[cfg(windows)]
+        [mode, endpoint, engine] if mode == "manage" => frontend::manage(endpoint, engine),
         _ => USAGE,
     };
     std::process::exit(code);

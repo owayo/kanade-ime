@@ -123,6 +123,8 @@ unsafe extern "system" {
         len: u32,
         required: *mut u32,
     ) -> i32;
+    fn GetSidSubAuthorityCount(sid: *const c_void) -> *const u8;
+    fn GetSidSubAuthority(sid: *const c_void, index: u32) -> *const u32;
     fn ConvertSidToStringSidW(sid: *const c_void, string: *mut *mut u16) -> i32;
     fn ConvertStringSidToSidW(string: *const u16, sid: *mut *mut c_void) -> i32;
     fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -259,12 +261,49 @@ fn session(pid: u32) -> io::Result<u32> {
     }
     Ok(id)
 }
-fn sid(process: Handle) -> io::Result<String> {
+/// The token of `process`, to be read only.
+fn token(process: Handle) -> io::Result<Owned> {
     let mut token = null_mut();
+    // TOKEN_QUERY.
     if unsafe { OpenProcessToken(process, 8, &mut token) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let token = owned(token)?;
+    owned(token)
+}
+/// `SECURITY_MANDATORY_MEDIUM_RID`: no ordinary desktop process has less.
+const MEDIUM_INTEGRITY: u32 = 0x2000;
+
+/// Whether `process` runs in a sandbox: in an AppContainer, or with less
+/// integrity than a desktop process. A program started inside a sandbox keeps
+/// its user, its logon session and the path of its image, so none of those
+/// tells it from the same program on the desktop.
+fn sandboxed(process: Handle) -> io::Result<bool> {
+    let token = token(process)?;
+    let mut len = 0;
+    let mut container = 0u32;
+    // TokenIsAppContainer.
+    if unsafe { GetTokenInformation(token.0, 29, (&raw mut container).cast(), 4, &mut len) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // TokenIntegrityLevel: a pointer to a SID, which follows in the buffer.
+    // Units of eight bytes keep both aligned.
+    let mut label = [0u64; 16];
+    let size = std::mem::size_of_val(&label) as u32;
+    if unsafe { GetTokenInformation(token.0, 25, label.as_mut_ptr().cast(), size, &mut len) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let integrity = unsafe {
+        let sid = *label.as_ptr().cast::<*const c_void>();
+        // The last part of the SID is the level.
+        match (*GetSidSubAuthorityCount(sid)).checked_sub(1) {
+            Some(last) => *GetSidSubAuthority(sid, last.into()),
+            None => return Err(io::ErrorKind::InvalidData.into()),
+        }
+    };
+    Ok(container != 0 || integrity < MEDIUM_INTEGRITY)
+}
+fn sid(process: Handle) -> io::Result<String> {
+    let token = token(process)?;
     let mut len = 0;
     unsafe {
         GetTokenInformation(token.0, 1, null_mut(), 0, &mut len);
@@ -510,7 +549,9 @@ pub fn identify_to_packages() -> io::Result<()> {
     grant_to_packages(token.0, 0x0008)
 }
 
-fn verify(pipe: Handle, server: bool, expected: Option<&Program>) -> io::Result<()> {
+/// Checks the process at the other end of `pipe` and returns a handle to it,
+/// so that whatever else is asked is asked of that very process.
+fn verify(pipe: Handle, server: bool, expected: Option<&Program>) -> io::Result<Owned> {
     let mut pid = 0;
     let ok = unsafe {
         if server {
@@ -539,7 +580,7 @@ fn verify(pipe: Handle, server: bool, expected: Option<&Program>) -> io::Result<
             return Err(io::ErrorKind::PermissionDenied.into());
         }
     }
-    Ok(())
+    Ok(process)
 }
 // Each pipe end acquires its own manual-reset event on first I/O. The
 // listener's ConnectNamedPipe event belongs to the accept call alone.
@@ -601,13 +642,19 @@ impl Pipe {
     /// Management is restricted to the installed settings executable. Input hosts
     /// retain conversion access without gaining access to stored learning records.
     /// The engine is never sandboxed, so the settings executable is named by
-    /// its Win32 path.
+    /// its Win32 path. A sandboxed program can start that executable as well,
+    /// and it then runs inside the same sandbox: it is refused there, as the
+    /// program that started it would be.
     pub fn verify_management_peer(&self, expected_client: &Path) -> io::Result<()> {
-        verify(
+        let peer = verify(
             self.handle.0,
             false,
             Some(&Program::Win32(expected_client.to_owned())),
-        )
+        )?;
+        if sandboxed(peer.0)? {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
     }
 
     /// Connects to the installed engine after checking that `expected_server`

@@ -105,6 +105,9 @@ pub enum Event {
     InferenceStopped,
     /// One peer could not be accepted; the listener continues.
     ConnectionRejected,
+    /// A peer asked to manage settings or stored learning and is not the
+    /// installed settings program, or runs it inside a sandbox.
+    ManagementRefused,
     /// Every connection slot is taken; the new peer was turned away.
     ConnectionRefusedAtCapacity,
     ConnectionThreadFailed,
@@ -190,6 +193,7 @@ impl Event {
             Self::InferenceWorkerExited => "inference-worker-exited",
             Self::InferenceStopped => "inference-stopped",
             Self::ConnectionRejected => "connection-rejected",
+            Self::ManagementRefused => "management-refused",
             Self::ConnectionRefusedAtCapacity => "connection-refused-at-capacity",
             Self::ConnectionThreadFailed => "connection-thread-failed",
             Self::ListenerFailed => "listener-failed",
