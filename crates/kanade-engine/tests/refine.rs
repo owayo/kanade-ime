@@ -60,6 +60,7 @@ fn table(reading: &str) -> Vec<(String, Vec<&'static str>, usize)> {
             ("。".into(), vec!["。"], 0),
         ],
         "さて、きかん。" => one(reading, vec!["さて、期間。", "さて、機関。"]),
+        "やく" => one(reading, vec!["薬", "約", "焼く", "役", "訳"]),
         "さんびき" => one(reading, vec!["３匹", "三匹"]),
         "こんげつまつ" => one(reading, vec!["今月末", "今月松", "根月末"]),
         "こうえんをきく" => vec![
@@ -1787,7 +1788,11 @@ fn camera_preview(f: &mut Fixture) -> KeyReply {
     f.context.preceding_text.clear();
     let initial = f.convert("かめらでとります");
     f.llm.answer(&[Some(-4.0), Some(-0.2)]);
-    let response::Body::Key(preview) = preview_poll(f, &initial) else {
+    accept_preview(f, &initial)
+}
+
+fn accept_preview(f: &mut Fixture, initial: &KeyReply) -> KeyReply {
+    let response::Body::Key(preview) = preview_poll(f, initial) else {
         panic!("expected a preview")
     };
     f.seq = preview.event_seq;
@@ -1798,7 +1803,15 @@ fn camera_preview(f: &mut Fixture) -> KeyReply {
 
 #[test]
 fn sentence_preview_survives_a_round_trip_to_a_segment_choice_without_rescoring() {
-    let mut f = fixture(settings(true));
+    for emoji_dictionary in [false, true] {
+        check_camera_round_trip(fixture(Config {
+            emoji_dictionary,
+            ..settings(true)
+        }));
+    }
+}
+
+fn check_camera_round_trip(mut f: Fixture) {
     let preview = camera_preview(&mut f);
     assert_eq!(page(&preview).total, 2);
     assert_eq!(page(&preview).selected, 0);
@@ -1826,6 +1839,77 @@ fn sentence_preview_survives_a_round_trip_to_a_segment_choice_without_rescoring(
     f.ack(&committed);
     assert_eq!(f.llm.jobs(), 1);
     assert_eq!(f.llm.0.lock().unwrap().takes, 1);
+}
+
+fn yaku_preview(history_first: Option<&'static str>) -> (Fixture, KeyReply) {
+    let mut f = fixture_with_backend(
+        Config {
+            emoji_dictionary: true,
+            ..settings(true)
+        },
+        Backend {
+            history_first,
+            ..Default::default()
+        },
+        None,
+    );
+    let initial = f.convert("やく");
+    f.llm.want(&["約"]);
+    let preview = accept_preview(&mut f, &initial);
+    (f, preview)
+}
+
+#[test]
+fn sentence_preview_keeps_its_slot_when_navigation_adds_emoji() {
+    // 「薬」が先頭なら最初から絵文字があり、「焼く」が先頭なら移動中に初めて加わる。
+    for history_first in [None, Some("焼く")] {
+        let (mut f, preview) = yaku_preview(history_first);
+        let jobs = f.llm.jobs();
+        let before = page(&preview);
+        assert_eq!(before.selected, 0);
+        assert!(before.items[0].ai_recommended);
+        assert_eq!(before.items[0].value, "約");
+        let mut has_emoji = history_first.is_none();
+        assert_eq!(values(before).contains(&"💊"), has_emoji);
+        for (key, slot) in [
+            (SpecialKey::Down, 1),
+            (SpecialKey::Down, 2),
+            (SpecialKey::Down, 3),
+            (SpecialKey::Up, 2),
+            (SpecialKey::Up, 1),
+            (SpecialKey::Up, 0),
+        ] {
+            let reply = f.special(key);
+            let current = page(&reply);
+            let expected = &before.items[slot as usize].value;
+            has_emoji |= expected == "薬";
+            assert_eq!(current.selected, slot);
+            assert_eq!(surface(reply.preedit.as_ref().unwrap()), *expected);
+            assert!(current.items[0].ai_recommended);
+            assert!(values(current).starts_with(&values(before)));
+            assert_eq!(values(current).contains(&"💊"), has_emoji);
+            assert_eq!(current.refinement_outcome(), RefinementOutcome::Evaluated);
+            assert!(!current.refinement_pending);
+            f.ack(&reply);
+        }
+        assert_eq!(f.llm.jobs(), jobs);
+        assert_eq!(f.special(SpecialKey::Enter).commit.unwrap().value, "約");
+    }
+}
+
+#[test]
+fn disabling_ai_retires_the_sentence_even_when_navigation_adds_emoji() {
+    let (mut f, _) = yaku_preview(Some("焼く"));
+    let down = f.special(SpecialKey::Down);
+    f.ack(&down);
+    f.engine.configure(Config {
+        emoji_dictionary: true,
+        ..settings(false)
+    });
+    let moved = f.special(SpecialKey::Down);
+    assert_eq!(page(&moved).items[0].value, "焼く");
+    assert!(values(page(&moved)).contains(&"💊"));
+    assert!(page(&moved).items.iter().all(|c| !c.ai_recommended));
 }
 
 #[test]
