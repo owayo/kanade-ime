@@ -322,32 +322,39 @@ try {
         $env:KANADE_DATA_DIR = $previousData
         $env:KANADE_ALLOW_UNSIGNED = $previousUnsigned
     }
+    if ($editor -and -not $editor.HasExited) { $editor.Kill(); $editor.WaitForExit() }
+    # The replacement owns the installed product. Check its EXE before the
+    # original bundle or a direct MSI removal can clean up anything it left.
+    Invoke-Installer $sameSetup @('/uninstall', '/quiet', '/norestart', '/log', 'artifacts/windows/same-version-uninstall.log') @(0, 3010)
+    if (Test-Registered) { throw 'Uninstall left a COM registration' }
+    if (Get-LogonTask) { throw 'Uninstall left an engine logon task' }
+    if (Get-ItemProperty $runKey -Name Kanade -ErrorAction SilentlyContinue) { throw 'Uninstall left a startup entry' }
+    if (Test-Path -LiteralPath $shortcut) { throw 'Uninstall left the Start menu shortcut' }
+    if (@($installer.RelatedProducts((Get-MsiProperty $installer $msi 'UpgradeCode'))).Count) { throw 'Uninstall left a Kanade MSI product' }
 } catch { $failure = $_ }
 finally {
     if ($editor -and -not $editor.HasExited) { $editor.Kill(); $editor.WaitForExit() }
     if ($editor) { $editor.Dispose() }
     Remove-Item -LiteralPath $editorExe -Force -ErrorAction SilentlyContinue
-    if ($sameSetup) {
-        try { Invoke-Installer $sameSetup @('/uninstall', '/quiet', '/norestart', '/log', 'artifacts/windows/same-version-uninstall.log') @(0, 1605, 3010) }
+    if ($failure -and $sameSetup) {
+        try { Invoke-Installer $sameSetup @('/uninstall', '/quiet', '/norestart', '/log', 'artifacts/windows/same-version-cleanup.log') @(0, 1605, 3010) }
         catch { $cleanupFailure = $_ }
     }
     try { Invoke-Setup @('/uninstall', '/quiet', '/norestart', '/log', 'artifacts/windows/bundle-uninstall.log') @(0, 1605, 3010) }
     catch { if (-not $cleanupFailure) { $cleanupFailure = $_ } }
-    try { Invoke-Msi @('/x', $msi, '/qn', '/norestart', '/l*v', 'artifacts/windows/uninstall.log') @(0, 1605, 3010) }
-    catch { if (-not $cleanupFailure) { $cleanupFailure = $_ } }
-    if ($sameMsi) {
-        try { Invoke-Msi @('/x', $sameMsi, '/qn', '/norestart', '/l*v', 'artifacts/windows/same-version-msi-uninstall.log') @(0, 1605, 3010) }
-        catch { if (-not $cleanupFailure) { $cleanupFailure = $_ } }
-    }
-    if ($legacyMsi) {
-        try { Invoke-Msi @('/x', $legacyMsi, '/qn', '/norestart', 'MSIRESTARTMANAGERCONTROL=Disable') @(0, 1605, 3010) }
-        catch { if (-not $cleanupFailure) { $cleanupFailure = $_ } }
+    if ($failure -or $cleanupFailure) {
+        try { Invoke-Msi @('/x', $msi, '/qn', '/norestart', '/l*v', 'artifacts/windows/uninstall.log') @(0, 1605, 3010) }
+        catch { Write-Warning $_ }
+        if ($sameMsi) {
+            try { Invoke-Msi @('/x', $sameMsi, '/qn', '/norestart', '/l*v', 'artifacts/windows/same-version-msi-uninstall.log') @(0, 1605, 3010) }
+            catch { Write-Warning $_ }
+        }
+        if ($legacyMsi) {
+            try { Invoke-Msi @('/x', $legacyMsi, '/qn', '/norestart', 'MSIRESTARTMANAGERCONTROL=Disable') @(0, 1605, 3010) }
+            catch { Write-Warning $_ }
+        }
     }
 }
 if ($failure) { throw $failure }
 if ($cleanupFailure) { throw $cleanupFailure }
-if (Test-Registered) { throw 'Uninstall left a COM registration' }
-if (Get-LogonTask) { throw 'Uninstall left an engine logon task' }
-if (Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run' -Name Kanade -ErrorAction SilentlyContinue) { throw 'Uninstall left a startup entry' }
-if (Test-Path -LiteralPath $shortcut) { throw 'Uninstall left the Start menu shortcut' }
 Write-Output 'EXE uninstallation removed both COM registrations, startup entry and Start menu shortcut'
