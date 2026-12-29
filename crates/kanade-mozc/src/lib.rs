@@ -297,6 +297,8 @@ impl Drop for ProfileLock {
 }
 struct Process {
     child: Reaped,
+    #[cfg(feature = "fault-injection")]
+    on_reply: Option<fault::ReplyHook>,
     probe: bool,
     /// The process stopped answering, its pipe broke or its transport is
     /// gone; it must be replaced.
@@ -445,6 +447,8 @@ impl Process {
             .map_err(failed)?;
         Ok(Self {
             child,
+            #[cfg(feature = "fault-injection")]
+            on_reply: None,
             probe,
             failed: false,
             ended: false,
@@ -476,7 +480,12 @@ impl Process {
             })?;
         self.answered(step, waited, limit);
         #[cfg(feature = "fault-injection")]
-        fault::count_call();
+        {
+            fault::count_call();
+            if let Some(hook) = &mut self.on_reply {
+                hook(step, limit);
+            }
+        }
         Ok(output)
     }
     /// Notes an answer that passed the checks of a reply. One that took

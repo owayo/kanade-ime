@@ -247,8 +247,12 @@ fn recover(engine: &mut Engine<Mozc>, connections: &Mutex<Connections>) -> anyho
 /// left. This runs after the reply to the request that ended them was sent,
 /// never within a key. A worker that did not take them may type either way,
 /// so it is replaced before it is given input.
-fn settle(engine: &mut Engine<Mozc>, connections: &Mutex<Connections>) -> anyhow::Result<()> {
-    if engine.settle_input() == InputChange::Failed {
+fn settle(
+    engine: &mut Engine<Mozc>,
+    connections: &Mutex<Connections>,
+    until: Instant,
+) -> anyhow::Result<()> {
+    if !engine.worker_healthy() || engine.settle_input_by(until) == InputChange::Failed {
         recover(engine, connections)?;
     }
     Ok(())
@@ -647,10 +651,14 @@ fn turn(
     last_sync: &mut Instant,
     connections: &Mutex<Connections>,
 ) -> anyhow::Result<Flow> {
+    // An abandoned open, a close, or a request can have more work to do
+    // before the next queued peer gets a turn. It has only the time left
+    // from this turn, even when the first reply was already sent.
+    let until = Instant::now() + ipc::WORKER_TIMEOUT;
     match work {
         Ok(Work::Date(date)) => engine.set_calendar(date),
         Ok(Work::Dictionary(command)) => {
-            if command.execute(engine) {
+            if engine.with_worker_deadline(until, |engine| command.execute(engine)) {
                 recover(engine, connections)?;
             }
         }
@@ -694,14 +702,13 @@ fn turn(
                 return Ok(Flow::Continue);
             }
             let result = engine.open(&hello);
-            let failed = result == Err(failure::Code::Unavailable) && !engine.worker_healthy();
             if let Err(mpsc::SendError(Ok(welcome))) = reply.send(result) {
                 // The handshake timed out while waiting for the engine.
                 // No connection took ownership of the session.
                 record(Event::RequestAbandonedByConnection);
-                engine.close(welcome.connection);
+                engine.close_by(welcome.connection, until);
             }
-            if failed {
+            if !engine.worker_healthy() {
                 recover(engine, connections)?;
             }
         }
@@ -718,19 +725,14 @@ fn turn(
             // Only a worker that stopped answering is replaced. Replacing
             // it ends every composition, so a failure confined to one
             // session must not do that to the others.
-            let failed = result == Err(failure::Code::Unavailable) && !engine.worker_healthy();
             let _ = reply.send(result);
-            if failed {
-                recover(engine, connections)?;
-            } else {
-                // The request may have ended the last composition or
-                // acknowledged the last edit that saved settings waited for.
-                settle(engine, connections)?;
-            }
+            // The request may have ended the last composition or
+            // acknowledged the last edit that saved settings waited for.
+            settle(engine, connections, until)?;
         }
         Ok(Work::Close(id)) => {
-            engine.close(id);
-            settle(engine, connections)?;
+            engine.close_by(id, until);
+            settle(engine, connections, until)?;
         }
         Ok(Work::ListenerLost) => {
             let _ = engine.sync();
@@ -984,6 +986,28 @@ mod tests {
         assert!(engine.sessions.is_empty());
         // A session was opened for it, and closed when nobody took it.
         assert_eq!(engine.next_epoch, first_epoch + 1);
+    }
+    #[test]
+    #[ignore = "requires the locked Mozc worker"]
+    fn an_unsent_delete_releases_its_slot_on_the_next_open() {
+        let profile = tempfile::tempdir().unwrap();
+        let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
+        let mut engine = Engine::new(worker, None);
+        let hello = Hello::for_input();
+        let kept = engine.open(&hello).unwrap();
+        let closed = engine.open(&hello).unwrap();
+        let (tx, rx) = mpsc::channel();
+        kanade_mozc::fault::on_reply(&mut engine.backend, move |step, _| tx.send(step).unwrap());
+        // The turn ran out of time before the delete could be sent.
+        engine.close_by(closed.connection, Instant::now());
+        assert!(rx.try_recv().is_err());
+        assert!(engine.worker_healthy());
+        engine.open(&hello).unwrap();
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [Step::DeleteSession, Step::CreateSession]
+        );
+        assert!(engine.sessions.contains_key(&kept.connection));
     }
     #[test]
     #[ignore = "requires the locked Mozc worker"]
@@ -1902,6 +1926,80 @@ mod tests {
     fn inserted(reply: &KeyReply) -> Option<&str> {
         reply.commit.as_ref().map(|commit| commit.value.as_str())
     }
+    #[test]
+    #[ignore = "requires the locked Mozc worker"]
+    fn a_connection_queued_during_a_slow_close_gets_its_own_worker_budget() {
+        use kanade_mozc::{ConversionEngine, LearningKind, PunctuationMethod};
+        let profile = tempfile::tempdir().unwrap();
+        let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
+        let mut driven = Driven::start(Engine::new(worker, None));
+        driven.typed("a");
+        let commit = driven.send(Key {
+            special: SpecialKey::Enter as i32,
+            ..Default::default()
+        });
+        assert!(commit.commit.is_some());
+        let settings = config::Config {
+            punctuation_method: PunctuationMethod::CommaPeriod,
+            ..Default::default()
+        };
+        assert_eq!(driven.configure(settings), InputChange::Deferred);
+
+        // Leave the worker in a mode the next open must change. While the
+        // unacknowledged commit is being reverted, another peer queues.
+        driven.engine.backend.set_privacy(Privacy::Normal).unwrap();
+        let (queue, waiting) = mpsc::sync_channel(1);
+        let (reply, welcome) = mpsc::sync_channel(1);
+        let (calls, observed) = mpsc::channel();
+        let delay = Duration::from_millis(200);
+        kanade_mozc::fault::on_reply(&mut driven.engine.backend, move |step, limit| {
+            calls.send((step, limit)).unwrap();
+            if step == Step::Revert {
+                queue
+                    .try_send(Work::Open(
+                        Hello::for_input(),
+                        Instant::now() + QUEUE_TIMEOUT,
+                        reply.clone(),
+                    ))
+                    .unwrap();
+            }
+            if matches!(step, Step::Revert | Step::SetRequest | Step::ClearHistory) {
+                std::thread::sleep(delay);
+            }
+        });
+        driven.turn(Work::Close(driven.connection));
+        // Deleting the session and applying the deferred settings must
+        // both charge the time the caller spent waiting for the revert.
+        let check = |steps: &[Step]| {
+            let calls = observed.try_iter().collect::<Vec<_>>();
+            assert_eq!(calls.iter().map(|c| c.0).collect::<Vec<_>>(), steps);
+            let first = calls[0].1;
+            assert!(first > WORKER_TIMEOUT - delay && first <= WORKER_TIMEOUT);
+            assert!(calls[1..].iter().all(|c| c.1 <= first - delay));
+        };
+        check(&[
+            Step::Revert,
+            Step::DeleteSession,
+            Step::GetConfig,
+            Step::SyncBeforeConfig,
+            Step::SetConfig,
+            Step::SyncAfterConfig,
+        ]);
+        driven.turn(waiting.try_recv().unwrap());
+        let next = welcome.try_recv().unwrap().unwrap();
+        assert_ne!(next.connection, driven.connection);
+        check(&[Step::SetRequest, Step::CreateSession]);
+
+        let (reply, cleared) = mpsc::sync_channel(1);
+        driven.turn(Work::ClearMozcLearning(
+            LearningKind::Conversion,
+            Instant::now() + QUEUE_TIMEOUT,
+            reply,
+        ));
+        assert_eq!(cleared.try_recv().unwrap(), Ok(()));
+        check(&[Step::ClearHistory, Step::Sync]);
+    }
+
     #[test]
     #[ignore = "requires the locked Mozc worker"]
     fn saved_input_settings_reach_the_worker_between_compositions_and_survive_its_replacement() {

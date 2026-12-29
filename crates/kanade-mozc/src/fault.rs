@@ -49,6 +49,18 @@ pub(super) fn count_call() {
     CALLS.set(CALLS.get() + 1);
 }
 
+pub(super) type ReplyHook = Box<dyn FnMut(Step, Duration) + Send + Sync>;
+
+/// Runs on the caller's thread before a successful call returns. Tests can
+/// queue a competing request while holding a reply and check the next
+/// call's remaining time. The hook sees no request or response data.
+pub fn on_reply(
+    worker: &mut super::Mozc,
+    hook: impl FnMut(Step, Duration) + Send + Sync + 'static,
+) {
+    worker.process.on_reply = Some(Box::new(hook));
+}
+
 static LIVE_WORKERS: AtomicU32 = AtomicU32::new(0);
 
 /// The delay planned for one live worker.

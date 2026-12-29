@@ -34,11 +34,11 @@ pub const PAGE_SIZE: usize = 9;
 // limit; recovery must stay correct when an outer limit expires first.
 /// All worker calls made for one key, selection, restore or acknowledgement.
 pub const WORKER_KEY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
-/// One worker call outside input: history sync, settings, session open and
-/// close, administration. These touch the disk and run while input is idle.
+/// All worker calls in one engine turn, including a session open or close,
+/// settings, history sync and administration. Input has a shorter limit.
 pub const WORKER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
 /// A request the engine has not started by now is refused unprocessed. It may
-/// have queued behind one call bounded by `WORKER_TIMEOUT`.
+/// have queued behind one turn bounded by `WORKER_TIMEOUT`.
 pub const QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1100);
 /// How long a connection waits for the engine to answer its request.
 pub const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1750);
@@ -79,7 +79,8 @@ pub fn wait_for_engine<T, E>(
     }
 }
 const _: () = assert!(
-    WORKER_TIMEOUT.as_millis() < QUEUE_TIMEOUT.as_millis()
+    WORKER_KEY_TIMEOUT.as_millis() < WORKER_TIMEOUT.as_millis()
+        && WORKER_TIMEOUT.as_millis() < QUEUE_TIMEOUT.as_millis()
         && QUEUE_TIMEOUT.as_millis() + WORKER_KEY_TIMEOUT.as_millis() < REQUEST_TIMEOUT.as_millis()
         && REQUEST_TIMEOUT.as_millis() < KEY_TIMEOUT.as_millis()
 );

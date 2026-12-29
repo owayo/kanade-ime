@@ -3,7 +3,7 @@ use kanade_ipc::*;
 use kanade_learn::{Detector, Evidence, service::LearningService};
 use kanade_mozc::{ConversionEngine, SessionId, Snapshot};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 mod candidates;
@@ -53,9 +53,10 @@ impl Engine<kanade_mozc::Mozc> {
         if self.composing() {
             return Err(Code::Sequence);
         }
-        self.backend
-            .clear_learning(kind)
-            .map_err(|_| Code::Unavailable)?;
+        self.with_worker_deadline(Instant::now() + WORKER_TIMEOUT, |engine| {
+            engine.backend.clear_learning(kind)
+        })
+        .map_err(|_| Code::Unavailable)?;
         for session in self.sessions.values_mut() {
             // Do not reinsert a synthetic commit from before the clear operation.
             session.visible = None;
@@ -72,6 +73,7 @@ impl Engine<kanade_mozc::Mozc> {
             refine::cancel(self.llm.as_deref(), session);
         }
         self.sessions.clear();
+        self.unsent_deletes.clear();
         let input = self.settings.input();
         self.backend.restart_with(input)?;
         self.applied_input(input);
@@ -183,6 +185,9 @@ pub struct Engine<C> {
     backend: C,
     probe: Option<sentence::probe::Worker>,
     sessions: HashMap<u64, Session>,
+    /// A delete whose deadline expired before it reached the worker still
+    /// occupies one of its 32 slots. Reclaim one per open, never on a key.
+    unsent_deletes: VecDeque<SessionId>,
     next_epoch: u64,
     next_receipt: u64,
     started: Instant,
@@ -194,6 +199,15 @@ pub struct Engine<C> {
     preview: kanade_llm::profile::Preview,
 }
 impl<C: ConversionEngine> Engine<C> {
+    /// Every exchange in one operation, including cleanup, draws from the
+    /// same deadline. Restore the ordinary limit even on an error reply.
+    fn with_worker_deadline<T>(&mut self, until: Instant, run: impl FnOnce(&mut Self) -> T) -> T {
+        self.backend.set_deadline(Some(until));
+        let result = run(self);
+        self.backend.set_deadline(None);
+        result
+    }
+
     /// Uses the thresholds of another model file. A new engine starts with
     /// those of the registered model.
     pub fn set_preview(&mut self, preview: kanade_llm::profile::Preview) {
@@ -285,6 +299,9 @@ impl<C: ConversionEngine> Engine<C> {
     /// again once a request or a closed connection may have ended that. It is
     /// never called for a key, whose time limit a configuration would use up.
     pub fn settle_input(&mut self) -> InputChange {
+        self.settle_input_by(Instant::now() + WORKER_TIMEOUT)
+    }
+    fn settle_input_by(&mut self, until: Instant) -> InputChange {
         let wanted = self.settings.input();
         if wanted == self.input {
             return InputChange::Applied;
@@ -292,7 +309,7 @@ impl<C: ConversionEngine> Engine<C> {
         if self.composing() {
             return InputChange::Deferred;
         }
-        match self.backend.set_input(wanted) {
+        match self.with_worker_deadline(until, |engine| engine.backend.set_input(wanted)) {
             Ok(()) => {
                 self.applied_input(wanted);
                 InputChange::Applied
@@ -346,6 +363,7 @@ impl<C: ConversionEngine> Engine<C> {
             probe: backend.probe_binary().map(sentence::probe::Worker::new),
             backend,
             sessions: HashMap::new(),
+            unsent_deletes: VecDeque::new(),
             next_epoch: epoch.max(1),
             next_receipt: 0,
             started: Instant::now(),
@@ -363,12 +381,14 @@ impl<C: ConversionEngine> Engine<C> {
         }
         let connection = self.next_epoch.checked_add(1).ok_or(Code::Unavailable)?;
         self.next_epoch = connection;
-        self.backend
-            .set_privacy(Privacy::Unknown)
-            .map_err(|_| Code::Unavailable)?;
         let id = self
-            .backend
-            .create_session()
+            .with_worker_deadline(Instant::now() + WORKER_TIMEOUT, |engine| {
+                engine.backend.set_privacy(Privacy::Unknown)?;
+                if let Some(id) = engine.unsent_deletes.pop_front() {
+                    engine.discard_session(id)?;
+                }
+                engine.backend.create_session()
+            })
             .map_err(|_| Code::Unavailable)?;
         self.sessions.insert(
             connection,
@@ -423,11 +443,27 @@ impl<C: ConversionEngine> Engine<C> {
         })
     }
     pub fn close(&mut self, connection: u64) {
+        self.close_by(connection, Instant::now() + WORKER_TIMEOUT);
+    }
+    fn close_by(&mut self, connection: u64, until: Instant) {
         if let Some(mut session) = self.sessions.remove(&connection) {
             refine::cancel(self.llm.as_deref(), &mut session);
-            let _ = self.revert_pending_commit(&session);
-            let _ = self.backend.delete_session(session.id);
+            self.with_worker_deadline(until, |engine| {
+                let _ = engine.revert_pending_commit(&session);
+                if engine.backend.healthy() {
+                    let _ = engine.discard_session(session.id);
+                }
+            });
         }
+    }
+    fn discard_session(&mut self, id: SessionId) -> kanade_mozc::Result<()> {
+        // A timeout after sending stops the worker and ends all its
+        // sessions. Only an unsent delete can still be needed.
+        let result = self.backend.delete_session(id);
+        if matches!(result, Err(kanade_mozc::Error::Timeout)) && self.backend.healthy() {
+            self.unsent_deletes.push_back(id);
+        }
+        result
     }
     /// Roll back only the commit whose document acknowledgement is missing.
     /// A context reset or session deletion destroys the worker's undo state.
@@ -465,16 +501,18 @@ impl<C: ConversionEngine> Engine<C> {
     }
     pub fn handle(&mut self, connection: u64, request: Request) -> Result<Option<Response>, Code> {
         let mut session = self.sessions.remove(&connection).ok_or(Code::Stale)?;
-        self.backend
-            .set_deadline(Some(Instant::now() + WORKER_KEY_TIMEOUT));
-        let result = self.process(&mut session, request);
-        self.backend.set_deadline(None);
+        let started = Instant::now();
+        let result = self.with_worker_deadline(started + WORKER_KEY_TIMEOUT, |engine| {
+            engine.process(&mut session, request)
+        });
         // The conversion state of this session is uncertain. End this
         // connection; a healthy worker keeps serving the others.
         if result == Err(Code::Unavailable) {
             refine::cancel(self.llm.as_deref(), &mut session);
             if self.backend.healthy() {
-                let _ = self.backend.delete_session(session.id);
+                let _ = self.with_worker_deadline(started + WORKER_TIMEOUT, |engine| {
+                    engine.discard_session(session.id)
+                });
             }
         } else {
             self.sessions.insert(connection, session);

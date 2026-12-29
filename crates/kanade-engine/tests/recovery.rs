@@ -7,6 +7,7 @@ use kanade_mozc::{ConversionEngine, Error, FocusCandidate, Mozc, Result, Session
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 const ALLOWED: &str = "com.apple.TextEdit";
@@ -19,6 +20,29 @@ struct Backend {
     next: u64,
     refuse_undo: bool,
     readings: HashMap<SessionId, String>,
+    deadline: Option<Instant>,
+    slow_close: Option<Arc<Mutex<SlowClose>>>,
+}
+
+/// Simulate two 700 ms replies without depending on the test host's scheduling.
+/// A second connection arrives 100 ms into the first call.
+#[derive(Default)]
+struct SlowClose {
+    now: Option<Instant>,
+    deadlines: Vec<Option<Instant>>,
+}
+impl SlowClose {
+    fn wait(&mut self, deadline: Option<Instant>) -> Result<()> {
+        self.deadlines.push(deadline);
+        let now = self.now.get_or_insert_with(Instant::now);
+        let limit = deadline.unwrap_or(*now + WORKER_TIMEOUT);
+        *now += Duration::from_millis(700);
+        if *now > limit {
+            *now = limit;
+            return Err(Error::Timeout);
+        }
+        Ok(())
+    }
 }
 impl Backend {
     fn log(&self, call: impl Into<String>) {
@@ -46,6 +70,9 @@ impl Backend {
     }
 }
 impl ConversionEngine for Backend {
+    fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.deadline = deadline;
+    }
     fn add_history(&mut self, _: &str, _: &str) -> Result<()> {
         Ok(())
     }
@@ -57,6 +84,9 @@ impl ConversionEngine for Backend {
     }
     fn delete_session(&mut self, id: SessionId) -> Result<()> {
         self.log("delete");
+        if let Some(slow) = &self.slow_close {
+            slow.lock().unwrap().wait(self.deadline)?;
+        }
         self.readings.remove(&id);
         Ok(())
     }
@@ -109,6 +139,9 @@ impl ConversionEngine for Backend {
     }
     fn undo_learning(&mut self, _: SessionId) -> Result<()> {
         self.log("undo");
+        if let Some(slow) = &self.slow_close {
+            slow.lock().unwrap().wait(self.deadline)?;
+        }
         if self.refuse_undo {
             Err(Error::Protocol)
         } else {
@@ -840,6 +873,39 @@ fn a_key_left_to_the_application_cannot_start_a_composition() {
         key(passed.revision.unwrap(), 2, typed("か"), false),
     ));
     assert_eq!(reading(typed.preedit.as_ref().unwrap()), "か");
+}
+
+#[test]
+fn a_slow_close_with_a_pending_commit_ends_before_a_queued_connection_expires() {
+    let slow = Arc::new(Mutex::new(SlowClose::default()));
+    let mut engine = Engine::new(
+        Backend {
+            slow_close: Some(slow.clone()),
+            ..Default::default()
+        },
+        None,
+    );
+    let peer = open(&mut engine, CURRENT_VERSION);
+    let first = reply(engine.handle(peer.connection, key(peer.revision, 1, typed("か"), false)));
+    engine.handle(peer.connection, ack(&first, true)).unwrap();
+    let commit = reply(engine.handle(
+        peer.connection,
+        key(first.revision.unwrap(), 2, enter(), false),
+    ));
+    assert!(commit.commit.is_some());
+
+    let start = Instant::now();
+    let queued_until = start + Duration::from_millis(100) + QUEUE_TIMEOUT;
+    engine.close(peer.connection);
+    let slow = slow.lock().unwrap();
+    let end = slow.now.unwrap();
+    assert!(end < queued_until, "close took {:?}", end - start);
+    let [Some(revert), Some(delete)] = slow.deadlines[..] else {
+        panic!("expected deadlines for both worker calls");
+    };
+    assert_eq!(revert, delete);
+    assert_eq!(end, delete);
+    assert!((start + WORKER_TIMEOUT..=Instant::now() + WORKER_TIMEOUT).contains(&revert));
 }
 
 #[test]
