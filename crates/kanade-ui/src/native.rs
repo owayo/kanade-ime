@@ -1106,22 +1106,23 @@ fn show_settings(cx: &mut App) {
                         })
                         .unwrap_or(true)
                     });
-                    #[cfg(target_os = "macos")]
-                    cx.observe_window_activation(window, |_, window, _| {
+                    cx.observe_window_activation(window, |this: &mut Settings, window, cx| {
+                        let active = window.is_window_active();
+                        #[cfg(target_os = "macos")]
                         settings_log(
                             LogComponent::Settings,
-                            if window.is_window_active() {
+                            if active {
                                 LogEvent::WindowActivated
                             } else {
                                 LogEvent::WindowDeactivated
                             },
                         );
-                    })
-                    .detach();
-                    #[cfg(windows)]
-                    cx.observe_window_activation(window, |this: &mut Settings, window, cx| {
-                        if window.is_window_active() {
+                        if active {
+                            #[cfg(windows)]
                             this.update_default_input(false, cx);
+                            if this.page == SettingsPage::Conversion {
+                                this.monitor_models(cx);
+                            }
                         }
                     })
                     .detach();

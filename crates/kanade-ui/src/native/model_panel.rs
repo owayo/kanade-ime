@@ -5,7 +5,7 @@ use std::{path::PathBuf, time::Duration};
 const CONSENT: &str = "「有効にする」を選ぶと、モデルのライセンスと端末内での処理に同意します。";
 
 enum ModelChoice<'a> {
-    Selected,
+    Unchanged,
     Unavailable,
     Set(bool),
     Import {
@@ -15,15 +15,18 @@ enum ModelChoice<'a> {
     Qualify,
 }
 
+// A checked radio can still retry qualification after the preference was saved.
+fn model_selected(state: Option<&Status>, enable: bool) -> bool {
+    state.is_some_and(|state| state.enabled == enable)
+}
+
 fn model_choice(state: Option<&Status>, enable: bool) -> ModelChoice<'_> {
     let Some(state) = state.filter(|s| !s.busy() && !s.can_retry_removal()) else {
         return ModelChoice::Unavailable;
     };
-    // The engine can save the preference before qualification finishes.
-    // After a failure, allow either retrying or turning the preference off.
     if !enable || state.ready {
         return if state.enabled == enable {
-            ModelChoice::Selected
+            ModelChoice::Unchanged
         } else {
             ModelChoice::Set(enable)
         };
@@ -208,7 +211,7 @@ impl Settings {
             (false, "llm-disabled", "無効にする"),
         ] {
             let action = model_choice(state, enable);
-            let choice = radio_button(id, "AI変換", title, matches!(action, ModelChoice::Selected))
+            let choice = radio_button(id, "AI変換", title, model_selected(state, enable))
                 .inactive(!editable || matches!(action, ModelChoice::Unavailable));
             choices = choices.child(match action {
                 ModelChoice::Set(enabled) => choice.on_click(cx.listener(move |this, _, _, cx| {
@@ -226,7 +229,7 @@ impl Settings {
                             this.choose_model(model.clone(), cx);
                         }))
                 }
-                ModelChoice::Selected | ModelChoice::Unavailable => choice,
+                ModelChoice::Unchanged | ModelChoice::Unavailable => choice,
             });
         }
         let learning_off = self.settings_loaded && !self.config.learning;
@@ -353,6 +356,7 @@ mod tests {
         state.ready = false;
         state.state = "loading".into();
         assert!(model_hint(&state, false).is_none());
+        assert!(model_selected(Some(&state), true));
         assert!(matches!(model_choice(Some(&state), true), Unavailable));
         state.state = "qualifying".into();
         state.job = Some(models::Job {
@@ -366,10 +370,14 @@ mod tests {
     #[test]
     fn switching_a_qualified_model_only_changes_the_preference() {
         let mut state = installed();
-        assert!(matches!(model_choice(Some(&state), false), Selected));
+        assert!(model_selected(Some(&state), false));
+        assert!(!model_selected(Some(&state), true));
+        assert!(matches!(model_choice(Some(&state), false), Unchanged));
         assert!(matches!(model_choice(Some(&state), true), Set(true)));
         state.enabled = true;
-        assert!(matches!(model_choice(Some(&state), true), Selected));
+        assert!(model_selected(Some(&state), true));
+        assert!(!model_selected(Some(&state), false));
+        assert!(matches!(model_choice(Some(&state), true), Unchanged));
         assert!(matches!(model_choice(Some(&state), false), Set(false)));
     }
 
@@ -393,6 +401,8 @@ mod tests {
         state.installed = None;
         state.state = "not_installed".into();
         state.reason = "none".into();
+        assert!(model_selected(Some(&state), false));
+        assert!(!model_selected(Some(&state), true));
         assert!(matches!(
             model_choice(Some(&state), true),
             Import { consent: false, .. }
@@ -411,14 +421,19 @@ mod tests {
             copied: 0,
         });
         for enable in [true, false] {
+            assert!(!model_selected(None, enable));
             assert!(matches!(model_choice(None, enable), Unavailable));
             assert!(matches!(model_choice(Some(&state), enable), Unavailable));
         }
         state.job.as_mut().unwrap().phase = "failed".into();
         state.state = "faulted".into();
+        assert!(model_selected(Some(&state), true));
+        assert!(!model_selected(Some(&state), false));
+        assert!(model_hint(&state, false).unwrap().contains("失敗"));
         assert!(matches!(model_choice(Some(&state), true), Qualify));
         assert!(matches!(model_choice(Some(&state), false), Set(false)));
         state.runtime = "missing".into();
+        assert!(model_selected(Some(&state), true));
         assert!(matches!(model_choice(Some(&state), true), Unavailable));
         assert!(matches!(model_choice(Some(&state), false), Set(false)));
     }
