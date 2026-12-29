@@ -5,7 +5,7 @@ use super::*;
 
 impl Session {
     // reply まで直前の文節位置を保持し、一覧は複製せずに引き継ぐ。
-    fn take_displayed_snapshot(&mut self) -> Snapshot {
+    pub(super) fn take_displayed_snapshot(&mut self) -> Snapshot {
         let candidates = std::mem::take(&mut self.snapshot.candidates);
         Snapshot {
             candidates,
@@ -92,7 +92,7 @@ impl<C: ConversionEngine> Engine<C> {
             // Open the live conversion without advancing or converting twice.
             None if open_live => Snapshot {
                 consumed: true,
-                ..session.snapshot.clone()
+                ..session.take_displayed_snapshot()
             },
             None => self.send_key(session, input, was_composing, same_context)?,
         };

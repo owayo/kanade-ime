@@ -170,7 +170,7 @@ impl<C: ConversionEngine> Engine<C> {
             return Ok(Some((
                 Snapshot {
                     consumed: !passed,
-                    ..session.snapshot.clone()
+                    ..session.take_displayed_snapshot()
                 },
                 false,
             )));
