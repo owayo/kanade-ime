@@ -99,6 +99,7 @@ struct Paint {
     badge: IDWriteTextFormat,
     fonts: IDWriteFactory,
     target: RefCell<Option<RenderResources>>,
+    paint_failed: Cell<bool>,
     select: Box<dyn Fn(ipc::CandidateHandle)>,
     poll: Box<dyn Fn(bool)>,
     polls: Cell<u8>,
@@ -171,6 +172,7 @@ impl CandidateWindow {
             badge,
             fonts,
             target: RefCell::new(None),
+            paint_failed: Cell::new(false),
             select: Box::new(select),
             poll: Box::new(poll),
             polls: Cell::new(0),
@@ -342,15 +344,26 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_PAINT => {
+            // Keep the state alive across native calls that can reenter the window.
+            let state = (!state.is_null()).then(|| unsafe {
+                Rc::increment_strong_count(state);
+                Rc::from_raw(state)
+            });
             let mut ps = PAINTSTRUCT::default();
             unsafe {
                 let _ = BeginPaint(hwnd, &mut ps);
             }
-            if let Some(state) = unsafe { state.as_ref() } {
-                let _ = state.draw(hwnd);
-            }
+            let retry = state.as_ref().is_some_and(|state| {
+                let failed = state.draw(hwnd).is_err();
+                let failed_before = state.paint_failed.replace(failed);
+                failed && !failed_before
+            });
             unsafe {
                 let _ = EndPaint(hwnd, &ps);
+                if retry {
+                    // Request a fresh target once, without looping on a persistent failure.
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
             }
             return LRESULT(0);
         }
@@ -406,6 +419,7 @@ impl Paint {
     fn update_page(&self, page: &ipc::CandidatePage) -> Result<()> {
         let mut current = self.page.try_borrow_mut().map_err(|_| failure())?;
         Rc::make_mut(current.get_or_insert_default()).update(page);
+        self.paint_failed.set(false);
         Ok(())
     }
 
@@ -753,6 +767,51 @@ mod tests {
             window.show(&page, caret)?;
             assert!(IsWindowVisible(window.hwnd).as_bool());
             assert_eq!(STATS.get().labels, 2);
+            Ok(())
+        })
+    }
+
+    fn fail_pending_paint(window: &CandidateWindow) -> Result<()> {
+        let target = window.state.create_target(window.hwnd)?;
+        unsafe {
+            // A nested BeginDraw makes the real WM_PAINT fail at EndDraw.
+            target.target.BeginDraw();
+            window.state.target.replace(Some(target));
+            assert!(GetUpdateRect(window.hwnd, None, false).as_bool());
+            assert!(UpdateWindow(window.hwnd).as_bool());
+        }
+        assert!(window.state.target.borrow().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn popup_repaints_after_one_draw_failure_without_a_page_update() -> Result<()> {
+        host::hidden_desktop(|| unsafe {
+            let mut window = CandidateWindow::new(HWND::default(), |_| {}, |_| {})?;
+            window.show(&nine_rows(), RECT::default())?;
+            fail_pending_paint(&window)?;
+            assert!(GetUpdateRect(window.hwnd, None, false).as_bool());
+            assert!(UpdateWindow(window.hwnd).as_bool());
+            assert!(window.state.target.borrow().is_some());
+            assert!(!GetUpdateRect(window.hwnd, None, false).as_bool());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn popup_stops_after_two_draw_failures_and_retries_on_a_new_page() -> Result<()> {
+        host::hidden_desktop(|| unsafe {
+            let mut window = CandidateWindow::new(HWND::default(), |_| {}, |_| {})?;
+            let mut page = nine_rows();
+            window.show(&page, RECT::default())?;
+            fail_pending_paint(&window)?;
+            fail_pending_paint(&window)?;
+            assert!(!GetUpdateRect(window.hwnd, None, false).as_bool());
+
+            page.selected = 1;
+            window.show(&page, RECT::default())?;
+            fail_pending_paint(&window)?;
+            assert!(GetUpdateRect(window.hwnd, None, false).as_bool());
             Ok(())
         })
     }
