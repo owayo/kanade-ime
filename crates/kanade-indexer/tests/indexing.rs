@@ -1,4 +1,4 @@
-use kanade_indexer::{Catalog, Registry};
+use kanade_indexer::{Catalog, Generation, Registry, read_json, write_json};
 use std::{path::Path, process::Command};
 
 fn run(data: &Path, analyzer: &Path, args: &[&str]) {
@@ -137,6 +137,64 @@ fn approved_external_project_uses_word_readings_and_override_precedence() {
             .unwrap()
             .lookup("com.example.Editor", "キャッシュヨウキュウ")
             .is_empty()
+    );
+}
+
+#[test]
+#[ignore = "requires extended astro-sight; set KANADE_ASTRO_SIGHT"]
+fn partial_index_matches_full_after_changing_and_clearing_shared_readings() {
+    let analyzer = std::env::var_os("KANADE_ASTRO_SIGHT").expect("set KANADE_ASTRO_SIGHT");
+    let analyzer = Path::new(&analyzer);
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    let data = temp.path().join("data");
+    let projects = data.join("kanade/projects");
+    let folder = projects.join("sample");
+    let current = || {
+        let number = read_json::<u64>(&folder.join("current.json")).unwrap();
+        folder.join(format!("generation-{number}.json"))
+    };
+    let snapshot = || read_json::<Generation>(&current()).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    for file in ["a.rs", "b.rs"] {
+        std::fs::write(root.join(file), "pub struct CacheRequest;\n").unwrap();
+    }
+    let cli = |args: &[&str]| run(&data, analyzer, args);
+    cli(&["approve", "sample", root.to_str().unwrap(), "editor"]);
+    cli(&["index", "sample"]);
+    for (override_reading, expected, stale) in [
+        (Some("キャッシュ"), "キャッシュ", "キャッシュリクエスト"),
+        (Some("ヨウキュウ"), "ヨウキュウ", "キャッシュ"),
+        (None, "キャッシュリクエスト", "ヨウキュウ"),
+    ] {
+        if let Some(reading) = override_reading {
+            cli(&["reading", "sample", "CacheRequest", reading]);
+        } else {
+            cli(&["clear-reading", "sample", "CacheRequest"]);
+        }
+        cli(&["index", "sample", "a.rs"]);
+        let partial = snapshot();
+        let catalog = Catalog::load(&projects).unwrap();
+        assert_eq!(catalog.lookup("editor", expected), ["CacheRequest"]);
+        assert!(catalog.lookup("editor", stale).is_empty());
+        cli(&["index", "sample"]);
+        assert_eq!(partial.files, snapshot().files);
+    }
+
+    // With matching overrides the unrequested file is reused.
+    let previous = snapshot();
+    std::fs::write(root.join("b.rs"), "pub struct JsonParser;\n").unwrap();
+    cli(&["index", "sample", "a.rs"]);
+    assert_eq!(snapshot().files, previous.files);
+
+    // Rewriting only the public fields simulates a generation without the digest.
+    write_json(&current(), &snapshot()).unwrap();
+    cli(&["index", "sample", "a.rs"]);
+    assert_eq!(
+        Catalog::load(&projects)
+            .unwrap()
+            .lookup("editor", "ジェイソンパーサー"),
+        ["JsonParser"]
     );
 }
 

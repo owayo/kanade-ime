@@ -6,6 +6,22 @@ use std::{
     time::{Duration, Instant},
 };
 
+const MAX_IDENTIFIERS: usize = 10_000;
+
+// The catalogue can still read legacy generations. Reusing one for a partial
+// scan additionally requires proof that every file used the same overrides.
+#[derive(Serialize, Deserialize)]
+struct IndexedGeneration {
+    #[serde(flatten)]
+    snapshot: Generation,
+    readings_digest: [u8; 32],
+}
+
+fn readings_digest(project: &Project) -> Result<[u8; 32]> {
+    // BTreeMap serializes the overrides in identifier order.
+    Ok(Sha256::digest(serde_json::to_vec(&project.readings)?).into())
+}
+
 fn rpc(
     binary: &Path,
     request: serde_json::Value,
@@ -204,10 +220,16 @@ fn index_inner(
     );
     let folder = data.join(id);
     let previous = read_json::<u64>(&folder.join("current.json")).unwrap_or(0);
-    let base = read_json::<Generation>(&folder.join(format!("generation-{previous}.json")))
-        .ok()
-        .filter(|g| previous != 0 && g.generation == previous && g.approval == project.approval);
-    // An incremental update is meaningful only on a complete generation of this approval.
+    let readings_digest = readings_digest(project)?;
+    let base = if previous == 0 || matches!(update, Update::Full) {
+        None
+    } else {
+        read_json::<IndexedGeneration>(&folder.join(format!("generation-{previous}.json")))
+            .ok()
+            .filter(|g| g.readings_digest == readings_digest)
+            .map(|g| g.snapshot)
+            .filter(|g| g.generation == previous && g.approval == project.approval)
+    };
     let monitored = matches!(update, Update::Monitored { .. });
     let changed = update.sources(&root, base.as_ref());
     let report = rpc(
@@ -256,10 +278,10 @@ fn index_inner(
         .iter()
         .flat_map(|f| f["symbols"].as_array().into_iter().flatten())
         .filter_map(|s| s["name"].as_str())
-        .take(50_000)
+        .take(MAX_IDENTIFIERS + 1)
         .map(str::to_owned)
         .collect();
-    ensure!(names.len() <= 10_000, "too many identifiers");
+    ensure!(names.len() <= MAX_IDENTIFIERS, "too many identifiers");
     let parts = rpc(
         binary,
         serde_json::json!({"command":"split_identifier", "names":names}),
@@ -288,7 +310,11 @@ fn index_inner(
         }));
         generation.files.insert(path.to_owned(), terms);
     }
-    publish_controlled(data, project, &identity, previous, generation, control)
+    let indexed = IndexedGeneration {
+        snapshot: generation,
+        readings_digest,
+    };
+    publish_controlled(data, project, &identity, previous, indexed, control)
 }
 
 fn file_terms<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<Term> {
@@ -312,16 +338,22 @@ fn publish(
     previous: u64,
     generation: Generation,
 ) -> Result<usize> {
-    publish_controlled(data, project, identity, previous, generation, None).map(|(count, _)| count)
+    let indexed = IndexedGeneration {
+        snapshot: generation,
+        readings_digest: readings_digest(project)?,
+    };
+    publish_controlled(data, project, identity, previous, indexed, None).map(|(count, _)| count)
 }
 fn publish_controlled(
     data: &Path,
     project: &Project,
     identity: &RootIdentity,
     previous: u64,
-    mut generation: Generation,
+    mut indexed: IndexedGeneration,
     control: Option<&crate::workflow::Control>,
 ) -> Result<(usize, u64)> {
+    let count = indexed.snapshot.files.values().map(Vec::len).sum();
+    ensure!(count <= MAX_IDENTIFIERS, "too many identifiers");
     let _registry_lock = storage_lock(data, "registry")?;
     let approved = Registry::load(data)?;
     approved.ensure_exclusive_storage(data, &project.id)?;
@@ -333,17 +365,11 @@ fn publish_controlled(
     if let Some(control) = control {
         control.publish()?;
     }
-    generation.generation = previous.checked_add(1).context("generation exhausted")?;
-    generation.approval = project.approval;
-    let count = generation.files.values().map(Vec::len).sum();
-    if control.is_some() {
-        ensure!(count <= 10_000, "too many identifiers");
-    }
-    write_json(
-        &folder.join(format!("generation-{}.json", generation.generation)),
-        &generation,
-    )?;
-    write_json(&folder.join("current.json"), &generation.generation)?;
+    let number = previous.checked_add(1).context("generation exhausted")?;
+    indexed.snapshot.generation = number;
+    indexed.snapshot.approval = project.approval;
+    write_json(&folder.join(format!("generation-{number}.json")), &indexed)?;
+    write_json(&folder.join("current.json"), &number)?;
     // Old immutable generations stay valid until the new pointer is durable.
     for entry in std::fs::read_dir(&folder)?.flatten() {
         let name = entry.file_name();
@@ -356,7 +382,7 @@ fn publish_controlled(
             let _ = std::fs::remove_file(entry.path());
         }
     }
-    Ok((count, generation.generation))
+    Ok((count, number))
 }
 fn identifier_reading(
     name: &str,
@@ -736,6 +762,57 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "cancellation waited for blocked input"
         );
+    }
+    #[test]
+    fn manual_publication_checks_the_whole_generation_and_retains_the_previous_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let root = temp.path().canonicalize().unwrap();
+        let project = Project {
+            id: "sample".into(),
+            approval: 1,
+            root: root.clone(),
+            apps: vec!["editor".into()],
+            enabled: true,
+            monitoring: false,
+            directory_binding: None,
+            readings: Default::default(),
+        };
+        Registry {
+            revision: 0,
+            projects: vec![project.clone()],
+        }
+        .save(&data)
+        .unwrap();
+        let identity = RootIdentity::capture(&root).unwrap();
+        let terms = (0..10_000)
+            .map(|n| Term {
+                reading: "アイテム".into(),
+                value: format!("Item{n}"),
+            })
+            .collect();
+        let mut generation = Generation::default();
+        generation.files.insert("a.rs".into(), terms);
+        assert_eq!(
+            publish(&data, &project, &identity, 0, generation).unwrap(),
+            10_000
+        );
+
+        let folder = data.join("sample");
+        let previous = folder.join("generation-1.json");
+        let before = std::fs::read(&previous).unwrap();
+        let mut merged: Generation = read_json(&previous).unwrap();
+        merged.files.insert(
+            "b.rs".into(),
+            vec![Term {
+                reading: "キャッシュ".into(),
+                value: "Cache".into(),
+            }],
+        );
+        assert!(publish(&data, &project, &identity, 1, merged).is_err());
+        assert_eq!(read_json::<u64>(&folder.join("current.json")).unwrap(), 1);
+        assert_eq!(std::fs::read(previous).unwrap(), before);
+        assert!(!folder.join("generation-2.json").exists());
     }
     #[test]
     fn changed_approval_cannot_publish_an_old_scan() {
