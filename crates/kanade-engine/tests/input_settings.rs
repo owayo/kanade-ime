@@ -318,6 +318,31 @@ fn committed(reply: &KeyReply) -> Option<&str> {
 }
 
 #[test]
+fn continued_conversion_keeps_the_submission_pending_until_the_combined_edit_is_acknowledged() {
+    for key in [
+        typed("k"),
+        Key {
+            modifiers: MOD_SHIFT,
+            ..typed("K")
+        },
+        typed("ぬ"),
+    ] {
+        let mut f = fixture();
+        let mut peer = f.open();
+        f.press(&mut peer, typed("に"));
+        f.press(&mut peer, special(SpecialKey::Space));
+        f.press(&mut peer, special(SpecialKey::Down));
+        let reply = f.send(&mut peer, key.clone(), false);
+        assert!(reply.consumed && committed(&reply) == Some("二"));
+        assert!(shown(&reply) == key.text);
+        assert_eq!(f.count("submit"), 1);
+        assert_eq!(f.count("undo"), 0);
+        assert_eq!(f.ack(&peer, &reply, false), Err(failure::Code::Unavailable));
+        assert_eq!(f.count("undo"), 1);
+    }
+}
+
+#[test]
 fn a_click_disables_learning_before_selection_after_another_session_typed() {
     for (privacy, expected) in [
         (Privacy::Private, "privacy:Private"),

@@ -559,10 +559,40 @@ fn benchmark_enter_worker_calls_and_latency() {
 #[test]
 #[ignore = "requires the locked worker; make contract"]
 fn enter_after_navigation_retries_once_and_rolls_back_a_rejected_edit() {
-    for applied in [false, true] {
+    check_navigation_learning(CommitKey::Enter);
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn typing_after_navigation_retries_once_and_learns_only_an_applied_edit() {
+    check_navigation_learning(CommitKey::Character);
+}
+
+#[derive(Clone, Copy)]
+enum CommitKey {
+    Enter,
+    Character,
+}
+
+fn check_navigation_learning(key: CommitKey) {
+    use kanade_engine::config::Config;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Outcome {
+        Reject,
+        Disconnect,
+        Reset,
+        Apply,
+    }
+    for outcome in [
+        Outcome::Reject,
+        Outcome::Disconnect,
+        Outcome::Reset,
+        Outcome::Apply,
+    ] {
         let temp = tempfile::tempdir().unwrap();
         let (mut editor, learning) = suggestions_editor(temp.path(), SUGGESTION_VERSION);
-        let history_only = kanade_engine::config::Config {
+        let history_only = Config {
             use_history_suggest: true,
             use_dictionary_suggest: false,
             ..Default::default()
@@ -573,42 +603,92 @@ fn enter_after_navigation_retries_once_and_rolls_back_a_rejected_edit() {
         }
         assert!(editor.last.candidates.is_none());
         editor.key("", SpecialKey::Space);
+        let baseline = surface(editor.last.preedit.as_ref().unwrap());
         editor.key("", SpecialKey::Down);
-        let (retry, _) = editor.enter();
-        let committed = editor.last.clone();
-        let chosen = committed.commit.as_ref().unwrap().value.clone();
+        let chosen = surface(editor.last.preedit.as_ref().unwrap());
+        assert!(chosen != baseline);
+        let retry = match key {
+            CommitKey::Enter => editor.enter().0,
+            CommitKey::Character => {
+                let request = editor.key_request(Key {
+                    text: "k".into(),
+                    ..Default::default()
+                });
+                editor.seq += 1;
+                let before = worker_calls();
+                let reply = editor.response(request.clone());
+                assert_eq!(worker_calls() - before, 2);
+                assert!(surface(reply.preedit.as_ref().unwrap()) == "ｋ");
+                request
+            }
+        };
+        let reply = editor.last.clone();
+        assert!(reply.consumed && reply.event_seq == editor.seq);
+        assert!(
+            reply
+                .commit
+                .as_ref()
+                .is_some_and(|c| !c.synthetic && c.value == chosen)
+        );
         let before = worker_calls();
-        assert!(editor.response(retry.clone()) == committed);
+        assert!(editor.response(retry.clone()) == reply);
         assert_eq!(worker_calls(), before);
-        if applied {
-            editor.acknowledge(true);
-            assert!(editor.response(retry) == committed);
-            assert_eq!(worker_calls(), before);
-        } else {
-            let reject = Request {
-                body: Some(request::Body::Ack(Ack {
-                    revision: committed.revision,
-                    event_seq: committed.event_seq,
-                    applied: false,
-                })),
-            };
-            assert_eq!(
-                editor.engine.handle(editor.id, reject),
-                Err(failure::Code::Unavailable)
-            );
-            // Revert, ResetContext and DeleteSession.
-            assert_eq!(worker_calls() - before, 3);
+        learning.flush().unwrap();
+        assert_eq!(learning.read(|s| s.records().count()), Some(0));
+        match outcome {
+            Outcome::Reject => {
+                let reject = Request {
+                    body: Some(request::Body::Ack(Ack {
+                        revision: reply.revision,
+                        event_seq: reply.event_seq,
+                        applied: false,
+                    })),
+                };
+                assert_eq!(
+                    editor.engine.handle(editor.id, reject),
+                    Err(failure::Code::Unavailable)
+                );
+                // Revert, ResetContext and DeleteSession, plus one Revert for a new reading.
+                let extra = usize::from(matches!(key, CommitKey::Character));
+                assert_eq!(worker_calls() - before, 3 + extra);
+            }
+            Outcome::Disconnect => editor.engine.close(editor.id),
+            Outcome::Reset => {
+                let reset = Request {
+                    body: Some(request::Body::Reset(Reset { context: 2 })),
+                };
+                let reset = editor.engine.handle(editor.id, reset).unwrap().unwrap();
+                assert!(matches!(reset.body, Some(response::Body::Ack(true))));
+            }
+            Outcome::Apply => {
+                editor.acknowledge(true);
+                assert!(editor.response(retry) == reply);
+                editor.acknowledge(true);
+                assert_eq!(worker_calls(), before);
+                if matches!(key, CommitKey::Character) {
+                    editor.key("a", SpecialKey::None);
+                    assert!(editor.last.commit.is_none());
+                    assert!(surface(editor.last.preedit.as_ref().unwrap()) == "か");
+                }
+            }
         }
+        let applied = outcome == Outcome::Apply;
         learning.flush().unwrap();
         assert_eq!(
-            learning.read(|store| store.records().count()),
-            Some(usize::from(applied))
+            learning.read(|s| s.records().map(|r| r.selection_count).sum::<u32>()),
+            Some(u32::from(applied))
         );
         editor.engine.sync().unwrap();
         drop(editor);
 
+        // Reopen only Mozc's history so Kanade's preference cannot mask the result.
+        let fresh = LearningService::start(
+            temp.path().join("fresh.json"),
+            temp.path().join("absent.hsd"),
+        )
+        .unwrap();
         let mut reopened =
-            Editor::with_version(&temp.path().join("mozc"), learning, SUGGESTION_VERSION);
+            Editor::with_version(&temp.path().join("mozc"), fresh, SUGGESTION_VERSION);
         reopened.engine.configure(history_only);
         for ch in "kami".chars() {
             reopened.key(&ch.to_string(), SpecialKey::None);
@@ -616,7 +696,13 @@ fn enter_after_navigation_retries_once_and_rolls_back_a_rejected_edit() {
         let recorded = reopened.last.candidates.as_ref().is_some_and(|page| {
             page.suggestion && page.items.iter().any(|item| item.value == chosen)
         });
-        assert_eq!(recorded, applied);
+        assert_eq!(recorded, applied, "{outcome:?}");
+        reopened.key("", SpecialKey::Space);
+        let first = surface(reopened.last.preedit.as_ref().unwrap());
+        assert!(
+            first == if applied { chosen } else { baseline },
+            "{outcome:?}"
+        );
     }
 }
 

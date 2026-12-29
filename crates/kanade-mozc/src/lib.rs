@@ -1752,6 +1752,12 @@ impl ConversionEngine for Mozc {
         Ok(())
     }
     fn undo_learning(&mut self, id: SessionId) -> Result<()> {
+        // 未確定文字があるときの REVERT はその読みを消すだけ。
+        // 入力待ちに戻してから、反映されなかった確定の学習を戻す。
+        let session = self.sessions.get(&id).ok_or(Error::Protocol)?;
+        if !session.last.preedit.segments.is_empty() {
+            self.command(Step::Revert, id, SessionOp::Revert, None)?;
+        }
         self.command(Step::Revert, id, SessionOp::Revert, None)?;
         Ok(())
     }

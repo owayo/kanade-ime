@@ -185,10 +185,26 @@ impl<C: ConversionEngine> Engine<C> {
         if !was_composing && frontend::is_plain_space(input) && !self.input.fullwidth_idle_space() {
             return Ok(Snapshot::default());
         }
+        if session.snapshot.converting
+            && !input.text.is_empty()
+            && input.modifiers & !MOD_SHIFT == 0
+            && (session.snapshot.synthetic_preview || self.starts_next_reading(input))
+        {
+            return self.continue_conversion(session, input);
+        }
         let snapshot = self.dispatch_key(session, input, &session.preceding)?;
         // Segment movement/resizing and cancellation end a synthetic preview.
         session.preview_base = None;
         Ok(snapshot)
+    }
+
+    fn starts_next_reading(&self, input: &Key) -> bool {
+        if self.configured_keypad(input) {
+            // テンキーの直接入力は Mozc が変換と一緒に確定し、次の読みを残さない。
+            return self.input.numpad != kanade_mozc::NumpadCharacterForm::DirectInput;
+        }
+        // Kanade の表示範囲外の数字も Mozc の候補選択に使われる。
+        !matches!(input.text.as_bytes(), [b'1'..=b'9'])
     }
 
     fn commit_punctuation(

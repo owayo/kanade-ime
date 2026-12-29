@@ -622,7 +622,18 @@ mod tests {
             unreachable!()
         }
         fn submit(&mut self, _: SessionId) -> Result<Snapshot> {
-            unreachable!()
+            // The live session submits its conversion before handling a
+            // printable key while the previous search is still blocked.
+            let segments = self.snapshot().preedit.segments;
+            Ok(Snapshot {
+                consumed: true,
+                commit: Some(ipc::Commit {
+                    reading: segments.iter().map(|s| s.reading.as_str()).collect(),
+                    value: segments.iter().map(|s| s.value.as_str()).collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
         }
         fn undo_learning(&mut self, _: SessionId) -> Result<()> {
             unreachable!()

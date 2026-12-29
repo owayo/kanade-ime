@@ -998,19 +998,12 @@ impl<C: ConversionEngine> Engine<C> {
         session: &mut Session,
         key: &Key,
     ) -> Result<Option<Snapshot>, Code> {
-        if !session.snapshot.converting || session.choices.is_empty() {
-            return Ok(None);
-        }
-        if key.modifiers != 0 && !(key.modifiers == MOD_SHIFT && key.special().is_conversion_key())
+        if !session.snapshot.converting
+            || session.choices.is_empty()
+            || (key.modifiers != 0
+                && !(key.modifiers == MOD_SHIFT && key.special().is_conversion_key()))
         {
-            return if session.snapshot.synthetic_preview
-                && !key.text.is_empty()
-                && key.modifiers & (MOD_CONTROL | MOD_ALT | MOD_META) == 0
-            {
-                self.continue_preview(session, key).map(Some)
-            } else {
-                Ok(None)
-            };
+            return Ok(None);
         }
         let digit = key
             .text
@@ -1051,9 +1044,6 @@ impl<C: ConversionEngine> Engine<C> {
                     };
                     (slot, false)
                 }
-                _ if !key.text.is_empty() && session.snapshot.synthetic_preview => {
-                    return self.continue_preview(session, key).map(Some);
-                }
                 _ => return Ok(None),
             }
         };
@@ -1081,11 +1071,21 @@ impl<C: ConversionEngine> Engine<C> {
         self.choose(session, &choice, true)
     }
 
-    fn continue_preview(&mut self, session: &mut Session, key: &Key) -> Result<Snapshot, Code> {
-        let mut committed = self
-            .submit_choice(session)?
-            .commit
-            .ok_or(Code::Unavailable)?;
+    pub(super) fn continue_conversion(
+        &mut self,
+        session: &mut Session,
+        key: &Key,
+    ) -> Result<Snapshot, Code> {
+        // Mozc は次の読みを始めるとき、直前の文脈に確定表記が含まれないと
+        // 学習の取り消しに必要な履歴を捨てる。文書への反映は一度だけ行う。
+        let submitted = if session.snapshot.synthetic_preview {
+            self.submit_choice(session)?
+        } else {
+            self.backend
+                .submit(session.id)
+                .map_err(|_| Code::Unavailable)?
+        };
+        let mut committed = submitted.commit.ok_or(Code::Unavailable)?;
         if self.input.numpad == kanade_mozc::NumpadCharacterForm::DirectInput
             && frontend::is_keypad_character(key)
         {
@@ -1094,7 +1094,6 @@ impl<C: ConversionEngine> Engine<C> {
             committed.value.push_str(&key.text);
             committed.reading.push_str(&key.text);
             committed.transient = true;
-            session.automatic = false;
             return Ok(Snapshot {
                 consumed: true,
                 commit: Some(committed),
@@ -1113,9 +1112,14 @@ impl<C: ConversionEngine> Engine<C> {
                 context.drain(..start);
             }
         }
-        let mut next = self.dispatch_key(session, key, &context)?;
+        let mut next = self.dispatch_key(session, key, &context).inspect_err(|_| {
+            // ACK を待つ前に失敗した場合も、先に確定した変換を取り消す。
+            if submitted.undo_mozc_commit && self.backend.healthy() {
+                let _ = self.backend.undo_learning(session.id);
+            }
+        })?;
+        next.undo_mozc_commit |= submitted.undo_mozc_commit;
         next.commit = Some(append_commit(committed, next.commit.take()));
-        session.automatic = false;
         Ok(next)
     }
     pub(super) fn delete_selected_history(
