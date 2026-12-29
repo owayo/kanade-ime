@@ -274,6 +274,8 @@ fn frozen_order_follows_surfaces_and_keeps_current_annotations() {
     let snapshot = conversion(&[("こうせい", "構成")], &["構成", "校正", "更生", "厚生"]);
     let mut choices = mozc_choices(&snapshot, usize::MAX);
     let mut frozen = refine::Frozen::capture(&snapshot, &choices).unwrap();
+    assert!(frozen.restore(&snapshot, &mut choices));
+    assert_eq!(choices[0].value, "構成");
     frozen.hint = Some("更生".into());
     choices.rotate_left(1);
     choices[0].annotation = "辞書".into();

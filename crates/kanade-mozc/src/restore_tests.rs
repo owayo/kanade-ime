@@ -133,8 +133,23 @@ fn search(worker: &mut Mozc, whole: &str, cuts: &[(&str, &str)], previous: bool)
 }
 
 #[test]
+#[ignore = "requires the locked worker; make contract"]
+fn probe_restoration_converts_the_same_reading_without_predictions() {
+    let profile = tempfile::tempdir().unwrap();
+    let mut worker = Mozc::start_probe(&default_worker(), profile.path()).unwrap();
+    worker.set_privacy(Privacy::Normal).unwrap();
+    assert!(worker.suggestion_sources().is_none());
+    for previous in [false, true] {
+        // One conversion in each mode. No cut or time limit affects the assertions.
+        let result = search(&mut worker, "にほんご", &[], previous);
+        assert_eq!(result.restores, 1);
+        assert_eq!(result.predictions, usize::from(previous));
+    }
+}
+
+#[test]
 #[ignore = "worker benchmark; run in release mode with --ignored --nocapture"]
-fn measure_probe_restoration() {
+fn benchmark_probe_restoration() {
     let profile = tempfile::tempdir().unwrap();
     let mut worker = Mozc::start_probe(&default_worker(), profile.path()).unwrap();
     worker.set_privacy(Privacy::Normal).unwrap();

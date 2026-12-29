@@ -7,7 +7,7 @@ exclude = ["third_party/mozc", "artifacts/analyzer-source"]
 [workspace.package]
 version = "26.12.107"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100.1"
 license = "MIT"
 repository = "https://github.com/owayo/kanade-ime"
 

@@ -59,6 +59,23 @@ checksum = "sha256:19ec714cfaae7bffbf9379c4f19cf7f7b22fce7f2573950f6815cb0da977e
 url = "https://github.com/bazelbuild/bazelisk/releases/download/v1.31.0/bazelisk-windows-amd64.exe"
 url_api = "https://api.github.com/repos/bazelbuild/bazelisk/releases/assets/796372387"
 
+[[tools.cargo-deny]]
+version = "0.22.3"
+backend = "aqua:EmbarkStudios/cargo-deny"
+specifiers = ["0.22.3"]
+
+[tools.cargo-deny."platforms.linux-x64"]
+checksum = "sha256:f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
+checksum_source = "mise-versions"
+url = "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz"
+url_api = "https://api.github.com/repos/EmbarkStudios/cargo-deny/releases/assets/826466119"
+
+[tools.cargo-deny."platforms.windows-x64"]
+checksum = "sha256:244ce1116e926a0c16dec32fffcaac92f6580c14768c8609c3be6861291d724c"
+checksum_source = "mise-versions"
+url = "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-pc-windows-msvc.tar.gz"
+url_api = "https://api.github.com/repos/EmbarkStudios/cargo-deny/releases/assets/826474249"
+
 [[tools."cargo:owayo/astro-sight"]]
 version = "rev:429f894188842b0ba183db766793d4aafca19e12"
 backend = "cargo:owayo/astro-sight"

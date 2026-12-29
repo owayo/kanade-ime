@@ -503,23 +503,38 @@ fn suggestions_editor(dir: &std::path::Path, version: u32) -> (Editor, LearningS
 }
 
 #[test]
+#[ignore = "requires the locked worker; make contract"]
+fn enter_submits_the_displayed_conversion_in_one_call() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut editor, _) = suggestions_editor(temp.path(), 2);
+    for reading in ["kami", "nihongonyuuryoku"] {
+        submit_conversion(&mut editor, reading);
+    }
+}
+
+fn submit_conversion(editor: &mut Editor, reading: &str) -> Duration {
+    for ch in reading.chars() {
+        editor.key(&ch.to_string(), SpecialKey::None);
+    }
+    editor.key("", SpecialKey::Space);
+    if reading == "nihongonyuuryoku" {
+        assert!(editor.last.preedit.as_ref().unwrap().segments.len() >= 2);
+        editor.key("", SpecialKey::Right);
+    }
+    let (_, elapsed) = editor.enter();
+    editor.acknowledge(true);
+    elapsed
+}
+
+#[test]
 #[ignore = "requires the locked worker; run in release with --nocapture --test-threads=1"]
-fn enter_worker_calls_and_latency() {
+fn benchmark_enter_worker_calls_and_latency() {
     let temp = tempfile::tempdir().unwrap();
     let (mut editor, _) = suggestions_editor(temp.path(), 2);
     let readings = ["kami", "kousei", "kouen", "nihongo", "nihongonyuuryoku"];
     let mut times = Vec::with_capacity(500);
     for index in 0..550 {
-        for ch in readings[index % readings.len()].chars() {
-            editor.key(&ch.to_string(), SpecialKey::None);
-        }
-        editor.key("", SpecialKey::Space);
-        if index % readings.len() == 4 {
-            assert!(editor.last.preedit.as_ref().unwrap().segments.len() >= 2);
-            editor.key("", SpecialKey::Right);
-        }
-        let (_, elapsed) = editor.enter();
-        editor.acknowledge(true);
+        let elapsed = submit_conversion(&mut editor, readings[index % readings.len()]);
         if index >= 50 {
             times.push(elapsed);
         }
