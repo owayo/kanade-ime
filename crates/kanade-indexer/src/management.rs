@@ -1,9 +1,9 @@
 //! Revision-bound management of existing approvals. New directories must be
 //! approved separately; application scopes change only through an explicit edit.
 use crate::{Registry, storage_lock, valid_id};
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -169,6 +169,39 @@ fn storage_error(error: anyhow::Error) -> EditError {
     }
 }
 pub fn apply(data: &Path, edit: Edit) -> std::result::Result<Outcome, EditError> {
+    let (listing, cleanup) = apply_edit(data, edit)?;
+    Ok(Outcome {
+        listing,
+        cleanup_complete: cleanup.is_ok(),
+    })
+}
+
+/// A failed cleanup never rolls back revocation. The CLI can retry it without
+/// touching the registry or requiring another approval.
+pub fn remove_project(data: &Path, id: &str) -> Result<()> {
+    ensure!(valid_id(id), "invalid project ID");
+    let registry = Registry::load(data)?;
+    let result = if let Some(project) = registry.projects.iter().find(|p| p.id == id) {
+        let edit = Edit {
+            revision: registry.revision,
+            id: id.into(),
+            approval: project.approval,
+            operation: Operation::Revoke,
+        };
+        apply_edit(data, edit)?.1
+    } else {
+        let _lock = storage_lock(data, "registry")?;
+        cleanup(data, id, &Registry::load(data)?, None)
+    };
+    result.with_context(|| {
+        format!(
+            "project dictionary cleanup incomplete at {}",
+            data.join(id).display()
+        )
+    })
+}
+
+fn apply_edit(data: &Path, edit: Edit) -> Result<(Listing, Result<()>), EditError> {
     if !valid_id(&edit.id) {
         return Err(EditError::Invalid);
     }
@@ -184,8 +217,7 @@ pub fn apply(data: &Path, edit: Edit) -> std::result::Result<Outcome, EditError>
     if registry.projects[position].approval != edit.approval {
         return Err(EditError::Stale);
     }
-    let protected = registry.projects[position].root.clone();
-    let revoke = matches!(edit.operation, Operation::Revoke);
+    let mut revoked = None;
     match edit.operation {
         Operation::SetEnabled { enabled } => registry.projects[position].enabled = enabled,
         Operation::SetApps { apps } => {
@@ -218,54 +250,77 @@ pub fn apply(data: &Path, edit: Edit) -> std::result::Result<Outcome, EditError>
             registry.projects[position].monitoring = enabled;
         }
         Operation::Revoke => {
-            registry.projects.remove(position);
+            revoked = Some(registry.projects.remove(position));
         }
     }
-    // save compares the revision again under the writer lock, preventing a race
-    // with CLI changes or another settings window.
-    registry.save(data).map_err(storage_error)?;
-    let cleanup_complete = !revoke || cleanup(data, &edit.id, &[protected]).unwrap_or(false);
-    Ok(Outcome {
-        listing: Listing::from(&registry),
-        cleanup_complete,
-    })
+    // Recheck the revision under the writer lock. Keep it through cleanup so
+    // another remove cannot begin a retry before the source checks finish.
+    let lock = storage_lock(data, "registry").map_err(storage_error)?;
+    registry.save_locked(data, &lock).map_err(storage_error)?;
+    let result = revoked.map_or(Ok(()), |project| {
+        cleanup(data, &edit.id, &registry, Some(&project.root))
+    });
+    Ok((Listing::from(&registry), result))
 }
 
-pub(crate) fn cleanup(data: &Path, id: &str, removed_roots: &[PathBuf]) -> Result<bool> {
-    let _lock = storage_lock(data, "registry")?;
-    let registry = Registry::load(data)?;
-    if registry.storage_in_use(data, id)? {
-        return Ok(false);
-    }
+fn cleanup(data: &Path, id: &str, registry: &Registry, removed_root: Option<&Path>) -> Result<()> {
     let folder = data.join(id);
-    if !folder.try_exists()? {
-        return Ok(true);
-    }
-    if !std::fs::symlink_metadata(&folder)?.is_dir() {
-        return Ok(false);
-    }
+    let metadata = match folder.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(metadata.is_dir(), "expected an ordinary directory");
     let resolved = folder.canonicalize()?;
-    // Even an invalid legacy approval must never turn revocation into source
-    // deletion. Generation cleanup is secondary to durable revocation.
-    for root in removed_roots
-        .iter()
-        .chain(registry.projects.iter().map(|p| &p.root))
+    let check_source = |root: &Path| -> Result<()> {
+        let root = root
+            .canonicalize()
+            .context("cannot verify source directory")?;
+        ensure!(
+            !root.starts_with(&resolved) && !resolved.starts_with(&root),
+            "dictionary overlaps a source directory"
+        );
+        Ok(())
+    };
+    // A legacy source may itself be the dictionary directory. Preserve this
+    // protection across retries without keeping the revoked source path.
+    let protected = data.join(".locks").join(format!("protected-{id}.json"));
+    if let Some(root) = removed_root
+        && let Err(error) = check_source(root)
     {
-        let Ok(root) = root.canonicalize() else {
-            return Ok(false);
-        };
-        if root.starts_with(&resolved) || resolved.starts_with(&root) {
-            return Ok(false);
-        }
+        crate::write_json(&protected, &crate::directory_binding(&resolved)?)?;
+        return Err(error);
     }
+    if protected.try_exists()? {
+        let binding = crate::read_json::<String>(&protected)?;
+        ensure!(
+            crate::directory_binding(&resolved)? != binding,
+            "possible overlap with a revoked source directory"
+        );
+        std::fs::remove_file(protected)?;
+    }
+    ensure!(
+        !registry.storage_in_use(data, id)?,
+        "storage is still in use by an approved project"
+    );
+    for project in &registry.projects {
+        check_source(&project.root)?;
+    }
+    let mut generated = Vec::new();
     for entry in std::fs::read_dir(&folder)? {
         let entry = entry?;
-        if !entry.file_type()?.is_file() || !generated_filename(&entry.file_name()) {
-            return Ok(false);
-        }
+        ensure!(
+            entry.file_type()?.is_file() && generated_filename(&entry.file_name()),
+            "unrecognized files in dictionary directory"
+        );
+        generated.push(entry.path());
     }
-    std::fs::remove_dir_all(folder)?;
-    Ok(true)
+    // A file appearing after validation must not be swept up recursively.
+    for file in generated {
+        std::fs::remove_file(file)?;
+    }
+    std::fs::remove_dir(folder)?;
+    Ok(())
 }
 
 fn generated_filename(name: &std::ffi::OsStr) -> bool {
@@ -372,8 +427,13 @@ mod tests {
         let outcome = apply(&data, edit(&registry, Operation::Revoke)).unwrap();
         assert!(!outcome.cleanup_complete && outcome.listing.projects.is_empty());
         assert!(folder.join("source.rs").is_file());
-        crate::remove_project(&data, "sample").unwrap();
+        assert!(crate::remove_project(&data, "sample").is_err());
         assert!(folder.join("source.rs").is_file());
+        // A second invocation must not forget the overlap even when the
+        // source contains nothing but a file named like a generated one.
+        std::fs::rename(folder.join("source.rs"), folder.join("current.json")).unwrap();
+        assert!(crate::remove_project(&data, "sample").is_err());
+        assert!(folder.join("current.json").is_file());
     }
     #[test]
     fn invalid_actions_and_ids_leave_the_registry_unchanged() {

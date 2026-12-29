@@ -10,6 +10,169 @@ fn command(data: &Path, args: &[&str]) -> Output {
         .output()
         .unwrap()
 }
+
+#[test]
+fn approval_rejects_storage_ancestors_and_descendants_without_saving() {
+    use kanade_indexer::workflow::{ApprovalRequest, Service};
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let projects = data.join("kanade/projects");
+    let file = projects.join("registry.json");
+    // The CLI must also check the first approval, before storage exists.
+    let approve = |root: &Path| {
+        command(
+            &data,
+            &["approve", "sample", root.to_str().unwrap(), "editor"],
+        )
+    };
+    assert!(!approve(temp.path()).status.success());
+    assert!(!file.exists());
+
+    let service = Service::start(projects.clone(), temp.path().join("missing"), || true).unwrap();
+    let child = projects.join("child");
+    std::fs::create_dir(&child).unwrap();
+    for root in [temp.path(), &projects, &child] {
+        assert!(
+            service
+                .prepare(ApprovalRequest {
+                    revision: 0,
+                    id: "sample".into(),
+                    root: root.to_owned(),
+                    apps: vec!["editor".into()],
+                })
+                .is_err()
+        );
+        assert!(!approve(root).status.success());
+        assert!(!file.exists());
+    }
+}
+
+#[test]
+fn reading_rejects_control_characters_but_legacy_overrides_can_be_cleared() {
+    use kanade_indexer::{
+        Registry,
+        management::ScopeQuery,
+        overrides::{Query, page},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let projects = data.join("kanade/projects");
+    let root = temp.path().join("source");
+    std::fs::create_dir(&root).unwrap();
+    assert!(
+        command(
+            &data,
+            &["approve", "sample", root.to_str().unwrap(), "editor"]
+        )
+        .status
+        .success()
+    );
+    let file = projects.join("registry.json");
+    let original = std::fs::read(&file).unwrap();
+    let key = "A\u{7f}B";
+    assert!(
+        !command(&data, &["reading", "sample", key, "ヨミ"])
+            .status
+            .success()
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+
+    let mut registry = Registry::load(&projects).unwrap();
+    registry.projects[0]
+        .readings
+        .insert(key.into(), "ヨミ".into());
+    registry.save(&projects).unwrap();
+    assert!(
+        command(&data, &["clear-reading", "sample", key])
+            .status
+            .success()
+    );
+    let query = Query {
+        scope: ScopeQuery {
+            revision: registry.revision + 1,
+            id: "sample".into(),
+            approval: registry.projects[0].approval,
+        },
+        offset: 0,
+    };
+    assert_eq!(page(&projects, query).unwrap().total, 0);
+}
+
+#[test]
+fn remove_reports_incomplete_cleanup_and_retries_without_changing_the_registry() {
+    use kanade_indexer::Registry;
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let projects = data.join("kanade/projects");
+    let root = temp.path().join("source");
+    std::fs::create_dir(&root).unwrap();
+    assert!(
+        command(
+            &data,
+            &["approve", "sample", root.to_str().unwrap(), "editor"]
+        )
+        .status
+        .success()
+    );
+    let folder = projects.join("sample");
+    std::fs::create_dir(&folder).unwrap();
+    let unknown = folder.join("unrelated");
+    std::fs::write(&unknown, "keep").unwrap();
+    let generation = folder.join("generation-1.json");
+    std::fs::write(&generation, "fixture").unwrap();
+    let remove = || command(&data, &["remove", "sample"]);
+    let rejected = remove();
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    let message = String::from_utf8_lossy(&rejected.stderr);
+    assert!(message.contains(&folder.display().to_string()));
+    assert!(message.contains("unrecognized"));
+    assert!(Registry::load(&projects).unwrap().projects.is_empty());
+    let file = projects.join("registry.json");
+    let revoked = std::fs::read(&file).unwrap();
+    assert!(!remove().status.success());
+    assert!(generation.is_file() && unknown.is_file());
+    std::fs::remove_file(unknown).unwrap();
+    assert!(remove().status.success());
+    assert!(!folder.exists());
+    assert!(root.is_dir());
+    assert_eq!(std::fs::read(file).unwrap(), revoked);
+}
+
+#[test]
+#[ignore = "requires extended astro-sight; set KANADE_ASTRO_SIGHT"]
+fn failed_pruning_warns_without_failing_the_published_index() {
+    use kanade_indexer::{Catalog, read_json};
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let projects = data.join("kanade/projects");
+    let root = temp.path().join("source");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("one.rs"), "pub struct CacheRequest;\n").unwrap();
+    assert!(
+        command(
+            &data,
+            &["approve", "sample", root.to_str().unwrap(), "editor"]
+        )
+        .status
+        .success()
+    );
+    let folder = projects.join("sample");
+    let blocked = folder.join("generation-1.json");
+    std::fs::create_dir_all(&blocked).unwrap();
+    std::fs::write(folder.join("current.json"), "2").unwrap();
+    let result = command(&data, &["index", "sample"]);
+    assert!(result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("warning"));
+    assert!(blocked.is_dir());
+    assert_eq!(read_json::<u64>(&folder.join("current.json")).unwrap(), 3);
+    assert_eq!(
+        Catalog::load(&projects)
+            .unwrap()
+            .lookup("editor", "キャッシュリクエスト"),
+        ["CacheRequest"]
+    );
+}
 #[test]
 fn both_approval_paths_reserve_disabled_project_ids_before_indexing() {
     use kanade_indexer::workflow::{ApprovalRequest, Service};

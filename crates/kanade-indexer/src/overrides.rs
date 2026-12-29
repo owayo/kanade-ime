@@ -32,11 +32,15 @@ pub struct Edit {
 }
 impl Edit {
     pub fn valid(&self) -> bool {
-        valid_term(&Term {
-            value: self.identifier.clone(),
-            reading: self.reading.clone().unwrap_or_else(|| "ア".into()),
-        }) && !self.identifier.chars().any(char::is_control)
+        valid_reading(&self.identifier, self.reading.as_deref().unwrap_or("ア"))
     }
+}
+fn valid_reading(identifier: &str, reading: &str) -> bool {
+    !identifier.chars().any(char::is_control)
+        && valid_term(&Term {
+            value: identifier.into(),
+            reading: reading.into(),
+        })
 }
 fn project<'a>(registry: &'a Registry, query: &ScopeQuery) -> Result<&'a Project> {
     ensure!(registry.revision == query.revision, "project changed");
@@ -60,10 +64,9 @@ pub fn page(data: &Path, query: Query) -> Result<Page> {
         })
         .collect();
     ensure!(
-        entries.iter().all(|entry| valid_term(&Term {
-            value: entry.identifier.clone(),
-            reading: entry.reading.clone()
-        }) && !entry.identifier.chars().any(char::is_control)),
+        entries
+            .iter()
+            .all(|entry| valid_reading(&entry.identifier, &entry.reading)),
         "invalid stored reading"
     );
     Ok(Page {
@@ -81,6 +84,7 @@ pub(crate) fn apply(data: &Path, edit: Edit) -> Result<(Project, u64)> {
     );
     let mut registry = Registry::load(data)?;
     let snapshot = project(&registry, &edit.query)?;
+    registry.ensure_exclusive_storage(data, &edit.query.id)?;
     ensure!(snapshot.enabled, "project disabled");
     if let Some(binding) = &snapshot.directory_binding {
         ensure!(

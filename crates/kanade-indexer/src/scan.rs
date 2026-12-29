@@ -164,9 +164,27 @@ fn regular_file(root: &Path, relative: &Path) -> bool {
     false
 }
 
+pub(crate) struct PublishedIndex {
+    pub terms: usize,
+    pub generation: u64,
+    pub cleanup_complete: bool,
+}
+
+impl PublishedIndex {
+    pub(crate) fn report_terms(self) -> usize {
+        if !self.cleanup_complete {
+            let _ = writeln!(
+                std::io::stderr(),
+                "warning: index published, but old generation cleanup was incomplete"
+            );
+        }
+        self.terms
+    }
+}
+
 pub fn index(data: &Path, id: &str, binary: &Path, changed: Option<Vec<String>>) -> Result<usize> {
     let update = changed.map_or(Update::Full, Update::Manual);
-    index_inner(data, id, binary, update, None, None).map(|(count, _)| count)
+    index_inner(data, id, binary, update, None, None).map(PublishedIndex::report_terms)
 }
 pub(crate) fn index_bound(
     data: &Path,
@@ -174,7 +192,7 @@ pub(crate) fn index_bound(
     binary: &Path,
     control: &crate::workflow::Control,
     update: Update,
-) -> Result<(usize, u64)> {
+) -> Result<PublishedIndex> {
     index_inner(
         data,
         &project.id,
@@ -191,7 +209,7 @@ fn index_inner(
     update: Update,
     expected: Option<&Project>,
     control: Option<&crate::workflow::Control>,
-) -> Result<(usize, u64)> {
+) -> Result<PublishedIndex> {
     ensure!(valid_id(id), "invalid project ID");
     let _index_lock = storage_lock(data, &format!("index-{id}"))?;
     let registry = Registry::load(data)?;
@@ -342,7 +360,7 @@ fn publish(
         snapshot: generation,
         readings_digest: readings_digest(project)?,
     };
-    publish_controlled(data, project, identity, previous, indexed, None).map(|(count, _)| count)
+    publish_controlled(data, project, identity, previous, indexed, None).map(|p| p.terms)
 }
 fn publish_controlled(
     data: &Path,
@@ -351,7 +369,7 @@ fn publish_controlled(
     previous: u64,
     mut indexed: IndexedGeneration,
     control: Option<&crate::workflow::Control>,
-) -> Result<(usize, u64)> {
+) -> Result<PublishedIndex> {
     let count = indexed.snapshot.files.values().map(Vec::len).sum();
     ensure!(count <= MAX_IDENTIFIERS, "too many identifiers");
     let _registry_lock = storage_lock(data, "registry")?;
@@ -370,8 +388,23 @@ fn publish_controlled(
     indexed.snapshot.approval = project.approval;
     write_json(&folder.join(format!("generation-{number}.json")), &indexed)?;
     write_json(&folder.join("current.json"), &number)?;
-    // Old immutable generations stay valid until the new pointer is durable.
-    for entry in std::fs::read_dir(&folder)?.flatten() {
+    // Once the pointer is durable, cleanup cannot undo publication.
+    Ok(PublishedIndex {
+        terms: count,
+        generation: number,
+        cleanup_complete: prune_generations(&folder, previous),
+    })
+}
+fn prune_generations(folder: &Path, previous: u64) -> bool {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return false;
+    };
+    let mut complete = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
         let name = entry.file_name();
         let old = name
             .to_str()
@@ -379,10 +412,10 @@ fn publish_controlled(
             .and_then(|s| s.strip_suffix(".json"))
             .and_then(|s| s.parse::<u64>().ok());
         if old.is_some_and(|old| old < previous) {
-            let _ = std::fs::remove_file(entry.path());
+            complete &= std::fs::remove_file(entry.path()).is_ok();
         }
     }
-    Ok((count, number))
+    complete
 }
 fn identifier_reading(
     name: &str,
@@ -552,14 +585,15 @@ mod tests {
             RPC_COUNT.set(0);
             let cpu = cpu_time();
             let start = Instant::now();
-            let (_, generation) = index_bound(
+            let generation = index_bound(
                 &data,
                 &project,
                 &analyzer,
                 &crate::workflow::Control::new(),
                 update,
             )
-            .unwrap();
+            .unwrap()
+            .generation;
             let elapsed = start.elapsed();
             let cpu = cpu_time() - cpu;
             let (files, processes) = (FILE_COUNT.get(), RPC_COUNT.get());
@@ -710,7 +744,7 @@ mod tests {
                 assert_eq!(result.cleanup_complete, !shared);
                 (&second, &first)
             } else {
-                remove_project(&data, &first.id).unwrap();
+                assert_eq!(remove_project(&data, &first.id).is_err(), shared);
                 (&first, &second)
             };
             assert_eq!(data.join(&removed.id).exists(), shared);

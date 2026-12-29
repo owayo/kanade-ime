@@ -11,6 +11,7 @@ use std::{
     sync::Arc,
 };
 pub mod management;
+pub use management::remove_project;
 pub mod monitor;
 pub mod overrides;
 mod readings;
@@ -214,7 +215,10 @@ impl Registry {
         Ok(registry)
     }
     pub fn save(&mut self, data: &Path) -> Result<()> {
-        let _lock = storage_lock(data, "registry")?;
+        let lock = storage_lock(data, "registry")?;
+        self.save_locked(data, &lock)
+    }
+    fn save_locked(&mut self, data: &Path, _lock: &StorageLock) -> Result<()> {
         let stored = Self::load(data)?;
         if stored.revision != self.revision {
             return Err(RegistryChanged.into());
@@ -288,25 +292,6 @@ fn storage_lock(data: &Path, name: &str) -> Result<StorageLock> {
         }
     }
     Ok(StorageLock(file))
-}
-pub fn remove_project(data: &Path, id: &str) -> Result<()> {
-    ensure!(valid_id(id), "invalid project ID");
-    let mut registry = Registry::load(data)?;
-    let removed_roots: Vec<_> = registry
-        .projects
-        .iter()
-        .filter(|p| p.id == id)
-        .map(|p| p.root.clone())
-        .collect();
-    if removed_roots.is_empty() {
-        return Ok(());
-    }
-    registry.projects.retain(|p| p.id != id);
-    registry.save(data)?;
-    // Revocation is durable before cleanup. A running scan rechecks it before publishing.
-    // Lock files live outside the removed folder and are never unlinked.
-    management::cleanup(data, id, &removed_roots)?;
-    Ok(())
 }
 struct RootIdentity {
     binding: String,
