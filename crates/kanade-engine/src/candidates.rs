@@ -960,6 +960,23 @@ impl<C: ConversionEngine> Engine<C> {
         }
         Ok(preview)
     }
+    pub(super) fn select_slot(
+        &mut self,
+        session: &mut Session,
+        slot: usize,
+        submit: bool,
+    ) -> Result<Snapshot, Code> {
+        let choice = session.choices.get(slot).cloned().ok_or(Code::Stale)?;
+        // 数字とクリックで確定するのは、選んだ候補が変換範囲全体を覆うときだけ。
+        // 全文候補の仮表示で文節が一つにまとまっていても元の文節数で判定する。
+        let base = session.preview_base.as_ref().unwrap_or(&session.snapshot);
+        let submit = submit && (choice.whole_reading || base.preedit.segments.len() == 1);
+        let snapshot = self.choose(session, &choice, submit)?;
+        remember_selection(session, &choice);
+        session.selected_choice = slot;
+        Ok(snapshot)
+    }
+
     pub(super) fn candidate_key(
         &mut self,
         session: &mut Session,
@@ -1004,7 +1021,7 @@ impl<C: ConversionEngine> Engine<C> {
             return Ok(Some(unchanged));
         } else {
             match SpecialKey::try_from(key.special).map_err(|_| Code::Invalid)? {
-                SpecialKey::Enter => (session.selected_choice, true),
+                SpecialKey::Enter => return self.submit_choice(session).map(Some),
                 SpecialKey::Space | SpecialKey::Down | SpecialKey::Up => {
                     let up = key.special() == SpecialKey::Up;
                     let Some(slot) = navigation_slot(session, up, self.settings.emoji_dictionary)
@@ -1019,37 +1036,33 @@ impl<C: ConversionEngine> Engine<C> {
                 _ => return Ok(None),
             }
         };
-        let choice = session.choices.get(slot).ok_or(Code::Stale)?;
-        if key.special == SpecialKey::Enter as i32
-            && key.text.is_empty()
-            && choice.source == CandidateSource::Mozc
+        let result = self.select_slot(session, slot, submit)?;
+        session.automatic = false;
+        Ok(Some(result))
+    }
+
+    // Enter は表示中の候補を確定するだけで、新たな選択として学習しない。
+    fn submit_choice(&mut self, session: &mut Session) -> Result<Snapshot, Code> {
+        let choice = session
+            .choices
+            .get(session.selected_choice)
+            .ok_or(Code::Stale)?;
+        if choice.source == CandidateSource::Mozc
             && !choice.transliteration
             && !session.snapshot.synthetic_preview
         {
             return self
                 .backend
                 .submit_selected(session.id, &session.snapshot, &choice.value)
-                .map(Some)
                 .map_err(|_| Code::Unavailable);
         }
         let choice = choice.clone();
-        let result = self.choose(session, &choice, submit)?;
-        // Enter は表示中の候補を確定するだけ。移動と数字で選んだ語は文書の反映通知まで保持する。
-        if key.special != SpecialKey::Enter as i32 {
-            remember_selection(session, &choice);
-            session.automatic = false;
-        }
-        session.selected_choice = slot;
-        Ok(Some(result))
+        self.choose(session, &choice, true)
     }
+
     fn continue_preview(&mut self, session: &mut Session, key: &Key) -> Result<Snapshot, Code> {
-        let choice = session
-            .choices
-            .get(session.selected_choice)
-            .cloned()
-            .ok_or(Code::Stale)?;
         let mut committed = self
-            .choose(session, &choice, true)?
+            .submit_choice(session)?
             .commit
             .ok_or(Code::Unavailable)?;
         if self.input.numpad == kanade_mozc::NumpadCharacterForm::DirectInput

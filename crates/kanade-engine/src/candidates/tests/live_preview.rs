@@ -315,12 +315,51 @@ fn a_separate_counter_survives_without_learning_and_explicit_preferences_win() {
         );
         let digits = page.items.iter().find(|item| item.value == "500").unwrap();
         assert_eq!(digits.source(), CandidateSource::Numeral);
-        let commit = editor
-            .press(&digits.number.to_string(), SpecialKey::None)
-            .commit
-            .unwrap();
+        let selected = editor.press(&digits.number.to_string(), SpecialKey::None);
+        assert!(selected.commit.is_none());
+        assert_eq!(surface(selected.preedit.as_ref().unwrap()), "500円");
+        let commit = editor.press("", SpecialKey::Enter).commit.unwrap();
         assert_eq!(commit.value, "500円");
         assert_eq!(commit.reading, "ごひゃくえん");
+    }
+}
+
+#[test]
+fn choosing_a_segment_from_a_whole_reading_preview_restores_the_conversion() {
+    for click in [true, false] {
+        let mut editor = LiveEditor::new(&[]);
+        editor.engine.set_date(dates::Date::new(2028, 2, 29));
+        editor.compose(conversion(
+            &[("こんげつ", "今月"), ("まつ", "末")],
+            &["末", "待つ"],
+        ));
+        editor.press("", SpecialKey::Space);
+        let preview = editor.press("", SpecialKey::Down);
+        assert_eq!(surface(preview.preedit.as_ref().unwrap()), "2028-02-29");
+        let page = preview.candidates.unwrap();
+        let item = page.items.iter().find(|item| item.value == "待つ").unwrap();
+        let selected = if click {
+            editor.send(Request {
+                body: Some(request::Body::Select(SelectRequest {
+                    revision: preview.revision,
+                    event_seq: preview.event_seq + 1,
+                    handle: item.handle,
+                    submit: true,
+                })),
+            })
+        } else {
+            editor.press(&item.number.to_string(), SpecialKey::None)
+        };
+        assert!(selected.commit.is_none());
+        assert_eq!(editor.engine.backend.submits, 0);
+        let preedit = selected.preedit.unwrap();
+        assert_eq!(surface(&preedit), "今月待つ");
+        assert!(preedit.segments[1].focused);
+        assert_eq!(
+            editor.press("", SpecialKey::Enter).commit.unwrap().value,
+            "今月待つ"
+        );
+        assert_eq!(editor.engine.backend.submits, 1);
     }
 }
 

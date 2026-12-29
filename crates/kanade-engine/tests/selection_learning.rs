@@ -483,7 +483,15 @@ fn a_multisegment_commit_records_only_the_explicitly_selected_term() {
     assert!(editor.last.preedit.as_ref().unwrap().segments.len() >= 2);
     editor.key("", SpecialKey::Right);
     let term = editor.last.candidates.as_ref().unwrap().items[2].clone();
-    editor.choose_third();
+    let click = editor.selection_request(term.handle.unwrap(), true);
+    editor.seq += 1;
+    let selected = editor.response(click.clone());
+    assert!(selected.commit.is_none());
+    assert_eq!(editor.response(click), selected);
+    editor.acknowledge(true);
+    editor.enter();
+    learning.flush().unwrap();
+    assert_eq!(learning.read(|s| s.records().count()), Some(0));
     editor.acknowledge(true);
     learning.flush().unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(1));

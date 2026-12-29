@@ -657,11 +657,7 @@ impl<C: ConversionEngine> Engine<C> {
             };
             self.apply_suggestion(session, action)?
         } else {
-            let choice = session.choices[slot].clone();
-            let snapshot = self.choose(session, &choice, select.submit)?;
-            candidates::remember_selection(session, &choice);
-            session.selected_choice = slot;
-            snapshot
+            self.select_slot(session, slot, select.submit)?
         };
         session.automatic = false;
         session.manual = snapshot.converting;
