@@ -1,7 +1,7 @@
 #![allow(non_snake_case)]
 use kanade_ipc::{
     self as ipc, Key, KeyReply, Preedit, Privacy, SpecialKey,
-    frontend::{Client, Document},
+    frontend::{Client, Document, PreviewPoll},
     windows::Pipe,
 };
 use std::{
@@ -385,10 +385,25 @@ impl Shared {
         context: &ITfContext,
         operation: impl FnOnce(&mut Client<SessionPipe>, &mut NativeDocument<'_>) -> R,
     ) -> Option<R> {
+        self.with_session(context, |mut client, doc| {
+            let result = operation(&mut client, doc);
+            Some((client, result))
+        })
+    }
+    // A synchronous TSF callback must own the client for the duration of a
+    // preview. Keep the same reentry guard until the host releases the lock.
+    fn with_session<R>(
+        self: &Rc<Self>,
+        context: &ITfContext,
+        operation: impl FnOnce(
+            Client<SessionPipe>,
+            &mut NativeDocument<'_>,
+        ) -> Option<(Client<SessionPipe>, R)>,
+    ) -> Option<R> {
         if self.editing.borrow().is_some() {
             return None;
         }
-        let mut client = self.client.try_borrow_mut().ok()?.take()?;
+        let client = self.client.try_borrow_mut().ok()?.take()?;
         let departure = self.departing.borrow().clone();
         let editing = Rc::new(Editing {
             context: context.clone(),
@@ -419,15 +434,18 @@ impl Shared {
             editing: &editing,
             shared: self.clone(),
         };
-        let result = operation(&mut client, &mut doc);
+        let (client, result) = operation(client, &mut doc).unzip();
+        if client.is_none() {
+            doc.end_owned(None);
+        }
         if !editing.leaving.get() && !self.pending.borrow().is_empty() && !self.focused(context) {
             editing.leaving.set(true);
         }
-        if editing.terminated.get() || client.edit_rejected() {
+        if editing.terminated.get() || client.as_ref().is_none_or(Client::edit_rejected) {
             drop(client);
             self.clear_composition();
         } else {
-            self.client.replace(Some(client));
+            self.client.replace(client);
         }
         if !self.japanese.get() {
             self.finish_document(&editing);
@@ -439,7 +457,7 @@ impl Shared {
         if !self.dispatching.get() {
             self.drain();
         }
-        Some(result)
+        result
     }
 
     fn finish_document(self: &Rc<Self>, editing: &Rc<Editing>) {
@@ -994,7 +1012,7 @@ impl Shared {
         let epoch = self.focus_epoch.get();
         let generation = self.composition_generation.get();
         let page = self.page.try_borrow().ok().map(|p| p.clone());
-        let Some(mut page) = page.filter(|p| p.poll_interval_ms().is_some()) else {
+        let Some(page) = page.filter(|p| p.poll_interval_ms().is_some()) else {
             self.stop_refinement();
             return;
         };
@@ -1031,11 +1049,7 @@ impl Shared {
             return;
         }
         let Some(field) = field else {
-            // The window has already stopped the timer on the final tick.
-            if expired && page.refinement_pending {
-                page.mark_refinement_timeout();
-                self.show(&page);
-            }
+            self.skip_poll(&page, expired);
             return;
         };
         self.field.set(field);
@@ -1052,27 +1066,69 @@ impl Shared {
             return;
         }
         if self
-            .with_client(&context, |client, doc| {
-                // Getting the document manager in with_client can reenter TSF.
-                if !current() || doc.editing.leaving.get() || doc.editing.terminated.get() {
-                    return;
+            .with_session(&context, |client, doc| {
+                if !current() || !doc.editing.active() {
+                    return Some((client, ()));
                 }
-                if page.live_delay_ms != 0 {
-                    doc.purpose = EditPurpose::LivePreview;
-                }
-                match client.poll_with_preview(&page, doc) {
-                    Ok(result) => {
-                        if let Some(update) = result.page_to_show(&page, expired) {
-                            self.show(&update);
-                        }
+                let (mut client, outcome) =
+                    doc.request_preview(client, &page, generation, expired)?;
+                if client.edit_rejected() {
+                    // A host can report a replacement only after releasing
+                    // the write lock. Recheck the mark in a fresh read session.
+                    if current()
+                        && doc.editing.active()
+                        && query_scope(
+                            Some(self),
+                            self.tid.get(),
+                            &context,
+                            FieldScope::Ordinary,
+                            ScopeRead::Conversion,
+                        ) == Some(FieldScope::Ordinary)
+                        && current()
+                        && doc.editing.active()
+                    {
+                        client.hold_rejected_preview(ipc::surface(&self.preedit.borrow()));
                     }
-                    Err(_) => self.hide(),
+                    if client.edit_rejected() {
+                        doc.end_owned(None);
+                    }
                 }
+                if self.field.get() == FieldScope::Bypass {
+                    doc.editing.terminated.set(true);
+                    self.suspend_secure();
+                } else if self.field.get() == FieldScope::Private
+                    || matches!(outcome, PreviewOutcome::Hide)
+                {
+                    self.hide();
+                } else if doc.editing.leaving.get() {
+                    // A queued selection on the departing field must still
+                    // match the page that the engine acknowledged.
+                    if let PreviewOutcome::Show(update) = outcome {
+                        self.page.replace(update);
+                    }
+                } else if current() && doc.editing.active() {
+                    match outcome {
+                        PreviewOutcome::Skipped => self.skip_poll(&page, expired),
+                        PreviewOutcome::Show(update) => self.show(&update),
+                        _ => {}
+                    }
+                }
+                Some((client, ()))
             })
             .is_none()
-            && expired
-            && page.refinement_pending
+            && current()
         {
+            self.skip_poll(&page, expired);
+        }
+    }
+    fn skip_poll(self: &Rc<Self>, page: &ipc::CandidatePage, expired: bool) {
+        // The window has already stopped a live or final refinement timer.
+        if page.live_delay_ms != 0 {
+            let mut page = page.clone();
+            page.live_delay_ms = 0;
+            self.show(&page);
+        } else if expired && page.refinement_pending {
+            let mut page = page.clone();
             page.mark_refinement_timeout();
             self.show(&page);
         }
@@ -1906,7 +1962,7 @@ fn is_enter(key: &Key) -> bool {
 enum EditPurpose {
     Key,
     QueuedEnter,
-    LivePreview,
+    Preview,
     Finish,
 }
 
@@ -1942,6 +1998,35 @@ impl Editing {
 }
 
 impl NativeDocument<'_> {
+    fn request_preview(
+        &self,
+        client: Client<SessionPipe>,
+        page: &ipc::CandidatePage,
+        generation: u64,
+        expired: bool,
+    ) -> Option<(Client<SessionPipe>, PreviewOutcome)> {
+        // A preview advances the engine revision. Don't request it until
+        // the store has granted the very lock used to apply it.
+        let edit = windows_core::ComObject::new(PreviewEdit {
+            shared: self.shared.clone(),
+            page: page.clone(),
+            generation,
+            expired,
+            client: RefCell::new(Some(client)),
+            outcome: RefCell::default(),
+            _guard: ModuleGuard::new(),
+        });
+        // The host can reenter and even return an error after the callback
+        // completed. Only the callback knows whether a poll was sent.
+        let _ = unsafe {
+            self.editing.context.RequestEditSession(
+                self.shared.tid.get(),
+                &edit.to_interface::<ITfEditSession>(),
+                TF_ES_SYNC | TF_ES_READWRITE,
+            )
+        };
+        Some((edit.client.take()?, edit.outcome.take()))
+    }
     fn end_owned(&self, reading: Option<&str>) -> bool {
         if self.editing.terminated.get() {
             return true;
@@ -2109,6 +2194,102 @@ fn range_matches(range: &ITfRange, cookie: u32, surface: &str) -> bool {
     unsafe { range.GetText(cookie, 0, &mut actual, &mut count) }.is_ok()
         && actual.get(..count as usize) == Some(expected.as_slice())
 }
+#[derive(Default)]
+enum PreviewOutcome {
+    #[default]
+    Skipped,
+    Unchanged,
+    Show(ipc::CandidatePage),
+    Hide,
+}
+
+#[implement(ITfEditSession)]
+struct PreviewEdit {
+    shared: Rc<Shared>,
+    page: ipc::CandidatePage,
+    generation: u64,
+    expired: bool,
+    client: RefCell<Option<Client<SessionPipe>>>,
+    outcome: RefCell<PreviewOutcome>,
+    _guard: ModuleGuard,
+}
+
+impl ITfEditSession_Impl for PreviewEdit_Impl {
+    fn DoEditSession(&self, cookie: u32) -> Result<()> {
+        let mut outcome = self.outcome.try_borrow_mut().map_err(|_| failure())?;
+        let mut slot = self.client.try_borrow_mut().map_err(|_| failure())?;
+        let client = slot.as_mut().ok_or_else(failure)?;
+        let editing = self.shared.editing.borrow().clone().ok_or_else(failure)?;
+        if !matches!(*outcome, PreviewOutcome::Skipped) || !editing.active() {
+            return Err(failure());
+        }
+        let mark = self
+            .shared
+            .composition
+            .borrow()
+            .clone()
+            .ok_or_else(failure)?;
+        let range = unsafe { mark.GetRange()? };
+        let field = classify_field(&editing.context, cookie, &range)?;
+        if !editing.active()
+            || self.shared.composition_generation.get() != self.generation
+            || *self.shared.page.borrow() != self.page
+        {
+            return Err(failure());
+        }
+        if field != FieldScope::Ordinary {
+            self.shared.field.set(field);
+            return Err(failure());
+        }
+        let mut doc = PreviewDocument {
+            shared: &self.shared,
+            editing: &editing,
+            cookie,
+            page: None,
+        };
+        *outcome = match client.poll_with_preview(&self.page, &mut doc) {
+            Ok(PreviewPoll::Applied) => PreviewOutcome::Show(doc.page.unwrap_or_default()),
+            Ok(other) => other
+                .page_to_show(&self.page, self.expired)
+                .map_or(PreviewOutcome::Unchanged, PreviewOutcome::Show),
+            Err(_) => PreviewOutcome::Hide,
+        };
+        Ok(())
+    }
+}
+
+struct PreviewDocument<'a> {
+    shared: &'a Rc<Shared>,
+    editing: &'a Editing,
+    cookie: u32,
+    page: Option<ipc::CandidatePage>,
+}
+impl Document for PreviewDocument<'_> {
+    fn apply(&mut self, reply: &KeyReply) -> bool {
+        if !self.editing.active() {
+            return false;
+        }
+        self.editing
+            .policy
+            .set(reply.key_policy.unwrap_or_default());
+        let edit = ApplyEdit {
+            shared: self.shared.clone(),
+            context: self.editing.context.clone(),
+            purpose: EditPurpose::Preview,
+            reply: reply.clone(),
+            _guard: ModuleGuard::new(),
+        };
+        if edit.write(self.cookie).is_err() {
+            return false;
+        }
+        self.page.clone_from(&reply.candidates);
+        true
+    }
+    fn finish_reading(&mut self, _: &str) -> bool {
+        false
+    }
+}
+
 #[implement(ITfEditSession)]
 struct ApplyEdit {
     shared: Rc<Shared>,
@@ -2119,6 +2300,11 @@ struct ApplyEdit {
 }
 impl ITfEditSession_Impl for ApplyEdit_Impl {
     fn DoEditSession(&self, cookie: u32) -> Result<()> {
+        self.write(cookie)
+    }
+}
+impl ApplyEdit {
+    fn write(&self, cookie: u32) -> Result<()> {
         // The host can edit a mark without ending it, even during a disconnect.
         // Check the last displayed spelling under the write lock, before any
         // replacement or deletion. A new mark after a commit has no prior text.
@@ -2134,7 +2320,7 @@ impl ITfEditSession_Impl for ApplyEdit_Impl {
             if !range_matches(&range, cookie, &surface) {
                 return Err(TF_E_COMPOSITION_REJECTED.into());
             }
-        } else if matches!(self.purpose, EditPurpose::LivePreview | EditPurpose::Finish) {
+        } else if matches!(self.purpose, EditPurpose::Preview | EditPurpose::Finish) {
             return Err(TF_E_COMPOSITION_REJECTED.into());
         }
         if let Some(commit) = &self.reply.commit {

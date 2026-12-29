@@ -1436,6 +1436,7 @@ enum Reply {
     Candidates,
     Suggestion,
     LiveTimer,
+    ModelTimer,
     LivePreview,
     ModelPreview,
     ModelPreviewWithoutAck,
@@ -1448,6 +1449,7 @@ enum Reply {
     ConvertedWithoutAck,
     Converted,
     CommitConverted,
+    CommitDisplayed(&'static str),
     Cancel,
     Commit,
     PrivateCommit,
@@ -1734,10 +1736,13 @@ fn reply_to_policy(
                     | Reply::Candidates
                     | Reply::Suggestion
                     | Reply::LiveTimer
+                    | Reply::ModelTimer
                     | Reply::LivePreview
             );
         let (reading, surface, width) = if step == Reply::LiveTimer {
             ("かんじ", "かんじ", 3)
+        } else if step == Reply::ModelTimer {
+            ("じ", "時", 1)
         } else if model_preview {
             ("じ", "字", 1)
         } else if matches!(
@@ -1751,6 +1756,7 @@ fn reply_to_policy(
         let commit = matches!(
             step,
             Reply::Commit
+                | Reply::CommitDisplayed(_)
                 | Reply::CommitConverted
                 | Reply::Select
                 | Reply::PrivateCommit
@@ -1778,6 +1784,7 @@ fn reply_to_policy(
                     commit: commit.then(|| ipc::Commit {
                         value: match step {
                             Reply::CommitConverted => "漢字",
+                            Reply::CommitDisplayed(surface) => surface,
                             Reply::Wide => "\u{3000}",
                             Reply::PadCommit => "１",
                             _ => "字",
@@ -1791,7 +1798,11 @@ fn reply_to_policy(
                             live_delay_ms: 100,
                             ..Default::default()
                         })
-                    } else if model_preview || matches!(step, Reply::Candidates | Reply::Suggestion)
+                    } else if model_preview
+                        || matches!(
+                            step,
+                            Reply::Candidates | Reply::ModelTimer | Reply::Suggestion
+                        )
                     {
                         let candidate_revision = if model_preview { 2 } else { 1 };
                         Some(ipc::CandidatePage {
@@ -1800,13 +1811,21 @@ fn reply_to_policy(
                                     candidate_revision,
                                     ..test_candidate()
                                 }),
-                                value: "字".into(),
+                                value: if step == Reply::ModelTimer {
+                                    "時"
+                                } else {
+                                    "字"
+                                }
+                                .into(),
                                 number: u32::from(step != Reply::Suggestion),
                                 ..Default::default()
                             }],
                             candidate_revision,
                             total: 1,
-                            refinement_pending: step == Reply::Candidates,
+                            refinement_pending: matches!(
+                                step,
+                                Reply::Candidates | Reply::ModelTimer
+                            ),
                             suggestion: step == Reply::Suggestion,
                             ..Default::default()
                         })
@@ -3213,7 +3232,15 @@ fn candidate_click_and_poll_disconnect_when_the_field_becomes_a_password() -> Re
             let server = serve(&[Reply::Candidates])?;
             press(&host.tip, &host.context, starter()?)?;
             assert!(shared.page.borrow().refinement_pending);
-            assert_eq!(shared.page.borrow().items[0].handle, Some(test_candidate()));
+            assert_eq!(
+                shared
+                    .page
+                    .borrow()
+                    .items
+                    .first()
+                    .and_then(|row| row.handle),
+                Some(test_candidate())
+            );
             assert!(shared.observed.borrow().privacy() == Privacy::Normal);
             let displayed = host.store.text.borrow().clone();
             let reads = host.store.preceding_reads.get();
@@ -3651,7 +3678,12 @@ fn model_preview_notifies_once_with_fresh_handles_unless_focus_left() -> Result<
 
 #[test]
 fn model_preview_replaces_only_the_owned_mark() -> Result<()> {
-    for (replaced, refuse_first_read) in [(false, false), (true, false), (false, true)] {
+    for (replaced, refused_lock) in [
+        (false, None),
+        (true, None),
+        (false, Some(0)), // scope read
+        (false, Some(1)), // preview write
+    ] {
         with_host(|host| unsafe {
             let manager: ITfThreadMgr =
                 CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
@@ -3667,9 +3699,10 @@ fn model_preview_replaces_only_the_owned_mark() -> Result<()> {
             if replaced {
                 replace_mark_tail(host)?;
             }
-            if refuse_first_read {
-                host.store.reject_lock_after.set(Some(0));
+            if refused_lock.is_some() {
+                host.store.reject_lock_after.set(refused_lock);
                 shared.poll_refinement(false);
+                assert_eq!(host.store.reject_lock_after.get(), None);
                 assert!(shared.page.borrow().refinement_pending);
                 assert_eq!(shared.page.borrow().candidate_revision, 1);
                 assert_eq!(host.store.ends.get(), 0);
@@ -3690,6 +3723,169 @@ fn model_preview_replaces_only_the_owned_mark() -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+#[test]
+fn refused_preview_lock_keeps_the_session_for_enter() -> Result<()> {
+    for live in [false, true] {
+        with_host(|host| unsafe {
+            let manager: ITfThreadMgr =
+                CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+            manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+            let shared = &host.tip.shared;
+            shared.manager.replace(Some(manager));
+            // No poll or negative ACK may intervene before Enter.
+            let server = serve(if live {
+                &[Reply::LiveTimer, Reply::CommitDisplayed("かんじ")]
+            } else {
+                &[Reply::ModelTimer, Reply::CommitDisplayed("時")]
+            })?;
+            press(&host.tip, &host.context, starter()?)?;
+            let mark = shared.composition.borrow().clone().ok_or_else(failure)?;
+            let displayed = host.store.text.borrow().clone();
+            host.store.refusal.set(Some(Refusal::WriteLock));
+            if live {
+                dispatch_live_timer(host);
+            } else {
+                shared.poll_refinement(true);
+                assert_eq!(
+                    shared
+                        .page
+                        .borrow()
+                        .items
+                        .first()
+                        .and_then(|row| row.handle),
+                    Some(test_candidate())
+                );
+                assert_eq!(
+                    shared.page.borrow().refinement_outcome(),
+                    ipc::RefinementOutcome::TimedOut
+                );
+            }
+            assert!(host.store.refusal.get().is_none());
+            assert!(shared.composition.borrow().as_ref() == Some(&mark));
+            assert_eq!(host.store.ends.get(), 0);
+            assert!(host.store.text.borrow().as_slice() == displayed);
+            press(&host.tip, &host.context, 0x0d)?;
+            assert_eq!(host.store.ends.get(), 1);
+            assert_eq!(HELLOS.get(), 1);
+            assert!(host.store.text.borrow().as_slice() == displayed);
+            shared.client.borrow_mut().take();
+            finish(server)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn refused_preview_text_keeps_the_displayed_spelling_for_enter() -> Result<()> {
+    for live in [false, true] {
+        with_host(|host| unsafe {
+            let manager: ITfThreadMgr =
+                CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+            manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+            let shared = &host.tip.shared;
+            shared.manager.replace(Some(manager));
+            let server = serve_edits(
+                if live {
+                    &[Reply::LiveTimer, Reply::LivePreview]
+                } else {
+                    &[Reply::ModelTimer, Reply::ModelPreview]
+                },
+                Some(2),
+            )?;
+            press(&host.tip, &host.context, starter()?)?;
+            let mark = shared.composition.borrow().clone().ok_or_else(failure)?;
+            let displayed = host.store.text.borrow().clone();
+            host.store.refusal.set(Some(Refusal::SetText));
+            if live {
+                dispatch_live_timer(host);
+            } else {
+                shared.poll_refinement(false);
+            }
+            finish(server)?;
+            assert!(host.store.refusal.get().is_none());
+            assert!(shared.composition.borrow().as_ref() == Some(&mark));
+            assert_eq!(host.store.ends.get(), 0);
+            assert!(host.store.text.borrow().as_slice() == displayed);
+            assert!(shared.client.borrow().as_ref().is_some_and(Client::is_held));
+            assert!(shared.page.borrow().items.is_empty());
+            let fresh = serve(&[])?;
+            press(&host.tip, &host.context, 0x0d)?;
+            assert_eq!(host.store.ends.get(), 1);
+            assert!(host.store.text.borrow().as_slice() == displayed);
+            shared.client.borrow_mut().take();
+            finish(fresh)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn preview_skips_a_mark_protected_after_the_scope_read() -> Result<()> {
+    with_host(|host| unsafe {
+        let manager: ITfThreadMgr =
+            CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+        manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+        let shared = &host.tip.shared;
+        shared.manager.replace(Some(manager));
+        let server = serve(&[Reply::ModelTimer])?;
+        press(&host.tip, &host.context, starter()?)?;
+        let store = host.store.clone();
+        host.store.callback.set(Some((
+            DuringEdit::AfterReadLock,
+            Box::new(move || {
+                store.set_scope(IS_PASSWORD);
+                Ok(())
+            }),
+        )));
+        shared.poll_refinement(false);
+        assert!(shared.field.get() == FieldScope::Bypass);
+        assert!(shared.client.borrow().is_none());
+        assert_eq!(host.store.ends.get(), 1);
+        assert_eq!(String::from_utf16_lossy(&host.store.text.borrow()), "AB時");
+        finish(server)
+    })
+}
+
+#[test]
+fn preview_failure_after_the_host_changed_text_ends_the_mark() -> Result<()> {
+    with_host(|host| unsafe {
+        let manager: ITfThreadMgr =
+            CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+        manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+        let shared = &host.tip.shared;
+        shared.manager.replace(Some(manager));
+        let server = serve_edits(&[Reply::ModelTimer, Reply::ModelPreview], Some(2))?;
+        press(&host.tip, &host.context, starter()?)?;
+        let store = host.store.clone();
+        host.store.callback.set(Some((
+            DuringEdit::SetText,
+            Box::new(move || {
+                let sink = store.sink.borrow().clone().ok_or_else(failure)?;
+                store.callback.set(Some((
+                    DuringEdit::AfterWriteLock,
+                    Box::new(move || {
+                        sink.OnTextChange(
+                            TEXT_STORE_TEXT_CHANGE_FLAGS(0),
+                            &TS_TEXTCHANGE {
+                                acpStart: 2,
+                                acpOldEnd: 3,
+                                acpNewEnd: 3,
+                            },
+                        )
+                    }),
+                )));
+                Err(failure())
+            }),
+        )));
+        shared.poll_refinement(false);
+        assert!(host.store.callback.take().is_none());
+        assert!(shared.client.borrow().is_none());
+        assert_eq!(host.store.ends.get(), 1);
+        assert_eq!(String::from_utf16_lossy(&host.store.text.borrow()), "AB字");
+        finish(server)
+    })
 }
 
 #[test]
