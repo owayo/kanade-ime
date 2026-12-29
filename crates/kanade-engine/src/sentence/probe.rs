@@ -909,11 +909,28 @@ mod tests {
         let thread = std::thread::spawn(move || {
             run(&binary, Some(&root), requests, Duration::from_secs(1));
         });
+        // A single segment needs preceding text to be eligible for scoring.
+        let preedit = Preedit {
+            segments: vec![Segment {
+                reading: "こうえん".into(),
+                value: "公園".into(),
+                focused: true,
+                value_utf16: 2,
+            }],
+            cursor_utf16: 2,
+        };
         let search = |worker: &mut Worker| {
-            let ticket = submit(worker, Instant::now() + WAIT);
-            assert!(
-                matches!(ticket.result.recv_timeout(WAIT).unwrap(), Scan::Finished(_, outcome) if !matches!(outcome, RefinementOutcome::TimedOut | RefinementOutcome::Unavailable))
-            );
+            let request = Pending {
+                context: "明日は市民ホールで".into(),
+                ..pending(Instant::now() + WAIT)
+            };
+            let ticket = worker
+                .submit(&preedit, &request, TEST_POLICY, model())
+                .unwrap();
+            assert!(matches!(
+                ticket.result.recv_timeout(WAIT),
+                Ok(Scan::Finished(Some(_), RefinementOutcome::Evaluated))
+            ));
             std::fs::read_dir(&scratch)
                 .unwrap()
                 .next()
