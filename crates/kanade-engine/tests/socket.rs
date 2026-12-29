@@ -326,12 +326,16 @@ fn project_generations_reload_without_management_requests_and_revocation_fails_c
         .unwrap();
     let data = temp.path().join("data");
     let projects = data.join("kanade/projects");
+    let source = temp.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    let file = source.join("sample.rs");
+    std::fs::write(&file, "pub struct Sample;").unwrap();
     let mut registry = Registry {
         revision: 0,
         projects: vec![Project {
             id: "sample".into(),
             approval: 0,
-            root: temp.path().into(),
+            root: source.canonicalize().unwrap(),
             apps: vec!["com.example.Editor".into()],
             enabled: true,
             monitoring: false,
@@ -469,6 +473,8 @@ fn project_generations_reload_without_management_requests_and_revocation_fails_c
     await_values(&["ProjectSecond"]);
     kanade_indexer::remove_project(&projects, "sample").unwrap();
     await_values(&[]);
+    assert!(!projects.join("sample").exists());
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "pub struct Sample;");
 }
 
 /// An engine with the locked worker in a private directory.

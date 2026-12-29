@@ -10,7 +10,7 @@ env:
   MISE_LOCKED: "1"
   MISE_DISABLE_TOOLS: cargo:owayo/astro-sight
 concurrency:
-  group: check-${{ github.ref }}
+  group: check-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   windows-registration:
