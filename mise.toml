@@ -50,7 +50,7 @@ run = "make emoji-data"
 run = "cargo xtask contract"
 
 [tasks.learning-contract]
-run = "cargo test -p kanade-engine --test contracts dictionary_ -- --ignored"
+run = "make learning-contract"
 
 [tasks.evaluate]
 run = "cargo run -p kanade-eval -- evaluate"

@@ -55,6 +55,16 @@ make ci      # CI と同じ検査 (書き換えない)
 
 `mise exec -- cargo xtask check` は整形、Clippy、ワークスペースのテストと生成物の整合性を確認します。通常の Cargo ビルドでは Bazel は起動しません。
 
+通常の CI では、Windows と macOS で設定画面と推論ワーカーの単体テストも実行します。推論モデルは不要です。macOS では固定版の Mozc ワーカーと辞書を用意し、訂正学習が編集の成功後にだけ残ることも確認します。対象のテストが 0 件なら検査は失敗します。
+
+| 手元で実行するコマンド | 初回 | 再実行 |
+|---|---:|---:|
+| `mise exec -- python .github/scripts/feature_tests.py settings` | 353 秒 | 5.5 秒 |
+| `mise exec -- python .github/scripts/feature_tests.py inference` | 142 秒 | 1.3 秒 |
+| `make learning-contract` の辞書準備後のテスト | 63 秒 | 2.4 秒 |
+
+Windows x64 で訂正学習、推論、設定画面の順に各 1 回測りました。初回はビルドも含み、後のテストはコンパイル済みの依存を再利用します。設定画面には Windows のアイコンの検査を含めています。各 CI ジョブでの所要時間はログの `took` で確認できます。
+
 実際の Mozc ワーカーで変換・確定・復旧を試すには、次のコマンドを実行します。
 
 ```bash

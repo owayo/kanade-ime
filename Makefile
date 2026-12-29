@@ -167,7 +167,7 @@ contract: worker ## 実ワーカーの変換・反映・復旧を検証する
 	$(XTASK) contract
 
 learning-contract: worker dictionary ## 辞書を使う訂正学習を検証する
-	KANADE_TEST_DICT="$(KANADE_DATA_DIR)/dict/ipadic.hsd" $(RUN) cargo test $(CARGO_FLAGS) -p kanade-engine --test contracts dictionary_ -- --ignored
+	KANADE_TEST_DICT="$(KANADE_DATA_DIR)/dict/ipadic.hsd" $(RUN) python .github/scripts/feature_tests.py learning
 
 evaluate: worker ## 変換の基本的な評価を実行する
 	$(RUN) cargo run $(CARGO_FLAGS) -p kanade-eval -- evaluate

@@ -130,7 +130,7 @@ jobs:
       - name: Test the Mozc worker, project indexer and conversion quality
         if: runner.os == 'macOS'
         timeout-minutes: 90
-        run: make contract project-contract evaluate input-regression
+        run: make contract project-contract evaluate input-regression learning-contract
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: runner.os == 'macOS'
         with:
@@ -148,6 +148,10 @@ jobs:
         env:
           KANADE_TEST_SKIP_CUAS_EDIT: "0"
         run: cargo test --locked --workspace --no-fail-fast
+      - name: Test the native settings window and icons
+        run: python .github/scripts/feature_tests.py settings
+      - name: Test the inference worker without a model
+        run: python .github/scripts/feature_tests.py inference
       - name: Build the Windows native frontends
         if: runner.os == 'Windows'
         run: cargo build --release --locked --target ${{ matrix.target }} -p kanade-engine -p kanade-ui -p kanade-tip -p kanade-llm -p kanade-indexer --features kanade-ui/native,kanade-llm/llama
