@@ -1,10 +1,7 @@
 //! Real TSF managers with isolated documents. The key sink uses an in-process
 //! TIP and opens only the test's own endpoint.
 use super::*;
-use kanade_ipc::{
-    frontend::Transport,
-    windows::{Listener, Program, instance_endpoint},
-};
+use kanade_ipc::windows::{Listener, Program, instance_endpoint};
 use windows::{
     Win32::{
         System::Variant::{VARENUM, VARIANT, VT_EMPTY, VT_I4},
@@ -637,6 +634,13 @@ fn open_pipe(allow_start: bool) -> Option<Pipe> {
     Pipe::connect_to(&name, &Program::Win32(std::env::current_exe().ok()?)).ok()
 }
 
+impl Shared {
+    // Some fixtures start with an existing connection before testing routing.
+    fn connect(&self, allow_start: bool) -> Connection {
+        self.connect_if(allow_start, |_| true)
+    }
+}
+
 struct Host {
     tip: ComObject<Tip>,
     owner_id: u32,
@@ -1000,6 +1004,7 @@ fn key_routing_resumes_after_windows_key_release_even_without_a_tip_key_up() -> 
         for side in [VK_LWIN, VK_RWIN] {
             with_host(|host| {
                 let server = serve(&[Reply::Pass, Reply::Commit])?;
+                assert!(host.tip.shared.connect(false) == Connection::Attached);
                 let win = source.key(usize::from(side.0), true);
                 let letter = source.key(starter()?, false);
                 assert!(!win.down(host, false)?);
@@ -1213,7 +1218,6 @@ fn key_routing_engine_decline_then_consumed_repeat() -> Result<()> {
 #[test]
 fn key_routing_prediction_uses_the_keyboard_layout() -> Result<()> {
     with_host(|host| {
-        let server = serve(&[])?;
         set_held(usize::from(VK_SHIFT.0), true)?;
         // Shift+0 produces no character on JIS. Use a reserved VK on layouts
         // where it does produce a character.
@@ -1223,8 +1227,8 @@ fn key_routing_prediction_uses_the_keyboard_layout() -> Result<()> {
             .ok_or_else(failure)?;
         assert!(!host.test(vk)?);
         host.check_up(vk, false)?;
-        host.tip.shared.client.borrow_mut().take();
-        finish(server)
+        assert_eq!(OPENS.get(), 0);
+        Ok(())
     })
 }
 
@@ -1389,6 +1393,7 @@ fn passed_backspace_rechecks_a_field_that_became_a_password_during_test() -> Res
         // Only the handshake is allowed. The first scope read succeeds, then
         // the host protects the field before the pass-through observation.
         let server = serve(&[])?;
+        assert!(host.tip.shared.connect(false) == Connection::Attached);
         let store = host.store.clone();
         host.store.callback.set(Some((
             DuringEdit::AfterReadLock,
@@ -5400,6 +5405,83 @@ fn down_without_test_returns_the_new_peers_decline() -> Result<()> {
 }
 
 #[test]
+fn disconnected_idle_keys_do_not_open_a_pipe() -> Result<()> {
+    with_host(|host| {
+        for vk in [
+            VK_SHIFT, VK_CONTROL, VK_MENU, VK_LEFT, VK_BACK, VK_F7, VK_RETURN,
+        ] {
+            let vk = usize::from(vk.0);
+            assert!(!host.test(vk)?);
+            assert!(!host.down(vk)?);
+            host.check_up(vk, false)?;
+            assert!(!host.down(vk)?);
+            host.check_up(vk, false)?;
+        }
+        let letter = starter()?;
+        set_held(usize::from(VK_CONTROL.0), true)?;
+        for vk in [letter, SPACE, usize::from(VK_NUMPAD1.0)] {
+            assert!(!host.test(vk)?);
+            assert!(!host.down(vk)?);
+            host.check_up(vk, false)?;
+        }
+        assert_eq!(OPENS.get(), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn silent_peer_delays_only_the_first_key_and_recovers_on_the_next_starter() -> Result<()> {
+    with_hint_host(|host| {
+        let vk = starter()?;
+        let silent = listener()?;
+        let first = std::time::Instant::now();
+        assert!(host.test(vk)? && host.down(vk)?);
+        host.check_up(vk, true)?;
+        assert_eq!(HELLOS.get(), 1);
+        assert_eq!(HINTS.get(), 1);
+        let first = first.elapsed();
+        let following = std::time::Instant::now();
+        for other in [VK_SHIFT, VK_CONTROL, VK_LEFT, VK_BACK, VK_SPACE, VK_NUMPAD1] {
+            let other = usize::from(other.0);
+            assert!(!host.test(other)?);
+            assert!(!host.down(other)?);
+            host.check_up(other, false)?;
+        }
+        for _ in 0..4 {
+            assert!(host.test(vk)? && host.down(vk)?);
+            host.check_up(vk, true)?;
+            assert!(host.down(vk)?);
+            host.check_up(vk, true)?;
+        }
+        let following = following.elapsed();
+        eprintln!("silent peer: first={first:?}, following={following:?}");
+        assert!(following < Duration::from_millis(100));
+        assert_eq!(OPENS.get(), 1);
+        assert_eq!(HELLOS.get(), 1);
+        assert_eq!(HINTS.get(), 1);
+        assert_eq!(host.store.end(), 2);
+        drop(silent);
+
+        std::thread::sleep(Duration::from_secs(5));
+        let server = serve(&[Reply::PrivateCommit])?;
+        host.store.set_scope(IS_PASSWORD);
+        assert!(!host.test(vk)? && !host.down(vk)?);
+        host.check_up(vk, false)?;
+        host.store.set_scope(IS_PRIVATE);
+        assert!(!host.test(8)? && !host.down(8)?);
+        host.check_up(8, false)?;
+        assert_eq!(OPENS.get(), 1);
+        assert!(host.test(vk)? && host.down(vk)?);
+        host.check_up(vk, true)?;
+        assert_eq!(HELLOS.get(), 2);
+        assert_eq!(host.store.preceding_reads.get(), 0);
+        assert_eq!(host.store.end(), 3);
+        host.tip.shared.client.borrow_mut().take();
+        finish(server)
+    })
+}
+
+#[test]
 fn key_timeout_does_not_start_a_second_handshake() -> Result<()> {
     with_host(|host| {
         let server = serve(&[Reply::Stall])?;
@@ -5411,7 +5493,34 @@ fn key_timeout_does_not_start_a_second_handshake() -> Result<()> {
         assert!(host.down(vk)?);
         assert_eq!(HELLOS.get(), 1);
         host.check_up(vk, true)?;
-        finish(server)
+        assert!(host.test(vk)? && host.down(vk)?);
+        host.check_up(vk, true)?;
+        assert_eq!(OPENS.get(), 1);
+        finish(server)?;
+
+        // A fresh session must observe only the next key, at sequence one.
+        host.tip.shared.retry_after.set(Some(Instant::now()));
+        let fresh = serve(&[Reply::Commit])?;
+        assert!(host.down(vk)?);
+        host.check_up(vk, true)?;
+        assert_eq!(HELLOS.get(), 2);
+        assert_eq!(host.store.end(), 3);
+        host.tip.shared.client.borrow_mut().take();
+        finish(fresh)
+    })
+}
+
+#[test]
+fn held_backspace_can_restore_even_though_it_cannot_start_conversion() -> Result<()> {
+    with_host(|host| {
+        hold_reading(host, false)?;
+        let fresh = serve(&[Reply::Restore, Reply::Cancel])?;
+        press(&host.tip, &host.context, usize::from(VK_BACK.0))?;
+        assert_eq!(HELLOS.get(), 2);
+        assert_eq!(host.store.end(), 2);
+        assert_eq!(host.store.compositions.get(), 0);
+        host.tip.shared.client.borrow_mut().take();
+        finish(fresh)
     })
 }
 
@@ -6193,7 +6302,7 @@ fn keypad_forms_reach_the_tsf_document_through_the_real_engine() -> Result<()> {
                 std::thread::sleep(Duration::from_millis(25));
             };
             host.tip.shared.client.replace(Some(
-                Client::connect(TestPipe::new(pipe)).map_err(|_| failure())?,
+                Client::connect(host.tip.shared.session_pipe(pipe)).map_err(|_| failure())?,
             ));
             host.store.set_scope(IS_PRIVATE);
             for (vk, c) in [(VK_NUMPAD1, '1'), (VK_ADD, '+'), (VK_NUMPAD2, '2')] {
@@ -6456,6 +6565,7 @@ fn a_modified_idle_space_is_never_claimed_by_the_setting() -> Result<()> {
     with_host(|host| {
         // Each chord is observed once as the application's own.
         let server = serve_wide(&[Reply::Pass; 6])?;
+        assert!(host.tip.shared.connect(false) == Connection::Attached);
         for modifier in [VK_SHIFT, VK_LWIN, VK_RWIN] {
             let modifier = usize::from(modifier.0);
             set_held(modifier, true)?;

@@ -1,17 +1,18 @@
 #![allow(non_snake_case)]
 use kanade_ipc::{
     self as ipc, Key, KeyReply, Preedit, Privacy, SpecialKey,
-    frontend::{Client, Document, PreviewPoll},
+    frontend::{Client, Document, PreviewPoll, Transport},
     windows::Pipe,
 };
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
     ffi::c_void,
+    io,
     path::PathBuf,
     rc::{Rc, Weak},
     sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -30,10 +31,6 @@ mod attributes;
 mod candidates;
 #[cfg(test)]
 mod host;
-#[cfg(test)]
-type SessionPipe = host::TestPipe;
-#[cfg(not(test))]
-type SessionPipe = Pipe;
 mod input_mode;
 mod language_bar;
 mod mode_hint;
@@ -202,6 +199,39 @@ enum Connection {
     HandshakeFailed,
 }
 
+// Observe actual pipe timeouts, including those on an established session.
+// A prompt disconnect, a refused edit or a missing pipe must not delay recovery.
+struct SessionPipe {
+    #[cfg(test)]
+    pipe: host::TestPipe,
+    #[cfg(not(test))]
+    pipe: Pipe,
+    retry_after: Rc<Cell<Option<Instant>>>,
+}
+
+impl SessionPipe {
+    fn on_error(&self, error: &io::Error) {
+        if error.kind() == io::ErrorKind::TimedOut {
+            self.retry_after
+                .set(Some(Instant::now() + Duration::from_secs(5)));
+        }
+    }
+}
+
+impl Transport for SessionPipe {
+    fn is_open(&mut self) -> bool {
+        self.pipe.is_open()
+    }
+    fn exchange(&mut self, request: &ipc::Request) -> io::Result<ipc::Response> {
+        self.pipe
+            .exchange(request)
+            .inspect_err(|e| self.on_error(e))
+    }
+    fn notify(&mut self, request: &ipc::Request) -> io::Result<()> {
+        self.pipe.notify(request).inspect_err(|e| self.on_error(e))
+    }
+}
+
 // One synchronous client operation, including the TSF callbacks and the ACK.
 struct Editing {
     context: ITfContext,
@@ -281,6 +311,7 @@ impl Action {
 
 struct Shared {
     open_pipe: fn(bool) -> Option<Pipe>,
+    retry_after: Rc<Cell<Option<Instant>>>,
     observed: RefCell<ipc::Context>,
     attribute: Cell<u32>,
     ui_manager: RefCell<Option<ITfUIElementMgr>>,
@@ -319,6 +350,7 @@ impl Shared {
     fn new() -> Rc<Self> {
         Rc::new(Self {
             open_pipe: programs::engine,
+            retry_after: Rc::default(),
             observed: RefCell::new(ipc::Context::default()),
             attribute: Cell::new(0),
             ui_manager: RefCell::new(None),
@@ -352,9 +384,38 @@ impl Shared {
             owner: Cell::new(HWND::default()),
         })
     }
-    /// Gives the client a connection when it has none. An existing client is
-    /// kept: it may hold a composition that the new session will restore.
-    fn connect(&self, allow_start: bool) -> Connection {
+    fn session_pipe(&self, pipe: Pipe) -> SessionPipe {
+        SessionPipe {
+            #[cfg(test)]
+            pipe: host::TestPipe::new(pipe),
+            #[cfg(not(test))]
+            pipe,
+            retry_after: self.retry_after.clone(),
+        }
+    }
+    fn try_open_pipe(&self, allow_start: bool) -> Option<Pipe> {
+        if self.retry_after.get().is_some_and(|t| Instant::now() < t) {
+            return None;
+        }
+        (self.open_pipe)(allow_start)
+    }
+    fn connect_for_key(&self, key: &Key, starter: bool, allow_start: bool) -> Connection {
+        // Only a possible first edit needs a fresh idle session. An existing
+        // session still observes keys the host owns, including Backspace.
+        self.connect_if(allow_start && starter && self.outage_scope(), |client| {
+            starter
+                || ipc::frontend::is_plain_space(key)
+                || (key.modifiers == 0 && ipc::frontend::is_keypad_character(key))
+                || client.is_some_and(|c| c.is_held() && c.would_consume(key, Privacy::Unknown))
+        })
+    }
+    /// Check for a closed connection before deciding whether to reopen it.
+    /// An existing client may hold a composition that the new session will restore.
+    fn connect_if(
+        &self,
+        allow_start: bool,
+        eligible: impl FnOnce(Option<&Client<SessionPipe>>) -> bool,
+    ) -> Connection {
         if self.editing.borrow().is_some() {
             return Connection::Unchanged;
         }
@@ -364,17 +425,20 @@ impl Shared {
         if slot.as_mut().is_some_and(|c| !c.needs_transport()) {
             return Connection::Unchanged;
         }
+        if !eligible(slot.as_ref()) {
+            return Connection::Unavailable;
+        }
         let allow_start = allow_start && slot.as_ref().is_none_or(Client::can_start_offline);
-        let Some(pipe) = (self.open_pipe)(allow_start) else {
+        let Some(pipe) = self.try_open_pipe(allow_start) else {
             return Connection::Unavailable;
         };
-        #[cfg(test)]
-        let pipe = host::TestPipe::new(pipe);
+        let pipe = self.session_pipe(pipe);
         let result = match slot.as_mut() {
             Some(client) => client.reattach(pipe),
             None => Client::connect(pipe).map(|client| *slot = Some(client)),
         };
         if result.is_ok() {
+            self.retry_after.set(None);
             Connection::Attached
         } else {
             Connection::HandshakeFailed
@@ -710,7 +774,7 @@ impl Shared {
             self.suspend_secure();
             return false;
         }
-        self.connect(starter && self.outage_scope());
+        self.connect_for_key(&key, starter, true);
         if self.can_start_offline() {
             if !self.outage_scope() || self.departing.borrow().is_some() {
                 return false;
@@ -1383,9 +1447,6 @@ impl ITfTextInputProcessorEx_Impl for Tip_Impl {
         if let Ok(mut slot) = self.button.try_borrow_mut() {
             *slot = button;
         }
-        if self.shared.japanese.get() {
-            self.shared.connect(false);
-        }
         Ok(())
     }
 }
@@ -1497,8 +1558,11 @@ impl Tip_Impl {
             }));
             return Ok(false);
         }
-        let connection = self.shared.connect(false);
         let key = translate(w, l);
+        let starter = key.as_ref().is_some_and(|key| is_starter(w, key));
+        let connection = key
+            .as_ref()
+            .map(|key| self.shared.connect_for_key(key, starter, false));
         let engine_owns = key.as_ref().is_some_and(|k| {
             (starter_virtual_key(w.0 as u32)
                 || k.special != SpecialKey::None as i32
@@ -1506,8 +1570,7 @@ impl Tip_Impl {
                 || ipc::frontend::is_conversion_control(k))
                 && self.shared.engine_owns(k)
         });
-        let outage_starter =
-            self.shared.outage_scope() && key.as_ref().is_some_and(|k| is_starter(w, k));
+        let outage_starter = self.shared.outage_scope() && starter;
         let test = if engine_owns {
             if outage_starter {
                 KeyTest::ConnectedStarter
@@ -1516,7 +1579,7 @@ impl Tip_Impl {
             }
         } else if outage_starter && self.shared.can_start_offline() {
             KeyTest::OfflineStarter {
-                handshake_failed: connection == Connection::HandshakeFailed,
+                handshake_failed: connection == Some(Connection::HandshakeFailed),
             }
         } else {
             // An unconsumed key may never reach Down. Observe it once using
@@ -1721,11 +1784,11 @@ impl Tip_Impl {
             && self.shared.can_start_offline()
         {
             // Test already waited for Hello. Check only for a missing pipe.
-            drop((self.shared.open_pipe)(true));
+            drop(self.shared.try_open_pipe(true));
             self.shared.report_outage(context);
             return true;
         }
-        let connection = self.shared.connect(starter && self.shared.outage_scope());
+        let connection = self.shared.connect_for_key(&key, starter, true);
         if connection == Connection::Attached {
             // The welcome supplied the app learning policy for this first key.
             if let Err(consumed) = refresh(field) {
@@ -1801,7 +1864,7 @@ impl Shared {
             } else if drop_on_loss && (result.is_none() && !held || claimed_in_queue && held) {
                 // A missing pipe may need the supervisor. Leave the next Hello
                 // for the next key, even if the stalled peer still accepts opens.
-                drop((self.open_pipe)(true));
+                drop(self.try_open_pipe(true));
                 if claimed_in_queue && doc.editing.leaving.get() {
                     return Some(false);
                 }
