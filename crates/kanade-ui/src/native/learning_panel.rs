@@ -139,7 +139,7 @@ impl Settings {
         true
     }
     fn save_learning_apps(&mut self, cx: &mut Context<Self>) {
-        if self.learning_busy {
+        if !self.ready() {
             return;
         }
         let Some(editor) = &mut self.learning_editor else {
@@ -157,35 +157,32 @@ impl Settings {
         for field in &editor.fields {
             field.update(cx, |field, cx| field.enable(false, cx));
         }
-        let epoch = editor.epoch;
-        let target = edit.apps.clone();
-        self.learning_busy = true;
-        let task = cx.background_spawn(async move {
-            let result = crate::manage(Manage {
-                action: Action::SetLearningExclusions as i32,
-                json: serde_json::to_string(&edit)?,
-                ..Default::default()
-            });
-            // An uncertain response is read back, never replayed.
-            Ok::<_, anyhow::Error>((result, crate::settings()))
-        });
-        cx.spawn(async move |view, cx| {
-            let result = task.await;
-            let _ = view.update(cx, |this, cx| {
-                this.learning_busy = false;
-                let current = result.ok().and_then(|(_, current)| current.ok());
-                let applied = current.as_ref().is_some_and(|config| config.learning_excluded_apps == target);
-                if let Some(current) = current { this.config = current; this.settings_loaded = true; }
-                if this.learning_editor.as_ref().is_some_and(|editor| editor.epoch == epoch) && applied {
-                    this.learning_editor = None;
-                    this.status = "学習しないアプリを保存しました。入力先へ戻り、必要なら英数・かなを切り替えてください。".into();
-                } else {
-                    this.status = "保存結果が変わったか、確認できませんでした。「編集を破棄」で閉じ、一覧を更新して確認してください。自動では再送しません。".into();
-                }
-                cx.notify();
-            });
-        }).detach();
-        cx.notify();
+        self.save_settings(Edit::Exclusions(edit), cx);
+    }
+    pub(super) fn finish_learning_apps(
+        &mut self,
+        epoch: u64,
+        rejected: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.learning_busy = false;
+        let Some(editor) = &mut self.learning_editor else {
+            return;
+        };
+        if editor.epoch != epoch {
+            return;
+        }
+        if rejected {
+            editor.frozen = false;
+            editor.reviewed = None;
+            for field in &editor.fields {
+                field.update(cx, |field, cx| field.enable(true, cx));
+            }
+        } else {
+            // Only the read-back list may be displayed as current. An
+            // uncertain submission is never made editable for resubmission.
+            self.learning_editor = None;
+        }
     }
     #[cfg(target_os = "macos")]
     fn choose_learning_app(&mut self, cx: &mut Context<Self>) {
@@ -246,7 +243,10 @@ impl Settings {
                 "通常はすべてのアプリで、選んで確定した語と訂正した語を端末内に記録します。ここに追加したアプリでは学習しません。プライベート入力を判別できないアプリも除外できます。",
             ));
         if let Some(editor) = &self.learning_editor {
-            let editable = !editor.frozen && !self.learning_busy;
+            if editor.frozen {
+                return section("学習しないアプリ").child(body.child("除外一覧を確認しています。"));
+            }
+            let editable = self.ready();
             body = body.children(editor.fields.iter().map(|field| {
                 let id = field.entity_id();
                 div()

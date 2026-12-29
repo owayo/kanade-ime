@@ -1,6 +1,8 @@
 use super::text_field::TextField;
 use super::*;
-use crate::user_dictionary::{self as dictionary, Draft, Edit, Entry, Job, Page, Stage, Target};
+use crate::user_dictionary::{
+    self as dictionary, Draft, Edit, Entry, Job, JobTracker, Page, Target,
+};
 use gpui::{Entity, Focusable};
 use std::time::{Duration, Instant};
 
@@ -63,8 +65,7 @@ pub(super) struct DictionaryPanel {
     page: Option<Page>,
     editor: Option<Editor>,
     pending: bool,
-    job: Option<Job>,
-    owned_job: bool,
+    tracker: JobTracker,
     generation: u64,
     offset: u32,
     message: String,
@@ -79,7 +80,17 @@ impl DictionaryPanel {
     }
 
     fn available(&self) -> bool {
-        !self.pending && self.page.is_some() && self.job.as_ref().is_none_or(Job::finished)
+        !self.pending && self.page.is_some() && self.active_job().is_none()
+    }
+
+    fn active_job(&self) -> Option<&Job> {
+        self.tracker.job.as_ref().filter(|job| !job.finished())
+    }
+
+    fn close_saved_editor(&mut self) {
+        if self.tracker.take_own_success() {
+            self.editor = None;
+        }
     }
 }
 impl Settings {
@@ -119,31 +130,28 @@ impl Settings {
         self.dictionary.confirm_delete = None;
         self.dictionary.generation = self.dictionary.generation.wrapping_add(1);
         let generation = self.dictionary.generation;
-        let task =
-            cx.background_spawn(async move { (dictionary::list(offset), dictionary::jobs()) });
+        let mut tracker = self.dictionary.tracker.clone();
+        let task = cx.background_spawn(async move {
+            tracker
+                .refresh(dictionary::jobs, || dictionary::list(offset))
+                .map(|page| (page, tracker))
+        });
         cx.spawn(async move |view, cx| {
             let result = task.await;
             let _ = view.update(cx, |this, cx| {
                 if this.dictionary.generation != generation { return; }
                 this.dictionary.pending = false;
                 match result {
-                    (Ok(page), Ok(jobs)) => {
+                    Ok((page, tracker)) => {
                         if this.dictionary.offset != page.offset {
                             this.dictionary.scroll.set_offset(gpui::point(px(0.), px(0.)));
                         }
                         this.dictionary.offset = page.offset;
                         this.dictionary.page = Some(page);
-                        this.dictionary.message.clear();
-                        let job = dictionary::observed_job(this.dictionary.job.as_ref(),&jobs);
-                        this.dictionary.owned_job &= job.as_ref().map(|j|&j.id)==this.dictionary.job.as_ref().map(|j|&j.id);
-                        if let Some(job)=&job {
-                            this.dictionary.message=job.message().into();
-                            if job.state==Stage::Ready && this.dictionary.owned_job {
-                                this.dictionary.editor=None;this.dictionary.owned_job=false;
-                            }
-                        }
-                        this.dictionary.job = job;
-                        if this.dictionary.job.as_ref().is_some_and(|j| !j.finished()) {
+                        this.dictionary.message = tracker.message().into();
+                        this.dictionary.tracker = tracker;
+                        this.dictionary.close_saved_editor();
+                        if this.dictionary.active_job().is_some() {
                             this.monitor_dictionary(cx);
                         } else if let Some((reading,value))=this.dictionary.proposal.take() {
                             let page=this.dictionary.page.as_ref().expect("loaded page");
@@ -153,7 +161,7 @@ impl Settings {
                             this.dictionary.scroll.set_offset(gpui::point(px(0.),px(0.)));
                         }
                     }
-                    _ => {
+                    Err(_) => {
                         this.dictionary.page = None;
                         this.dictionary.message = "辞書を取得できませんでした。「一覧・処理状況を更新」で確認してください。".into();
                     }
@@ -179,8 +187,7 @@ impl Settings {
         self.dictionary
             .scroll
             .set_offset(gpui::point(px(0.), px(0.)));
-        self.dictionary.job = None;
-        self.dictionary.owned_job = false;
+        self.dictionary.tracker = JobTracker::default();
         self.dictionary.proposal = None;
         self.dictionary.confirm_delete = None;
         self.dictionary.confirm_discard = None;
@@ -229,25 +236,27 @@ impl Settings {
         window.blur(cx);
         self.dictionary.generation = self.dictionary.generation.wrapping_add(1);
         let generation = self.dictionary.generation;
+        let mut tracker = std::mem::take(&mut self.dictionary.tracker);
         self.dictionary.message = "変更を送信しています。".into();
-        let task = cx.background_spawn(async move { dictionary::start(edit) });
+        let task = cx.background_spawn(async move {
+            tracker.submit(|| dictionary::start(edit));
+            tracker
+        });
         cx.spawn(async move |view, cx| {
-            let result = task.await;
+            let tracker = task.await;
             let _ = view.update(cx, |this, cx| {
                 if this.dictionary.generation != generation { return; }
                 this.dictionary.pending = false;
-                match result {
-                    Ok(job) => {
-                        this.dictionary.message = job.message().into();
-                        this.dictionary.job = Some(job);
-                        this.dictionary.owned_job = true;
-                        this.monitor_dictionary(cx);
-                    }
-                    Err(_) => {
-                        this.dictionary.message = "結果を確認できませんでした。同じ変更は再送していません。一覧・処理状況を更新して確認してください。".into();
-                        this.dictionary.page = None;
-                        this.dictionary.owned_job = false;
-                    }
+                this.dictionary.tracker = tracker;
+                if this.dictionary.active_job().is_some() {
+                    this.dictionary.message = this.dictionary.tracker.message().into();
+                    this.monitor_dictionary(cx);
+                } else if this.dictionary.tracker.job.is_some() {
+                    this.dictionary.message.clear();
+                    this.load_dictionary(this.dictionary.offset, cx);
+                } else {
+                    this.dictionary.message = "結果を確認できませんでした。同じ変更は再送していません。一覧・処理状況を更新して確認してください。".into();
+                    this.dictionary.page = None;
                 }
                 cx.notify();
             });
@@ -255,7 +264,7 @@ impl Settings {
         cx.notify();
     }
     fn monitor_dictionary(&mut self, cx: &mut Context<Self>) {
-        let Some(job) = self.dictionary.job.clone() else {
+        let Some(job) = self.dictionary.active_job().cloned() else {
             return;
         };
         let generation = self.dictionary.generation;
@@ -269,14 +278,13 @@ impl Settings {
                     match result {
                         Ok(job) => {
                             let finished = job.finished();
-                            this.dictionary.message = job.message().into();
-                            if finished && job.state == Stage::Ready && this.dictionary.owned_job {
-                                this.dictionary.editor = None;
-                            }
-                            this.dictionary.job = Some(job);
+                            this.dictionary.tracker.job = Some(job);
                             if finished {
-                                this.dictionary.owned_job = false;
+                                this.dictionary.close_saved_editor();
+                                this.dictionary.message.clear();
                                 this.load_dictionary(this.dictionary.offset, cx);
+                            } else {
+                                this.dictionary.message = this.dictionary.tracker.message().into();
                             }
                             cx.notify(); !finished
                         }
@@ -302,7 +310,7 @@ impl Settings {
         if self.dictionary.pending {
             return;
         }
-        let Some(job) = self.dictionary.job.clone().filter(|j| !j.finished()) else {
+        let Some(job) = self.dictionary.active_job().cloned() else {
             return;
         };
         self.dictionary.pending = true;
@@ -362,9 +370,14 @@ impl Settings {
                 .dictionary
                 .page
                 .as_ref()
-                .and_then(|p| p.dictionaries.iter().find(|d| Some(d.index) == selected))
-                .map(|d| d.name.as_str())
-                .unwrap_or("Kanade 手動登録（自動作成）");
+                .and_then(|page| {
+                    let info = page
+                        .dictionaries
+                        .iter()
+                        .find(|d| Some(d.index) == selected)?;
+                    Some(dictionary::dictionary_label(page, info))
+                })
+                .unwrap_or_else(|| "Kanade 手動登録（自動作成）".into());
             form = form.child(
                 button(
                     "dictionary-target",
@@ -572,7 +585,7 @@ impl Settings {
                         .child(status.to_owned()),
                 )
             });
-        if let Some(job) = self.dictionary.job.as_ref().filter(|job| !job.finished()) {
+        if let Some(job) = self.dictionary.active_job() {
             toolbar = toolbar.child(
                 div().child(
                     button(
@@ -706,9 +719,10 @@ impl Settings {
             if !page.dictionaries.is_empty() {
                 body=body.child(section("辞書").child(div().id("dictionary-names").max_h(px(140.)).overflow_y_scroll().flex().flex_col().gap_2().children(page.dictionaries.iter().map(|d|{
                 let info=d.clone(); let deletion=Edit::DeleteDictionary{revision:revision.clone(),dictionary_index:d.index};
-                let message=format!("「{}」と、その中の{}件の単語を削除します。この操作は取り消せません。",d.name,d.entries);
+                let name = dictionary::dictionary_label(page, d);
+                let message=format!("「{name}」と、その中の{}件の単語を削除します。この操作は取り消せません。",d.entries);
                 card().p_3().flex_row().flex_wrap().gap_2().items_center()
-                    .child(div().flex_1().min_w_0().child(format!("{}（{}件）",d.name,d.entries)))
+                    .child(div().flex_1().min_w_0().child(format!("{name}（{}件）",d.entries)))
                     .child(button(("dictionary-rename",d.index as u64),"名前を変更…","辞書名を変更する").inactive(!available || !no_draft).on_click(cx.listener(move |this,_,window,cx| {if let Some(page)=&this.dictionary.page {this.edit_dictionary_draft(Draft::dictionary(page,Some(&info)),window,cx);}})))
                     .child(button(("dictionary-delete",d.index as u64),"削除…","辞書の削除を確認する").inactive(!available || !no_draft).on_click(cx.listener(move |this,_,_,cx|{if this.dictionary.available() && this.dictionary.editor.as_ref().is_none_or(|e|e.frozen) {this.dictionary.confirm_delete=Some((deletion.clone(),message.clone()));cx.notify();}})))
             }))));
@@ -735,16 +749,16 @@ impl Settings {
                             dictionary_index: entry.dictionary_index,
                             entry_index: entry.entry_index,
                         };
-                        let message = format!(
-                            "「{} → {}」を辞書から削除します。この操作は取り消せません。",
-                            entry.reading, entry.value
-                        );
                         let dict = page
                             .dictionaries
                             .iter()
                             .find(|d| d.index == entry.dictionary_index)
-                            .map(|d| d.name.clone())
+                            .map(|d| dictionary::dictionary_label(page, d))
                             .unwrap_or_default();
+                        let message = format!(
+                            "「{dict}」から「{} → {}」を削除します。この操作は取り消せません。",
+                            entry.reading, entry.value
+                        );
                         card()
                             .p_3()
                             .gap_2()

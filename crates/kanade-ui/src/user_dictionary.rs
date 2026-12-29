@@ -5,6 +5,20 @@ pub use kanade_mozc::dictionary::{DictionaryInfo, Edit, Entry, NewEntry, Page};
 use serde::Deserialize;
 
 pub const PAGE_SIZE: u32 = 50;
+
+/// The index belongs to this revision. Never include it in a rename request.
+pub fn dictionary_label(page: &Page, info: &DictionaryInfo) -> String {
+    if page
+        .dictionaries
+        .iter()
+        .any(|d| d.index != info.index && d.name == info.name)
+    {
+        format!("{}（辞書 {}）", info.name, u64::from(info.index) + 1)
+    } else {
+        info.name.clone()
+    }
+}
+
 pub const PARTS_OF_SPEECH: &[(&str, &str)] = &[
     ("noun", "名詞"),
     ("proper_noun", "固有名詞"),
@@ -96,10 +110,19 @@ impl Draft {
             Target::CreateDictionary | Target::RenameDictionary(_) if !text(&self.name, true) => {
                 return Err("辞書名を300バイト以内で入力してください。改行は使えません。");
             }
-            Target::RenameDictionary(i) if !page.dictionaries.iter().any(|d| d.index == i) => {
-                return Err("辞書が見つかりません。一覧を更新してください。");
+            Target::CreateDictionary | Target::RenameDictionary(_) => {
+                if let Target::RenameDictionary(index) = self.target {
+                    let Some(current) = page.dictionaries.iter().find(|d| d.index == index) else {
+                        return Err("辞書が見つかりません。一覧を更新してください。");
+                    };
+                    if current.name == self.name {
+                        return Ok(());
+                    }
+                }
+                if page.dictionaries.iter().any(|d| d.name == self.name) {
+                    return Err("この辞書名はすでに使われています。別の名前を入力してください。");
+                }
             }
-            _ => {}
         }
         Ok(())
     }
@@ -193,6 +216,53 @@ pub fn observed_job(current: Option<&Job>, jobs: &[Job]) -> Option<Job> {
         .or_else(|| current.and_then(|current| jobs.iter().find(|job| job.id == current.id)))
         .cloned()
 }
+
+#[cfg(any(test, all(feature = "native", any(windows, target_os = "macos"))))]
+#[derive(Clone, Default)]
+pub(crate) struct JobTracker {
+    pub(crate) job: Option<Job>,
+    owned: bool,
+    unconfirmed: bool,
+}
+
+#[cfg(any(test, all(feature = "native", any(windows, target_os = "macos"))))]
+impl JobTracker {
+    pub(crate) fn submit(&mut self, send: impl FnOnce() -> Result<Job>) {
+        self.job = send().ok();
+        self.owned = self.job.is_some();
+        self.unconfirmed = !self.owned;
+    }
+
+    pub(crate) fn refresh(
+        &mut self,
+        status: impl FnOnce() -> Result<Vec<Job>>,
+        list: impl FnOnce() -> Result<Page>,
+    ) -> Result<Page> {
+        // Read the page after observing completion. If the job is still active,
+        // polling will trigger another refresh when it finishes.
+        let job = observed_job(self.job.as_ref(), &status()?);
+        let page = list()?;
+        self.owned &= job.as_ref().map(|j| &j.id) == self.job.as_ref().map(|j| &j.id);
+        self.job = job;
+        Ok(page)
+    }
+
+    pub(crate) fn message(&self) -> &'static str {
+        // Without a reply we cannot attribute even a newly observed job to this edit.
+        if self.unconfirmed {
+            return "変更の結果を確認できませんでした。同じ変更は再送していません。一覧で内容を確認してください。";
+        }
+        self.job.as_ref().map_or("", Job::message)
+    }
+
+    pub(crate) fn take_own_success(&mut self) -> bool {
+        self.job
+            .as_ref()
+            .is_some_and(|job| job.state == Stage::Ready)
+            && std::mem::take(&mut self.owned)
+    }
+}
+
 pub fn start(edit: Edit) -> Result<Job> {
     Ok(serde_json::from_value(crate::manage(Manage {
         action: Action::EditMozcDictionary as i32,
@@ -240,6 +310,26 @@ mod tests {
             offset: 0,
             total: 0,
         }
+    }
+    #[test]
+    fn legacy_duplicate_names_are_numbered_only_for_display() {
+        let mut page = page();
+        assert_eq!(dictionary_label(&page, &page.dictionaries[0]), "Notes");
+        page.dictionaries.push(DictionaryInfo {
+            index: 4,
+            name: "Notes".into(),
+            entries: 0,
+        });
+        let [first, second] = page.dictionaries.as_slice() else {
+            unreachable!()
+        };
+        assert_eq!(dictionary_label(&page, first), "Notes（辞書 4）");
+        assert_eq!(dictionary_label(&page, second), "Notes（辞書 5）");
+        let mut draft = Draft::dictionary(&page, Some(first));
+        assert_eq!(draft.name, "Notes");
+        assert!(draft.validate(&page).is_ok());
+        draft.target = Target::CreateDictionary;
+        assert!(draft.validate(&page).is_err());
     }
     #[test]
     fn editing_binds_revision_indices_and_preserves_unlisted_part_of_speech() {
@@ -352,5 +442,86 @@ mod tests {
             "1"
         );
         assert!(observed_job(Some(&active), &[]).is_none());
+    }
+
+    fn job(state: Stage) -> Job {
+        Job {
+            id: "1".into(),
+            state,
+            saved_revision: (state == Stage::Ready).then(|| "saved".into()),
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn failed_delete_stays_unconfirmed_when_refresh_returns_an_earlier_success() {
+        let mut tracker = JobTracker::default();
+        let mut replies = [Ok(job(Stage::Ready)), Err(anyhow::anyhow!("no reply"))].into_iter();
+        let mut send = || replies.next().expect("must not replay a change");
+        tracker.submit(&mut send);
+        assert_eq!(tracker.message(), job(Stage::Ready).message());
+        assert!(tracker.take_own_success());
+
+        // Deletion from the list bypasses the editor and its reset.
+        tracker.submit(send);
+        for _ in 0..2 {
+            tracker
+                .refresh(|| Ok(vec![job(Stage::Ready)]), || Ok(page()))
+                .unwrap();
+            assert!(tracker.job.is_none());
+            assert!(tracker.message().contains("確認できませんでした"));
+            assert!(!tracker.message().contains("反映しました"));
+        }
+        assert!(replies.next().is_none());
+    }
+
+    #[test]
+    fn unconfirmed_edit_cannot_claim_completion_of_another_job() {
+        let mut tracker = JobTracker::default();
+        tracker.submit(|| bail!("no reply"));
+        for stage in [Stage::Preparing, Stage::Ready] {
+            tracker
+                .refresh(|| Ok(vec![job(stage)]), || Ok(page()))
+                .unwrap();
+            assert_eq!(tracker.job.as_ref().unwrap().state, stage);
+            assert!(tracker.message().contains("確認できませんでした"));
+            assert!(!tracker.take_own_success());
+        }
+    }
+
+    #[test]
+    fn refresh_never_pairs_completion_with_the_page_from_before_the_save() {
+        let mut tracker = JobTracker::default();
+        tracker.submit(|| Ok(job(Stage::WaitingForIdle)));
+        let saved = std::cell::Cell::new(false);
+        let refreshed = tracker
+            .refresh(
+                || {
+                    // The edit completes just as the status request is answered.
+                    saved.set(true);
+                    Ok(vec![job(Stage::Ready)])
+                },
+                || {
+                    let mut result = page();
+                    if saved.get() {
+                        result.revision = "saved".into();
+                        result.total = 1;
+                        result.entries.push(Entry {
+                            dictionary_index: 3,
+                            entry_index: 0,
+                            reading: "かな".into(),
+                            value: "仮名".into(),
+                            pos: Some("noun".into()),
+                            comment: String::new(),
+                        });
+                    }
+                    Ok(result)
+                },
+            )
+            .unwrap();
+        assert_eq!(tracker.message(), job(Stage::Ready).message());
+        assert_eq!(refreshed.revision, "saved");
+        assert_eq!(refreshed.entries[0].value, "仮名");
+        assert!(tracker.take_own_success());
     }
 }

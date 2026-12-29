@@ -201,6 +201,8 @@ pub mod manage {
         #[deprecated]
         SetLearningApps = 26,
         SetLearningExclusions = 27,
+        ListBlockedReadings = 28,
+        UnblockReading = 29,
     }
     impl Action {
         /// String value of the enum field names used in the ProtoBuf definition.
@@ -238,6 +240,8 @@ pub mod manage {
                 #[allow(deprecated)]
                 Self::SetLearningApps => "SET_LEARNING_APPS",
                 Self::SetLearningExclusions => "SET_LEARNING_EXCLUSIONS",
+                Self::ListBlockedReadings => "LIST_BLOCKED_READINGS",
+                Self::UnblockReading => "UNBLOCK_READING",
             }
         }
         /// Creates an enum from field names used in the ProtoBuf definition.
@@ -271,6 +275,8 @@ pub mod manage {
                 "PROJECT_MONITOR_STATUS" => Some(Self::ProjectMonitorStatus),
                 "SET_LEARNING_APPS" => Some(#[allow(deprecated)] Self::SetLearningApps),
                 "SET_LEARNING_EXCLUSIONS" => Some(Self::SetLearningExclusions),
+                "LIST_BLOCKED_READINGS" => Some(Self::ListBlockedReadings),
+                "UNBLOCK_READING" => Some(Self::UnblockReading),
                 _ => None,
             }
         }

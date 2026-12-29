@@ -314,8 +314,11 @@ KANADE_UI="$HOME/Library/Input Methods/Kanade.app/Contents/Helpers/Settings.app/
 "$KANADE_UI" settings
 "$KANADE_UI" settings set settings.json
 "$KANADE_UI" learning list
+"$KANADE_UI" learning list 50
 "$KANADE_UI" learning delete 1
 "$KANADE_UI" learning block こうせい
+"$KANADE_UI" learning blocked
+"$KANADE_UI" learning unblock こうせい
 "$KANADE_UI" learning clear
 "$KANADE_UI" learning clear-mozc-conversion
 "$KANADE_UI" learning clear-mozc-prediction
@@ -325,7 +328,9 @@ KANADE_UI="$HOME/Library/Input Methods/Kanade.app/Contents/Helpers/Settings.app/
 
 `learning clear` は Kanade の候補選択と訂正の記録を消去します。除外した読みは残ります。Mozc の変換学習と予測学習は、対応する `clear-mozc-*` で個別に消去できます。消去は取り消せません。Mozc の消去は、未確定入力や文書への反映待ちがある間は拒否します。消去対象をGUIで選んでから「消去する」で実行します。「キャンセル」なら学習は変わりません。
 
-`settings` は接続中のエンジンと設定画面の双方が扱える項目を出力します。`settings set` はその JSON を読み込みます。古い設定画面や古い JSON で保存しても、そこに含まれていない入力文字の設定は維持します。既定に戻すには、その項目の既定値を指定します。入力文字の設定の名前と値は「入力文字」の表にあります。知らない値を含む JSON は保存しません。学習しないアプリは `learning_excluded_apps` に指定します。空の配列 `[]` は全アプリを対象にします。旧設定ファイルの `learning_apps` は読み込み時に廃止し、除外一覧には引き継ぎません。学習自体のオン・オフと、ほかの設定は維持します。プライベート入力を識別できないアプリは除外してください。ライブ変換と自動の執筆支援は未提供で、有効化する設定は受け付けません。
+`settings` は接続中のエンジンと CLI の双方が扱える項目を JSON で出力します。`settings set` は設定全体を置き換えます。`settings` の出力をファイルに保存し、変更したい値だけを書き換えて渡してください。項目を一つでも省くと、`settings set` は不足した項目名を標準エラー出力に表示し、設定を変更せずに終了コード 1 を返します。古い JSON で項目が足りないときは、もう一度 `settings` で出力してください。
+
+既定に戻すには、その項目の既定値を指定します。入力文字の設定の名前と値は「入力文字」の表にあります。知らない値を含む JSON は保存しません。学習しないアプリは `learning_excluded_apps` に指定します。空の配列 `[]` は全アプリを対象にします。旧設定ファイルの `learning_apps` は読み込み時に廃止し、除外一覧には引き継ぎません。学習自体のオン・オフと、ほかの設定は維持します。プライベート入力を識別できないアプリは除外してください。ライブ変換と自動の執筆支援は未提供で、有効化する設定は受け付けません。
 
 データディレクトリの設定ファイル（`kanade/settings.toml`）か学習の記録（`kanade/learning.json`）を読めないときも、エンジンは起動して変換を続けます。途中で切れたファイルや、新しい版が書いた項目を含むファイルが当たります。読めなかったファイルは書き換えず、設定画面の上部にそのことを表示します。
 
@@ -344,7 +349,9 @@ KANADE_UI="$HOME/Library/Input Methods/Kanade.app/Contents/Helpers/Settings.app/
 
 ### 読みを指定して学習を止める
 
-`"$KANADE_UI" learning block こうせい` を実行すると、その読みの候補選択と訂正の記録を削除し、以後の Kanade の学習から除外します。Mozc の履歴は残ります。
+`learning block こうせい` を実行すると、その読みの候補選択と訂正の記録を削除し、以後の Kanade の学習から除外します。Mozc の履歴は残ります。`learning unblock こうせい` で除外を解除すると、次の選択から学習を再開します。削除した記録は戻りません。読みはかなで指定してください。
+
+`learning list` は記録を、`learning blocked` は除外した読みを 50 件ずつ表示します。続きは `learning list 50` や `learning blocked 50` のように、先頭から飛ばす件数を指定します。存在しない記録の削除や、除外していない読みの解除は、データを変更せずにエラーを返します。
 
 除外できる読みは 4,096 件までです。「こうせい」と「コウセイ」のように正規化すると同じになる読みは 1 件と数えます。新しい読みを追加すると件数の上限や学習ファイルの上限（4 MiB）を超える場合は、エラーを返し、既存の記録と除外一覧をそのまま残します。
 

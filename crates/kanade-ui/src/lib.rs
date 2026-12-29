@@ -8,6 +8,8 @@ mod edit_buffer;
 pub mod models;
 pub mod placement;
 pub mod projects;
+#[cfg(any(test, all(feature = "native", any(windows, target_os = "macos"))))]
+mod settings_save;
 pub mod user_dictionary;
 pub mod writing;
 #[cfg(unix)]
@@ -44,11 +46,16 @@ pub fn manage(request: Manage) -> Result<serde_json::Value> {
 }
 /// Like `manage`, also reporting what the engine could read.
 pub fn manage_with_stores(request: Manage) -> Result<(serde_json::Value, Stores)> {
-    let timeout = Duration::from_secs(match Action::try_from(request.action) {
+    let (stream, close) = connect_management(request.action)?;
+    send_management(stream, close, request)?.context("engine rejected the management request")
+}
+/// Failures up to and including the handshake leave the request unsent.
+fn connect_management(action: i32) -> Result<(Stream, bool)> {
+    let timeout = Duration::from_secs(match Action::try_from(action) {
         Ok(Action::EditProject) => 15,
         // The server waits up to five seconds after saving. Allow the file
         // write and delivery of the answer on either side of that wait.
-        Ok(Action::SetSettings) => 10,
+        Ok(Action::SetSettings | Action::SetLearningExclusions) => 10,
         _ => 5,
     });
     #[cfg(unix)]
@@ -75,14 +82,24 @@ pub fn manage_with_stores(request: Manage) -> Result<(serde_json::Value, Stores)
         bail!("engine rejected the protocol version");
     };
     stream.begin(timeout);
+    Ok((stream, welcome.connection != 0))
+}
+/// Once the write begins, even a failed flush can mean the request arrived.
+/// Only an explicit refusal is known to have left the settings unchanged.
+fn send_management(
+    mut stream: Stream,
+    close: bool,
+    request: Manage,
+) -> Result<Option<(serde_json::Value, Stores)>> {
+    let action = request.action();
     ipc::send(
         &mut stream,
         &Request {
             body: Some(request::Body::Manage(request)),
         },
     )?;
-    let response: Response = ipc::receive(&mut stream)?;
-    if welcome.connection != 0 {
+    let response = receive_management(&mut stream, action)?;
+    if close {
         // An older engine created a conversion session for this connection.
         let _ = ipc::send(
             &mut stream,
@@ -91,8 +108,25 @@ pub fn manage_with_stores(request: Manage) -> Result<(serde_json::Value, Stores)
             },
         );
     }
-    let Some(response::Body::Management(result)) = response.body else {
-        bail!("engine rejected the management request");
+    Ok(response)
+}
+fn receive_management(
+    stream: &mut impl std::io::Read,
+    action: Action,
+) -> Result<Option<(serde_json::Value, Stores)>> {
+    let result = match ipc::receive::<Response, _>(stream)?.body {
+        Some(response::Body::Management(result)) => result,
+        Some(response::Body::Failure(error)) => {
+            if error.code() == failure::Code::Stale {
+                match action {
+                    Action::DeleteLearning => bail!("learning record not found"),
+                    Action::UnblockReading => bail!("reading is not blocked"),
+                    _ => {}
+                }
+            }
+            return Ok(None);
+        }
+        _ => bail!("unexpected management response"),
     };
     let state = |value| StoreState::try_from(value).unwrap_or(StoreState::Unspecified);
     let stores = Stores {
@@ -102,7 +136,7 @@ pub fn manage_with_stores(request: Manage) -> Result<(serde_json::Value, Stores)
         learning_file: result.learning_file,
         settings_fields: Vec::new(),
     };
-    Ok((serde_json::from_str(&result.json)?, stores))
+    Ok(Some((serde_json::from_str(&result.json)?, stores)))
 }
 pub fn settings() -> Result<Config> {
     Ok(settings_with_stores()?.0)
@@ -172,8 +206,8 @@ pub fn save(settings: &Config) -> Result<Reach> {
     fields.retain(|key, value| stores.supports_setting(key) || defaults.get(key) != Some(value));
     save_fields(fields, &stores)
 }
-/// A settings JSON file is a full replacement. Retain which fields were
-/// actually present so a legacy export cannot reset later additions.
+/// A settings JSON file must contain every field returned by `settings`.
+/// Validate a copy so Config's defaults cannot hide omissions in the original.
 pub fn save_document(fields: SettingsFields) -> Result<Reach> {
     let requested: Config = serde_json::from_value(serde_json::Value::Object(fields.clone()))?;
     requested.validate()?;
@@ -181,6 +215,19 @@ pub fn save_document(fields: SettingsFields) -> Result<Reach> {
     save_fields(fields, &stores)
 }
 fn replacement_request(fields: SettingsFields, stores: &Stores) -> Result<Manage> {
+    // The engine uses defaults for omitted legacy settings, including learning.
+    let missing: Vec<_> = stores
+        .settings_fields
+        .iter()
+        .map(String::as_str)
+        .filter(|name| !fields.contains_key(*name))
+        .collect();
+    if !missing.is_empty() {
+        bail!(
+            "missing settings: {}. Edit the output of `kanade-ui settings`.",
+            missing.join(", ")
+        );
+    }
     if fields.keys().any(|key| !stores.supports_setting(key)) {
         bail!("the connected engine does not support a requested setting");
     }
@@ -208,17 +255,6 @@ fn changes(
     Ok(changes)
 }
 #[cfg(all(feature = "native", any(windows, target_os = "macos")))]
-fn save_changes(previous: &Config, settings: &Config) -> Result<Reach> {
-    settings.validate()?;
-    let changes = changes(previous, settings)?;
-    let reply = manage(Manage {
-        action: Action::SetSettings as i32,
-        json: serde_json::json!({"changes": changes}).to_string(),
-        ..Default::default()
-    })?;
-    Ok(Reach::of(&reply))
-}
-#[cfg(all(feature = "native", any(windows, target_os = "macos")))]
 pub mod native;
 
 #[cfg(test)]
@@ -226,6 +262,42 @@ mod tests {
     use super::*;
     use kanade_mozc::{NumpadCharacterForm, PunctuationMethod, SpaceCharacterForm, SymbolMethod};
     use serde_json::json;
+
+    #[test]
+    fn a_settings_document_must_include_every_field_the_engine_returned() {
+        let current = Config {
+            learning: false,
+            learning_excluded_apps: vec!["org.example.editor".into()],
+            ..Default::default()
+        };
+        for query in [SettingsQuery::default(), SettingsQuery::all().unwrap()] {
+            let document = query.select(&current).unwrap();
+            let (_, stores) =
+                decode_settings(serde_json::Value::Object(document.clone()), Stores::UNKNOWN)
+                    .unwrap();
+            let request = replacement_request(document.clone(), &stores).unwrap();
+            assert_eq!(request.action, Action::SetSettings as i32);
+            assert_eq!(
+                serde_json::from_str::<SettingsFields>(&request.json).unwrap(),
+                document
+            );
+
+            let partial = serde_json::from_value(json!({"font_size": 20.0})).unwrap();
+            let message = replacement_request(partial, &stores)
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains("learning_excluded_apps"));
+            assert!(message.contains("page_size"));
+            assert!(!message.contains("font_size"));
+            assert!(!message.contains("org.example.editor"));
+            for key in document.keys() {
+                let mut partial = document.clone();
+                partial.remove(key);
+                let error = replacement_request(partial, &stores).unwrap_err();
+                assert!(error.to_string().contains(key), "missing {key} in {error}");
+            }
+        }
+    }
 
     #[test]
     fn a_ui_talking_to_an_older_engine_only_offers_and_writes_its_settings() {
@@ -394,10 +466,10 @@ mod tests {
             let fields = returned.into_iter().map(str::to_owned).collect();
             let reply = SettingsQuery { fields }.select(&Config::default()).unwrap();
             let (_, stores) =
-                decode_settings(serde_json::Value::Object(reply), Stores::UNKNOWN).unwrap();
+                decode_settings(serde_json::Value::Object(reply.clone()), Stores::UNKNOWN).unwrap();
             for name in names {
                 assert_eq!(stores.supports_setting(name), Some(name) == returned);
-                let mut edit = SettingsFields::new();
+                let mut edit = reply.clone();
                 let value = Config::default().fields().unwrap()[name].clone();
                 edit.insert(name.into(), value);
                 assert_eq!(
