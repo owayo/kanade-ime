@@ -22,6 +22,8 @@ fn release_own_console() {
     }
 }
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    kanade_ipc::windows::leave_no_crash_record();
     std::panic::set_hook(Box::new(|_| eprintln!("kanade-ui: interface failure")));
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {

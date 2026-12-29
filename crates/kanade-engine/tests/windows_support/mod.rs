@@ -58,7 +58,15 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn NtSuspendProcess(process: Handle) -> i32;
     fn NtResumeProcess(process: Handle) -> i32;
+    fn NtQueryInformationProcess(
+        process: Handle,
+        class: u32,
+        information: *mut c_void,
+        length: u32,
+        returned: *mut u32,
+    ) -> i32;
 }
+const QUERY_INFORMATION: u32 = 0x0400;
 const SUSPEND_RESUME: u32 = 0x0800;
 const TERMINATE: u32 = 0x0001;
 const SET_QUOTA: u32 = 0x0100;
@@ -192,6 +200,20 @@ pub fn console_windows(processes: &[u32]) -> usize {
     unsafe { EnumWindows(visit, (&raw mut search) as isize) };
     search.found
 }
+/// Whether Windows records the process, its stacks included, when it ends
+/// abnormally.
+pub fn leaves_crash_records(process: u32) -> bool {
+    let handle = open(process, QUERY_INFORMATION);
+    let mut mode = 0u32;
+    // ProcessDefaultHardErrorMode
+    let status = unsafe {
+        NtQueryInformationProcess(handle, 12, (&raw mut mode).cast(), 4, std::ptr::null_mut())
+    };
+    unsafe { CloseHandle(handle) };
+    assert_eq!(status, 0);
+    // SEM_NOGPFAULTERRORBOX
+    mode & 0x0002 == 0
+}
 pub fn terminate(process: u32) {
     let handle = open(process, TERMINATE | SYNCHRONIZE);
     unsafe {
@@ -319,8 +341,13 @@ impl Engine {
     }
     /// Starts the supervisor, which starts the engine as its child.
     pub fn start_supervised(name: &str) -> Self {
+        Self::start_supervised_with(name, |_| {})
+    }
+    /// The same with a command changed by `prepare`.
+    pub fn start_supervised_with(name: &str, prepare: impl FnOnce(&mut Command)) -> Self {
         let mut supervisor = Self::spawn_with(&label(name), |command| {
             command.arg("--supervise");
+            prepare(command);
         });
         supervisor.wait_for_start(1);
         supervisor

@@ -88,6 +88,8 @@ unsafe extern "system" {
     fn ResetEvent(event: Handle) -> i32;
     fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
     fn CloseHandle(handle: Handle) -> i32;
+    fn GetErrorMode() -> u32;
+    fn SetErrorMode(mode: u32) -> u32;
     fn GetCurrentProcess() -> Handle;
     fn GetCurrentProcessId() -> u32;
     fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> i32;
@@ -192,6 +194,20 @@ fn owned(handle: Handle) -> io::Result<Owned> {
 }
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
+}
+
+/// Keeps Windows from recording this process when it ends abnormally.
+///
+/// A record holds the stacks of the process, and with them the reading that is
+/// being typed. Windows keeps such records in the user's folder and may send
+/// them on. Every program of ours that handles input or stored learning calls
+/// this before anything else. Programs started from here inherit the mode,
+/// which is how the conversion worker gets it. The input method does not call
+/// it: the process it is loaded into belongs to an application.
+pub fn leave_no_crash_record() {
+    // SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX. This also holds for an
+    // end that no exception handler sees, such as `std::process::abort`.
+    unsafe { SetErrorMode(GetErrorMode() | 0x0001 | 0x0002) };
 }
 
 // A manual-reset event broadcasts the applied setting to idle TSF clients.
