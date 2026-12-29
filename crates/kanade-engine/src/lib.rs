@@ -863,7 +863,7 @@ impl<C: ConversionEngine> Engine<C> {
                 session
                     .selection_intents
                     .iter()
-                    .filter(|word| commit.words.contains(word))
+                    .filter(|word| candidates::contains_selection(&commit.words, word))
                     .cloned()
                     .collect()
             })

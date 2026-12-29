@@ -17,6 +17,12 @@ struct Backend {
     injected: bool,
 }
 impl Backend {
+    fn candidates(&self) -> (&'static str, [&'static str; 3]) {
+        match self.reading {
+            "かんじを" => ("かんじ", ["感じを", "漢字を", "幹事を"]),
+            _ => (self.reading, ["構成", "校正", "公正"]),
+        }
+    }
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             consumed: true,
@@ -35,11 +41,12 @@ impl Backend {
                 },
             },
             candidates: if self.converting {
-                ["構成", "校正", "公正"]
+                let (reading, values) = self.candidates();
+                values
                     .into_iter()
                     .map(|value| FocusCandidate {
                         value: value.into(),
-                        reading: self.reading.into(),
+                        reading: reading.into(),
                         annotation: String::new(),
                         transliteration: false,
                         history_deletable: false,
@@ -69,7 +76,7 @@ impl ConversionEngine for Backend {
         self.composing = key.special != SpecialKey::Escape as i32;
         self.converting = key.special == SpecialKey::Space as i32;
         self.selected = if self.converting {
-            "構成"
+            self.candidates().1[0]
         } else if key.text == "." {
             "。"
         } else if key.text == "n" {
@@ -105,16 +112,21 @@ impl ConversionEngine for Backend {
         } else {
             self.reading
         };
+        let word = |reading: &str, value: &str| Word {
+            reading: reading.into(),
+            value: value.into(),
+        };
+        let words = match (reading.strip_suffix('を'), self.selected.strip_suffix('を')) {
+            (Some(stem), Some(value)) => vec![word(stem, value), word("を", "を")],
+            _ => vec![word(reading, &self.selected)],
+        };
         Ok(Snapshot {
             consumed: true,
             undo_mozc_commit: true,
             commit: Some(Commit {
                 reading: reading.into(),
                 value: self.selected.clone(),
-                words: vec![Word {
-                    reading: reading.into(),
-                    value: self.selected.clone(),
-                }],
+                words,
                 ..Default::default()
             }),
             ..Default::default()
@@ -554,6 +566,39 @@ fn navigation_reflects_cleared_vocabulary_without_a_reading_change() {
             .all(|c| c.source != CandidateSource::Learned as i32)
     );
     assert_eq!(moved.items[moved.selected as usize].value, "公正");
+}
+
+#[test]
+fn selection_uses_the_segment_reading_and_all_its_committed_words() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = LearningService::start(
+        temp.path().join("learning.json"),
+        temp.path().join("absent.hsd"),
+    )
+    .unwrap();
+    let mut editor = editor(&learning, false, "かんじを");
+    editor.press("a", SpecialKey::None, "");
+    let page = editor.press("", SpecialKey::Space, "").candidates.unwrap();
+    assert_eq!(page.items[1].reading, "かんじ");
+    assert_eq!(page.items[1].value, "漢字を");
+    editor.press("", SpecialKey::Down, "");
+    let commit = editor.send("", SpecialKey::Enter, "").commit.unwrap();
+    assert_eq!(commit.words.len(), 2);
+    learning.flush().unwrap();
+    assert_eq!(learning.read(|s| s.records().count()), Some(0));
+    editor.ack(true).unwrap();
+    learning.flush().unwrap();
+    assert_eq!(learning.read(|s| s.records().count()), Some(1));
+    assert_eq!(
+        learning.read(|s| s.preferences("かんじを")),
+        Some(vec!["漢字を".into()])
+    );
+    assert_eq!(learning.read(|s| s.preferences("かんじ")), Some(vec![]));
+
+    editor.press("a", SpecialKey::None, "漢字を");
+    let next = editor.press("", SpecialKey::Space, "漢字を");
+    assert_eq!(surface(next.preedit.as_ref().unwrap()), "漢字を");
+    assert_eq!(next.candidates.unwrap().items[0].value, "漢字を");
 }
 
 #[test]

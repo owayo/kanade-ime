@@ -418,16 +418,54 @@ pub(super) fn remember_selection(session: &mut Session, choice: &Choice) {
     {
         return;
     }
+    // 変換候補の読みは自立語だけでも、表記は助詞などを含む文節全体。
+    // 入力中の予測候補は、確定する範囲が未確定文字列と異なることがある。
+    let base = session.preview_base.as_ref().unwrap_or(&session.snapshot);
+    let reading = if base.suggesting {
+        &choice.reading
+    } else {
+        let Some(segment) = base.preedit.segments.get(base.focused_segment) else {
+            return;
+        };
+        &segment.reading
+    };
     session
         .selection_intents
-        .retain(|word| word.reading != choice.reading);
+        .retain(|word| word.reading != *reading);
     if session.selection_intents.len() < 32 {
         session.selection_intents.push(Word {
-            reading: choice.reading.clone(),
+            reading: reading.clone(),
             value: choice.value.clone(),
         });
     }
 }
+
+// Mozc は選択した一文節を複数の語に分けて確定することがある。
+// 連結文字列を作らず、読みと表記を同じ語境界から同時に照合する。
+pub(super) fn contains_selection(words: &[Word], selection: &Word) -> bool {
+    for start in 0..words.len() {
+        let mut reading = selection.reading.as_str();
+        let mut value = selection.value.as_str();
+        for word in &words[start..] {
+            if word.reading.is_empty() || word.value.is_empty() {
+                break;
+            }
+            let (Some(rest_reading), Some(rest_value)) = (
+                reading.strip_prefix(&word.reading),
+                value.strip_prefix(&word.value),
+            ) else {
+                break;
+            };
+            if rest_reading.is_empty() && rest_value.is_empty() {
+                return true;
+            }
+            reading = rest_reading;
+            value = rest_value;
+        }
+    }
+    false
+}
+
 fn apply_preferences(choices: &mut [Choice], preferences: &[String]) -> Option<String> {
     // Stable promotion within the ordinary slots only. Each preferred surface
     // occurs at most once after deduplication. Leave all other sources in place.

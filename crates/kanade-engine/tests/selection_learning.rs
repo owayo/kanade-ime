@@ -115,7 +115,10 @@ impl Editor {
         (retry, elapsed)
     }
     fn convert(&mut self) {
-        for ch in "kousei".chars() {
+        self.convert_reading("kousei");
+    }
+    fn convert_reading(&mut self, romaji: &str) {
+        for ch in romaji.chars() {
             self.key(&ch.to_string(), SpecialKey::None);
         }
         self.key("", SpecialKey::Space);
@@ -352,6 +355,65 @@ fn third_choice_is_acknowledged_once_and_becomes_first_with_a_fresh_worker() {
         }),
         Some(Some(1))
     );
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn explicit_choices_with_particles_or_inflections_learn_the_whole_segment() {
+    enum Method {
+        Digit,
+        Click,
+        Navigation,
+    }
+    for romaji in ["kyouha", "kanjiwo", "kaita", "hashide", "kikaiga"] {
+        for method in [Method::Digit, Method::Click, Method::Navigation] {
+            let temp = tempfile::tempdir().unwrap();
+            let learning = LearningService::start(
+                temp.path().join("learning.json"),
+                temp.path().join("absent.hsd"),
+            )
+            .unwrap();
+            let mut editor = Editor::new(&temp.path().join("original"), learning.clone());
+            editor.convert_reading(romaji);
+            let reading = reading(editor.last.preedit.as_ref().unwrap());
+            let chosen = editor.last.candidates.as_ref().unwrap().items[1].clone();
+            assert_eq!(chosen.source(), CandidateSource::Mozc);
+            let request = match method {
+                Method::Digit => editor.key_request(Key {
+                    text: "2".into(),
+                    ..Default::default()
+                }),
+                Method::Click => editor.selection_request(chosen.handle.unwrap(), true),
+                Method::Navigation => {
+                    editor.key("", SpecialKey::Down);
+                    editor.key_request(Key {
+                        special: SpecialKey::Enter as i32,
+                        ..Default::default()
+                    })
+                }
+            };
+            editor.seq += 1;
+            let commit = editor.response(request).commit.unwrap();
+            assert_eq!(commit.value, chosen.value);
+            learning.flush().unwrap();
+            assert_eq!(learning.read(|s| s.records().count()), Some(0));
+            editor.acknowledge(true);
+            learning.flush().unwrap();
+            assert_eq!(learning.read(|s| s.records().count()), Some(1));
+            assert_eq!(
+                learning.read(|s| s.preferences(&reading)),
+                Some(vec![chosen.value.clone()])
+            );
+            drop(editor);
+
+            let mut fresh = Editor::new(&temp.path().join("fresh"), learning);
+            fresh.convert_reading(romaji);
+            let page = fresh.last.candidates.as_ref().unwrap();
+            assert_eq!(page.selected, 0);
+            assert_eq!(page.items[0].value, chosen.value);
+            assert_eq!(surface(fresh.last.preedit.as_ref().unwrap()), chosen.value);
+        }
+    }
 }
 
 #[test]
