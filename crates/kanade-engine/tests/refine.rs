@@ -668,6 +668,31 @@ fn nothing_is_queued_when_disabled_or_outside_a_normal_safe_context() {
 }
 
 #[test]
+fn a_protected_multi_segment_conversion_never_starts_a_sentence_search() {
+    for privacy in [Privacy::Private, Privacy::Unknown, Privacy::Normal] {
+        let mut config = settings(true);
+        if privacy == Privacy::Normal {
+            config.learning_excluded_apps.push(APP.into());
+        }
+        let mut f = fixture(config);
+        f.context.privacy = privacy as i32;
+        f.engine.set_preview(SEARCHED);
+        f.llm.find(&[]);
+        let reply = f.convert("こうえんをきく");
+        assert_eq!(reply.preedit.as_ref().unwrap().segments.len(), 2);
+        assert!(!page(&reply).refinement_pending);
+        assert!(matches!(
+            preview_poll(&mut f, &reply),
+            response::Body::Candidates(update) if !update.pending && update.candidates.is_none()
+        ));
+        assert_eq!(f.calls.lock().unwrap().searches, 0);
+        let script = f.llm.0.lock().unwrap();
+        assert!(script.searches.is_empty());
+        assert_eq!(script.offered, 0);
+    }
+}
+
+#[test]
 fn a_model_that_waits_for_the_settings_is_reported_instead_of_scored() {
     type Edit = fn(&mut Fixture);
     // The comparison each conversion would start, and how many jobs the

@@ -1,4 +1,5 @@
 mod candidates;
+mod context;
 mod input;
 mod refinement;
 
@@ -397,23 +398,15 @@ impl Controller {
         })
     }
     fn context(&self, sender: &AnyObject, client: &EngineClient) -> ipc::Context {
-        if unsafe { IsSecureEventInputEnabled() } {
-            return ipc::Context {
-                privacy: Privacy::Password as i32,
-                ..Default::default()
-            };
-        }
-        let app = Self::app_id(sender);
-        let privacy = client.privacy_for_app(&app);
-        let mut context = ipc::Context {
-            privacy: privacy as i32,
-            app,
-            ..Default::default()
-        };
-        if privacy != Privacy::Normal {
-            return context;
-        }
-        let before = guarded(|| unsafe {
+        context::input_context(
+            unsafe { IsSecureEventInputEnabled() },
+            || Self::app_id(sender),
+            |app| client.privacy_for_app(app),
+            || self.preceding_text(sender),
+        )
+    }
+    fn preceding_text(&self, sender: &AnyObject) -> Option<String> {
+        guarded(|| unsafe {
             let selected: NSRange = msg_send![sender, selectedRange];
             if selected.location == NSNotFound as usize || selected.length != 0 {
                 return None;
@@ -433,12 +426,7 @@ impl Controller {
             let text: Option<Retained<NSAttributedString>> =
                 msg_send![sender,attributedSubstringFromRange:NSRange::new(start,end-start)];
             Some(text?.string().to_string())
-        });
-        if let Some(text) = before.filter(|s| s.len() <= MAX_CONTEXT) {
-            context.preceding_text = text;
-            context.surrounding_available = true;
-        }
-        context
+        })
     }
     fn composing(&self) -> bool {
         self.ivars()

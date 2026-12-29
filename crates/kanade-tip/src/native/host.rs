@@ -1340,6 +1340,31 @@ fn key_routing_down_ends_the_displayed_mark_in_a_newly_protected_field() -> Resu
 }
 
 #[test]
+fn passed_backspace_rechecks_a_field_that_became_a_password_during_test() -> Result<()> {
+    with_host(|host| {
+        // Only the handshake is allowed. The first scope read succeeds, then
+        // the host protects the field before the pass-through observation.
+        let server = serve(&[])?;
+        let store = host.store.clone();
+        host.store.callback.set(Some((
+            DuringEdit::AfterReadLock,
+            Box::new(move || {
+                store.set_scope(IS_PASSWORD);
+                Ok(())
+            }),
+        )));
+        assert!(!host.test(8)?);
+        assert_eq!(HELLOS.get(), 1);
+        assert!(host.tip.shared.field.get() == FieldScope::Bypass);
+        assert!(host.tip.shared.client.borrow().is_none());
+        assert_eq!(host.store.preceding_reads.get(), 0);
+        assert!(!host.down(8)?);
+        host.check_up(8, false)?;
+        finish(server)
+    })
+}
+
+#[test]
 fn key_routing_down_passes_a_field_protected_during_reconnection() -> Result<()> {
     with_host(|host| {
         let vk = starter()?;
@@ -3052,6 +3077,42 @@ fn check_refused_candidate_read(action: fn(&Rc<Shared>), expected_discards: usiz
             assert_eq!(host.store.ends.get(), 1);
             assert_eq!(HELLOS.get(), 1);
             shared.client.borrow_mut().take();
+            finish(server)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn candidate_click_and_poll_disconnect_when_the_field_becomes_a_password() -> Result<()> {
+    for poll in [false, true] {
+        with_host(|host| unsafe {
+            let manager: ITfThreadMgr =
+                CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+            manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+            let shared = &host.tip.shared;
+            shared.manager.replace(Some(manager));
+            // The peer rejects any selection or poll after the first ACK.
+            let server = serve(&[Reply::Candidates])?;
+            press(&host.tip, &host.context, starter()?)?;
+            assert!(shared.page.borrow().refinement_pending);
+            assert_eq!(shared.page.borrow().items[0].handle, Some(test_candidate()));
+            assert!(shared.observed.borrow().privacy() == Privacy::Normal);
+            let displayed = host.store.text.borrow().clone();
+            let reads = host.store.preceding_reads.get();
+            host.store.set_scope(IS_PASSWORD);
+            if poll {
+                shared.poll_refinement(false);
+            } else {
+                assert!(!shared.choose_now(test_candidate()));
+            }
+            assert!(shared.field.get() == FieldScope::Bypass);
+            assert!(shared.client.borrow().is_none());
+            assert!(shared.page.borrow().items.is_empty());
+            assert!(!shared.page.borrow().refinement_pending);
+            assert_eq!(host.store.ends.get(), 1);
+            assert!(host.store.text.borrow().as_slice() == displayed);
+            assert_eq!(host.store.preceding_reads.get(), reads);
             finish(server)
         })?;
     }

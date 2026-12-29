@@ -112,7 +112,8 @@ impl ConversionEngine for Backend {
         self.sessions.remove(&id);
         Ok(())
     }
-    fn set_privacy(&mut self, _: Privacy) -> Result<()> {
+    fn set_privacy(&mut self, privacy: Privacy) -> Result<()> {
+        self.log(format!("privacy:{privacy:?}"));
         Ok(())
     }
     fn set_input(&mut self, input: InputSettings) -> Result<()> {
@@ -126,7 +127,10 @@ impl ConversionEngine for Backend {
     fn input(&self) -> InputSettings {
         self.input
     }
-    fn key(&mut self, id: SessionId, key: &Key, _: &str) -> Result<Snapshot> {
+    fn key(&mut self, id: SessionId, key: &Key, preceding: &str) -> Result<Snapshot> {
+        if !preceding.is_empty() {
+            self.log("preceding");
+        }
         self.log("key");
         let marks = self.input.punctuation.marks();
         let fullwidth = self.input.fullwidth_idle_space();
@@ -191,6 +195,7 @@ struct Peer {
     connection: u64,
     revision: Revision,
     seq: u64,
+    context: Context,
     /// Who owns an idle Space, as the last welcome or reply said.
     idle_space: bool,
 }
@@ -231,6 +236,11 @@ impl Fixture {
                 composition: 0,
             },
             seq: 0,
+            context: Context {
+                privacy: Privacy::Normal as i32,
+                app: APP.into(),
+                ..Default::default()
+            },
             idle_space: welcome.key_policy.unwrap().idle_space,
         }
     }
@@ -242,11 +252,7 @@ impl Fixture {
                 revision: Some(peer.revision),
                 event_seq: peer.seq,
                 key: Some(key),
-                context: Some(Context {
-                    privacy: Privacy::Normal as i32,
-                    app: APP.into(),
-                    ..Default::default()
-                }),
+                context: Some(peer.context.clone()),
                 passed_through,
             })),
         };
@@ -309,6 +315,75 @@ fn shown(reply: &KeyReply) -> String {
 }
 fn committed(reply: &KeyReply) -> Option<&str> {
     reply.commit.as_ref().map(|commit| commit.value.as_str())
+}
+
+#[test]
+fn a_click_disables_learning_before_selection_after_another_session_typed() {
+    for (privacy, expected) in [
+        (Privacy::Private, "privacy:Private"),
+        (Privacy::Unknown, "privacy:Unknown"),
+        (Privacy::Normal, "privacy:Unknown"),
+    ] {
+        let mut f = fixture();
+        let mut peer = f.open();
+        let mut other = f.open();
+        peer.context.privacy = privacy as i32;
+        other.context.app = "org.example.Other".into();
+        f.press(&mut peer, typed("に"));
+        let conversion = f.press(&mut peer, special(SpecialKey::Space));
+        let handle = conversion.candidates.unwrap().items[1].handle;
+        if privacy == Privacy::Normal {
+            // The page predates the exclusion. A click carries no new context.
+            f.engine.configure(Config {
+                learning_excluded_apps: vec![APP.into()],
+                ..Default::default()
+            });
+        }
+        // The worker's learning mode is shared by both sessions.
+        f.calls.lock().unwrap().clear();
+        f.press(&mut other, typed("あ"));
+        let click = Request {
+            body: Some(request::Body::Select(SelectRequest {
+                revision: Some(peer.revision),
+                event_seq: peer.seq + 1,
+                handle,
+                submit: true,
+            })),
+        };
+        let response = f.engine.handle(peer.connection, click).unwrap().unwrap();
+        let Some(response::Body::Key(reply)) = response.body else {
+            panic!("expected a selection reply");
+        };
+        assert_eq!(committed(&reply), Some("二"));
+        assert_eq!(
+            *f.calls.lock().unwrap(),
+            ["privacy:Normal", "key", expected, "select", "submit"],
+            "{privacy:?}"
+        );
+        assert_eq!(f.ack(&peer, &reply, true), Ok(None));
+    }
+}
+
+#[test]
+fn only_a_normal_allowed_key_passes_preceding_text_to_the_worker() {
+    for privacy in [Privacy::Private, Privacy::Unknown, Privacy::Normal] {
+        let mut f = fixture();
+        let mut peer = f.open();
+        peer.context.preceding_text = "今日は".into();
+        peer.context.surrounding_available = true;
+        f.press(&mut peer, typed("あ"));
+        assert_eq!(f.count("preceding"), 1);
+        peer.context.privacy = privacy as i32;
+        if privacy == Privacy::Normal {
+            f.engine.configure(Config {
+                learning_excluded_apps: vec![APP.into()],
+                ..Default::default()
+            });
+        }
+        f.press(&mut peer, typed("い"));
+        assert_eq!(f.count("key"), 2);
+        assert_eq!(f.count("preceding"), 1, "{privacy:?}");
+    }
 }
 
 #[test]
