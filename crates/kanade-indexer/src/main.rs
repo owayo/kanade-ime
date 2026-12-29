@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use kanade_indexer::{
-    Project, Registry,
+    Registry,
     management::{self, Edit, Operation, ScopeQuery},
     overrides, valid_id, workflow,
 };
@@ -27,40 +27,18 @@ fn main() -> Result<()> {
     ensure!(valid_id(id), "invalid project ID");
     match args.first().map(String::as_str) {
         Some("approve") => {
-            ensure!(
-                registry.can_approve(&data, id)?,
-                "project already exists or limit reached"
-            );
-            let root =
-                PathBuf::from(args.get(2).context("project folder required")?).canonicalize()?;
-            ensure!(root.is_dir(), "project root must be a directory");
+            let root = PathBuf::from(args.get(2).context("project folder required")?);
             let apps = args.get(3..).context("application IDs required")?.to_vec();
             validate_apps(&apps)?;
-            registry.projects.push(Project {
-                id: id.clone(),
-                approval: u64::try_from(
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)?
-                        .as_nanos(),
-                )?
-                .max(
-                    registry
-                        .projects
-                        .iter()
-                        .map(|p| p.approval)
-                        .max()
-                        .unwrap_or(0)
-                        .checked_add(1)
-                        .context("approval exhausted")?,
-                ),
-                monitoring: false,
-                directory_binding: Some(kanade_indexer::directory_binding(&root)?),
-                root,
-                apps,
-                enabled: true,
-                readings: Default::default(),
-            });
-            registry.save(&data)?;
+            workflow::approve_project(
+                &data,
+                workflow::ApprovalRequest {
+                    revision: registry.revision,
+                    id: id.clone(),
+                    root,
+                    apps,
+                },
+            )?;
             println!("project approved");
         }
         Some("index") => {
@@ -81,7 +59,7 @@ fn main() -> Result<()> {
             kanade_indexer::watch::run(&data, id, &binary)?;
         }
         Some("remove") => {
-            ensure!(args.len() == 2, "remove accepts one approved project ID");
+            ensure!(args.len() == 2, "remove accepts one project ID");
             kanade_indexer::remove_project(&data, id)?;
             println!("project removed");
         }

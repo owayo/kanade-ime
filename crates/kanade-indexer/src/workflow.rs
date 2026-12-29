@@ -91,9 +91,42 @@ impl Status {
     }
 }
 struct Plan {
-    preview: Preview,
+    request: ApprovalRequest,
     binding: String,
     expires: Instant,
+}
+
+fn prepare_approval(data: &Path, mut request: ApprovalRequest) -> Result<Plan> {
+    ensure!(
+        valid_id(&request.id) && valid_apps(&request.apps),
+        "invalid approval"
+    );
+    let registry = Registry::load(data)?;
+    ensure!(
+        registry.revision == request.revision && registry.can_approve(data, &request.id)?,
+        "approval changed"
+    );
+    request.root = request.root.canonicalize()?;
+    // The CLI may be creating the very first approval.
+    std::fs::create_dir_all(data)?;
+    let storage = data.canonicalize()?;
+    ensure!(
+        !request.root.starts_with(&storage) && !storage.starts_with(&request.root),
+        "source overlaps storage"
+    );
+    let binding = directory_binding(&request.root)?;
+    Ok(Plan {
+        request,
+        binding,
+        expires: Instant::now() + Duration::from_secs(300),
+    })
+}
+
+/// Save an explicit CLI approval without starting the indexing service.
+pub fn approve_project(data: &Path, request: ApprovalRequest) -> Result<()> {
+    let plan = prepare_approval(data, request)?;
+    approve(data, plan)?;
+    Ok(())
 }
 struct Slot {
     status: Status,
@@ -153,7 +186,8 @@ pub fn index_once(
 ) -> Result<usize> {
     let project = registry_project(data, query)?;
     let update = changed.map_or(scan::Update::Full, scan::Update::Manual);
-    scan::index_bound(data, &project, binary, &Control::new(), update).map(|(count, _)| count)
+    scan::index_bound(data, &project, binary, &Control::new(), update)
+        .map(scan::PublishedIndex::report_terms)
 }
 
 /// The standalone CLI saves the edit without starting the engine's queue.
@@ -187,24 +221,8 @@ impl Service {
             })?;
         Ok(Self { data, state, tx })
     }
-    pub fn prepare(&self, mut request: ApprovalRequest) -> Result<Preview> {
-        ensure!(
-            valid_id(&request.id) && valid_apps(&request.apps),
-            "invalid approval"
-        );
-        let registry = Registry::load(&self.data)?;
-        ensure!(
-            registry.revision == request.revision
-                && registry.can_approve(&self.data, &request.id)?,
-            "approval changed"
-        );
-        request.root = request.root.canonicalize()?;
-        let data = self.data.canonicalize()?;
-        ensure!(
-            !request.root.starts_with(&data) && !data.starts_with(&request.root),
-            "source overlaps storage"
-        );
-        let binding = directory_binding(&request.root)?;
+    pub fn prepare(&self, request: ApprovalRequest) -> Result<Preview> {
+        let plan = prepare_approval(&self.data, request)?;
         let mut state = self
             .state
             .lock()
@@ -220,21 +238,15 @@ impl Service {
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("project identity exhausted"))?;
         let id = state.next;
+        let request = &plan.request;
         let preview = Preview {
             token: id.to_string(),
             revision: request.revision,
-            id: request.id,
-            root: request.root,
-            apps: request.apps,
+            id: request.id.clone(),
+            root: request.root.clone(),
+            apps: request.apps.clone(),
         };
-        state.plans.insert(
-            id,
-            Plan {
-                preview: preview.clone(),
-                binding,
-                expires: Instant::now() + Duration::from_secs(300),
-            },
-        );
+        state.plans.insert(id, plan);
         Ok(preview)
     }
     pub fn submit(&self, request: Request) -> Result<Status> {
@@ -386,7 +398,7 @@ fn update(state: &Mutex<State>, id: u64, change: impl FnOnce(&mut Slot)) {
 }
 fn approve(data: &Path, plan: Plan) -> Result<(Project, u64)> {
     let mut registry = Registry::load(data)?;
-    let preview = plan.preview;
+    let preview = plan.request;
     ensure!(
         registry.revision == preview.revision && registry.can_approve(data, &preview.id)?,
         "approval changed"
@@ -421,7 +433,7 @@ fn approve(data: &Path, plan: Plan) -> Result<(Project, u64)> {
 }
 fn run(job: Job, data: &Path, analyzer: &Path, state: &Mutex<State>, notify: &impl Fn() -> bool) {
     update(state, job.id, |slot| slot.status.state = Stage::Preparing);
-    let outcome = (|| -> Result<(usize, u64)> {
+    let outcome = (|| -> Result<scan::PublishedIndex> {
         ensure!(!job.control.cancelled(), "index cancelled");
         let project = match job.input {
             Input::Approve(plan) => {
@@ -445,18 +457,18 @@ fn run(job: Job, data: &Path, analyzer: &Path, state: &Mutex<State>, notify: &im
         scan::index_bound(data, &project, analyzer, &job.control, job.update)
     })();
     match outcome {
-        Ok((terms, generation)) => {
+        Ok(published) => {
             update(state, job.id, |slot| {
-                slot.generation = Some(generation);
+                slot.generation = Some(published.generation);
                 slot.status.state = Stage::Reloading;
-                slot.status.terms = Some(terms);
+                slot.status.terms = Some(published.terms);
             });
             let reloaded = notify();
             update(state, job.id, |slot| {
                 let status = &mut slot.status;
                 status.state = Stage::Ready;
                 status.reloaded = reloaded;
-                status.reason = None;
+                status.reason = (!published.cleanup_complete).then(|| "cleanup_incomplete".into());
             });
         }
         Err(_) => update(state, job.id, |slot| {
@@ -796,6 +808,19 @@ mod tests {
             })
             .unwrap();
         assert_eq!(finished(&service, &next.id).terms, Some(2));
+        // An undeletable old generation must not suppress catalogue reload.
+        let old = data.join("sample/generation-1.json");
+        std::fs::remove_file(&old).unwrap();
+        std::fs::create_dir(&old).unwrap();
+        let next = service
+            .submit(Request::Index {
+                query: query.clone(),
+            })
+            .unwrap();
+        let done = finished(&service, &next.id);
+        assert_eq!(done.state, Stage::Ready);
+        assert!(done.reloaded);
+        assert_eq!(done.reason.as_deref(), Some("cleanup_incomplete"));
         let pointer = data.join("sample/current.json");
         let before = std::fs::read(&pointer).unwrap();
         let broken = Service::start(data.clone(), temp.path().join("missing"), || true).unwrap();
