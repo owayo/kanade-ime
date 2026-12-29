@@ -83,13 +83,22 @@ pub enum StartError {
     Rejected(Reason),
 }
 pub trait Spawner: Send + 'static {
-    /// Starts a backend that serves the file at `path` as the registered
-    /// `model`, under that model's profile and no other.
-    fn start(&self, path: &Path, model: &'static Model) -> Result<Box<dyn Backend>, StartError>;
+    /// Only the qualified worker may serve the registered model and profile.
+    fn start(
+        &self,
+        path: &Path,
+        model: &'static Model,
+        worker_sha256: &str,
+    ) -> Result<Box<dyn Backend>, StartError>;
 
     /// Can an answer from the last successful start still be used after
     /// releasing the backend? By default only a new start can verify that.
-    fn validate_idle(&self, _path: &Path, _model: &'static Model) -> Result<bool, Reason> {
+    fn validate_idle(
+        &self,
+        _path: &Path,
+        _model: &'static Model,
+        _worker_sha256: &str,
+    ) -> Result<bool, Reason> {
         Ok(false)
     }
 }
@@ -118,6 +127,14 @@ impl Backend for Worker {
 pub struct ProcessSpawner {
     pub worker: PathBuf,
 }
+fn check_worker(worker: &Path, qualified: &str) -> Result<(), StartError> {
+    // A transient read failure, like a failed spawn, can be retried.
+    let current = store::sha256_file(worker).map_err(|_| StartError::Failed)?;
+    if current != qualified {
+        return Err(StartError::Rejected(Reason::RuntimeChanged));
+    }
+    Ok(())
+}
 fn load_error(path: &Path, failure: Failure) -> StartError {
     match failure {
         // The worker also reports a sharing violation as unreadable. Only
@@ -134,7 +151,13 @@ fn load_error(path: &Path, failure: Failure) -> StartError {
     }
 }
 impl Spawner for ProcessSpawner {
-    fn start(&self, path: &Path, model: &'static Model) -> Result<Box<dyn Backend>, StartError> {
+    fn start(
+        &self,
+        path: &Path,
+        model: &'static Model,
+        worker_sha256: &str,
+    ) -> Result<Box<dyn Backend>, StartError> {
+        check_worker(&self.worker, worker_sha256)?;
         let mut worker = Worker::spawn(&self.worker).map_err(|failure| match failure {
             Failure::Runtime => StartError::Rejected(Reason::RuntimeChanged),
             _ => StartError::Failed,
@@ -145,7 +168,12 @@ impl Spawner for ProcessSpawner {
         Ok(Box::new(worker))
     }
 
-    fn validate_idle(&self, path: &Path, model: &'static Model) -> Result<bool, Reason> {
+    fn validate_idle(
+        &self,
+        path: &Path,
+        model: &'static Model,
+        worker_sha256: &str,
+    ) -> Result<bool, Reason> {
         // The manager withdraws an activation when its verdict changes. The
         // files can also change while the worker is gone, before a refresh.
         let store = Store::new(path.parent().ok_or(Reason::ModelMissing)?.to_owned());
@@ -169,6 +197,10 @@ impl Spawner for ProcessSpawner {
             store::Recorded::Missing => return Err(Reason::ReportMissing),
         };
         let worker = store::sha256_file(&self.worker).map_err(|_| Reason::WorkerMissing)?;
+        // A new report and binary together cannot qualify the old scores.
+        if worker != worker_sha256 {
+            return Err(Reason::RuntimeChanged);
+        }
         let reason = report.verdict(&install, &worker);
         if reason != Reason::None {
             return Err(reason);
@@ -196,8 +228,7 @@ pub enum Health {
     Backoff,
     /// Stopped because the worker is not the registered runtime or did not
     /// load the registered model, or because the thread that would start
-    /// one could not be created. Only activating the model again, which the
-    /// user does in the settings, tries anew.
+    /// one could not be created. A fresh activation is required.
     Faulted(Reason),
 }
 
@@ -249,9 +280,11 @@ struct Queued {
 struct Target {
     path: PathBuf,
     model: &'static Model,
+    worker_sha256: Arc<str>,
 }
 struct State {
     target: Option<Target>,
+    runtime_changed: Option<Box<dyn FnOnce(u64) + Send>>,
     generation: u64,
     queue: VecDeque<Queued>,
     reserved: VecDeque<Queued>,
@@ -306,6 +339,7 @@ impl Service {
         Self(Arc::new(Shared {
             state: Mutex::new(State {
                 target: None,
+                runtime_changed: None,
                 generation: 0,
                 queue: VecDeque::new(),
                 reserved: VecDeque::new(),
@@ -325,13 +359,24 @@ impl Service {
             tuning,
         }))
     }
-    /// Starts serving the file at `path` as the registered `model`. Queued
-    /// jobs, results and cached answers of any earlier model, profile or
-    /// configuration are dropped.
-    pub fn activate(&self, path: PathBuf, model: &'static Model) {
+    /// Binds every start to the worker that qualified this model. The
+    /// callback identifies the activation that found a changed runtime.
+    /// Jobs, results and cached answers of earlier activations are dropped.
+    pub fn activate_qualified(
+        &self,
+        path: PathBuf,
+        model: &'static Model,
+        worker_sha256: &str,
+        runtime_changed: impl FnOnce(u64) + Send + 'static,
+    ) {
         let mut state = self.0.lock();
         reset(&mut state);
-        state.target = Some(Target { path, model });
+        state.target = Some(Target {
+            path,
+            model,
+            worker_sha256: worker_sha256.into(),
+        });
+        state.runtime_changed = Some(Box::new(runtime_changed));
         state.health = Health::Starting;
         // A model that is served does not wait for the user.
         state.setup_required = false;
@@ -387,13 +432,13 @@ impl Service {
         self.0.lock().setup_required = required;
     }
     /// Changes whenever serving starts or stops.
-    #[cfg(test)]
     pub(crate) fn generation(&self) -> u64 {
         self.0.lock().generation
     }
 }
 fn reset(state: &mut State) {
     state.generation += 1;
+    state.runtime_changed = None;
     state.queue.clear();
     state.reserved.clear();
     state.results.clear();
@@ -661,7 +706,7 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                     let cached = cache.iter().find(|(cached, _)| *cached == key);
                     let checked = match cached {
                         Some((_, found)) => spawner
-                            .validate_idle(&target.path, target.model)
+                            .validate_idle(&target.path, target.model, &target.worker_sha256)
                             .map(|valid| valid.then(|| found.clone())),
                         None => Ok(None),
                     };
@@ -674,8 +719,7 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                         Ok(found) => found,
                         Err(reason) => {
                             cache.clear();
-                            diagnostics::record(Event::InferenceStopped);
-                            fault(&mut state, reason);
+                            fault(state, reason);
                             continue;
                         }
                     };
@@ -697,7 +741,7 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                 on_demand = false;
                 identity = served(target.model);
                 let began = Instant::now();
-                let started = spawner.start(&target.path, target.model);
+                let started = spawner.start(&target.path, target.model, &target.worker_sha256);
                 let took = began.elapsed();
                 if started.is_err() {
                     cache.clear();
@@ -724,10 +768,9 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                     Ok(started) => Some(started),
                     Err(StartError::Rejected(reason)) => {
                         if current {
-                            diagnostics::record(Event::InferenceStopped);
-                            fault(&mut state, reason);
+                            fault(state, reason);
                         }
-                        None
+                        continue;
                     }
                     Err(StartError::Failed) => {
                         failures += 1;
@@ -815,11 +858,21 @@ fn postpone(state: &mut State, wait: Duration) {
     state.queue.clear();
     state.reserved.clear();
 }
-fn fault(state: &mut State, reason: Reason) {
+fn fault(mut state: MutexGuard<'_, State>, reason: Reason) {
+    diagnostics::record(Event::InferenceStopped);
     state.health = Health::Faulted(reason);
     state.queue.clear();
     state.reserved.clear();
     state.results.clear();
+    // The manager takes its own lock before it calls the service. Never
+    // notify it while holding the lock used by the key loop.
+    if reason == Reason::RuntimeChanged
+        && let Some(notify) = state.runtime_changed.take()
+    {
+        let generation = state.generation;
+        drop(state);
+        notify(generation);
+    }
 }
 /// Identity of everything that determines a score besides the job: the file
 /// and the whole profile.
@@ -880,6 +933,12 @@ mod tests {
         &CATALOG[0]
     }
 
+    impl Service {
+        fn activate(&self, path: PathBuf, model: &'static Model) {
+            self.activate_qualified(path, model, "test-worker", |_| {});
+        }
+    }
+
     fn job(tag: &str) -> Job {
         Job {
             context: format!("文脈{tag}"),
@@ -928,6 +987,7 @@ mod tests {
     }
     #[derive(Clone, Default)]
     struct Script {
+        worker: Option<PathBuf>,
         starts: Arc<AtomicU32>,
         stops: Arc<AtomicU32>,
         /// Start attempts that fail before one succeeds.
@@ -1007,7 +1067,15 @@ mod tests {
         }
     }
     impl Spawner for Script {
-        fn start(&self, _: &Path, model: &'static Model) -> Result<Box<dyn Backend>, StartError> {
+        fn start(
+            &self,
+            _: &Path,
+            model: &'static Model,
+            worker_sha256: &str,
+        ) -> Result<Box<dyn Backend>, StartError> {
+            if let Some(worker) = &self.worker {
+                check_worker(worker, worker_sha256)?;
+            }
             let attempt = self.starts.fetch_add(1, Ordering::SeqCst);
             self.models.lock().unwrap().push(model.id);
             if self.reject {
@@ -1018,7 +1086,7 @@ mod tests {
             }
             Ok(Box::new(Fake(self.clone(), model)))
         }
-        fn validate_idle(&self, _: &Path, _: &'static Model) -> Result<bool, Reason> {
+        fn validate_idle(&self, _: &Path, _: &'static Model, _: &str) -> Result<bool, Reason> {
             if let Some(gate) = &self.idle_gate {
                 gate.enter().map_err(|_| Reason::WorkerFailed)?;
             }
@@ -1576,6 +1644,67 @@ mod tests {
         ));
     }
     #[test]
+    fn a_start_checks_the_worker_that_qualified_before_launching_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let spawner = ProcessSpawner {
+            worker: dir.path().join("worker"),
+        };
+        let path = dir.path().join("model.gguf");
+        std::fs::write(&spawner.worker, b"worker-a").unwrap();
+        let qualified = store::sha256_file(&spawner.worker).unwrap();
+        let start = || spawner.start(&path, tsumugi(), &qualified);
+        // The matching stand-in reaches spawn, where it fails as a program.
+        assert!(matches!(start(), Err(StartError::Failed)));
+        std::fs::write(&spawner.worker, b"worker-b").unwrap();
+        assert!(matches!(
+            start(),
+            Err(StartError::Rejected(Reason::RuntimeChanged))
+        ));
+    }
+    #[test]
+    fn every_restart_uses_the_digest_of_the_activation() {
+        for crash in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let worker = dir.path().join("worker");
+            std::fs::write(&worker, b"worker-a").unwrap();
+            let qualified = store::sha256_file(&worker).unwrap();
+            let script = Script {
+                worker: Some(worker.clone()),
+                ..Default::default()
+            };
+            let mut limits = tuning();
+            if !crash {
+                limits.idle = Duration::from_millis(30);
+            }
+            let service = Service::with(script.clone(), limits);
+            let (notify, changed) = std::sync::mpsc::sync_channel(1);
+            service.activate_qualified("model".into(), tsumugi(), &qualified, move |generation| {
+                notify.send(generation).unwrap();
+            });
+            let first = service.submit(job("first")).unwrap();
+            assert!(matches!(wait(&service, first), Poll::Ready(_)));
+            if crash {
+                script.crashes.store(1, Ordering::SeqCst);
+                let lost = service.submit(job("crash")).unwrap();
+                assert_eq!(wait(&service, lost), Poll::Gone);
+                until(&service, |h| h == Health::Backoff);
+                end_wait(&service);
+            } else {
+                until(&service, |h| h == Health::Idle);
+            }
+            std::fs::write(&worker, b"worker-b").unwrap();
+            let next = service.submit(job("next")).unwrap();
+            assert_eq!(wait(&service, next), Poll::Gone);
+            assert_eq!(
+                changed.recv_timeout(Duration::from_secs(5)).unwrap(),
+                service.generation()
+            );
+            assert_eq!(service.health(), Health::Faulted(Reason::RuntimeChanged));
+            assert_eq!(script.starts.load(Ordering::SeqCst), 1);
+            assert_eq!(service.scored(), if crash { 2 } else { 1 });
+        }
+    }
+    #[test]
     fn an_idle_process_checks_the_records_and_both_files_before_reuse() {
         use crate::{qualify, store::tests::legacy_install};
 
@@ -1586,9 +1715,10 @@ mod tests {
         let spawner = ProcessSpawner {
             worker: dir.path().join("worker"),
         };
-        let check = || spawner.validate_idle(&path, model);
         std::fs::write(&path, b"stand-in").unwrap();
         std::fs::write(&spawner.worker, b"worker").unwrap();
+        let qualified = store::sha256_file(&spawner.worker).unwrap();
+        let check = || spawner.validate_idle(&path, model, &qualified);
         let record = legacy_install(model, store::Stamp::of(&path).unwrap());
         std::fs::write(dir.path().join("install.json"), record).unwrap();
         assert_eq!(check(), Err(Reason::ReportMissing));
@@ -1596,7 +1726,7 @@ mod tests {
         let count = qualify::ranking_count(model.profile);
         let report = store::Evidence::new(
             model,
-            store::sha256_file(&spawner.worker).unwrap(),
+            qualified.clone(),
             qualify::Measurement {
                 tokenizer_cases: qualify::parity_count(model.profile),
                 tokenizer_mismatches: 0,
@@ -1625,6 +1755,12 @@ mod tests {
         // The recorded stamp matches the stand-in, but its digest does not.
         assert_eq!(check(), Err(Reason::ModelChanged));
         std::fs::write(&spawner.worker, b"new worker").unwrap();
+        assert_eq!(check(), Err(Reason::RuntimeChanged));
+        // Even if a new qualification already matches the new binary,
+        // the scores retained by this activation belong to the old one.
+        let mut renewed = store.qualification().bound().unwrap().evidence.clone();
+        renewed.worker_sha256 = store::sha256_file(&spawner.worker).unwrap();
+        store.save_qualification(&renewed.seal()).unwrap();
         assert_eq!(check(), Err(Reason::RuntimeChanged));
         std::fs::remove_file(&path).unwrap();
         assert_eq!(check(), Err(Reason::ModelMissing));

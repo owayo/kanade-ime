@@ -211,8 +211,8 @@ struct State {
     serving: bool,
     job: Option<JobStatus>,
     next_job: u64,
-    /// A measurement has already been scheduled automatically or attempted.
-    /// A failure must not start another measurement in this process.
+    /// A failed measurement must not trigger another one. A later change
+    /// to a worker that qualified starts a new cycle.
     measured: bool,
 }
 impl State {
@@ -599,18 +599,42 @@ impl Manager {
     }
     /// Starts or stops serving to match the setting and the current verdict.
     fn serve(&self, state: &mut State) {
-        let model = state
+        let qualified = state
             .model
+            .zip(state.qualification.bound())
             .filter(|_| state.enabled && state.install.is_some() && state.reason == Reason::None);
-        match model {
-            Some(model) if !state.serving => {
-                self.0.service.activate(self.0.store.model_path(), model)
+        match qualified {
+            Some((model, report)) if !state.serving => {
+                let manager = Arc::downgrade(&self.0);
+                self.0.service.activate_qualified(
+                    self.0.store.model_path(),
+                    model,
+                    &report.evidence.worker_sha256,
+                    move |generation| {
+                        if let Some(inner) = manager.upgrade() {
+                            Manager(inner).runtime_changed(generation);
+                        }
+                    },
+                );
             }
             None if state.serving => self.0.service.deactivate(),
             _ => {}
         }
-        state.serving = model.is_some();
+        state.serving = qualified.is_some();
         self.announce(state);
+    }
+    /// The service found another worker while starting or reusing a score.
+    /// A concurrent deactivation or new qualification supersedes that check.
+    fn runtime_changed(&self, generation: u64) {
+        let mut state = self.lock();
+        if !state.serving || self.0.service.generation() != generation {
+            return;
+        }
+        state.reason = Reason::RuntimeChanged;
+        state.measured = false;
+        let renewal = self.settle(&mut state);
+        drop(state);
+        self.dispatch(renewal);
     }
     /// Tells the key loop whether the user is needed in the settings: the
     /// model is switched on and nothing is served, nor is a job under way
@@ -866,6 +890,8 @@ mod tests {
     enum Stub {
         /// Loads whatever it is given.
         Serving,
+        /// Serves only an activation that names this worker.
+        Runtime(String),
         /// Finds another file than the registered one.
         Refusing,
     }
@@ -876,9 +902,17 @@ mod tests {
         }
     }
     impl Spawner for Stub {
-        fn start(&self, _: &Path, _: &'static Model) -> Result<Box<dyn Backend>, StartError> {
+        fn start(
+            &self,
+            _: &Path,
+            _: &'static Model,
+            worker_sha256: &str,
+        ) -> Result<Box<dyn Backend>, StartError> {
             match self {
-                Self::Serving => Ok(Box::new(Flat)),
+                Self::Runtime(hash) if hash != worker_sha256 => {
+                    Err(StartError::Rejected(Reason::RuntimeChanged))
+                }
+                Self::Serving | Self::Runtime(_) => Ok(Box::new(Flat)),
                 Self::Refusing => Err(StartError::Rejected(Reason::ModelChanged)),
             }
         }
@@ -1135,6 +1169,78 @@ mod tests {
             assert_eq!(status.job.unwrap().id, job.id);
             assert!(Rerank::setup_required(&manager.service()));
         }
+    }
+    #[test]
+    fn a_worker_replaced_before_activation_is_measured_again() {
+        let f = fixture();
+        let model = &CATALOG[0];
+        f.install(model);
+        f.record(f.qualified(model));
+        let (manager, status) = f.open(false);
+        assert!(status.ready);
+        std::fs::write(&f.worker, b"a replacement").unwrap();
+        assert!(manager.status().job.is_none());
+        manager.set_enabled(true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while manager.status().job.is_none() {
+            assert_ne!(manager.service().health(), Health::Backoff);
+            assert!(Instant::now() < deadline, "qualification was not requested");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // The stand-in cannot qualify. Leave the model stopped until the
+        // user intervenes, without trying the same measurement again.
+        let failed = finished(&manager).job.unwrap();
+        assert_eq!(
+            (failed.kind, failed.error),
+            (JobKind::Qualify, JobError::WorkerFailed)
+        );
+        assert!(!manager.ready() && !manager.service().active());
+        assert_eq!(manager.reload(), None);
+        assert_eq!(manager.status().job, Some(failed));
+    }
+    #[test]
+    fn a_passing_renewal_serves_the_replacement_and_supersedes_old_notifications() {
+        let f = fixture();
+        let model = &CATALOG[0];
+        f.install(model);
+        f.record(f.qualified(model));
+        let replacement = b"replacement";
+        let digest = profile::hex(&Sha256::digest(replacement));
+        let manager = f.unread(false, Stub::Runtime(digest.clone()));
+        assert_eq!(manager.reload(), None);
+        // The original worker may itself have qualified in this process.
+        manager.lock().measured = true;
+        std::fs::write(&f.worker, replacement).unwrap();
+        let (sender, tasks) = mpsc::sync_channel(1);
+        *manager.0.tasks.lock().unwrap() = Some(sender);
+        manager.set_enabled(true);
+        let Task::Qualify(id, None) = tasks.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("expected an automatic qualification");
+        };
+        let service = manager.service();
+        assert!(!service.active() && !service.setup_required());
+        assert_eq!(service.submit(job()), None);
+        assert_eq!(manager.lock().reason, Reason::RuntimeChanged);
+        // Supply a passing result in place of the real measurement.
+        f.record(Evidence {
+            worker_sha256: digest,
+            ..f.qualified(model)
+        });
+        manager.refresh();
+        manager.finish(id, JobError::None);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while service.health() != Health::Running {
+            assert!(Instant::now() < deadline, "replacement did not start");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(manager.ready() && service.submit(job()).is_some());
+        let generation = service.generation();
+        manager.set_enabled(false);
+        manager.runtime_changed(generation);
+        manager.set_enabled(true);
+        manager.runtime_changed(generation);
+        assert!(manager.ready() && service.active());
+        assert!(tasks.try_recv().is_err());
     }
     #[test]
     fn switching_a_stale_model_on_starts_its_measurement() {
