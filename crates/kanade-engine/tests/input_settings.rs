@@ -326,8 +326,13 @@ fn continued_conversion_keeps_the_submission_pending_until_the_combined_edit_is_
             ..typed("K")
         },
         typed("ぬ"),
+        typed("3"), // The third candidate is outside the displayed page.
     ] {
         let mut f = fixture();
+        f.engine.configure(Config {
+            page_size: 2,
+            ..Default::default()
+        });
         let mut peer = f.open();
         f.press(&mut peer, typed("に"));
         f.press(&mut peer, special(SpecialKey::Space));

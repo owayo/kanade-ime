@@ -204,12 +204,11 @@ impl<C: ConversionEngine> Engine<C> {
     }
 
     fn starts_next_reading(&self, input: &Key) -> bool {
-        if self.configured_keypad(input) {
-            // テンキーの直接入力は Mozc が変換と一緒に確定し、次の読みを残さない。
-            return self.input.numpad != kanade_mozc::NumpadCharacterForm::DirectInput;
-        }
-        // Kanade の表示範囲外の数字も Mozc の候補選択に使われる。
-        !matches!(input.text.as_bytes(), [b'1'..=b'9'])
+        // 候補番号と最終ページの空き番号は candidate_key で処理済み。
+        // 残った数字も先に変換を確定し、Mozc に画面外の候補を選ばせない。
+        // テンキーの直接入力だけは Mozc が変換と一緒に確定する。
+        !self.configured_keypad(input)
+            || self.input.numpad != kanade_mozc::NumpadCharacterForm::DirectInput
     }
 
     pub(super) fn punctuation_marks(&self, input: &Key) -> Option<[char; 2]> {

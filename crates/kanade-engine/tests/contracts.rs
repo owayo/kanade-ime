@@ -1800,6 +1800,47 @@ fn typing_after_a_date_preview_commits_the_displayed_value_once() {
 
 #[test]
 #[ignore = "requires the locked worker; make contract"]
+fn a_digit_beyond_the_page_size_starts_a_reading_even_after_tab() {
+    let down = (SpecialKey::Down, 0);
+    for (keys, expected) in [
+        (&[][..], "構成"),
+        (&[down], "厚生"),
+        (&[(SpecialKey::Tab, 0)], "厚生"),
+        (&[down, down, (SpecialKey::Space, MOD_SHIFT)], "厚生"),
+    ] {
+        let (_profile, mut engine, id, revision) = engine();
+        engine.configure(kanade_engine::config::Config {
+            page_size: 5,
+            ..Default::default()
+        });
+        let mut editor = Editor {
+            engine,
+            id,
+            revision,
+            seq: 0,
+            document: String::new(),
+            last: KeyReply::default(),
+        };
+        editor.convert();
+        for &(key, modifiers) in keys {
+            editor.modified_key("", key, modifiers);
+        }
+        let page = editor.last.candidates.as_ref().unwrap();
+        assert_eq!(page.items.len(), 5);
+        assert!(page.total >= 7);
+        assert_eq!(surface(editor.last.preedit.as_ref().unwrap()), expected);
+
+        editor.key("7", SpecialKey::None);
+        assert!(editor.last.consumed);
+        assert_eq!(editor.document, expected);
+        assert_eq!(surface(editor.last.preedit.as_ref().unwrap()), "７");
+        editor.key("", SpecialKey::Enter);
+        assert_eq!(editor.document, format!("{expected}７"));
+    }
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
 fn a_number_without_a_row_on_the_last_candidate_page_does_not_commit() {
     let (_profile, engine, id, revision) = engine();
     let mut editor = Editor {
