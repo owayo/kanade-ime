@@ -7,7 +7,6 @@ use std::time::Duration;
 mod edit_buffer;
 pub mod models;
 pub mod placement;
-pub mod projects;
 #[cfg(any(test, all(feature = "native", any(windows, target_os = "macos"))))]
 mod settings_save;
 pub mod user_dictionary;
