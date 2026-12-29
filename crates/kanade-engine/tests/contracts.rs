@@ -530,22 +530,38 @@ fn sentence_probe_scores_the_segments_displayed_by_the_live_worker() {
         ..Default::default()
     });
     let mut cold = true;
-    for (keys, kana, context, minimum) in [
-        ("kurumaninorimasu.", "くるまにのります。", "", 2),
+    for (keys, kana, context, minimum, search) in [
+        ("kurumaninorimasu.", "くるまにのります。", "", 2, false),
+        ("kurumaninorimasu.", "くるまにのります。", "", 2, true),
+        ("zassininorimasu", "ざっしにのります", "", 2, true),
+        ("kouenndeasobimasu", "こうえんであそびます", "", 2, true),
         (
             "kouennwokiku",
             "こうえんをきく",
             "明日は市民ホールに行く。",
             2,
+            true,
         ),
-        ("amegafuru,hanagasaku", "あめがふる、はながさく", "", 2),
+        (
+            "amegafuru,hanagasaku",
+            "あめがふる、はながさく",
+            "",
+            2,
+            true,
+        ),
         (
             "kyouhatomodachitokouenndeasobu",
             "きょうはともだちとこうえんであそぶ",
             "",
             4,
+            true,
         ),
     ] {
+        let mut policy = kanade_llm::profile::CATALOG[0].preview;
+        if !search {
+            policy.beam = 0;
+        }
+        engine.set_preview(policy);
         let scorer = SentenceScorer::default();
         engine.set_reranker(Some(Box::new(scorer.clone())));
         let id = engine.open(&Hello::for_input()).unwrap().connection;
@@ -586,9 +602,8 @@ fn sentence_probe_scores_the_segments_displayed_by_the_live_worker() {
         assert_eq!(reading(preedit), kana);
         assert!(preedit.segments.len() >= minimum);
         let requests = scorer.0.lock().unwrap();
-        if kana.ends_with('。') {
-            // In an empty field only the verb is compared. The prefix stays
-            // fixed and the engine restores the final mark after scoring.
+        if !search {
+            // Without a beam only the verb is compared in an empty field.
             let [Scored::List(job)] = requests.as_slice() else {
                 panic!("expected a verb comparison");
             };
@@ -610,15 +625,16 @@ fn sentence_probe_scores_the_segments_displayed_by_the_live_worker() {
                     Scored::List(_) => None,
                 })
                 .collect();
-            assert_eq!(windows.len(), kana.split('、').count());
+            let clauses = kana.trim_end_matches('。');
+            assert_eq!(windows.len(), clauses.split('、').count());
             assert_eq!(windows[0].context, context);
             let mut displayed = preedit
                 .segments
                 .iter()
-                .flat_map(|segment| segment.value.split('、'))
+                .flat_map(|segment| segment.value.split(['、', '。']))
                 .filter(|part| !part.is_empty());
             let mut shown = Vec::new();
-            for (window, clause) in windows.iter().zip(kana.split('、')) {
+            for (window, clause) in windows.iter().zip(clauses.split('、')) {
                 assert_eq!(window.reading, kanade_llm::katakana(clause));
                 for choices in &window.segments {
                     assert!(choices.len() >= 2);
@@ -627,7 +643,7 @@ fn sentence_probe_scores_the_segments_displayed_by_the_live_worker() {
                 shown.push(window.shown());
             }
             assert_eq!(displayed.next(), None);
-            assert_eq!(shown.join("、"), surface(preedit));
+            assert_eq!(shown.join("、"), surface(preedit).trim_end_matches('。'));
         }
         engine = editor.engine;
         engine.close(id);

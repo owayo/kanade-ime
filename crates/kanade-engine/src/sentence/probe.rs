@@ -408,6 +408,7 @@ mod tests {
             started: expires - Duration::from_millis(limits::RESULT_TTL_MS),
             context: String::new(),
             year: None,
+            keep_prefix: false,
             search: None,
             inline: None,
         }

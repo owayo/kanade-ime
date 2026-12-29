@@ -56,6 +56,22 @@ fn table(reading: &str) -> Vec<(String, Vec<&'static str>, usize)> {
             ("こうえんを".into(), vec!["公園を", "講演を", "公演を"], 0),
             ("きく".into(), vec!["聞く", "効く", "菊"], 0),
         ],
+        "こうえんであそびます" => vec![
+            ("こうえんで".into(), vec!["講演で", "公園で", "公演で"], 0),
+            ("あそびます".into(), vec!["遊びます", "游びます"], 0),
+        ],
+        "こうえんをききました" => vec![
+            ("こうえんを".into(), vec!["公園を", "講演を", "公演を"], 0),
+            ("ききました".into(), vec!["聞きました", "聴きました"], 0),
+        ],
+        "くるまにのります" => vec![
+            ("くるまに".into(), vec!["車に"], 0),
+            ("のります".into(), vec!["載ります", "乗ります"], 0),
+        ],
+        "ざっしにのります" => vec![
+            ("ざっしに".into(), vec!["雑誌に"], 0),
+            ("のります".into(), vec!["乗ります", "載ります"], 0),
+        ],
         // Mozc uses ASCII in the conversion key for a fullwidth comma or period.
         s if s.starts_with("かいは、") || s.starts_with("かいは，") => vec![
             if s.contains('，') {
@@ -2209,25 +2225,89 @@ fn every_clause_is_searched_and_a_number_read_across_segments_is_a_span() {
 
 #[test]
 fn a_window_at_the_beginning_of_a_field_is_searched_from_its_first_segment() {
-    let mut f = fixture(settings(true));
-    f.engine.set_preview(SEARCHED);
-    f.context.preceding_text.clear();
-    let initial = f.convert("こうえんをきく");
-    f.llm.find(&[(&[1, 0], SHOWN + 7.0, None)]);
-    assert_eq!(previewed(&mut f, &initial).as_deref(), Some("講演を聞く"));
-    let script = f.llm.0.lock().unwrap();
-    // A listed text needs a context, so its first segment was only context
-    // for the rest. The search writes both segments after the reading alone.
-    assert_eq!(script.searches.len(), 1);
-    assert_eq!(script.searches[0].context, "");
-    assert_eq!(script.searches[0].segments.len(), 2);
-    drop(script);
+    for (reading, expected) in [
+        ("こうえんをきく", "講演を聞く"),
+        ("こうえんであそびます", "公園で遊びます"),
+        ("こうえんをききました", "講演を聞きました"),
+    ] {
+        let mut f = fixture(settings(true));
+        f.engine.set_preview(SEARCHED);
+        f.context.preceding_text.clear();
+        let initial = f.convert(reading);
+        f.llm.find(&[(&[1, 0], SHOWN + 7.0, None)]);
+        assert_eq!(previewed(&mut f, &initial).as_deref(), Some(expected));
+        let script = f.llm.0.lock().unwrap();
+        assert_eq!(script.searches.len(), 1);
+        assert_eq!(script.searches[0].context, "");
+        assert_eq!(script.searches[0].segments.len(), 2);
+        assert!(script.jobs.is_empty());
+    }
     // Weights without a beam leave the first segment as it is displayed.
     let mut f = fixture(settings(true));
     f.context.preceding_text.clear();
     let initial = f.convert("こうえんをきく");
     f.llm.want(&["講演を聞く", "効く"]);
     assert_eq!(previewed(&mut f, &initial).as_deref(), Some("公園を効く"));
+}
+
+#[test]
+fn a_search_can_correct_the_final_verb_and_keep_the_period() {
+    for (reading, expected) in [
+        ("くるまにのります", "車に乗ります"),
+        ("ざっしにのります", "雑誌に載ります"),
+        ("かめらでとります．", "カメラで撮ります．"),
+    ] {
+        let mut f = fixture(settings(true));
+        f.engine.set_preview(SEARCHED);
+        f.context.preceding_text.clear();
+        let initial = f.convert(reading);
+        f.llm.find(&[(&[0, 1], SHOWN + 9.0, None)]);
+        assert_eq!(previewed(&mut f, &initial).as_deref(), Some(expected));
+        let script = f.llm.0.lock().unwrap();
+        assert_eq!(script.searches.len(), 1);
+        assert!(!script.searches[0].reading.contains('．'));
+        assert!(script.jobs.is_empty());
+    }
+}
+
+#[test]
+fn a_learned_first_segment_allows_only_the_verb_comparison() {
+    let temp = tempfile::tempdir().unwrap();
+    let learning = learning_store(&temp);
+    assert!(learning.learned(
+        1,
+        vec![],
+        vec![Word {
+            reading: "こうえんを".into(),
+            value: "講演を".into(),
+        }],
+        0,
+    ));
+    learning.flush().unwrap();
+    for history_first in [Some("講演を"), None] {
+        let backend = Backend {
+            history_first,
+            ..Default::default()
+        };
+        let mut f = fixture_with_backend(settings(true), backend, Some(learning.clone()));
+        f.engine.set_preview(SEARCHED);
+        f.context.preceding_text.clear();
+        let initial = f.convert("こうえんをききました");
+        assert_eq!(
+            surface(initial.preedit.as_ref().unwrap()),
+            "講演を聞きました"
+        );
+        f.llm.find(&[(&[1, 0], SHOWN + 9.0, None)]);
+        f.llm.want(&["聴きました"]);
+        assert_eq!(
+            previewed(&mut f, &initial).as_deref(),
+            Some("講演を聴きました")
+        );
+        let script = f.llm.0.lock().unwrap();
+        assert!(script.searches.is_empty());
+        assert_eq!(script.jobs.len(), 1);
+        assert_eq!(script.jobs[0].prefix, "講演を");
+    }
 }
 
 #[test]
@@ -2307,6 +2387,24 @@ fn a_window_is_listed_and_scored_where_no_search_is_served() {
             .iter()
             .any(|job| job.candidates[0] == "公園を聞く")
     );
+    drop(script);
+
+    // A list without context must keep the prefix and compare only the verb.
+    let mut f = fixture(settings(true));
+    f.engine.set_preview(SEARCHED);
+    f.context.preceding_text.clear();
+    let initial = f.convert("かめらでとります．");
+    f.llm.want(&["撮ります"]);
+    assert_eq!(
+        previewed(&mut f, &initial).as_deref(),
+        Some("カメラで撮ります．")
+    );
+    let script = f.llm.0.lock().unwrap();
+    assert!(script.searches.is_empty());
+    assert_eq!(script.jobs.len(), 1);
+    assert!(script.jobs[0].valid());
+    assert_eq!(script.jobs[0].prefix, "カメラで");
+    assert_eq!(script.jobs[0].candidates, ["取ります", "撮ります"]);
 }
 
 /// Polls once for the sentence preview of a conversion.

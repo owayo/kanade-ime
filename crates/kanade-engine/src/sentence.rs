@@ -306,6 +306,19 @@ struct Proposal {
 }
 
 impl Proposal {
+    // A listed job needs a prefix when there is no preceding text. If the
+    // worker declines a search, compare the verb with that prefix fixed.
+    fn into_ending(mut self) -> Option<Self> {
+        let lattice = self.lattice?;
+        let ending = Ending::parse(&lattice.parts)?;
+        let list = lattice.lists.get(ending.prefix.len())?;
+        self.job.candidates.clear();
+        let mut verb = ending.proposal(list, self.job, &self.policy)?;
+        verb.before = self.before;
+        verb.after.push_str(&self.after);
+        Some(verb)
+    }
+
     fn render(&self, index: usize) -> String {
         format!(
             "{}{}{}{}",
@@ -694,6 +707,7 @@ pub(super) struct Pending {
     started: Instant,
     context: String,
     year: Option<String>,
+    keep_prefix: bool,
     search: Option<probe::Ticket>,
     // In-process converters have no independent worker to own their session.
     inline: Option<Box<Scoring>>,
@@ -788,9 +802,19 @@ impl Pending {
             started: Instant::now(),
             context,
             year,
+            keep_prefix: !is_default,
             search: None,
             inline: None,
         })
+    }
+
+    // A learned spelling can already be first in Mozc. Keep the prefix
+    // fixed even when no selection was needed to put it there.
+    fn policy(&self, mut policy: Preview) -> Preview {
+        if self.keep_prefix {
+            policy.beam = 0;
+        }
+        policy
     }
 
     /// Whether nothing of this conversion can be shown without a score. A
@@ -1464,7 +1488,7 @@ fn alternatives<C: ConversionEngine>(
     let preedit = sentence_preedit(original)?;
     let parts = &preedit.segments;
     let whole = reading(&preedit);
-    let ending = if context.is_empty() && !years {
+    let ending = if policy.beam == 0 && context.is_empty() && !years {
         Ending::parse(parts)
     } else {
         None
@@ -1580,7 +1604,7 @@ impl<C: ConversionEngine> Engine<C> {
         let ticket = worker.submit(
             &session.snapshot.preedit,
             pending,
-            self.preview,
+            pending.policy(self.preview),
             llm.clone(),
         );
         if let Some(pending) = &mut session.sentence {
@@ -1634,7 +1658,7 @@ impl<C: ConversionEngine> Engine<C> {
             pending.inline_scan(
                 &mut self.backend,
                 &session.snapshot.preedit,
-                &self.preview,
+                &pending.policy(self.preview),
                 llm,
             )
         };
@@ -1805,6 +1829,12 @@ impl Scoring {
                     let ticket = if searched.is_some() {
                         searched
                     } else if proposal.job.context.is_empty() {
+                        if proposal.job.prefix.is_empty() {
+                            let Some(verb) = proposal.into_ending() else {
+                                break;
+                            };
+                            proposal = verb;
+                        }
                         llm.submit(proposal.job.clone())
                     } else {
                         llm.submit_sentence(proposal.job.clone())
