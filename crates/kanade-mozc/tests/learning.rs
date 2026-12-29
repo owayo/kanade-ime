@@ -233,6 +233,25 @@ fn dictionary_suggestions_commit_the_requested_id_and_expire_with_the_reply() {
 
 #[test]
 #[ignore = "requires the locked Mozc artifact; make contract"]
+fn rejected_history_entry_leaves_the_session_ready_for_input() {
+    let profile = tempfile::tempdir().unwrap();
+    let mut mozc = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
+    mozc.set_privacy(Privacy::Normal).unwrap();
+    let id = mozc.create_session().unwrap();
+    for value in ["_Identifier", "仮名。"] {
+        assert!(matches!(
+            mozc.add_history("かな", value),
+            Err(Error::HistoryRejected)
+        ));
+    }
+    assert_eq!(
+        kanade_ipc::surface(&type_text(&mut mozc, id, "n").preedit),
+        "ｎ"
+    );
+}
+
+#[test]
+#[ignore = "requires the locked Mozc artifact; make contract"]
 fn history_suggestions_keep_prior_entries_and_skip_registration_while_disabled() {
     let profile = tempfile::tempdir().unwrap();
     let mut mozc = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();

@@ -65,6 +65,8 @@ pub enum Error {
     Version,
     #[error("candidate is no longer valid")]
     StaleCandidate,
+    #[error("worker declined the prediction history entry")]
+    HistoryRejected,
     #[error("reading cannot be rebuilt as typed")]
     Unrestorable,
 }
@@ -185,6 +187,8 @@ pub trait ConversionEngine {
     fn probe_binary(&self) -> Option<&Path> {
         None
     }
+    /// A rejected word leaves the session usable. Other errors can indicate
+    /// that the worker did not answer or returned an invalid reply.
     fn add_history(&mut self, reading: &str, value: &str) -> Result<()>;
     fn create_session(&mut self) -> Result<SessionId>;
     fn delete_session(&mut self, session: SessionId) -> Result<()>;
@@ -480,7 +484,12 @@ impl Process {
         let output = pb::Output::decode(reply.as_slice())
             .ok()
             .filter(|output| {
-                output.error_code.unwrap_or(0) == 0 && !(session.is_some() && output.id == Some(0))
+                // ADD_USER_HISTORY has no session. Mozc answers SESSION_FAILURE
+                // for words the predictor declines, such as identifiers starting with '_'.
+                let declined = step == Step::AddHistory
+                    && output.error_code() == pb::output::ErrorCode::SessionFailure;
+                (output.error_code.unwrap_or(0) == 0 || declined)
+                    && !(session.is_some() && output.id == Some(0))
             })
             .ok_or(Fault {
                 step,
@@ -1579,7 +1588,7 @@ impl Mozc {
         if self.learning != Some(true) || !self.input.suggestions.history {
             return Ok(());
         }
-        self.call(
+        let output = self.call(
             Step::AddHistory,
             pb::Input {
                 r#type: Op::AddUserHistory as i32,
@@ -1590,6 +1599,9 @@ impl Mozc {
                 ..Default::default()
             },
         )?;
+        if output.error_code() == pb::output::ErrorCode::SessionFailure {
+            return Err(Error::HistoryRejected);
+        }
         Ok(())
     }
     pub fn shutdown(&mut self) -> Result<()> {

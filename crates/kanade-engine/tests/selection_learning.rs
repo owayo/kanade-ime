@@ -174,6 +174,82 @@ impl Editor {
 
 #[test]
 #[ignore = "requires the locked worker; make contract"]
+fn synthetic_word_reaches_mozc_suggestions_after_punctuation_or_continued_typing() {
+    use kanade_learn::{Correction, Evidence, Store};
+    for (typed, committed, marked) in [(".", "攻声。", "ｎ"), ("a", "攻声", "あｎ")] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::default();
+        store
+            .apply(
+                Correction {
+                    reading: "こうせい".into(),
+                    accepted: "攻声".into(),
+                    rejected: Some("構成".into()),
+                    evidence: Evidence::Strong,
+                },
+                0,
+                true,
+            )
+            .unwrap();
+        let learning = LearningService::with_store(
+            store,
+            temp.path().join("learning.json"),
+            temp.path().join("absent.hsd"),
+        )
+        .unwrap();
+        let mut editor =
+            Editor::with_version(&temp.path().join("worker"), learning, SUGGESTION_VERSION);
+        editor.engine.configure(kanade_engine::config::Config {
+            punctuation_commit: true,
+            use_dictionary_suggest: false,
+            ..Default::default()
+        });
+        editor.convert();
+        let learned = editor
+            .last
+            .candidates
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .position(|c| c.source() == CandidateSource::Learned)
+            .unwrap();
+        for _ in 0..learned {
+            editor.key("", SpecialKey::Down);
+        }
+        editor.key(typed, SpecialKey::None);
+        assert_eq!(editor.last.commit.as_ref().unwrap().value, committed);
+        let mut request = editor.key_request(Key {
+            text: "n".into(),
+            ..Default::default()
+        });
+        let Some(request::Body::Key(key)) = &mut request.body else {
+            unreachable!()
+        };
+        let context = key.context.as_mut().unwrap();
+        context.preceding_text = committed.into();
+        context.surrounding_available = true;
+        editor.seq += 1;
+        let next = editor.response(request.clone());
+        assert_eq!(surface(next.preedit.as_ref().unwrap()), marked);
+        assert_eq!(editor.response(request), next);
+        editor.acknowledge(true);
+        editor.key("", SpecialKey::Escape);
+        for ch in "kousei".chars() {
+            editor.key(&ch.to_string(), SpecialKey::None);
+        }
+        assert!(
+            editor
+                .suggestion()
+                .items
+                .iter()
+                .any(|item| item.value == "攻声")
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
 fn default_learning_works_across_two_non_textedit_apps() {
     let temp = tempfile::tempdir().unwrap();
     let learning = LearningService::start(

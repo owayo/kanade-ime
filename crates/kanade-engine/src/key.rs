@@ -254,19 +254,23 @@ impl<C: ConversionEngine> Engine<C> {
             self.observe_weak_deletion(session, input);
             return Ok(());
         }
-        if self.input.suggestions.history
+        // 直前の確定と同じキーで次の読みが始まることもある。変換や
+        // 確定に進む前に、未確定文字の直前に残った語を一度だけ登録する。
+        let continuing = !input.text.is_empty()
+            || (!session.snapshot.preedit.segments.is_empty()
+                && matches!(input.special(), SpecialKey::Space | SpecialKey::Enter));
+        if continuing
+            && self.input.suggestions.history
             && self.settings.use_history_suggest
-            && !input.text.is_empty()
-            && session.snapshot.preedit.segments.is_empty()
             && let Some(visible) = session.visible.as_mut()
             && !visible.deleting
-            && let Some(reading) = visible.history_reading.as_deref()
+            && let Some(word) = &visible.history_word
             && visible.remaining_in(&session.preceding) == Some(visible.remaining)
         {
-            self.backend
-                .add_history(reading, &visible.value)
-                .map_err(|_| Code::Unavailable)?;
-            visible.history_reading = None;
+            match self.backend.add_history(&word.reading, &word.value) {
+                Ok(()) | Err(kanade_mozc::Error::HistoryRejected) => visible.history_word = None,
+                Err(_) => return Err(Code::Unavailable),
+            }
         }
         self.observe_deletion(session, input);
         Ok(())

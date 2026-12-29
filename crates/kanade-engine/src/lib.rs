@@ -91,6 +91,7 @@ impl Engine<kanade_mozc::Mozc> {
 }
 struct Pending {
     undo_mozc_commit: bool,
+    focused_segment: usize,
     seq: u64,
     revision: Revision,
     commit: Option<Commit>,
@@ -105,7 +106,7 @@ struct VisibleCommit {
     anchor: String,
     remaining: u32,
     deleting: bool,
-    history_reading: Option<String>,
+    history_word: Option<Word>,
 }
 impl VisibleCommit {
     fn remaining_in(&self, preceding: &str) -> Option<u32> {
@@ -279,7 +280,7 @@ impl<C: ConversionEngine> Engine<C> {
             if !settings.use_history_suggest
                 && let Some(visible) = &mut session.visible
             {
-                visible.history_reading = None;
+                visible.history_word = None;
             }
             if !settings.learning_allowed(&session.app) {
                 session.selection_intents.clear();
@@ -783,16 +784,28 @@ impl<C: ConversionEngine> Engine<C> {
                 learning.learned(receipt, corrections, pending.selections, now);
             }
             session.visible = if allowed && !commit.transient {
+                // 文書の照合には確定全体を使う。履歴には選んだ文節だけを登録し、
+                // 同じキーで確定した句読点や他の文節を含めない。全文候補は一語になる。
+                let history_word = if commit.synthetic
+                    && self.input.suggestions.history
+                    && self.settings.use_history_suggest
+                {
+                    let index = if commit.words.len() == 1 {
+                        0
+                    } else {
+                        pending.focused_segment
+                    };
+                    commit.words.into_iter().nth(index)
+                } else {
+                    None
+                };
                 Some(VisibleCommit {
                     receipt,
                     anchor: pending.preceding,
                     remaining: utf16_len(&commit.value),
                     value: commit.value,
                     deleting: false,
-                    history_reading: (commit.synthetic
-                        && self.input.suggestions.history
-                        && self.settings.use_history_suggest)
-                        .then_some(commit.reading),
+                    history_word,
                 })
             } else {
                 None
@@ -893,6 +906,7 @@ impl<C: ConversionEngine> Engine<C> {
         };
         session.pending = Some(Pending {
             undo_mozc_commit: snapshot.undo_mozc_commit,
+            focused_segment: session.snapshot.focused_segment,
             seq,
             revision: session.revision,
             preceding: if snapshot.commit.is_some() {

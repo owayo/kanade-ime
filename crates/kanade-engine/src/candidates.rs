@@ -1152,10 +1152,11 @@ impl<C: ConversionEngine> Engine<C> {
         // 遅延登録で削除した語を復活させない。他の確定や訂正の記録は残す。
         let forget_pending = |s: &mut Session| {
             if let Some(visible) = s.visible.as_mut()
-                && visible.value == choice.value
-                && visible.history_reading.as_deref() == Some(choice.reading.as_str())
+                && let Some(word) = &visible.history_word
+                && word.value == choice.value
+                && word.reading == choice.reading
             {
-                visible.history_reading = None;
+                visible.history_word = None;
             }
         };
         for other in self.sessions.values_mut() {
