@@ -12,6 +12,10 @@ on:
         type: choice
         options: [pkg, dmg]
         default: pkg
+      resume_tag:
+        description: Existing unpublished stable tag to rebuild (leave empty for a new release)
+        type: string
+        default: ""
       dry_run:
         description: Check the release without publishing
         type: boolean
@@ -36,6 +40,11 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
+      - name: Reject stable recovery on the preview channel
+        if: inputs.resume_tag != ''
+        run: |
+          echo "::error::resume_tag requires channel=stable"
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -109,8 +118,10 @@ jobs:
     env:
       MISE_DISABLE_TOOLS: cargo:owayo/astro-sight,bazelisk
     outputs:
-      version: ${{ steps.bump.outputs.version }}
-      tag: ${{ steps.bump.outputs.tag }}
+      version: ${{ steps.resume.outputs.version || steps.bump.outputs.version }}
+      tag: ${{ steps.resume.outputs.tag || steps.bump.outputs.tag }}
+      revision: ${{ steps.resume.outputs.revision || steps.push.outputs.revision }}
+      tag_object: ${{ steps.resume.outputs.tag_object }}
       sign_windows: ${{ steps.credentials.outputs.sign_windows }}
     steps:
       - name: Check publication prerequisites
@@ -148,14 +159,23 @@ jobs:
           echo "sign_windows=$HAS_WIN_CERT" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          submodules: recursive
+          fetch-depth: ${{ inputs.resume_tag != '' && '0' || '1' }}
+          submodules: ${{ inputs.resume_tag == '' && 'recursive' || 'false' }}
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           minimum_release_age: 14d
           cache: false
           install_args: rust python
+      - name: Verify the existing tag, its parent CI and release state
+        id: resume
+        if: inputs.resume_tag != ''
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RESUME_TAG: ${{ inputs.resume_tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/resume_release.py
       - name: Require CI for this commit
-        if: ${{ !inputs.dry_run }}
+        if: ${{ !inputs.dry_run && inputs.resume_tag == '' }}
         env:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           GH_TOKEN: ${{ github.token }}
@@ -164,6 +184,7 @@ jobs:
           gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch "$DEFAULT_BRANCH" --event push --commit "$GITHUB_SHA" --status success --json conclusion --jq 'length > 0' | python3 -c 'import sys; assert sys.stdin.read().strip() == "true", "CI must pass for this commit"'
       - name: Compute the next version
         id: bump
+        if: inputs.resume_tag == ''
         run: |
           set -euo pipefail
           cargo test --locked -p xtask version::tests
@@ -177,7 +198,8 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Next version: $VERSION (JST yy.m.counter)"
       - name: Update version metadata and push atomically
-        if: ${{ !inputs.dry_run }}
+        id: push
+        if: ${{ !inputs.dry_run && inputs.resume_tag == '' }}
         env:
           VERSION: ${{ steps.bump.outputs.version }}
           TAG: ${{ steps.bump.outputs.tag }}
@@ -192,6 +214,8 @@ jobs:
           git commit -m "chore(release): ${TAG}"
           git tag -a "${TAG}" -m "${TAG}"
           git push --atomic origin "HEAD:refs/heads/$DEFAULT_BRANCH" "refs/tags/$TAG"
+          revision=$(git rev-parse --verify HEAD)
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
   build:
     needs: prepare-release
     if: ${{ !inputs.dry_run }}
@@ -215,7 +239,7 @@ jobs:
         run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare-release.outputs.tag }}
+          ref: ${{ needs.prepare-release.outputs.revision }}
           submodules: recursive
           persist-credentials: false
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
@@ -317,7 +341,7 @@ jobs:
       actions: read
     uses: ./.github/workflows/test-macos-pkg.yml
     with:
-      revision: ${{ needs.prepare-release.outputs.tag }}
+      revision: ${{ needs.prepare-release.outputs.revision }}
   release:
     needs: [prepare-release, build, test-pkg]
     if: >-
@@ -333,7 +357,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare-release.outputs.tag }}
+          ref: ${{ needs.prepare-release.outputs.revision }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -369,7 +393,22 @@ jobs:
           python3 .github/scripts/release_notes.py stable "${flags[@]}" \
             --tag "$TAG" --repo "$GITHUB_REPOSITORY" --output release-notes.md
           cat release-notes.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish the resumed release only if the verified tag is unchanged
+        if: inputs.resume_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_OBJECT: ${{ needs.prepare-release.outputs.tag_object }}
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -e --arg tag "$TAG" 'length > 0 and all(.[][]; .tag_name != $tag)'
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)
+          test -n "$TAG_OBJECT"
+          test "$current" = "$TAG_OBJECT"
+          gh release create "$TAG" release/* --verify-tag --title "$TAG" \
+            --generate-notes --notes-file release-notes.md --latest
       - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        if: inputs.resume_tag == ''
         with:
           tag_name: ${{ needs.prepare-release.outputs.tag }}
           name: ${{ needs.prepare-release.outputs.tag }}
