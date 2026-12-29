@@ -569,6 +569,7 @@ thread_local! {
     // Windows can accept SetKeyboardState on an inactive desktop and read
     // back all keys released. Only the synthetic host supplies its own state.
     pub(super) static HOST_KEYBOARD: Cell<Option<[u8; 256]>> = const { Cell::new(None) };
+    pub(super) static PRECEDING_REQUESTS: Cell<usize> = const { Cell::new(0) };
     static ENDPOINT: RefCell<Option<String>> = const { RefCell::new(None) };
     static OPENS: Cell<usize> = const { Cell::new(0) };
     static START_PROBES: Cell<usize> = const { Cell::new(0) };
@@ -3787,7 +3788,10 @@ fn suggestion_uiless_abort_keeps_the_reading() -> Result<()> {
 fn dispatch_live_timer(host: &Host) {
     let shared = &host.tip.shared;
     assert_eq!(shared.page.borrow().live_delay_ms, 100);
-    let reads = host.store.preceding_reads.get();
+    // When rechecking a rejected preview, TSF may fetch a wider block from
+    // the store even for IsEmpty or GetText on the owned mark. Count Kanade's
+    // context requests independently of how TSF satisfies a range query.
+    let reads = PRECEDING_REQUESTS.get();
     let start = std::time::Instant::now();
     while shared.page.borrow().live_delay_ms != 0
         && start.elapsed() < std::time::Duration::from_secs(1)
@@ -3800,7 +3804,8 @@ fn dispatch_live_timer(host: &Host) {
         }
     }
     assert_eq!(shared.page.borrow().live_delay_ms, 0);
-    assert_eq!(host.store.preceding_reads.get(), reads);
+    assert_eq!(PRECEDING_REQUESTS.get(), reads);
+    assert!(!shared.observed.borrow().surrounding_available);
 }
 
 // Replace one UTF-16 unit without ending the composition.
@@ -6425,6 +6430,7 @@ fn application_paths_are_bounded_in_utf8_before_reading_context() {
 fn check_preceding_text(text: Vec<u16>, expected: Option<&str>) -> Result<()> {
     with_host(|host| {
         host.store.text.replace(text);
+        let reads = PRECEDING_REQUESTS.get();
         let end = host.store.end();
         host.store.selection.set((end, end));
         let server = serve(&[])?;
@@ -6441,6 +6447,7 @@ fn check_preceding_text(text: Vec<u16>, expected: Option<&str>) -> Result<()> {
         let observed = shared.observed.borrow();
         assert_eq!(observed.privacy, Privacy::Normal as i32);
         assert!(host.store.preceding_reads.get() > 0);
+        assert_eq!(PRECEDING_REQUESTS.get(), reads + 1);
         assert_eq!(observed.surrounding_available, expected.is_some());
         assert!(observed.preceding_text == expected.unwrap_or_default());
         shared.client.borrow_mut().take();

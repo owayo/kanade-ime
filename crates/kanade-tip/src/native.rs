@@ -2844,6 +2844,8 @@ impl ITfEditSession_Impl for ScopeEdit_Impl {
 }
 
 fn read_preceding_text(range: &ITfRange, cookie: u32, buffer: &mut [u16]) -> Option<String> {
+    #[cfg(test)]
+    host::PRECEDING_REQUESTS.set(host::PRECEDING_REQUESTS.get() + 1);
     let mut len = 0;
     unsafe { range.GetText(cookie, 0, buffer, &mut len) }.ok()?;
     let mut units = buffer.get(..len as usize)?;
