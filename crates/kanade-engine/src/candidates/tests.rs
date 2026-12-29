@@ -113,8 +113,62 @@ fn choices_with_emoji(snapshot: &Snapshot) -> Vec<Choice> {
         kanade_emoji::Catalog::bundled(),
         snapshot,
         &reading(&snapshot.preedit),
+        &[],
     );
     choices
+}
+
+#[test]
+fn later_emoji_keep_existing_slots_and_share_the_catalog_limit() {
+    let values = ["ロケット", "矢印", "日本語", "甲", "乙", "丙", "丁"];
+    let snapshot = conversion(&[("にほんご", "ロケット")], &values);
+    let initial = choices_with_emoji(&snapshot);
+    assert_eq!(initial[6].value, "🚀");
+    let mut displayed = initial.clone();
+    for value in ["矢印", "日本語", "ロケット"] {
+        let moved = conversion(&[("にほんご", value)], &values);
+        let mut choices = mozc_choices(&moved, usize::MAX);
+        insert_emoji(
+            &mut choices,
+            kanade_emoji::Catalog::bundled(),
+            &moved,
+            "にほんご",
+            &displayed,
+        );
+        assert_eq!(choices.len(), values.len() + kanade_emoji::LIMIT);
+        assert!(
+            choices
+                .iter()
+                .zip(&displayed)
+                .all(|(a, b)| a.value == b.value)
+        );
+        displayed = choices;
+    }
+}
+
+#[test]
+fn retained_emoji_are_scoped_to_the_original_focused_segment_and_boundaries() {
+    let mut engine = Engine::new(live_preview::LiveBackend::default(), None);
+    let connection = engine.open(&Hello::for_input()).unwrap().connection;
+    let mut session = engine.sessions.remove(&connection).unwrap();
+    let values = ["ロケット", "日本語"];
+    let first = conversion(&[("この", "この"), ("にほんご", "ロケット")], &values);
+    engine.refresh_choices(&mut session, &first);
+    session.snapshot = first;
+    let moved = conversion(&[("この", "この"), ("にほんご", "日本語")], &values);
+    engine.refresh_choices(&mut session, &moved);
+    let rocket = session.choices.iter().find(|c| c.value == "🚀").unwrap();
+    assert!(!rocket.whole_reading);
+    assert_eq!(rocket.reading, "にほんご");
+    session.snapshot = moved.clone();
+    let mut other = moved.clone();
+    other.focused_segment = 0;
+    assert!(displayed_choices(&session, &other).is_empty());
+    let resized = conversion(&[("このに", "このに"), ("ほんご", "本語")], &["本語"]);
+    assert!(displayed_choices(&session, &resized).is_empty());
+    engine.refresh_choices(&mut session, &Snapshot::default());
+    engine.refresh_choices(&mut session, &moved);
+    assert!(!session.choices.iter().any(|c| c.value == "🚀"));
 }
 
 #[test]

@@ -1577,6 +1577,30 @@ fn emoji_item(editor: &mut Editor, value: &str) -> CandidateItem {
 
 #[test]
 #[ignore = "requires the locked worker; make contract"]
+fn surface_emoji_can_be_reached_using_only_down() {
+    // 「と」の読みにはない「人」の絵文字を、表記を通り過ぎた後に選ぶ。
+    let (_profile, mut editor) = emoji_editor("to");
+    let total = editor.last.candidates.as_ref().unwrap().total;
+    let mut slots = std::collections::BTreeMap::new();
+    for _ in 0..=total + kanade_emoji::LIMIT as u32 {
+        let page = editor.last.candidates.as_ref().unwrap();
+        for item in &page.items {
+            let slot = item.handle.unwrap().slot;
+            assert_eq!(*slots.entry(item.value.clone()).or_insert(slot), slot);
+        }
+        let selected = &page.items[(page.selected - page.start) as usize];
+        if selected.value == "👱" && selected.source() == CandidateSource::Emoji {
+            break;
+        }
+        editor.key("", SpecialKey::Down);
+    }
+    editor.key("", SpecialKey::Enter);
+    assert_eq!(editor.document, "👱");
+    assert!(editor.last.commit.as_ref().unwrap().transient);
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
 fn emoji_clicks_digits_scopes_and_utf16_agree() {
     for (roman, value, prefix) in [
         ("iine", "👍", ""),
