@@ -82,6 +82,8 @@ impl LearningService {
                     record(Event::CorrectionDictionaryUnreadable);
                 }
                 let _ = available.set(analyzer.is_some());
+                // 保存が成功したときだけ長さを保持する。失敗したら、復元した
+                // 内容を終了時にも書き出せるようにする。
                 let mut saved_len = None;
                 let mut source_ids = BTreeMap::<u64, Vec<Change>>::new();
                 // The published snapshot is the last committed store. Only a
@@ -89,6 +91,7 @@ impl LearningService {
                 let persist =
                     |store: &mut Store, saved_len: &mut Option<usize>| -> io::Result<()> {
                         let len = save(store).inspect_err(|_| {
+                            *saved_len = None;
                             *store = shared.read().unwrap_or_else(|e| e.into_inner()).clone();
                         })?;
                         *saved_len = Some(len);
@@ -167,11 +170,15 @@ impl LearningService {
                             }
                         }
                         Job::Flush(reply) => {
-                            let _ = reply.send(save(&store).map(|len| saved_len = Some(len)));
+                            let result = save(&store);
+                            saved_len = result.as_ref().ok().copied();
+                            let _ = reply.send(result.map(|_| ()));
                         }
                     }
                 }
-                let _ = save(&store);
+                if saved_len.is_none() {
+                    let _ = save(&store);
+                }
             })?;
         Ok(Self {
             worker: Arc::new(Worker {
@@ -335,6 +342,36 @@ mod tests {
         })
         .unwrap();
         (service, calls)
+    }
+
+    #[test]
+    fn shutdown_skips_a_saved_store_but_retries_after_a_failed_write() {
+        let (learning, calls) = counting_worker(Store::default(), None);
+        learning.flush().unwrap();
+        drop(learning);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        let (learning, calls) = counting_worker(Store::default(), None);
+        assert!(learning.learned(1, vec![], vec![term()], 0));
+        drop(learning);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        let (learning, calls) = counting_worker(Store::default(), None);
+        drop(learning);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        let (learning, calls) = counting_worker(Store::default(), Some(2));
+        learning.flush().unwrap();
+        assert!(learning.flush().is_err());
+        drop(learning);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+
+        let (learning, calls) = counting_worker(Store::default(), Some(2));
+        learning.flush().unwrap();
+        assert!(learning.manage(AdminAction::Block(term().reading)).is_err());
+        assert_eq!(learning.read(|s| s.blocked.is_empty()), Some(true));
+        drop(learning);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
     }
 
     #[test]
