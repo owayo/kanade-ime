@@ -640,6 +640,9 @@ impl Manager {
             .as_ref()
             .and_then(|install| profile::model(&install.model));
         let reason = match (&install, model) {
+            // Keep an interrupted import visible to the settings even
+            // when there is no record from which to recover its identity.
+            (None, _) if self.0.store.has_model_files() => Reason::RemovalFailed,
             (None, _) => Reason::ReportMissing,
             (Some(_), None) => Reason::ModelUnsupported,
             (Some(install), Some(model)) => {
@@ -771,7 +774,10 @@ impl Manager {
             state.measured = true;
         }
         self.save_activation(id, activation)?;
-        self.0.store.clear_qualification();
+        self.0
+            .store
+            .clear_qualification()
+            .map_err(|_| JobError::Storage)?;
         let worker_sha256 =
             store::sha256_file(&self.0.worker).map_err(|_| JobError::WorkerMissing)?;
         let mut stage = None;
@@ -1200,10 +1206,8 @@ mod tests {
         assert_eq!(service.generation(), before + 2);
         assert!(!Rerank::setup_required(&service));
 
-        // This import replaces the file and removes the records, and then
-        // cannot write the new record. The verdict from before the import
-        // describes none of that: the service is stopped once and is not
-        // started on it again, not even until the records are read.
+        // If a replacement loses its install record, the settings must
+        // still offer to remove the remaining file, even after a restart.
         let source = f.data.join("source.gguf");
         let replacement = small(&source);
         std::fs::create_dir(f.data.join("install.next")).unwrap();
@@ -1213,14 +1217,131 @@ mod tests {
         let status = manager.status();
         assert_eq!(status.job.unwrap().error, JobError::Storage);
         assert_eq!(
-            (status.state, status.ready),
-            (Lifecycle::NotInstalled, false)
+            (status.state, status.reason, status.ready),
+            (Lifecycle::Faulted, Reason::RemovalFailed, false)
         );
         assert!(!service.active());
         assert_eq!(service.generation(), before + 1);
         assert_eq!(service.submit(job()), None);
         // Still switched on, and only the user can change what is served.
         assert!(Rerank::setup_required(&service));
+        let (restarted, status) = f.open(true);
+        assert_eq!(status.reason, Reason::RemovalFailed);
+        assert_eq!(restarted.remove(), RemoveResult::Removed);
+        assert!(!f.data.join("model.gguf").try_exists().unwrap());
+    }
+    #[cfg(windows)]
+    fn deny_delete(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(path)
+            .unwrap()
+    }
+    #[test]
+    fn an_interrupted_copy_without_records_can_be_removed_after_restart() {
+        let f = fixture();
+        std::fs::remove_file(f.data.join("model.gguf")).unwrap();
+        f.write("model.import", "partial copy");
+        let (manager, status) = f.open(true);
+        assert_eq!(status.reason, Reason::RemovalFailed);
+        assert!(status.installed.is_none() && !status.ready);
+        assert_eq!(manager.remove(), RemoveResult::Removed);
+        assert!(!f.data.join("model.import").try_exists().unwrap());
+    }
+    #[test]
+    fn a_blocked_replacement_preserves_the_install_and_allows_retry() {
+        let f = fixture();
+        let model = &CATALOG[0];
+        f.install(model);
+        f.record(f.qualified(model));
+        let manager = f.unread(true, Stub::Serving);
+        assert_eq!(manager.reload(), None);
+        assert!(manager.ready());
+        let target = f.data.join("model.gguf");
+        let source = f.data.join("source.gguf");
+        let replacement = small(&source);
+        let install = manager.0.store.install();
+        let report = manager.0.store.qualification();
+        #[cfg(windows)]
+        let handle = {
+            let mut permissions = target.metadata().unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&target, permissions).unwrap();
+            deny_delete(&target)
+        };
+        #[cfg(not(windows))]
+        {
+            std::fs::rename(&target, f.data.join("held")).unwrap();
+            std::fs::create_dir(&target).unwrap();
+        }
+        let id = manager.lock().reserve(JobKind::Import).unwrap();
+        manager.run_import(id, &source, replacement, None);
+        let status = manager.status();
+        assert_eq!(status.job.unwrap().error, JobError::Storage);
+        assert!(status.installed.is_some());
+        assert_eq!(manager.0.store.install(), install);
+        assert_eq!(manager.0.store.qualification(), report);
+        assert!(!f.data.join("model.import").try_exists().unwrap());
+        #[cfg(windows)]
+        {
+            assert!(target.metadata().unwrap().permissions().readonly());
+            assert!(status.ready && manager.service().active());
+            drop(handle);
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::remove_dir(&target).unwrap();
+            std::fs::rename(f.data.join("held"), &target).unwrap();
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), b"stand-in");
+        let restarted = f.unread(true, Stub::Serving);
+        assert_eq!(restarted.reload(), None);
+        assert!(restarted.ready() && restarted.service().active());
+
+        let store = &restarted.0.store;
+        let new = store.import(&source, replacement, |_| {}).unwrap();
+        assert!(new.names(replacement));
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            std::fs::read(source).unwrap()
+        );
+        assert!(target.metadata().unwrap().permissions().readonly());
+        assert_eq!(store.qualification(), Recorded::Missing);
+        assert!(!f.data.join("model.import").try_exists().unwrap());
+        store.remove().unwrap();
+    }
+    #[test]
+    fn a_blocked_qualification_record_stops_measurement_before_worker_start() {
+        let f = fixture();
+        let model = &CATALOG[0];
+        f.install(model);
+        f.record(f.qualified(model));
+        let manager = f.unread(false, Stub::Serving);
+        assert_eq!(manager.reload(), None);
+        let path = f.data.join("qualification.json");
+        #[cfg(windows)]
+        let handle = deny_delete(&path);
+        #[cfg(not(windows))]
+        {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        }
+        assert_eq!(manager.qualify().result, StartResult::Started);
+        let job = finished(&manager).job.unwrap();
+        assert_eq!(job.error, JobError::Storage);
+        assert!(job.qualification_failure.is_none());
+        #[cfg(windows)]
+        drop(handle);
+        #[cfg(not(windows))]
+        std::fs::remove_dir(path).unwrap();
+        assert_eq!(manager.qualify().result, StartResult::Started);
+        assert_eq!(
+            finished(&manager).job.unwrap().error,
+            JobError::WorkerFailed
+        );
+        assert!(!manager.ready());
     }
     #[test]
     fn a_switched_on_model_that_cannot_be_served_asks_for_the_settings() {
@@ -1347,14 +1468,7 @@ mod tests {
             // Windows can deny deletion while keeping the file readable.
             // Elsewhere a directory at the file path forces remove_file to fail.
             #[cfg(windows)]
-            let handle = {
-                use std::os::windows::fs::OpenOptionsExt;
-                std::fs::File::options()
-                    .read(true)
-                    .share_mode(1)
-                    .open(&blocked)
-                    .unwrap()
-            };
+            let handle = deny_delete(&blocked);
             #[cfg(not(windows))]
             {
                 std::fs::rename(&blocked, f.data.join("held")).unwrap();

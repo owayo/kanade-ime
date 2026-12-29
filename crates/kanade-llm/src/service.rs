@@ -118,6 +118,21 @@ impl Backend for Worker {
 pub struct ProcessSpawner {
     pub worker: PathBuf,
 }
+fn load_error(path: &Path, failure: Failure) -> StartError {
+    match failure {
+        // The worker also reports a sharing violation as unreadable. Only
+        // confirmed absence needs the user's intervention.
+        Failure::Refused(Fault::ModelUnreadable) if matches!(path.try_exists(), Ok(false)) => {
+            StartError::Rejected(Reason::ModelMissing)
+        }
+        // Another file, vocabulary or profile than the registered one.
+        Failure::Identity
+        | Failure::Refused(Fault::ProfileMismatch | Fault::UnknownModel | Fault::ModelChanged) => {
+            StartError::Rejected(Reason::ModelChanged)
+        }
+        _ => StartError::Failed,
+    }
+}
 impl Spawner for ProcessSpawner {
     fn start(&self, path: &Path, model: &'static Model) -> Result<Box<dyn Backend>, StartError> {
         let mut worker = Worker::spawn(&self.worker).map_err(|failure| match failure {
@@ -126,14 +141,7 @@ impl Spawner for ProcessSpawner {
         })?;
         worker
             .load(path, model, limits::THREADS)
-            .map_err(|failure| match failure {
-                // Another file, vocabulary or profile than the registered one.
-                Failure::Identity
-                | Failure::Refused(
-                    Fault::ProfileMismatch | Fault::UnknownModel | Fault::ModelChanged,
-                ) => StartError::Rejected(Reason::ModelChanged),
-                _ => StartError::Failed,
-            })?;
+            .map_err(|failure| load_error(path, failure))?;
         Ok(Box::new(worker))
     }
 
@@ -148,9 +156,12 @@ impl Spawner for ProcessSpawner {
         if !install.consents(model) {
             return Err(Reason::ConsentChanged);
         }
-        let reason = store.model_reason(&install);
-        if reason != Reason::None {
-            return Err(reason);
+        match store.model_reason(&install) {
+            Reason::None => {}
+            // An uncertain read disables the cache. A fresh load can
+            // still succeed or retry after a transient error.
+            Reason::ModelMissing if !matches!(path.try_exists(), Ok(false)) => return Ok(false),
+            reason => return Err(reason),
         }
         let report = match store.qualification() {
             store::Recorded::Bound(report) => report,
@@ -164,10 +175,12 @@ impl Spawner for ProcessSpawner {
         }
         // As on a worker load, size and modification time alone are not
         // proof that the file still holds the registered weights.
-        if store::sha256_file(path).map_err(|_| Reason::ModelMissing)? != model.sha256 {
-            return Err(Reason::ModelChanged);
+        match store::sha256_file(path) {
+            Ok(hash) if hash == model.sha256 => Ok(true),
+            Ok(_) => Err(Reason::ModelChanged),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Reason::ModelMissing),
+            Err(_) => Ok(false),
         }
-        Ok(true)
     }
 }
 
@@ -1528,6 +1541,7 @@ mod tests {
         for reason in [
             Reason::ReportMissing,
             Reason::ConsentChanged,
+            Reason::ModelMissing,
             Reason::ModelChanged,
             Reason::RuntimeChanged,
             Reason::ProfileChanged,
@@ -1543,6 +1557,23 @@ mod tests {
             assert_eq!(script.starts.load(Ordering::SeqCst), 1);
             assert_eq!(service.scored(), 1);
         }
+    }
+    #[test]
+    fn restarting_with_an_unreadable_model_stops_only_if_it_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.gguf");
+        let unreadable = Failure::Refused(Fault::ModelUnreadable);
+        std::fs::write(&path, b"stand-in").unwrap();
+        assert!(matches!(load_error(&path, unreadable), StartError::Failed));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            load_error(&path, unreadable),
+            StartError::Rejected(Reason::ModelMissing)
+        ));
+        assert!(matches!(
+            load_error(&path, Failure::OutOfMemory),
+            StartError::Failed
+        ));
     }
     #[test]
     fn an_idle_process_checks_the_records_and_both_files_before_reuse() {
@@ -1580,10 +1611,23 @@ mod tests {
             },
         );
         store.save_qualification(&report.seal()).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _handle = std::fs::File::options()
+                .read(true)
+                .share_mode(0)
+                .open(&path)
+                .unwrap();
+            // Sharing violations prevent reuse but permit a fresh start.
+            assert_eq!(check(), Ok(false));
+        }
         // The recorded stamp matches the stand-in, but its digest does not.
         assert_eq!(check(), Err(Reason::ModelChanged));
         std::fs::write(&spawner.worker, b"new worker").unwrap();
         assert_eq!(check(), Err(Reason::RuntimeChanged));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(check(), Err(Reason::ModelMissing));
         let mut install = store.install().unwrap();
         install.terms_sha256 = "0".repeat(64);
         store.save_install(&install).unwrap();

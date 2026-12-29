@@ -21,6 +21,7 @@ const SCHEMA: u32 = 1;
 /// such binding and never makes a model ready.
 const QUALIFICATION_SCHEMA: u32 = 2;
 const MODEL: &str = "model.gguf";
+const IMPORT: &str = "model.import";
 const INSTALL: &str = "install.json";
 const QUALIFICATION: &str = "qualification.json";
 
@@ -296,6 +297,12 @@ impl Store {
     pub fn model_path(&self) -> PathBuf {
         self.dir.join(MODEL)
     }
+    /// An interrupted import can leave either file without an install record.
+    pub(crate) fn has_model_files(&self) -> bool {
+        [MODEL, IMPORT]
+            .iter()
+            .any(|name| self.dir.join(name).exists())
+    }
     pub fn install(&self) -> Option<Install> {
         let install: Install = read_json(&self.dir.join(INSTALL))?;
         (install.schema == SCHEMA && profile::is_sha256(&install.sha256)).then_some(install)
@@ -338,7 +345,8 @@ impl Store {
             return Err(ImportError::Mismatch);
         }
         self.prepare().map_err(|_| ImportError::Storage)?;
-        let staging = self.dir.join("model.import");
+        let staging = self.dir.join(IMPORT);
+        let target = self.model_path();
         let result = (|| {
             let mut output = private_file(&staging).map_err(|_| ImportError::Storage)?;
             let mut digest = Sha256::new();
@@ -363,20 +371,19 @@ impl Store {
                 return Err(ImportError::Mismatch);
             }
             output.sync_all().map_err(|_| ImportError::Storage)?;
-            Ok(())
+            drop(output);
+            drop(input);
+            replace_model(&staging, &target).map_err(|_| ImportError::Storage)
         })();
         if let Err(error) = result {
             let _ = fs::remove_file(&staging);
             return Err(error);
         }
-        // A previous qualification describes another file state.
-        let _ = fs::remove_file(self.dir.join(QUALIFICATION));
-        let _ = fs::remove_file(self.dir.join(INSTALL));
-        let target = self.model_path();
-        read_only(&staging, false);
-        let _ = fs::remove_file(&target);
-        fs::rename(&staging, &target).map_err(|_| ImportError::Storage)?;
+        // Only the successful rename invalidates the previous records.
         read_only(&target, true);
+        self.clear_qualification()
+            .map_err(|_| ImportError::Storage)?;
+        remove_if_present(&self.dir.join(INSTALL)).map_err(|_| ImportError::Storage)?;
         Ok(Install {
             schema: SCHEMA,
             model: model.id.into(),
@@ -396,23 +403,19 @@ impl Store {
         self.prepare()?;
         write_json(&self.dir.join(QUALIFICATION), qualification)
     }
-    pub fn clear_qualification(&self) {
-        let _ = fs::remove_file(self.dir.join(QUALIFICATION));
+    pub fn clear_qualification(&self) -> io::Result<()> {
+        remove_if_present(&self.dir.join(QUALIFICATION))
     }
     /// Deletes the model and every record. Missing files are not an error.
     pub fn remove(&self) -> io::Result<()> {
         // Keep the install record discoverable across restarts until the
         // last file it describes has been removed.
-        for name in [QUALIFICATION, "model.import", MODEL, INSTALL] {
+        for name in [QUALIFICATION, IMPORT, MODEL, INSTALL] {
             let path = self.dir.join(name);
             if name == MODEL {
                 read_only(&path, false);
             }
-            match fs::remove_file(path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
+            remove_if_present(&path)?;
         }
         Ok(())
     }
@@ -427,6 +430,24 @@ impl Store {
     }
 }
 
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+fn replace_model(staging: &Path, target: &Path) -> io::Result<()> {
+    // Windows requires a writable destination even for a rename. Restore
+    // its original attribute if another handle prevents replacement.
+    #[cfg(windows)]
+    if fs::symlink_metadata(target)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().readonly())
+    {
+        read_only(target, false);
+        return fs::rename(staging, target).inspect_err(|_| read_only(target, true));
+    }
+    fs::rename(staging, target)
+}
 fn private_file(path: &Path) -> io::Result<File> {
     let mut options = File::options();
     options.write(true).create(true).truncate(true);
