@@ -1331,6 +1331,10 @@ impl Mozc {
             SpecialKey::Delete => Some(pb::key_event::SpecialKey::Del),
             SpecialKey::Home => Some(pb::key_event::SpecialKey::Home),
             SpecialKey::End => Some(pb::key_event::SpecialKey::End),
+            SpecialKey::PageUp => Some(pb::key_event::SpecialKey::PageUp),
+            SpecialKey::PageDown => Some(pb::key_event::SpecialKey::PageDown),
+            SpecialKey::Henkan => Some(pb::key_event::SpecialKey::Henkan),
+            SpecialKey::Muhenkan => Some(pb::key_event::SpecialKey::Muhenkan),
         };
         let mut event = pb::KeyEvent {
             special_key: special.map(|s| s as i32),

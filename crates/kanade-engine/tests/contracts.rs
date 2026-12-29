@@ -835,6 +835,69 @@ fn spoken_amounts_offer_kanji_and_ascii_from_the_keyboard() {
 
 #[test]
 #[ignore = "requires the locked worker; make contract"]
+fn conversion_keys_page_and_cycle_kana_only_in_an_active_composition() {
+    use SpecialKey::{Henkan, Muhenkan, PageDown, PageUp};
+    let (_temp, mut engine, old, revision) = engine();
+    for special in [PageUp, PageDown, Henkan, Muhenkan] {
+        let mut request = input(revision, 1, "");
+        let Some(request::Body::Key(key)) = request.body.as_mut() else {
+            unreachable!()
+        };
+        key.key.as_mut().unwrap().special = special as i32;
+        assert_eq!(engine.handle(old, request), Err(failure::Code::Invalid));
+    }
+    let id = engine.open(&Hello::for_input()).unwrap().connection;
+    let mut editor = Editor {
+        engine,
+        id,
+        revision: Revision {
+            connection: id,
+            ..revision
+        },
+        seq: 0,
+        document: String::new(),
+        last: Default::default(),
+    };
+    for key in [PageUp, PageDown, Henkan, Muhenkan] {
+        editor.key("", key);
+        assert!(!editor.last.consumed);
+        assert!(editor.last.preedit.as_ref().unwrap().segments.is_empty());
+    }
+    for ch in "kousei".chars() {
+        editor.key(&ch.to_string(), SpecialKey::None);
+    }
+    let reading = editor.last.preedit.clone();
+    editor.key("", PageDown);
+    assert!(editor.last.consumed && editor.last.commit.is_none());
+    assert_eq!(editor.last.preedit, reading);
+    editor.key("", Henkan);
+    let first = editor.last.candidates.clone().unwrap();
+    assert_eq!(first.selected, 0);
+    editor.key("", Henkan);
+    assert_eq!(editor.last.candidates.as_ref().unwrap().selected, 1);
+    editor.modified_key("", Henkan, MOD_SHIFT);
+    assert_eq!(editor.last.candidates.as_ref().unwrap().selected, 0);
+    editor.key("", PageDown);
+    assert_eq!(
+        editor.last.candidates.as_ref().unwrap().selected,
+        PAGE_SIZE as u32
+    );
+    editor.key("", PageUp);
+    assert_eq!(
+        surface(editor.last.preedit.as_ref().unwrap()),
+        first.items[0].value
+    );
+    for expected in ["こうせい", "コウセイ", "ｺｳｾｲ"] {
+        editor.key("", Muhenkan);
+        assert!(editor.last.consumed && editor.last.commit.is_none());
+        assert_eq!(surface(editor.last.preedit.as_ref().unwrap()), expected);
+    }
+    editor.key("", SpecialKey::Enter);
+    assert_eq!(editor.document, "ｺｳｾｲ");
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
 fn standard_character_conversions_preserve_composition_and_commit() {
     for convert in [None, Some(SpecialKey::Space), Some(SpecialKey::Tab)] {
         for (control, expected) in [

@@ -144,7 +144,8 @@ impl<C: ConversionEngine> Engine<C> {
         // Disabling the timer must not change what Enter submits for an
         // already acknowledged preview. A privacy or app change ends it.
         let accept = same_context && session.privacy == Privacy::Normal;
-        if accept && (passed || frontend::is_history_delete(input)) {
+        let paging = input.special().is_page_key();
+        if accept && (passed || paging || frontend::is_history_delete(input)) {
             return Ok(Some((
                 Snapshot {
                     consumed: !passed,
@@ -198,7 +199,7 @@ impl<C: ConversionEngine> Engine<C> {
         }
         base.suggesting = false;
         base.candidates.clear();
-        if passed || *input == special(SpecialKey::Escape) {
+        if passed || paging || *input == special(SpecialKey::Escape) {
             base.consumed = !passed;
             return Ok(Some((base, false)));
         }

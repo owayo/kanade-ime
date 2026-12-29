@@ -27,6 +27,9 @@ impl<C: ConversionEngine> Engine<C> {
         key: &KeyRequest,
     ) -> Result<KeyReply, Code> {
         let (input, context) = validate_key(key)?;
+        if session.version < CONVERSION_KEYS_VERSION && input.special().is_conversion_key() {
+            return Err(Code::Invalid);
+        }
         session.check_edit(key.revision, key.event_seq)?;
         // Any new event ends a background reordering of the old list.
         refine::cancel(self.llm.as_deref(), session);
@@ -44,7 +47,8 @@ impl<C: ConversionEngine> Engine<C> {
         let open_live = session.live == live::State::Showing
             && same_context
             && !key.passed_through
-            && frontend::is_plain_space(input);
+            && (frontend::is_plain_space(input)
+                || (input.special() == SpecialKey::Henkan && input.modifiers == 0));
         if open_live {
             session.live = live::State::Idle;
         } else if let Some((snapshot, automatic)) = self.preview_or_suggestion(
@@ -71,7 +75,12 @@ impl<C: ConversionEngine> Engine<C> {
             && !history_delete
             && matches!(
                 input.special(),
-                SpecialKey::Up | SpecialKey::Down | SpecialKey::Space
+                SpecialKey::Up
+                    | SpecialKey::Down
+                    | SpecialKey::Space
+                    | SpecialKey::Henkan
+                    | SpecialKey::PageUp
+                    | SpecialKey::PageDown
             );
         // Candidate navigation, digits and Enter are manual choices.
         session.manual |= overlay.is_some() && !history_delete;
@@ -102,6 +111,7 @@ impl<C: ConversionEngine> Engine<C> {
             && !key.passed_through
             && !history_delete
             && !frontend::is_conversion_control(input)
+            && input.special() != SpecialKey::Muhenkan
             && snapshot.commit.is_none();
         english::update_literal(
             &mut session.literal_spelling,
@@ -142,6 +152,20 @@ impl<C: ConversionEngine> Engine<C> {
     ) -> Result<Option<(Snapshot, bool)>, Code> {
         if session.live == live::State::Showing {
             return self.edit_live(session, input, same_context, passed || pass_keypad);
+        }
+        // Only Kanade knows the displayed order and page size. A reading,
+        // a suggestion list or a single page has nowhere to move.
+        if input.special().is_conversion_key() {
+            let composing = !session.snapshot.preedit.segments.is_empty();
+            let can_page = session.displayed_page_size != 0
+                && session.choices.len() > session.displayed_page_size;
+            if passed || !composing || (input.special().is_page_key() && !can_page) {
+                let snapshot = Snapshot {
+                    consumed: composing && !passed,
+                    ..session.snapshot.clone()
+                };
+                return Ok(Some((snapshot, session.automatic)));
+            }
         }
         if pass_keypad || (same_context && passed && session.snapshot.synthetic_preview) {
             // Only Kanade knows the preview. Asking Mozc about a shortcut

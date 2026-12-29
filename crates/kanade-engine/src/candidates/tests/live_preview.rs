@@ -220,6 +220,37 @@ fn many_candidates(count: usize) -> Snapshot {
 }
 
 #[test]
+fn paging_keeps_the_live_preview_until_henkan_opens_the_list() {
+    let mut editor = LiveEditor::new(&[]);
+    let shown = editor.preview(many_candidates(12));
+    for key in [SpecialKey::PageUp, SpecialKey::PageDown] {
+        let reply = editor.press("", key);
+        assert!(reply.consumed && reply.commit.is_none() && reply.candidates.is_none());
+        assert_eq!(surface(reply.preedit.as_ref().unwrap()), shown);
+    }
+    let page = editor.press("", SpecialKey::Henkan).candidates.unwrap();
+    assert_eq!(page.items[0].value, shown);
+    assert_eq!(page.selected, 0);
+    assert_eq!(editor.engine.backend.cancels, 0);
+}
+
+#[test]
+fn paging_after_an_app_change_discards_the_previous_live_spelling() {
+    let mut editor = LiveEditor::new(&[]);
+    editor.preview(many_candidates(12));
+    editor
+        .engine
+        .sessions
+        .get_mut(&editor.connection)
+        .unwrap()
+        .app = "com.example.Other".into();
+    let reply = editor.press("", SpecialKey::PageDown);
+    assert!(reply.consumed && reply.commit.is_none() && reply.candidates.is_none());
+    assert_eq!(surface(reply.preedit.as_ref().unwrap()), "こうせい");
+    assert_eq!(editor.engine.backend.cancels, 1);
+}
+
+#[test]
 fn spoken_amounts_are_selectable_without_a_model_and_commit_once() {
     for (reading, shown, kanji, digits) in [
         ("ごひゃくえん", "御百円", "五百円", "500円"),

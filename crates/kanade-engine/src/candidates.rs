@@ -344,10 +344,26 @@ fn insert_emoji(
     choices.splice(position..position, extra.flatten());
 }
 
-fn navigation_slot(session: &mut Session, up: bool, emoji: bool) -> Option<usize> {
+fn navigation_slot(session: &mut Session, key: &Key, emoji: bool) -> Option<usize> {
+    let up = matches!(key.special(), SpecialKey::Up | SpecialKey::PageUp)
+        || (key.special() == SpecialKey::Henkan && key.modifiers == MOD_SHIFT);
     // 上移動では選択行の手前、下移動では直後を起点にする。設定変更で
     // 選択行や移動先の絵文字が消えても、同じ方向の次の候補に進む。
-    let mut boundary = session.selected_choice + usize::from(!up);
+    let mut boundary = if key.special().is_page_key() {
+        // Mozc と同じく、先頭と末尾で循環し、移動先の先頭行を選ぶ。
+        // 短い最終ページでも設定変更前に表示したページ幅を使う。
+        let size = session.displayed_page_size;
+        let pages = session.choices.len().div_ceil(size);
+        let current = session.selected_choice / size;
+        let page = if up {
+            (current + pages - 1) % pages
+        } else {
+            (current + 1) % pages
+        };
+        page * size + usize::from(up)
+    } else {
+        session.selected_choice + usize::from(!up)
+    };
     if !emoji
         && session
             .choices
@@ -985,7 +1001,8 @@ impl<C: ConversionEngine> Engine<C> {
         if !session.snapshot.converting || session.choices.is_empty() {
             return Ok(None);
         }
-        if key.modifiers != 0 {
+        if key.modifiers != 0 && !(key.modifiers == MOD_SHIFT && key.special().is_conversion_key())
+        {
             return if session.snapshot.synthetic_preview
                 && !key.text.is_empty()
                 && key.modifiers & (MOD_CONTROL | MOD_ALT | MOD_META) == 0
@@ -1022,9 +1039,13 @@ impl<C: ConversionEngine> Engine<C> {
         } else {
             match SpecialKey::try_from(key.special).map_err(|_| Code::Invalid)? {
                 SpecialKey::Enter => return self.submit_choice(session).map(Some),
-                SpecialKey::Space | SpecialKey::Down | SpecialKey::Up => {
-                    let up = key.special() == SpecialKey::Up;
-                    let Some(slot) = navigation_slot(session, up, self.settings.emoji_dictionary)
+                SpecialKey::Space
+                | SpecialKey::Down
+                | SpecialKey::Up
+                | SpecialKey::Henkan
+                | SpecialKey::PageDown
+                | SpecialKey::PageUp => {
+                    let Some(slot) = navigation_slot(session, key, self.settings.emoji_dictionary)
                     else {
                         return Ok(None);
                     };

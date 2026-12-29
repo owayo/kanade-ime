@@ -2864,6 +2864,10 @@ fn translate(w: WPARAM, l: LPARAM) -> Option<Key> {
         0x2e => SpecialKey::Delete,
         0x24 => SpecialKey::Home,
         0x23 => SpecialKey::End,
+        0x21 => SpecialKey::PageUp,
+        0x22 => SpecialKey::PageDown,
+        0x1c => SpecialKey::Henkan,
+        0x1d => SpecialKey::Muhenkan,
         _ => SpecialKey::None,
     };
     let mut modifiers = 0;
@@ -2878,6 +2882,10 @@ fn translate(w: WPARAM, l: LPARAM) -> Option<Key> {
     }
     if input_mode::held_windows_keys().is_some() {
         modifiers |= ipc::MOD_META;
+    }
+    // Keep application and system shortcuts such as Ctrl+PageUp intact.
+    if special.is_conversion_key() && modifiers & !ipc::MOD_SHIFT != 0 {
+        return None;
     }
     if (0x75..=0x79).contains(&vk) {
         return ipc::frontend::function_key(vk - 0x6f, modifiers);

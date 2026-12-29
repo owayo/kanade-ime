@@ -431,6 +431,12 @@ impl<T: Transport> Client<T> {
         if self.blocked {
             return Some(true);
         }
+        // An old engine rejects unknown enum values, even as pass-through
+        // observations. Keep a marked reading in place without using a
+        // sequence number or restoring it on an unsupported key.
+        if self.version < CONVERSION_KEYS_VERSION && key.special().is_conversion_key() {
+            return Some(!passed_through && self.policy.composing);
+        }
         // Restore and the key that follows it must use the same identity.
         // A path prefix could identify a different application.
         let context = if context.app.len() > MAX_APP_BYTES {

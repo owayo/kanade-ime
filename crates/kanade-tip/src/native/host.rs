@@ -956,6 +956,57 @@ impl HostKey {
 }
 
 #[test]
+fn key_routing_conversion_keys_belong_to_the_tip_only_while_composing() -> Result<()> {
+    with_host(|host| {
+        let server = serve_keys(
+            &[
+                Reply::Compose,
+                Reply::Candidates,
+                Reply::Candidates,
+                Reply::Candidates,
+                Reply::Compose,
+                Reply::Commit,
+                Reply::Pass,
+                Reply::Pass,
+                Reply::Pass,
+                Reply::Pass,
+            ],
+            None,
+            &[
+                SpecialKey::None,
+                SpecialKey::Henkan,
+                SpecialKey::PageDown,
+                SpecialKey::PageUp,
+                SpecialKey::Muhenkan,
+                SpecialKey::Enter,
+                SpecialKey::Henkan,
+                SpecialKey::PageDown,
+                SpecialKey::PageUp,
+                SpecialKey::Muhenkan,
+            ],
+        )?;
+        press(&host.tip, &host.context, starter()?)?;
+        set_held(usize::from(VK_CONTROL.0), true)?;
+        let shortcut = KeySource::Hook.key(usize::from(VK_PRIOR.0), true);
+        assert!(!shortcut.down(host, false)?);
+        shortcut.check_up(host, false)?;
+        set_held(usize::from(VK_CONTROL.0), false)?;
+        for composing in [true, false] {
+            for vk in [VK_CONVERT, VK_NEXT, VK_PRIOR, VK_NONCONVERT] {
+                let key = KeySource::Hook.key(usize::from(vk.0), true);
+                assert_eq!(key.down(host, false)?, composing);
+                key.check_up(host, composing)?;
+            }
+            if composing {
+                press(&host.tip, &host.context, 0x0d)?;
+            }
+        }
+        host.tip.shared.client.borrow_mut().take();
+        finish(server)
+    })
+}
+
+#[test]
 fn key_routing_repeat_after_composition_ends() -> Result<()> {
     for source in [KeySource::Wpf, KeySource::Hook] {
         for (vk, replies) in [
@@ -4688,7 +4739,7 @@ fn with_cuas_edit(check: fn(HWND, &ComObject<Tip>, &ITfContext) -> Result<()>) -
             WINDOW_EX_STYLE::default(),
             windows::core::w!("EDIT"),
             None,
-            WS_POPUP | WS_VISIBLE,
+            WS_POPUP | WS_VISIBLE | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL) as u32),
             0,
             0,
             160,
@@ -4781,7 +4832,7 @@ fn ordinary_win32_edit_converts_through_cuas_on_a_hidden_desktop() -> Result<()>
         return Ok(());
     }
     // CUAS keeps process-wide desktop resources. Exercise the same EDIT for
-    // all three scenarios, clearing the committed text between them.
+    // all scenarios, clearing the committed text between them.
     hidden_desktop(|| {
         with_cuas_edit(|edit, tip, context| {
             check_connected_commit(tip, context)?;
@@ -4791,9 +4842,79 @@ fn ordinary_win32_edit_converts_through_cuas_on_a_hidden_desktop() -> Result<()>
                 dispatch_pending();
                 check_imm_termination(edit, tip, context, action)?;
             }
-            Ok(())
+            check_page_keys(edit, tip, context)
         })
     })
+}
+
+fn check_page_keys(edit: HWND, tip: &ComObject<Tip>, context: &ITfContext) -> Result<()> {
+    use windows::Win32::UI::Controls::{EM_GETSEL, EM_SCROLLCARET, EM_SETSEL};
+    let keys: ITfKeyEventSink = tip.to_interface();
+    let selection = || unsafe { SendMessageW(edit, EM_GETSEL, None, None).0 };
+    let page = |vk: usize| -> Result<bool> {
+        let key = KeySource::Hook.key(vk, true);
+        let taken = key.deliver(&keys, context, false)?;
+        unsafe {
+            if !taken {
+                SendMessageW(
+                    edit,
+                    WM_KEYDOWN,
+                    Some(WPARAM(vk)),
+                    Some(LPARAM(key.flags as isize)),
+                );
+            }
+            set_held(vk, false)?;
+            assert_eq!(
+                keys.OnKeyUp(
+                    context,
+                    WPARAM(vk),
+                    LPARAM((key.flags | 0xc000_0000) as isize)
+                )?
+                .as_bool(),
+                taken
+            );
+        }
+        dispatch_pending();
+        Ok(taken)
+    };
+    for (vk, offset, expected) in [
+        (0x21, 16, "1\r\n2\r\n3\r\n4\r\n5\r\n6字"),
+        (0x22, 1, "1字\r\n2\r\n3\r\n4\r\n5\r\n6"),
+    ] {
+        unsafe { SetWindowTextW(edit, windows::core::w!("1\r\n2\r\n3\r\n4\r\n5\r\n6"))? };
+        let position = || unsafe {
+            SendMessageW(
+                edit,
+                EM_SETSEL,
+                Some(WPARAM(offset)),
+                Some(LPARAM(offset as isize)),
+            );
+            SendMessageW(edit, EM_SCROLLCARET, None, None);
+            dispatch_pending();
+        };
+        position();
+        let before = selection();
+        assert!(!page(vk)?);
+        // Control for the original failure: the same PageUp sent to EDIT
+        // from the end of the sixth line moves its caret.
+        if vk == 0x21 {
+            assert_ne!(selection(), before);
+        }
+
+        position();
+        let server = serve(&[Reply::Compose, Reply::Compose, Reply::Commit])?;
+        press(tip, context, starter()?)?;
+        dispatch_pending();
+        let before = selection();
+        let taken = page(vk)?;
+        assert_eq!(selection(), before, "composition moved to another line");
+        assert!(taken);
+        press(tip, context, 0x0d)?;
+        wait_for_text(edit, expected);
+        tip.shared.client.borrow_mut().take();
+        finish(server)?;
+    }
+    Ok(())
 }
 
 fn check_imm_termination(

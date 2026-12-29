@@ -617,6 +617,7 @@ impl Privacy {
         }
     }
 }
+/// Version 7 adds candidate paging and the Japanese conversion keys.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -634,6 +635,10 @@ pub enum SpecialKey {
     Delete = 10,
     Home = 11,
     End = 12,
+    PageUp = 13,
+    PageDown = 14,
+    Henkan = 15,
+    Muhenkan = 16,
 }
 impl SpecialKey {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -655,6 +660,10 @@ impl SpecialKey {
             Self::Delete => "DELETE",
             Self::Home => "HOME",
             Self::End => "END",
+            Self::PageUp => "PAGE_UP",
+            Self::PageDown => "PAGE_DOWN",
+            Self::Henkan => "HENKAN",
+            Self::Muhenkan => "MUHENKAN",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -673,6 +682,10 @@ impl SpecialKey {
             "DELETE" => Some(Self::Delete),
             "HOME" => Some(Self::Home),
             "END" => Some(Self::End),
+            "PAGE_UP" => Some(Self::PageUp),
+            "PAGE_DOWN" => Some(Self::PageDown),
+            "HENKAN" => Some(Self::Henkan),
+            "MUHENKAN" => Some(Self::Muhenkan),
             _ => None,
         }
     }

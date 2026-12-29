@@ -80,7 +80,11 @@ impl ConversionEngine for Script {
     fn set_privacy(&mut self, _: Privacy) -> Result<()> {
         Ok(())
     }
-    fn key(&mut self, _: SessionId, _: &Key, _: &str) -> Result<Snapshot> {
+    fn key(&mut self, _: SessionId, key: &Key, _: &str) -> Result<Snapshot> {
+        assert!(!matches!(
+            key.special(),
+            SpecialKey::PageUp | SpecialKey::PageDown
+        ));
         Ok(self.0.next().unwrap())
     }
     fn select(&mut self, _: SessionId, value: &str) -> Result<Snapshot> {
@@ -208,6 +212,84 @@ impl Editor {
             )
             .unwrap();
         reply
+    }
+}
+
+#[test]
+fn page_keys_use_the_displayed_order_and_wrap_to_page_starts() {
+    use SpecialKey::{Henkan, PageDown, PageUp};
+    let frame = |selected| conversion("にほんご", 7, selected);
+    let mut editor = Editor::new([0, 1, 3, 6, 0, 6, 3].map(frame).into(), None);
+    editor.engine.configure(Config {
+        page_size: 3,
+        ..Default::default()
+    });
+    // No page yet. Neither key should move the reading's caret or reach Mozc.
+    for key in [PageUp, PageDown] {
+        let reply = editor.press(key);
+        assert!(reply.consumed && reply.commit.is_none() && reply.candidates.is_none());
+        let reading = reply.preedit.unwrap();
+        assert!(reading.matches_reading("にほんご", 4));
+    }
+    assert_eq!(editor.press(Henkan).candidates.unwrap().selected, 0);
+    assert_eq!(editor.press(Henkan).candidates.unwrap().selected, 1);
+    for (key, start) in [
+        (PageDown, 3),
+        (PageDown, 6),
+        (PageDown, 0),
+        (PageUp, 6),
+        (PageUp, 3),
+    ] {
+        let reply = editor.press(key);
+        assert!(reply.consumed && reply.commit.is_none());
+        let page = reply.candidates.unwrap();
+        assert_eq!((page.start, page.selected), (start, start));
+        assert_eq!(page.highlighted_row(), Some(0));
+        assert_eq!(
+            page.items[0].value,
+            surface(reply.preedit.as_ref().unwrap())
+        );
+    }
+}
+
+#[test]
+fn page_keys_include_synthetic_rows_and_return_to_the_original_mozc_candidate() {
+    let frame = |selected| conversion("こんげつまつ", 3, selected);
+    let mut editor = Editor::new(vec![frame(0), frame(2)], None);
+    editor.engine.configure(Config {
+        page_size: 2,
+        ..Default::default()
+    });
+    editor.engine.set_date(Date::new(2024, 2, 1));
+    let first = editor.press(SpecialKey::Space).candidates.unwrap();
+    assert_eq!(first.total, 5);
+    let date = editor.press(SpecialKey::PageDown);
+    let page = date.candidates.unwrap();
+    assert_eq!(page.selected, 2);
+    assert_eq!(page.items[0].source(), CandidateSource::Date);
+    let expected = page.items[0].value.clone();
+    assert_eq!(surface(date.preedit.as_ref().unwrap()), expected);
+    let last = editor.press(SpecialKey::PageDown);
+    assert_eq!(last.candidates.unwrap().selected, 4);
+    assert_eq!(surface(last.preedit.as_ref().unwrap()), "候補2");
+    let back = editor.press(SpecialKey::PageUp);
+    assert_eq!(surface(back.preedit.as_ref().unwrap()), expected);
+    let commit = editor.press(SpecialKey::Enter).commit.unwrap();
+    assert_eq!(commit.value, expected);
+    assert!(commit.synthetic && commit.transient);
+}
+
+#[test]
+fn a_page_key_preserves_the_reading_and_selection_when_there_is_only_one_page() {
+    let frame = |selected| conversion("にほんご", 2, selected);
+    let mut editor = Editor::new(vec![frame(0), frame(1)], None);
+    editor.press(SpecialKey::Space);
+    let moved = editor.press(SpecialKey::Down);
+    for key in [SpecialKey::PageUp, SpecialKey::PageDown] {
+        let reply = editor.press(key);
+        assert!(reply.consumed && reply.commit.is_none());
+        assert_eq!(reply.candidates.unwrap().selected, 1);
+        assert_eq!(reply.preedit, moved.preedit);
     }
 }
 
