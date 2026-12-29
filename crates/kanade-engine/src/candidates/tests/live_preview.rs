@@ -13,6 +13,7 @@ pub(super) struct LiveBackend {
     reading: String,
     submits: usize,
     cancels: usize,
+    undos: usize,
 }
 
 impl ConversionEngine for LiveBackend {
@@ -49,6 +50,7 @@ impl ConversionEngine for LiveBackend {
         let selected = self.selected.take().ok_or(Error::Protocol)?;
         Ok(Snapshot {
             consumed: true,
+            undo_mozc_commit: true,
             commit: Some(Commit {
                 value: surface(&selected.preedit),
                 reading: reading(&selected.preedit),
@@ -65,6 +67,7 @@ impl ConversionEngine for LiveBackend {
         Ok(())
     }
     fn undo_learning(&mut self, _: SessionId) -> Result<()> {
+        self.undos += 1;
         Ok(())
     }
     fn sync(&mut self) -> Result<()> {
@@ -148,15 +151,19 @@ impl LiveEditor {
     }
 
     fn press(&mut self, text: &str, special: SpecialKey) -> KeyReply {
-        self.send(Request {
+        self.send(self.key_request(Key {
+            text: text.into(),
+            special: special as i32,
+            ..Default::default()
+        }))
+    }
+
+    fn key_request(&self, key: Key) -> Request {
+        Request {
             body: Some(request::Body::Key(KeyRequest {
                 revision: Some(self.session().revision),
                 event_seq: self.session().last_seq() + 1,
-                key: Some(Key {
-                    text: text.into(),
-                    special: special as i32,
-                    ..Default::default()
-                }),
+                key: Some(key),
                 context: Some(Context {
                     privacy: Privacy::Normal as i32,
                     app: APP.into(),
@@ -164,7 +171,7 @@ impl LiveEditor {
                 }),
                 passed_through: false,
             })),
-        })
+        }
     }
 
     fn compose(&mut self, mut snapshot: Snapshot) -> KeyReply {
@@ -497,6 +504,78 @@ fn live_space_uses_the_original_date_across_midnight() {
     editor.engine.set_date(dates::Date::new(2028, 3, 1));
     let page = editor.press("", SpecialKey::Space).candidates.unwrap();
     assert!(page.items[1].value == "2028-02-29");
+}
+
+#[test]
+fn live_ctrl_enter_and_punctuation_submit_the_displayed_spelling_once() {
+    for (text, special, modifiers, suffix) in [
+        ("", SpecialKey::Enter, MOD_CONTROL, ""),
+        (".", SpecialKey::None, 0, "。"),
+        (",", SpecialKey::None, 0, "、"),
+        ("?", SpecialKey::None, MOD_SHIFT, "？"),
+        ("！", SpecialKey::None, 0, "！"),
+    ] {
+        let mut editor = LiveEditor::new(&[("こうせい", "校正", false)]);
+        editor.engine.settings.punctuation_commit = true;
+        let shown = editor.preview(conversion(
+            &[("この", "この"), ("こうせい", "構成")],
+            &["構成", "校正"],
+        ));
+        assert_eq!(shown, "この校正");
+        let request = editor.key_request(Key {
+            text: text.into(),
+            special: special as i32,
+            modifiers,
+            ..Default::default()
+        });
+        let reply = editor.send(request.clone());
+        assert!(reply.consumed && reply.preedit.as_ref().unwrap().segments.is_empty());
+        let commit = reply.commit.as_ref().unwrap();
+        assert_eq!(commit.value, format!("{shown}{suffix}"));
+        assert_eq!(commit.reading, format!("このこうせい{suffix}"));
+        assert_eq!(editor.send(request), reply);
+        assert_eq!(editor.engine.backend.submits, 1);
+        assert_eq!(editor.engine.backend.cancels, 0);
+    }
+}
+
+#[test]
+fn live_punctuation_after_a_displayed_digit_stays_in_composition() {
+    let mut editor = LiveEditor::new(&[]);
+    editor.engine.settings.punctuation_commit = true;
+    editor.preview(conversion(&[("だいさん", "第３")], &["第３"]));
+    let reply = editor.press("。", SpecialKey::None);
+    assert!(reply.commit.is_none());
+    assert_eq!(surface(reply.preedit.as_ref().unwrap()), "だいさん。");
+    assert_eq!(editor.engine.backend.submits, 0);
+}
+
+#[test]
+fn rejected_live_punctuation_reverts_the_same_submission() {
+    let mut editor = LiveEditor::new(&[]);
+    editor.engine.settings.punctuation_commit = true;
+    editor.preview(conversion(&[("かいぎ", "会議")], &["会議"]));
+    let request = editor.key_request(Key {
+        text: ".".into(),
+        ..Default::default()
+    });
+    let id = editor.connection;
+    let reply = editor.engine.handle(id, request.clone()).unwrap();
+    assert_eq!(editor.engine.handle(id, request).unwrap(), reply);
+    let pending = editor.session().pending.as_ref().unwrap();
+    assert_eq!(pending.commit.as_ref().unwrap().value, "会議。");
+    assert!(pending.automatic && pending.selections.is_empty());
+    assert_eq!(editor.engine.backend.undos, 0);
+    let ack = Request {
+        body: Some(request::Body::Ack(Ack {
+            revision: Some(pending.revision),
+            event_seq: pending.seq,
+            applied: false,
+        })),
+    };
+    assert_eq!(editor.engine.handle(id, ack), Err(Code::Unavailable));
+    assert_eq!(editor.engine.backend.submits, 1);
+    assert_eq!(editor.engine.backend.undos, 1);
 }
 
 #[test]

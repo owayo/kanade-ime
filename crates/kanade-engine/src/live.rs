@@ -134,6 +134,27 @@ impl<C: ConversionEngine> Engine<C> {
         self.reply(session, seq, snapshot, true)
     }
 
+    fn live_punctuation(&self, input: &Key, preedit: &Preedit) -> Option<char> {
+        let marks = self.punctuation_marks(input)?;
+        if input.modifiers & !MOD_SHIFT != 0 {
+            return None;
+        }
+        let mark = match input.text.parse::<char>().ok()? {
+            ',' => marks[0],
+            '.' => marks[1],
+            '?' | '？' => '？',
+            '!' | '！' => '！',
+            ch if marks.contains(&ch) => ch,
+            _ => return None,
+        };
+        let last = preedit
+            .segments
+            .iter()
+            .rev()
+            .find_map(|s| s.value.chars().next_back());
+        (!last.is_some_and(char::is_numeric)).then_some(mark)
+    }
+
     pub(super) fn edit_live(
         &mut self,
         session: &mut Session,
@@ -158,8 +179,11 @@ impl<C: ConversionEngine> Engine<C> {
         session.automatic = false;
         session.frozen = None;
         session.date_candidates = None;
-        if accept && *input == special(SpecialKey::Enter) {
-            let submitted = self
+        let enter =
+            input.special() == SpecialKey::Enter && matches!(input.modifiers, 0 | MOD_CONTROL);
+        let mark = self.live_punctuation(input, &session.snapshot.preedit);
+        if accept && (enter || mark.is_some()) {
+            let mut submitted = self
                 .backend
                 .submit(session.id)
                 .map_err(|_| Code::Unavailable)?;
@@ -174,6 +198,12 @@ impl<C: ConversionEngine> Engine<C> {
                     let _ = self.backend.undo_learning(session.id);
                 }
                 return Err(Code::Unavailable);
+            }
+            // 句読点を別に確定すると、文書が編集を拒否したときに Mozc が
+            // 取り消せるのは句読点だけになる。表示語の確定に記号を添えて返す。
+            if let (Some(commit), Some(mark)) = (&mut submitted.commit, mark) {
+                commit.value.push(mark);
+                commit.reading.push(mark);
             }
             return Ok(Some((submitted, true)));
         }

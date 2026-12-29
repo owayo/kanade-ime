@@ -42,8 +42,8 @@ impl<C: ConversionEngine> Engine<C> {
         let passed = key.passed_through
             || (frontend::is_keypad(input)
                 && !self.key_policy(was_composing, false).would_consume(input));
-        let open_live = session.live == live::State::Showing
-            && same_context
+        let live_preview = session.live == live::State::Showing && same_context;
+        let open_live = live_preview
             && !passed
             && (frontend::is_plain_space(input)
                 || (input.special() == SpecialKey::Henkan && input.modifiers == 0));
@@ -85,7 +85,8 @@ impl<C: ConversionEngine> Engine<C> {
             },
             None => self.send_key(session, input, was_composing)?,
         };
-        if !history_delete {
+        // edit_live 判定後に読みで判定し直すと、仮表示の末尾が数字だったことを失う。
+        if !history_delete && !live_preview {
             self.commit_punctuation(session.id, input, &mut snapshot)?;
         }
 
@@ -207,23 +208,26 @@ impl<C: ConversionEngine> Engine<C> {
         !matches!(input.text.as_bytes(), [b'1'..=b'9'])
     }
 
+    pub(super) fn punctuation_marks(&self, input: &Key) -> Option<[char; 2]> {
+        // Use the worker's applied punctuation while a settings change waits.
+        (self.settings.punctuation_commit && !self.configured_keypad(input))
+            .then(|| self.input.punctuation.marks())
+    }
+
     fn commit_punctuation(
         &mut self,
         id: SessionId,
         input: &Key,
         snapshot: &mut Snapshot,
     ) -> Result<(), Code> {
-        if !self.settings.punctuation_commit
-            || self.configured_keypad(input)
-            || snapshot.commit.as_ref().is_some_and(|c| !c.synthetic)
-            || snapshot.converting
-        {
+        let Some(marks) = self.punctuation_marks(input) else {
+            return Ok(());
+        };
+        if snapshot.commit.as_ref().is_some_and(|c| !c.synthetic) || snapshot.converting {
             return Ok(());
         }
         let value = surface(&snapshot.preedit);
         let mut chars = value.chars().rev();
-        // Use the worker's applied punctuation while a settings change waits.
-        let marks = self.input.punctuation.marks();
         if chars
             .next()
             .is_some_and(|c| marks.contains(&c) || matches!(c, '？' | '！' | '?' | '!'))

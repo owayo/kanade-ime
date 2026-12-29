@@ -943,7 +943,78 @@ fn live_preview_shares_the_explicit_preference_and_preserves_romaji() {
 
 #[test]
 #[ignore = "requires the locked worker; make contract"]
-fn live_preview_edits_the_same_reading_and_submits_only_on_enter() {
+fn live_commit_keys_preserve_the_spelling_and_use_the_applied_punctuation() {
+    use kanade_engine::config::Config;
+    use kanade_mozc::{NumpadCharacterForm, PunctuationMethod};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut editor, learning) = suggestions_editor(dir.path(), LIVE_VERSION);
+    for (text, modifiers, punctuation, suffix) in [
+        (".", 0, PunctuationMethod::ToutenKuten, "。"),
+        ("", MOD_CONTROL, PunctuationMethod::ToutenKuten, ""),
+        (",", 0, PunctuationMethod::CommaPeriod, "，"),
+        ("?", MOD_SHIFT, PunctuationMethod::CommaPeriod, "？"),
+        ("!", MOD_SHIFT, PunctuationMethod::ToutenPeriod, "！"),
+    ] {
+        editor.engine.configure(Config {
+            punctuation_commit: !text.is_empty(),
+            punctuation_method: punctuation,
+            ..live_settings()
+        });
+        editor.type_reading();
+        editor.preview();
+        let shown = surface(editor.last.preedit.as_ref().unwrap());
+        assert_eq!(shown, "日本語");
+        let mut key = Key {
+            text: text.into(),
+            modifiers,
+            ..Default::default()
+        };
+        if text.is_empty() {
+            key.special = SpecialKey::Enter as i32;
+        }
+        let calls = worker_calls();
+        editor.key_event(key.clone());
+        assert_eq!(worker_calls() - calls, 1);
+        assert!(editor.last.consumed && editor.last.preedit.as_ref().unwrap().segments.is_empty());
+        assert_eq!(
+            editor.last.commit.as_ref().unwrap().value,
+            format!("{shown}{suffix}")
+        );
+        if !text.is_empty() {
+            // ライブ変換を経由しない同じキーとワーカーの表記が一致する。
+            editor.key_event(key);
+            assert_eq!(editor.last.commit.as_ref().unwrap().value, suffix);
+        }
+    }
+    learning.flush().unwrap();
+    assert_eq!(learning.read(|s| s.records().count()), Some(0));
+
+    for (keypad, expected) in [(false, "にほんご。"), (true, "にほんご．")] {
+        editor.engine.configure(Config {
+            punctuation_commit: keypad,
+            numpad_character_form: NumpadCharacterForm::FullWidth,
+            ..live_settings()
+        });
+        editor.type_reading();
+        editor.preview();
+        let mut key = Key {
+            text: ".".into(),
+            ..Default::default()
+        };
+        if keypad {
+            key.keypad = KeypadFallback::AsText as i32;
+        }
+        editor.key_event(key);
+        assert!(editor.last.commit.is_none());
+        assert_eq!(surface(editor.last.preedit.as_ref().unwrap()), expected);
+        editor.key("", SpecialKey::Enter);
+    }
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn live_preview_edits_the_same_reading_and_submits_on_enter() {
     let dir = tempfile::tempdir().unwrap();
     let (mut editor, learning) = suggestions_editor(dir.path(), LIVE_VERSION);
     editor.engine.configure(live_settings());
