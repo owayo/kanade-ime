@@ -4,6 +4,8 @@ This file records measured results and remaining release gates. Compilation alon
 
 The actionable backlog is tracked in [TODO](todo.md). See the [input performance measurements](input-performance.md) for worker timings, native UI checks and outstanding measurements.
 
+All 81 issues listed in the [v26.12.107 investigation](https://github.com/owayo/kanade-ime/issues/250) were closed by merged pull requests [#252](https://github.com/owayo/kanade-ime/pull/252) through [#265](https://github.com/owayo/kanade-ime/pull/265) and [#267](https://github.com/owayo/kanade-ime/pull/267). The native release checks below remain separate.
+
 Ordinary conversion, acknowledged candidate-selection and correction learning, synthetic candidates, native frontends, settings and project dictionaries are implemented. The sections below list the remaining optional features and native qualification work.
 
 Windows distribution requires native testing of x64 hosts with x64/x86 applications, AppContainer named-pipe access and UILess candidates. ARM64 hosts and the ARM64X forwarder are outside the release scope. macOS requires native testing of InputMethodKit registration, client exceptions and focus preservation. The Developer ID distribution path also requires signing and notarization checks. Developer builds do not imply these distribution requirements have been completed.
