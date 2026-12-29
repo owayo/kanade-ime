@@ -498,7 +498,7 @@ fn neither_more_keys_nor_elapsed_time_end_a_hold() {
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    assert!(client.select(CandidateHandle::default(), &mut doc));
+    assert!(client.select(CandidateHandle::default(), Privacy::Normal, &mut doc));
     assert!(client.is_held());
     assert!(doc.commits.is_empty());
     assert_eq!(doc.marked, "漢字");

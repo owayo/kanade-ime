@@ -277,6 +277,7 @@ fn synthetic_candidates_keep_click_and_digit_selection_consistent() {
                         event_seq: seq,
                         handle: synthetic,
                         submit: false,
+                        privacy: Privacy::Normal as i32,
                     })),
                 },
             )
@@ -336,6 +337,7 @@ fn synthetic_candidates_keep_click_and_digit_selection_consistent() {
                     event_seq: seq,
                     handle: item.handle,
                     submit: true,
+                    privacy: Privacy::Normal as i32,
                 })),
             }
         } else {
@@ -445,6 +447,7 @@ impl Editor {
                             event_seq: self.seq,
                             handle: item.handle,
                             submit: true,
+                            privacy: Privacy::Normal as i32,
                         })),
                     },
                 )
@@ -1378,6 +1381,7 @@ fn calculated_dates_replace_all_segments_and_keep_the_displayed_date_across_midn
                             event_seq: editor.seq,
                             handle: candidate.handle,
                             submit: false,
+                            privacy: Privacy::Normal as i32,
                         })),
                     },
                 )
@@ -1406,6 +1410,7 @@ fn calculated_dates_replace_all_segments_and_keep_the_displayed_date_across_midn
                     event_seq: editor.seq,
                     handle,
                     submit: true,
+                    privacy: Privacy::Normal as i32,
                 })),
             }
         } else {
@@ -1460,6 +1465,7 @@ fn calculated_dates_replace_all_segments_and_keep_the_displayed_date_across_midn
                         event_seq: editor.seq,
                         handle: candidate.handle,
                         submit: true,
+                        privacy: Privacy::Normal as i32,
                     }))
                 }
             ),
@@ -1803,6 +1809,7 @@ fn emoji_clicks_digits_scopes_and_utf16_agree() {
                     event_seq: editor.seq,
                     handle: item.handle,
                     submit: true,
+                    privacy: Privacy::Normal as i32,
                 })
             } else {
                 request::Body::Key(KeyRequest {
@@ -1855,6 +1862,7 @@ fn emoji_preview_can_move_segments_continue_and_reject_disabled_handles() {
                         event_seq: editor.seq,
                         handle: item.handle,
                         submit: false,
+                        privacy: Privacy::Normal as i32,
                     })),
                 },
             )
@@ -1886,6 +1894,7 @@ fn emoji_preview_can_move_segments_continue_and_reject_disabled_handles() {
                         event_seq: editor.seq,
                         handle: item.handle,
                         submit: false,
+                        privacy: Privacy::Normal as i32,
                     })),
                 },
             )
@@ -1916,6 +1925,7 @@ fn emoji_preview_can_move_segments_continue_and_reject_disabled_handles() {
                 event_seq: editor.seq,
                 handle: item.handle,
                 submit: true,
+                privacy: Privacy::Normal as i32,
             })),
         },
     );

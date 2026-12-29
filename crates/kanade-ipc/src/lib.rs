@@ -15,7 +15,8 @@ pub mod unix;
 pub mod windows;
 
 /// The newest version supported by this peer.
-pub const CURRENT_VERSION: u32 = RESTORE_CURSOR_VERSION;
+pub const CURRENT_VERSION: u32 = SELECT_PRIVACY_VERSION;
+pub const SELECT_PRIVACY_VERSION: u32 = 7;
 pub const RESTORE_CURSOR_VERSION: u32 = 6;
 pub const LIVE_VERSION: u32 = 5;
 pub const SUGGESTION_VERSION: u32 = 4;
@@ -188,6 +189,23 @@ impl CandidatePage {
     pub fn mark_refinement_timeout(&mut self) {
         self.refinement_pending = false;
         self.refinement_outcome = RefinementOutcome::TimedOut as i32;
+    }
+}
+
+impl Privacy {
+    /// The stricter of the two. What either rules out stays ruled out.
+    pub fn stricter(self, other: Self) -> Self {
+        let rank = |privacy| match privacy {
+            Self::Normal => 0,
+            Self::Unknown => 1,
+            Self::Private => 2,
+            Self::Password => 3,
+        };
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
     }
 }
 

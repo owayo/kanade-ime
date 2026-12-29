@@ -381,6 +381,7 @@ fn check_project_access_revocation(operation: Value) {
                 event_seq: input.seq,
                 handle: item.handle,
                 submit: true,
+                privacy: Privacy::Normal as i32,
             })),
         },
     )
@@ -513,6 +514,7 @@ fn project_approval_and_rebuild_do_not_end_an_active_composition() {
                 event_seq: project_input.seq,
                 handle: candidate.handle,
                 submit: true,
+                privacy: Privacy::Normal as i32,
             })),
         },
     )

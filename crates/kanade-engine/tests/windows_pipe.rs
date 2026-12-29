@@ -166,7 +166,7 @@ fn composing_suggestions_reach_a_windows_client_and_its_document() {
     let page = editor.page.as_ref().unwrap();
     assert_eq!(page.highlighted_row(), Some(0));
     assert_eq!(editor.preedit, "にほんご");
-    assert!(client.select(page.items[0].handle.unwrap(), &mut editor));
+    assert!(client.select(page.items[0].handle.unwrap(), Privacy::Normal, &mut editor));
     assert_eq!(editor.committed, choice);
     assert!(editor.preedit.is_empty() && editor.page.is_none());
 }

@@ -155,6 +155,7 @@ impl Editor {
                 event_seq: self.seq + 1,
                 handle,
                 submit: false,
+                privacy: Privacy::Normal as i32,
             })),
         }
     }

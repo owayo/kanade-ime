@@ -644,6 +644,34 @@ impl<C: ConversionEngine> Engine<C> {
         Ok(same_context)
     }
 
+    /// A choice is learned only if both the last key and the choice itself
+    /// were made in an ordinary field. The field can have turned private in
+    /// between, or its application can have been excluded.
+    fn narrow_for_choice(&self, session: &mut Session, select: &SelectRequest) -> Result<(), Code> {
+        let mut privacy = Privacy::try_from(select.privacy).map_err(|_| Code::Privacy)?;
+        if privacy == Privacy::Password {
+            return Err(Code::Privacy);
+        }
+        // An older frontend says nothing of the field, which reads as unknown.
+        // Before it accepts a suggestion it has looked at the field itself.
+        if privacy == Privacy::Unknown
+            && session.version < SELECT_PRIVACY_VERSION
+            && session.snapshot.suggesting
+        {
+            privacy = session.privacy;
+        }
+        if !self.settings.learning_allowed(&session.app) {
+            privacy = privacy.stricter(Privacy::Unknown);
+        }
+        session.privacy = session.privacy.stricter(privacy);
+        if session.privacy != Privacy::Normal {
+            session.selection_intents.clear();
+            session.frozen = None;
+            session.preceding.clear();
+        }
+        Ok(())
+    }
+
     fn select_candidate(
         &mut self,
         session: &mut Session,
@@ -663,11 +691,7 @@ impl<C: ConversionEngine> Engine<C> {
         }
         session.live.cancel_timer();
         self.last_activity = Instant::now();
-        if session.privacy == Privacy::Normal && !self.settings.learning_allowed(&session.app) {
-            session.privacy = Privacy::Unknown;
-            session.selection_intents.clear();
-            session.frozen = None;
-        }
+        self.narrow_for_choice(session, select)?;
         self.backend
             .set_privacy(session.privacy)
             .map_err(|_| Code::Unavailable)?;

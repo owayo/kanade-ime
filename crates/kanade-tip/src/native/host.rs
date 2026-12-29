@@ -1371,6 +1371,8 @@ enum Reply {
     ModelPreview,
     ModelPreviewWithoutAck,
     Select,
+    /// A choice in a field that has turned private since the last key.
+    SelectPrivate,
     Poll,
     Compose,
     CommitAndCompose,
@@ -1560,8 +1562,13 @@ fn reply_to_policy(
                     ..Default::default()
                 }
             }
-            Some(ipc::request::Body::Select(r)) if matches!(step, Reply::Select | Reply::Lose) => {
+            Some(ipc::request::Body::Select(r))
+                if matches!(step, Reply::Select | Reply::SelectPrivate | Reply::Lose) =>
+            {
                 assert!(r.submit && r.handle == Some(test_candidate()));
+                let private = step == Reply::SelectPrivate;
+                assert_eq!(r.privacy() == Privacy::Private, private);
+                assert_eq!(r.privacy() == Privacy::Normal, !private);
                 ipc::KeyRequest {
                     event_seq: r.event_seq,
                     revision: r.revision,
@@ -1569,7 +1576,8 @@ fn reply_to_policy(
                 }
             }
             Some(ipc::request::Body::Key(key))
-                if !preview && !matches!(step, Reply::Restore | Reply::Select) =>
+                if !preview
+                    && !matches!(step, Reply::Restore | Reply::Select | Reply::SelectPrivate) =>
             {
                 key
             }
@@ -1684,6 +1692,7 @@ fn reply_to_policy(
             Reply::Commit
                 | Reply::CommitConverted
                 | Reply::Select
+                | Reply::SelectPrivate
                 | Reply::PrivateCommit
                 | Reply::NormalCommit
                 | Reply::CommitAndCompose
@@ -3693,6 +3702,22 @@ fn suggestion_click_rechecks_privacy_without_reading_text() -> Result<()> {
         assert!(!host.tip.shared.choose_now(test_candidate()));
         assert!(host.tip.shared.page.borrow().items.is_empty());
         assert_eq!(String::from_utf16_lossy(&host.store.text.borrow()), "ABじ");
+        assert_eq!(host.store.preceding_reads.get(), reads);
+        host.tip.shared.client.borrow_mut().take();
+        finish(server)
+    })
+}
+
+#[test]
+fn candidate_click_tells_that_the_field_has_turned_private() -> Result<()> {
+    with_host(|host| {
+        let server = serve(&[Reply::Candidates, Reply::SelectPrivate])?;
+        press(&host.tip, &host.context, starter()?)?;
+        host.store.set_scope(IS_PRIVATE);
+        let reads = host.store.preceding_reads.get();
+        // The choice is made; the engine is told not to learn it.
+        assert!(host.tip.shared.choose_now(test_candidate()));
+        assert_eq!(String::from_utf16_lossy(&host.store.text.borrow()), "AB字");
         assert_eq!(host.store.preceding_reads.get(), reads);
         host.tip.shared.client.borrow_mut().take();
         finish(server)

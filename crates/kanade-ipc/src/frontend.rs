@@ -154,6 +154,8 @@ pub struct Client<T> {
     last_reading: String,
     // Only a caret in unconverted text has an offset in the reading.
     last_cursor_utf16: Option<u32>,
+    /// What the last key said of its field.
+    last_privacy: Privacy,
     policy: KeyPolicySummary,
     // A peer advertising an initial key policy can resolve the current
     // idle-space setting itself when the host delivers a key in one call.
@@ -252,6 +254,7 @@ impl<T: Transport> Client<T> {
             applied_seq: 0,
             last_reading: String::new(),
             last_cursor_utf16: None,
+            last_privacy: Privacy::Unknown,
             policy: KeyPolicySummary {
                 enabled: true,
                 idle_space,
@@ -416,6 +419,7 @@ impl<T: Transport> Client<T> {
         } else {
             context
         };
+        self.last_privacy = context.privacy();
         if self.held {
             match self.resume(&key, &context, passed_through, document) {
                 Held::Restored => {}
@@ -591,9 +595,33 @@ impl<T: Transport> Client<T> {
         }
         !self.blocked && self.last_reading.is_empty() && !self.policy.composing
     }
-    pub fn select(&mut self, handle: CandidateHandle, document: &mut impl Document) -> bool {
+    /// Whether a displayed candidate may be chosen while the field has
+    /// `privacy`, which may have changed since the last key. A suggestion is
+    /// for an ordinary field only. An engine from before version 7 takes every
+    /// choice for one made in the field of the last key, and would learn it.
+    pub fn may_select(&self, suggestion: bool, privacy: Privacy) -> bool {
+        match privacy {
+            Privacy::Normal => true,
+            Privacy::Unknown | Privacy::Private => {
+                !suggestion
+                    && (self.version >= SELECT_PRIVACY_VERSION
+                        || self.last_privacy != Privacy::Normal)
+            }
+            Privacy::Password => false,
+        }
+    }
+    /// Chooses a displayed candidate. `privacy` is that of the field now.
+    pub fn select(
+        &mut self,
+        handle: CandidateHandle,
+        privacy: Privacy,
+        document: &mut impl Document,
+    ) -> bool {
         if self.blocked || self.held {
             return true;
+        }
+        if !self.may_select(false, privacy) {
+            return false;
         }
         let Some(seq) = self.event_seq.checked_add(1) else {
             return self.recover();
@@ -605,6 +633,7 @@ impl<T: Transport> Client<T> {
                 event_seq: seq,
                 handle: Some(handle),
                 submit: true,
+                privacy: privacy as i32,
             })),
         };
         self.request(request, seq, document)

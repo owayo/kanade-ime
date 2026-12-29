@@ -254,12 +254,12 @@ define_class!(
                 let client = self.ivars().engine.try_borrow_mut().ok().and_then(|mut c| c.take());
                 if let Some(mut client) = client {
                     let mut document = self.document(&sender);
-                    let allowed = !suggestion || client.privacy_for_app(&Self::app_id(&sender)) == Privacy::Normal;
+                    let privacy = client.privacy_for_app(&Self::app_id(&sender));
                     if !document.is_current() { return; }
-                    if !allowed {
+                    if !client.may_select(suggestion, privacy) {
                         self.hide();
                     } else {
-                        document.dispatch(&mut client, Input::Select(handle));
+                        document.dispatch(&mut client, Input::Select(handle, privacy));
                     }
                     document.return_client(&self.ivars().engine, client);
                 }
