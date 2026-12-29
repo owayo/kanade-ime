@@ -126,11 +126,11 @@ jobs:
         run: |
           make setup
           make ci
-      # Make shares the worker prerequisite across all three targets. Package that same worker.
+      # Make shares the worker prerequisite across all targets. Package that same worker.
       - name: Test the Mozc worker, project indexer and conversion quality
         if: runner.os == 'macOS'
         timeout-minutes: 90
-        run: make contract project-contract evaluate
+        run: make contract project-contract evaluate input-regression
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: runner.os == 'macOS'
         with:

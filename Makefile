@@ -180,8 +180,8 @@ learning-contract: worker dictionary ## 辞書を使う訂正学習を検証す�
 evaluate: worker ## 変換の基本的な評価を実行する
 	$(RUN) cargo run $(CARGO_FLAGS) -p kanade-eval -- evaluate
 
-input-regression: worker ## 広範な合成入力で変換精度を評価する
-	$(RUN) cargo run $(CARGO_FLAGS) -p kanade-eval -- evaluate eval/input-regression.jsonl
+input-regression: worker ## 合成入力の各行で第1候補と上位9件の正解を基準と照合する
+	$(RUN) cargo run $(CARGO_FLAGS) -p kanade-eval -- evaluate eval/input-regression.jsonl --baseline eval/input-regression-baseline.json
 
 project-contract: worker ## 固定した解析器でプロジェクト索引・監視・エンジン連携を検証する
 	$(RUN) sh -c 'KANADE_ASTRO_SIGHT="$${KANADE_ASTRO_SIGHT:-$$(command -v astro-sight)}" exec cargo test $(CARGO_FLAGS) -p kanade-indexer --lib --test indexing --test watching -- --include-ignored --test-threads 1'

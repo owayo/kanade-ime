@@ -64,6 +64,19 @@ mise exec -- cargo run -p kanade-eval -- contract
 
 `make worker` でもワーカーをビルドできます。`make contract` はワーカーをビルドし、上の検証に加えて各クレートの結合テストを実行します。`make project-contract` はプロジェクト辞書の索引と通知を検証します。
 
+### 変換精度の低下を検出する
+
+`make input-regression` は macOS の CI と同じく、[合成入力 152 件](../eval/input-regression.jsonl)を一時プロファイルの非公開モードで変換し、[基準](../eval/input-regression-baseline.json)と照合します。件数が異なるか、基準で正解だった行が第 1 候補または上位 9 件で外れると失敗します。別の行で正解が増えても、悪化した行の番号を指標ごとに表示します。上位 9 件の判定では、選択中の文節だけを各候補に置き換えます。
+
+Windows x64 で Mozc 3.35.6354 とデバッグ版の `kanade-eval` を使い、ワーカー起動から照合まで 2 回測ると、1.53 秒と 1.80 秒でした。ビルド時間は含みません。CI ではワーカーのビルドと結合テストを含む 90 分のステップ内で、評価の所要時間をミリ秒で記録します。
+
+意図した変更で基準を更新するときは、次の手順を使います。
+
+1. `make worker` で固定版のワーカーを用意します。行番号は 1 から始まるので、合成入力に空行を入れず、新しいケースは末尾に追加します。
+2. `mise exec -- cargo run --locked -p kanade-eval -- evaluate eval/input-regression.jsonl` で集計します。`--baseline` を省くと照合は行いません。各分野の `missed_cases` と `not_in_top9_cases` を基準と比べ、変更した行を確認します。
+3. 基準の `domains` を集計結果で置き換えます。各分野の `cases`、`correct`、`top9_correct` の合計をそれぞれ基準の `cases`、`top1_correct`、`top9_correct` に記入します。Mozc を更新した場合は `worker` の版も合わせます。
+4. `make input-regression` が通ることを確認し、変更と基準を同じコミットに含めます。
+
 ## ソースからのインストール
 
 ### macOS

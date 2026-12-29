@@ -57,7 +57,7 @@ run = "cargo test -p kanade-engine --test contracts dictionary_ -- --ignored"
 run = "cargo run -p kanade-eval -- evaluate"
 
 [tasks.input-regression]
-run = "cargo run -p kanade-eval -- evaluate eval/input-regression.jsonl"
+run = "cargo run --locked -p kanade-eval -- evaluate eval/input-regression.jsonl --baseline eval/input-regression-baseline.json"
 
 [tasks.project-contract]
 run = "make project-contract"
