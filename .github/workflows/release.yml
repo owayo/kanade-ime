@@ -48,6 +48,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check the latest verified Tsumugi before selecting CI artifacts
+        env:
+          TSUMUGI_CHECK: ${{ vars.TSUMUGI_CHECK }}
+        run: python3 .github/scripts/check_tsumugi.py
       - name: Find the successful CI run for this revision
         id: ci
         run: |
@@ -174,6 +178,11 @@ jobs:
           RESUME_TAG: ${{ inputs.resume_tag }}
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/resume_release.py
+      - name: Check the latest verified Tsumugi before creating or resuming a tag
+        env:
+          TSUMUGI_CHECK: ${{ vars.TSUMUGI_CHECK }}
+          RESUME_REVISION: ${{ steps.resume.outputs.revision }}
+        run: python3 .github/scripts/check_tsumugi.py
       - name: Require CI for this commit
         if: ${{ !inputs.dry_run && inputs.resume_tag == '' }}
         env:
@@ -343,6 +352,10 @@ jobs:
     with:
       revision: ${{ needs.prepare-release.outputs.revision }}
   release:
+    name: Publish to GitHub Releases
+    environment:
+      name: GitHub Releases
+      url: https://github.com/${{ github.repository }}/releases/tag/${{ needs.prepare-release.outputs.tag }}
     needs: [prepare-release, build, test-pkg]
     if: >-
       !cancelled() && needs.prepare-release.result == 'success' && needs.build.result == 'success' &&
@@ -427,12 +440,34 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/release-assets.py prune --tag "$TAG" --repo "$GITHUB_REPOSITORY"
+  check-tsumugi:
+    name: Check Hugging Face files without publishing
+    if: ${{ inputs.dry_run && inputs.channel == 'model-only' && github.repository == 'owayo/kanade-ime' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the latest stable model and its public documentation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESUME_TAG: ${{ inputs.resume_tag }}
+        run: |
+          test -z "$RESUME_TAG" || { echo "::error::Leave resume_tag empty for model-only"; exit 1; }
+          python3 .github/scripts/publish_tsumugi.py --output hub-files
   publish-tsumugi:
+    name: Publish Tsumugi to Hugging Face
     needs: [prepare-release, release]
     if: >-
-      !cancelled() && github.repository == 'owayo/kanade-ime' && github.ref == 'refs/heads/main' &&
-      ((inputs.channel == 'stable' && needs.release.result == 'success' && !inputs.dry_run) ||
-       inputs.channel == 'model-only')
+      ${{ !cancelled() && !inputs.dry_run && github.repository == 'owayo/kanade-ime' &&
+      github.ref == 'refs/heads/main' && ((inputs.channel == 'stable' && needs.release.result == 'success') ||
+      inputs.channel == 'model-only') }}
+    environment:
+      name: Hugging Face
+      url: https://huggingface.co/owayo/Tsumugi
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -457,7 +492,6 @@ jobs:
           if [[ "$CHANNEL" == stable ]]; then test -n "$EXPECTED_TAG"; fi
           python3 .github/scripts/publish_tsumugi.py --expected-tag "$EXPECTED_TAG" --output hub-files
       - name: Sync the release model to Hugging Face
-        if: ${{ !inputs.dry_run }}
         uses: huggingface/hub-sync@0a256d5f9129c1073dcd6ed93daf1a501cf98462 # v0.4.0
         with:
           github_repo_id: ${{ github.repository }}
@@ -474,7 +508,6 @@ jobs:
             SHA256SUMS
             tsumugi.gguf
       - name: Verify the published files
-        if: ${{ !inputs.dry_run }}
         run: |
           for delay in 0 5 15 30; do
             sleep "$delay"
@@ -483,7 +516,7 @@ jobs:
           exit 1
   release-summary:
     if: ${{ !cancelled() }}
-    needs: [prepare-release, build, test-pkg, release, preview, publish-tsumugi]
+    needs: [prepare-release, build, test-pkg, release, preview, check-tsumugi, publish-tsumugi]
     runs-on: ubuntu-latest
     steps:
       - name: Summarize results
@@ -494,6 +527,7 @@ jobs:
           TEST_PKG: ${{ needs.test-pkg.result }}
           RELEASE: ${{ needs.release.result }}
           DRY_RUN: ${{ inputs.dry_run }}
+          HUB_CHECK: ${{ needs.check-tsumugi.result }}
           HUB: ${{ needs.publish-tsumugi.result }}
           PREVIEW: ${{ needs.preview.result }}
         run: |
@@ -503,8 +537,9 @@ jobs:
             echo "Prepare: $PREPARE"
             echo "Build: $BUILD"
             echo "PKG install: $TEST_PKG"
-            echo "Release: $RELEASE"
+            echo "GitHub Releases: $RELEASE"
+            echo "Hugging Face dry run: $HUB_CHECK"
             echo "Preview: $PREVIEW"
             echo 'Platforms: Windows x64; macOS Apple Silicon'
-            echo "Tsumugi on [Hugging Face](https://huggingface.co/owayo/Tsumugi) — $HUB"
+            echo "[Hugging Face](https://huggingface.co/owayo/Tsumugi): $HUB"
           } >> "$GITHUB_STEP_SUMMARY"

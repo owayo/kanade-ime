@@ -15,17 +15,17 @@ backend = "cpu"
 build_env = "GGML_METAL=OFF"
 
 [model."tsumugi-s-f16"]
-version = "26.12.100"
+version = "26.12.101"
 profile = "tsumugi-s"
 source = "https://github.com/owayo/kanade-ime/blob/main/docs/llm.md"
-revision = "1e5dd27bf3afc45cdc05a3a5177d33854dd2558efe612930f32e2c226bf67b7c"
+revision = "c6edc8a0804c5749e72b0a19cefdbdf43eed76b1f5aa0622c1e2efb052b04bba"
 file = "tsumugi.gguf"
 release_repository = "owayo/kanade-ime"
 size = 66507360
-sha256 = "7b06234057ac6446763d3f7a5acbba2cb275c5722d39df1fad8ef0f1c020f349"
+sha256 = "510d6324081e5ea7148eab11889f11c5b64780c81212c400c75536e877da6992"
 license = "LicenseRef-Kanade-Model-1.0"
 attribution = "Kanade"
-terms_sha256 = "8376d1e3b365942408646c720b8525828419f2fbdfd482da243ecc98ba3a16c1"
+terms_sha256 = "fd8147b63a11026164063fc4a4415a89d2458874d7ba39178b466dd405c7872e"
 # このモデルの重みに合わせた、表示中の変換を変更するためのスコア差。
 preview = "sentence=3 clause=3 runner_up=0.75 added=2 ending=1.5 rank=0.75 digits_seen=0 digits=4 shortlist=6 shortlist_cost=32 rounds=2 katakana=0 beam=2 change=1.5 dot=2"
 

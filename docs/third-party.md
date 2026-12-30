@@ -31,6 +31,8 @@ The Windows EXE includes WiX Burn from WiX 4.0.6, licensed under the Microsoft R
 
 The installers contain the Tsumugi weights and none of the text the weights were trained on. The training text came from these sources. Readings were added to it, and passages were cut into conversion examples.
 
+Tsumugi 26.12.101 builds on 26.12.100. Additional synthetic examples of Japanese homophones were used to adjust selected character embeddings. The vocabulary and character probability table are unchanged.
+
 Tsumugi 26.12.100 is the average of two sets of weights: those of 26.11.107, and weights trained again from an earlier state of 26.11.107 on the same examples, with a larger share of the examples from Aozora Bunko, the statutes and the generated sentences. It has the sources of 26.11.107 and no other.
 
 | Source | Credit and terms |

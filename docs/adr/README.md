@@ -26,3 +26,4 @@
 | 0022 | [サンドボックスの中のアプリには変換だけを提供する](0022-sandboxed-hosts.md) | 採用 |
 | 0023 | [候補の選択に入力欄の種類を添える](0023-selection-privacy.md) | 採用 |
 | 0024 | [Windows の学習の除外を、更新で変わるパスにも効かせる](0024-windows-learning-exclusions.md) | 採用 |
+| 0025 | [公開前に学習環境と同梱モデルを照合する](0025-tsumugi-release-check.md) | 採用 |

@@ -118,7 +118,16 @@ class PublicationTests(unittest.TestCase):
         job = job.split("\n  release-summary:\n")[0]
         self.assertNotIn("id-token: write", before)
         self.assertIn("needs.release.result == 'success'", job)
-        self.assertIn("if: ${{ !inputs.dry_run }}", job)
+        self.assertIn("!inputs.dry_run", job.split("runs-on:")[0])
+        self.assertIn(
+            "name: Hugging Face\n      url: https://huggingface.co/owayo/Tsumugi", job
+        )
+        dry = before.split("\n  check-tsumugi:\n")[1]
+        self.assertIn("inputs.dry_run && inputs.channel == 'model-only'", dry)
+        self.assertNotIn("environment:", dry)
+        self.assertNotIn("hub-sync@", dry)
+        self.assertIn("publish_tsumugi.py --output hub-files", dry)
+        self.assertIn("name: GitHub Releases\n      url: https://github.com/", before)
         self.assertIn("trusted_publishing: true", job)
         self.assertIn("delete_removed: false", job)
         self.assertIn("subdirectory: hub-files", job)
