@@ -1,47 +1,62 @@
 // SPDX-License-Identifier: MIT
 use kanade_ipc::{Key, MOD_SHIFT, SpecialKey};
 use kanade_mozc::Snapshot;
-use std::{collections::BTreeMap, sync::OnceLock};
+
+const SOURCE: &str = include_str!("../data/english-spellings.tsv");
 
 pub(super) struct Spellings {
-    readings: BTreeMap<&'static str, &'static str>,
-    latin: BTreeMap<String, &'static str>,
+    readings: &'static [[u8; 4]],
+    latin: &'static [[u8; 4]],
 }
 
 impl Spellings {
-    pub(super) fn bundled() -> &'static Self {
-        static DATA: OnceLock<Spellings> = OnceLock::new();
-        DATA.get_or_init(|| {
-            let readings: BTreeMap<_, _> = include_str!("../data/english-spellings.tsv")
-                .lines()
-                .map(|line| line.split_once('\t').expect("invalid spelling entry"))
-                .collect();
-            let mut latin = BTreeMap::new();
-            for word in readings.values().flat_map(|row| row.split('\t')) {
-                let key = word.to_ascii_lowercase();
-                // Prefer an attested capitalized form for a literal typing
-                // (e.g. "Monday" even if another reading includes "monday").
-                if word != key {
-                    latin.insert(key, word);
-                } else {
-                    latin.entry(key).or_insert(word);
-                }
-            }
-            Self { readings, latin }
-        })
+    pub(super) const fn bundled() -> &'static Self {
+        static INDEX: Spellings = Spellings {
+            readings: include_bytes!(concat!(env!("OUT_DIR"), "/readings.bin"))
+                .as_chunks()
+                .0,
+            latin: include_bytes!(concat!(env!("OUT_DIR"), "/latin.bin"))
+                .as_chunks()
+                .0,
+        };
+        &INDEX
     }
 
     pub(super) fn lookup(&self, reading: &str) -> Option<&'static str> {
         if reading.len() > 48 * 6 {
             return None;
         }
-        self.readings
-            .get(hasami::kana::reading_key(reading).as_str())
-            .copied()
+        let key = hasami::kana::reading_key(reading);
+        let row = |offset| {
+            SOURCE[u32::from_le_bytes(offset) as usize..]
+                .split_once('\t')
+                .unwrap()
+        };
+        let i = self
+            .readings
+            .binary_search_by(|&offset| row(offset).0.cmp(&key))
+            .ok()?;
+        row(self.readings[i]).1.lines().next()
     }
 
     pub(super) fn literal(&self, spelling: &str) -> Option<&'static str> {
-        self.latin.get(spelling).copied()
+        let word = |offset| {
+            SOURCE[u32::from_le_bytes(offset) as usize..]
+                .split(['\t', '\n'])
+                .next()
+                .unwrap()
+        };
+        // Only the stored word is folded. The caller already supplies a lowercase key.
+        let i = self
+            .latin
+            .binary_search_by(|&offset| {
+                word(offset)
+                    .bytes()
+                    .map(|b| b.to_ascii_lowercase())
+                    .cmp(spelling.bytes())
+            })
+            .ok()?;
+        Some(word(self.latin[i]))
     }
 }
 
@@ -84,6 +99,37 @@ pub(super) fn update_literal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_index_matches_every_spelling_and_reading() {
+        use std::collections::BTreeMap;
+
+        const INDEX: &Spellings = Spellings::bundled();
+        let readings: BTreeMap<_, _> = include_str!("../data/english-spellings.tsv")
+            .lines()
+            .map(|line| line.split_once('\t').unwrap())
+            .collect();
+        let mut latin = BTreeMap::new();
+        for (&reading, &row) in &readings {
+            for input in [reading, &format!("{reading}!")] {
+                let key = hasami::kana::reading_key(input);
+                assert_eq!(INDEX.lookup(input), readings.get(key.as_str()).copied());
+            }
+            for word in row.split('\t') {
+                let key = word.to_ascii_lowercase();
+                if word != key {
+                    latin.insert(key, word);
+                } else {
+                    latin.entry(key).or_insert(word);
+                }
+            }
+        }
+        for key in latin.keys() {
+            for input in [key, &key.to_ascii_uppercase(), &format!("{key}!")] {
+                assert_eq!(INDEX.literal(input), latin.get(input).copied());
+            }
+        }
+    }
 
     #[test]
     fn exact_readings_keep_case_and_distinct_homophones() {
