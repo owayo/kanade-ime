@@ -160,6 +160,7 @@ struct Session {
     pending: Option<Pending>,
     snapshot: Snapshot,
     candidate_revision: u64,
+    origin: Origin,
     /// Numbered slots in this revision, including unused ones on the last page.
     /// A refinement reorders the same page. Only the next key reply resizes it.
     displayed_page_size: usize,
@@ -180,6 +181,46 @@ struct Session {
     applied: Option<refine::Applied>,
     frozen: Option<refine::Frozen>,
     selection_intents: Vec<Word>,
+}
+/// Where a connection comes from. The server learns this from the system; a
+/// frontend has no say in it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Origin {
+    /// An application of the desktop, or the macOS input method, which serves
+    /// every application.
+    Desktop {
+        /// The program of the connecting application by the path that the
+        /// system has for it, which need not be the one it calls itself by.
+        /// Empty if the system does not tell it. Only on Windows, where a
+        /// frontend runs inside the application, is there one to ask for.
+        program: Option<String>,
+    },
+    /// A process in a sandbox. It converts, and gets nothing that the user
+    /// typed or registered elsewhere: such a process is kept from reading the
+    /// user's files, and is not to learn of them from here.
+    Sandbox,
+}
+impl Default for Origin {
+    fn default() -> Self {
+        Self::Desktop { program: None }
+    }
+}
+impl Origin {
+    /// Whether the settings let Kanade learn from `app`, as this connection
+    /// calls its application.
+    fn may_learn(&self, app: &str, settings: &config::Config) -> bool {
+        settings.learning_allowed(app) && self.learns(settings)
+    }
+    /// The same whatever the connection calls its application.
+    fn learns(&self, settings: &config::Config) -> bool {
+        settings.learning
+            && match self {
+                Self::Desktop { program } => program
+                    .as_deref()
+                    .is_none_or(|program| !settings.learning_excluded(program)),
+                Self::Sandbox => false,
+            }
+    }
 }
 pub struct Engine<C> {
     spellings: &'static english::Spellings,
@@ -278,7 +319,7 @@ impl<C: ConversionEngine> Engine<C> {
             }
             if session.snapshot.suggesting
                 && (settings.input().suggestions != self.input.suggestions
-                    || !settings.learning_allowed(&session.app))
+                    || !session.origin.may_learn(&session.app, &settings))
             {
                 session.choices.clear();
                 session.suggestion_selected = false;
@@ -288,7 +329,7 @@ impl<C: ConversionEngine> Engine<C> {
             {
                 visible.history_word = None;
             }
-            if !settings.learning_allowed(&session.app) {
+            if !session.origin.may_learn(&session.app, &settings) {
                 session.selection_intents.clear();
                 session.frozen = None;
                 session.detector.cancel();
@@ -389,6 +430,10 @@ impl<C: ConversionEngine> Engine<C> {
         }
     }
     pub fn open(&mut self, hello: &Hello) -> Result<Welcome, Code> {
+        self.open_from(hello, Origin::default())
+    }
+    /// Opens a session for a connection from `origin`.
+    pub fn open_from(&mut self, hello: &Hello, origin: Origin) -> Result<Welcome, Code> {
         let version = negotiate(hello).ok_or(Code::Invalid)?;
         if self.sessions.len() >= 32 {
             return Err(Code::Unavailable);
@@ -422,6 +467,7 @@ impl<C: ConversionEngine> Engine<C> {
                 pending: None,
                 snapshot: Snapshot::default(),
                 candidate_revision: 0,
+                origin: origin.clone(),
                 displayed_page_size: 0,
                 detector: Detector::default(),
                 visible: None,
@@ -445,8 +491,15 @@ impl<C: ConversionEngine> Engine<C> {
             connection,
             learning_apps: vec![],
             learning_policy: Some(LearningPolicy {
-                enabled: self.settings.learning,
-                excluded_apps: self.settings.learning_excluded_apps.clone(),
+                // An older frontend compares whole paths. It would not find
+                // itself among the exclusions, and is told outright.
+                enabled: origin.learns(&self.settings),
+                // Which applications the user has and excludes is not for a
+                // sandbox either.
+                excluded_apps: match origin {
+                    Origin::Desktop { .. } => self.settings.exclusions().cloned().collect(),
+                    Origin::Sandbox => vec![],
+                },
             }),
             // Before the first key: who owns a Space with nothing composed.
             key_policy: Some(self.key_policy(false, false)),
@@ -590,7 +643,14 @@ impl<C: ConversionEngine> Engine<C> {
     /// restoring a reading. Only the same app and scope may keep a preview.
     fn begin_input(&mut self, session: &mut Session, context: &Context) -> Result<bool, Code> {
         let mut privacy = Privacy::try_from(context.privacy).map_err(|_| Code::Privacy)?;
-        if privacy == Privacy::Normal && !self.settings.learning_allowed(&context.app) {
+        // A sandboxed process can call itself any application. It is taken
+        // for none, which makes its fields unknown ones and keeps the terms
+        // of every project from it.
+        let app = match session.origin {
+            Origin::Desktop { .. } => context.app.as_str(),
+            Origin::Sandbox => "",
+        };
+        if privacy == Privacy::Normal && !session.origin.may_learn(app, &self.settings) {
             privacy = Privacy::Unknown;
         }
         if privacy == Privacy::Password {
@@ -616,7 +676,7 @@ impl<C: ConversionEngine> Engine<C> {
         {
             probe.note_input();
         }
-        let same_context = session.privacy == privacy && session.app == context.app;
+        let same_context = session.privacy == privacy && session.app == app;
         if privacy != Privacy::Normal || !same_context {
             session.selection_intents.clear();
             session.frozen = None;
@@ -629,13 +689,41 @@ impl<C: ConversionEngine> Engine<C> {
             }
         }
         session.privacy = privacy;
-        session.app.clone_from(&context.app);
+        app.clone_into(&mut session.app);
         session.preceding = if privacy == Privacy::Normal {
             context.preceding_text.clone()
         } else {
             String::new()
         };
         Ok(same_context)
+    }
+
+    /// A choice is learned only if both the last key and the choice itself
+    /// were made in an ordinary field. The field can have turned private in
+    /// between, or its application can have been excluded.
+    fn narrow_for_choice(&self, session: &mut Session, select: &SelectRequest) -> Result<(), Code> {
+        let mut privacy = Privacy::try_from(select.privacy).map_err(|_| Code::Privacy)?;
+        if privacy == Privacy::Password {
+            return Err(Code::Privacy);
+        }
+        // An older frontend says nothing of the field, which reads as unknown.
+        // Before it accepts a suggestion it has looked at the field itself.
+        if privacy == Privacy::Unknown
+            && session.version < SELECT_PRIVACY_VERSION
+            && session.snapshot.suggesting
+        {
+            privacy = session.privacy;
+        }
+        if !session.origin.may_learn(&session.app, &self.settings) {
+            privacy = privacy.stricter(Privacy::Unknown);
+        }
+        session.privacy = session.privacy.stricter(privacy);
+        if session.privacy != Privacy::Normal {
+            session.selection_intents.clear();
+            session.frozen = None;
+            session.preceding.clear();
+        }
+        Ok(())
     }
 
     fn select_candidate(
@@ -657,11 +745,7 @@ impl<C: ConversionEngine> Engine<C> {
         }
         session.live.cancel_timer();
         self.last_activity = Instant::now();
-        if session.privacy == Privacy::Normal && !self.settings.learning_allowed(&session.app) {
-            session.privacy = Privacy::Unknown;
-            session.selection_intents.clear();
-            session.frozen = None;
-        }
+        self.narrow_for_choice(session, select)?;
         self.backend
             .set_privacy(session.privacy)
             .map_err(|_| Code::Unavailable)?;
@@ -775,7 +859,7 @@ impl<C: ConversionEngine> Engine<C> {
             let now = self.started.elapsed().as_millis() as u64;
             let allowed = self.settings.learning
                 && pending.privacy == Privacy::Normal
-                && self.settings.learning_allowed(&session.app);
+                && session.origin.may_learn(&session.app, &self.settings);
             let corrections = session.detector.confirmed(
                 receipt,
                 session.revision.context,

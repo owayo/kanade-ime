@@ -169,6 +169,8 @@ pub struct Client<T> {
     preview: PreviewRecovery,
     // Only a caret in unconverted text has an offset in the reading.
     last_cursor_utf16: Option<u32>,
+    /// What the last key said of its field.
+    last_privacy: Privacy,
     policy: KeyPolicySummary,
     // A peer advertising an initial key policy can resolve the current
     // idle-space setting itself when the host delivers a key in one call.
@@ -273,6 +275,7 @@ impl<T: Transport> Client<T> {
             last_reading: String::new(),
             preview: PreviewRecovery::None,
             last_cursor_utf16: None,
+            last_privacy: Privacy::Unknown,
             policy: KeyPolicySummary {
                 enabled: true,
                 idle_space,
@@ -354,9 +357,18 @@ impl<T: Transport> Client<T> {
             self.policy
         }
     }
+    /// What a field of `app` is to this engine, unless the field is stricter.
+    /// On Windows a frontend runs inside the application, whose program can
+    /// have another path besides the one it was started with. An exclusion of
+    /// either holds.
     pub fn privacy_for_app(&self, app: &str) -> Privacy {
         let allowed = if let Some(policy) = &self.learning_policy {
-            policy.enabled && learning_app_allowed(app, &policy.excluded_apps)
+            #[cfg(windows)]
+            let excluded = !policy.excluded_apps.is_empty()
+                && learning_app_excluded(crate::windows::own_program(), &policy.excluded_apps);
+            #[cfg(not(windows))]
+            let excluded = false;
+            policy.enabled && !excluded && learning_app_allowed(app, &policy.excluded_apps)
         } else {
             // Older engines still publish an allowlist. An absent new policy
             // must never make their scope broader.
@@ -444,6 +456,7 @@ impl<T: Transport> Client<T> {
         } else {
             context
         };
+        self.last_privacy = context.privacy();
         if self.held {
             match self.resume(&key, &context, passed_through, document) {
                 Held::Restored => {}
@@ -634,9 +647,33 @@ impl<T: Transport> Client<T> {
         }
         !self.blocked && self.last_reading.is_empty() && !self.policy.composing
     }
-    pub fn select(&mut self, handle: CandidateHandle, document: &mut impl Document) -> bool {
+    /// Whether a displayed candidate may be chosen while the field has
+    /// `privacy`, which may have changed since the last key. A suggestion is
+    /// for an ordinary field only. An engine from before version 7 takes every
+    /// choice for one made in the field of the last key, and would learn it.
+    pub fn may_select(&self, suggestion: bool, privacy: Privacy) -> bool {
+        match privacy {
+            Privacy::Normal => true,
+            Privacy::Unknown | Privacy::Private => {
+                !suggestion
+                    && (self.version >= SELECT_PRIVACY_VERSION
+                        || self.last_privacy != Privacy::Normal)
+            }
+            Privacy::Password => false,
+        }
+    }
+    /// Chooses a displayed candidate. `privacy` is that of the field now.
+    pub fn select(
+        &mut self,
+        handle: CandidateHandle,
+        privacy: Privacy,
+        document: &mut impl Document,
+    ) -> bool {
         if self.blocked || self.held {
             return true;
+        }
+        if !self.may_select(false, privacy) {
+            return false;
         }
         let Some(seq) = self.event_seq.checked_add(1) else {
             return self.recover();
@@ -648,6 +685,7 @@ impl<T: Transport> Client<T> {
                 event_seq: seq,
                 handle: Some(handle),
                 submit: true,
+                privacy: privacy as i32,
             })),
         };
         self.request(request, seq, document)

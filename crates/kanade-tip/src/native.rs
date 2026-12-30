@@ -1241,24 +1241,27 @@ impl Shared {
             self.suspend_secure();
             return false;
         }
-        let allowed = self.page.try_borrow().is_ok_and(|page| {
-            !page.suggestion
-                || self
-                    .observed
-                    .try_borrow()
-                    .is_ok_and(|c| c.privacy == Privacy::Normal as i32)
-        });
-        if !allowed {
+        // The scope read above has renewed what is known of the field, which
+        // may have turned private since the last key.
+        let known = match (self.page.try_borrow(), self.observed.try_borrow()) {
+            (Ok(page), Ok(observed)) => Some((page.suggestion, observed.privacy())),
+            _ => None,
+        };
+        let Some((suggestion, privacy)) = known else {
             self.hide();
             return false;
-        }
+        };
         // A refused scope read keeps the page and its original scoring deadline.
         self.stop_refinement();
         self.with_client(&context, |client, doc| {
             if !client.is_connected() || client.is_held() {
                 return false;
             }
-            let selected = client.select(handle, doc);
+            if !client.may_select(suggestion, privacy) {
+                self.hide();
+                return false;
+            }
+            let selected = client.select(handle, privacy, doc);
             if client.is_held() {
                 self.hide();
                 return false;

@@ -417,6 +417,7 @@ fn choosing_a_segment_from_a_whole_reading_preview_restores_the_conversion() {
                     event_seq: preview.event_seq + 1,
                     handle: item.handle,
                     submit: true,
+                    privacy: Privacy::Normal as i32,
                 })),
             })
         } else {

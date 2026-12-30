@@ -98,6 +98,8 @@ pub struct CandidateHandle {
     #[prost(uint32, tag = "3")]
     pub slot: u32,
 }
+/// Version 8: privacy is that of the field when the candidate is chosen, which can be stricter than with the last key.
+/// An older frontend leaves it UNKNOWN, and its choice is not learned.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SelectRequest {
@@ -109,6 +111,8 @@ pub struct SelectRequest {
     pub handle: ::core::option::Option<CandidateHandle>,
     #[prost(bool, tag = "4")]
     pub submit: bool,
+    #[prost(enumeration = "Privacy", tag = "5")]
+    pub privacy: i32,
 }
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]

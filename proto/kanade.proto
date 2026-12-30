@@ -19,7 +19,9 @@ message Key { string text = 1; SpecialKey special = 2; uint32 modifiers = 3; Key
 message Context { Privacy privacy = 1; string preceding_text = 2; string app = 3; bool surrounding_available = 4; }
 message KeyRequest { Revision revision = 1; uint64 event_seq = 2; Key key = 3; Context context = 4; bool passed_through = 5; }
 message CandidateHandle { uint64 session_epoch = 1; uint64 candidate_revision = 2; uint32 slot = 3; }
-message SelectRequest { Revision revision = 1; uint64 event_seq = 2; CandidateHandle handle = 3; bool submit = 4; }
+// Version 8: privacy is that of the field when the candidate is chosen, which can be stricter than with the last key.
+// An older frontend leaves it UNKNOWN, and its choice is not learned.
+message SelectRequest { Revision revision = 1; uint64 event_seq = 2; CandidateHandle handle = 3; bool submit = 4; Privacy privacy = 5; }
 message Ack { Revision revision = 1; uint64 event_seq = 2; bool applied = 3; }
 message Reset { uint64 context = 1; }
 // Rebuilds a kana composition in a fresh session after its previous session was lost. The reading is the last one the document acknowledged.

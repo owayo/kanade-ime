@@ -600,7 +600,9 @@ impl<C: ConversionEngine> Engine<C> {
         let Some(learning) = &self.learning else {
             return Ok(());
         };
-        if session.privacy != Privacy::Normal || !self.settings.learning_allowed(&session.app) {
+        if session.privacy != Privacy::Normal
+            || !session.origin.may_learn(&session.app, &self.settings)
+        {
             return Ok(());
         }
         let Some(focused) = snapshot.preedit.segments.get(snapshot.focused_segment) else {

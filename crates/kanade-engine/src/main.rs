@@ -49,6 +49,8 @@ fn serve(data: &std::path::Path) -> u8 {
     }
 }
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    kanade_ipc::windows::leave_no_crash_record();
     let Ok(data) = kanade_engine::config::data_directory() else {
         return ExitCode::from(exit::FAILED);
     };

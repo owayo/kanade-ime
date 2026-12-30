@@ -1297,6 +1297,7 @@ fn events_and_setting_changes_cancel_the_job_and_reject_its_result() {
                     event_seq: f.seq + 1,
                     handle,
                     submit: false,
+                    privacy: Privacy::Normal as i32,
                 })),
             };
             let selected = f.send(request).unwrap();
@@ -1378,6 +1379,7 @@ fn navigation_after_an_update_keeps_the_order_and_selects_real_candidates() {
             event_seq: f.seq + 1,
             handle: page(&reply).items[1].handle,
             submit: true,
+            privacy: Privacy::Normal as i32,
         })),
     };
     assert_eq!(
@@ -1416,6 +1418,7 @@ fn navigation_after_an_update_keeps_the_order_and_selects_real_candidates() {
                 event_seq: f.seq + 1,
                 handle: updated.items[3].handle,
                 submit: true,
+                privacy: Privacy::Normal as i32,
             })),
         })
         .unwrap();
@@ -1464,6 +1467,7 @@ fn digits_follow_the_displayed_page_after_a_page_size_change() {
                     event_seq: f.seq + 1,
                     handle: page(&displayed).items[0].handle,
                     submit: true,
+                    privacy: Privacy::Normal as i32,
                 })),
             })
             .unwrap()

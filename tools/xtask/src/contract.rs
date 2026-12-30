@@ -9,6 +9,7 @@ const ENGINE: &[&str] = &[
     "contracts",
     "dictionary",
     "recovery",
+    "sandboxed_session",
     "selection_learning",
     "socket",
     "windows_pipe",

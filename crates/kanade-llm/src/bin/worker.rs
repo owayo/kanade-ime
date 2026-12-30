@@ -36,6 +36,8 @@ use std::{
 static ALLOCATOR: LeaveWhenExhausted = LeaveWhenExhausted;
 
 fn main() {
+    #[cfg(windows)]
+    kanade_ipc::windows::leave_no_crash_record();
     // The runtime's allocations get the same end as this program's.
     memory::leave_when_the_runtime_is_exhausted();
     let mut input = io::stdin().lock();

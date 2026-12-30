@@ -148,6 +148,7 @@ impl Editor {
                 event_seq: self.seq + 1,
                 handle: Some(handle),
                 submit,
+                privacy: self.privacy as i32,
             })),
         }
     }
@@ -160,6 +161,7 @@ impl Editor {
                 event_seq: self.seq,
                 handle: item.handle,
                 submit: true,
+                privacy: self.privacy as i32,
             })),
         });
         assert!(
@@ -310,6 +312,104 @@ fn exclusions_stop_a_stale_client_and_allow_learning_again_after_removal() {
     editor.acknowledge(true);
     learning.flush().unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(1));
+}
+
+/// A field can turn private between the last key and a click on a candidate.
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn a_choice_in_a_field_that_has_turned_private_is_made_and_not_learned() {
+    for (version, privacy, learned) in [
+        (CURRENT_VERSION, Privacy::Normal, true),
+        (CURRENT_VERSION, Privacy::Private, false),
+        (CURRENT_VERSION, Privacy::Unknown, false),
+        // An older frontend says nothing of the field.
+        (RESTORE_CURSOR_VERSION, Privacy::default(), false),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut editor, learning) = suggestions_editor(temp.path(), version);
+        editor.convert();
+        editor.privacy = privacy;
+        // Checks that the chosen spelling is committed.
+        let chosen = editor.choose_third();
+        editor.acknowledge(true);
+        learning.flush().unwrap();
+        assert_eq!(
+            learning.read(|s| s.records().count()),
+            Some(usize::from(learned)),
+            "version {version}, {privacy:?}"
+        );
+        // The next conversion in an ordinary field begins with it only if it
+        // was learned, by either.
+        editor.privacy = Privacy::Normal;
+        editor.convert();
+        let first = &editor.last.candidates.as_ref().unwrap().items[0].value;
+        assert_eq!(*first == chosen, learned, "version {version}, {privacy:?}");
+        editor.key("", SpecialKey::Escape);
+        // What the worker learned by itself shows with its profile and an
+        // empty store of Kanade's: in the history it suggests from, and in
+        // the order of its candidates.
+        editor.engine.sync().unwrap();
+        drop(editor);
+        let empty = LearningService::start(
+            temp.path().join("empty.json"),
+            temp.path().join("absent.hsd"),
+        )
+        .unwrap();
+        let mut worker = Editor::with_version(&temp.path().join("mozc"), empty, CURRENT_VERSION);
+        worker.engine.configure(kanade_engine::config::Config {
+            use_history_suggest: true,
+            use_dictionary_suggest: false,
+            ..Default::default()
+        });
+        for ch in "kousei".chars() {
+            worker.key(&ch.to_string(), SpecialKey::None);
+        }
+        let suggested = worker.last.candidates.as_ref();
+        let suggested = suggested.is_some_and(|page| page.items.iter().any(|i| i.value == chosen));
+        assert_eq!(suggested, learned, "version {version}, {privacy:?}");
+        worker.key("", SpecialKey::Space);
+        let first = &worker.last.candidates.as_ref().unwrap().items[0].value;
+        assert_eq!(*first == chosen, learned, "version {version}, {privacy:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn a_choice_is_refused_in_a_password_field_and_an_older_suggestion_is_still_accepted() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut editor, _) = suggestions_editor(temp.path(), CURRENT_VERSION);
+    editor.convert();
+    let handle = editor.last.candidates.as_ref().unwrap().items[2].handle;
+    editor.privacy = Privacy::Password;
+    let request = editor.selection_request(handle.unwrap(), true);
+    assert_eq!(
+        editor.engine.handle(editor.id, request),
+        Err(failure::Code::Privacy)
+    );
+
+    // Older frontends look at the field themselves before they send this,
+    // and say nothing of it. What one says all the same counts.
+    for (said, expected) in [
+        (Privacy::Password, Some(failure::Code::Privacy)),
+        (Privacy::Private, Some(failure::Code::Stale)),
+        (Privacy::default(), None),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut editor, _) = suggestions_editor(temp.path(), RESTORE_CURSOR_VERSION);
+        editor.type_reading();
+        let first = editor.suggestion().items[0].clone();
+        editor.privacy = said;
+        let request = editor.selection_request(first.handle.unwrap(), true);
+        editor.seq += 1;
+        match editor.engine.handle(editor.id, request) {
+            Ok(response) => {
+                assert_eq!(expected, None);
+                let reply = editor.receive(response.unwrap());
+                assert_eq!(reply.commit.unwrap().value, first.value);
+            }
+            Err(code) => assert_eq!(Some(code), expected, "{said:?}"),
+        }
+    }
 }
 
 #[test]

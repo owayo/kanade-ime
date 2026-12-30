@@ -9,8 +9,13 @@
 #![cfg(all(windows, feature = "fault-injection"))]
 mod windows_support;
 
-use std::{ffi::OsStr, time::Duration};
-use windows_support::{Engine, sandbox, stand_in_binary};
+use kanade_ipc::{
+    Context, Key, KeyReply, Privacy, SpecialKey,
+    frontend::{Client, Document},
+    windows::{Pipe, Program},
+};
+use std::{ffi::OsStr, path::Path, process::Command, time::Duration};
+use windows_support::{Engine, engine_binary, sandbox, stand_in_binary};
 
 #[test]
 #[ignore = "requires the locked Mozc worker and the sandbox frontend"]
@@ -114,6 +119,167 @@ fn a_connected_app_container_uses_each_new_width_on_its_first_space() {
     let served = server.join();
     assert_eq!(observed.unwrap(), Some(0));
     served.unwrap();
+}
+
+/// A sandboxed program may start the settings program where that one is
+/// installed. It then runs in the same sandbox, under the very path that the
+/// engine expects of a peer that manages settings and stored learning.
+#[test]
+#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+fn a_settings_program_inside_an_app_container_manages_nothing() {
+    let folder = tempfile::tempdir().unwrap();
+    let place = |program: std::path::PathBuf, name: &str| {
+        let copy = folder.path().join(name);
+        std::fs::copy(program, &copy).unwrap();
+        copy
+    };
+    let engine = Engine::start_copy(
+        &place(engine_binary(), "kanade-engine.exe"),
+        "sandboxed-settings",
+        "",
+    );
+    // The stand-in has the name and the place of the settings program.
+    let settings = place(stand_in_binary(), "kanade-ui.exe");
+    let mode = |mode| {
+        [
+            OsStr::new(mode),
+            OsStr::new(&engine.endpoint),
+            OsStr::new("kanade-engine.exe"),
+        ]
+    };
+    let refused = || {
+        let events = engine.events();
+        events
+            .iter()
+            .any(|event| event.starts_with("management-refused"))
+    };
+    let outside = Command::new(&settings).args(mode("manage")).status();
+    assert_eq!(outside.unwrap().code(), Some(0));
+    assert!(!refused());
+
+    let limit = Duration::from_secs(20);
+    let inside = sandbox::run(&settings, &mode("manage"), limit).unwrap();
+    assert_eq!(inside, Some(2), "events: {:?}", engine.events());
+    assert!(windows_support::wait_until(limit, refused));
+    // A sandboxed program converts as before, whatever its name is.
+    let typed = sandbox::run(&settings, &mode("type"), limit).unwrap();
+    assert_eq!(typed, Some(0), "events: {:?}", engine.events());
+}
+
+/// Chooses the third candidate of a word in another application. Returns that
+/// application's connection and the word, which the stand-in's `look` finds
+/// there again. Keep the connection until it has looked: Mozc saves its
+/// history when a session ends, and suggests nothing until it is saved.
+/// `program` is what `engine` was started from.
+fn choose_elsewhere(engine: &Engine, program: &Path) -> (Client<Pipe>, String) {
+    struct Editor(KeyReply);
+    impl Document for Editor {
+        fn apply(&mut self, reply: &KeyReply) -> bool {
+            self.0 = reply.clone();
+            true
+        }
+        fn finish_reading(&mut self, _: &str) -> bool {
+            panic!("the engine disconnected");
+        }
+    }
+    let pipe = Pipe::connect_to(&engine.endpoint, &Program::Win32(program.into())).unwrap();
+    let mut client = Client::connect(pipe).unwrap();
+    let mut editor = Editor(KeyReply::default());
+    for letter in "kami 3".chars() {
+        let mut key = Key::default();
+        if letter == ' ' {
+            key.special = SpecialKey::Space as i32;
+        } else {
+            key.text = letter.into();
+        }
+        let context = Context {
+            privacy: Privacy::Normal as i32,
+            app: r"C:\apps\other.exe".into(),
+            ..Default::default()
+        };
+        assert!(client.key(key, context, false, &mut editor));
+    }
+    (client, editor.0.commit.unwrap().value)
+}
+
+/// What was chosen in another application is offered there again, before and
+/// after the conversion. A sandboxed process that claims an ordinary field of
+/// an application that learns gets none of it, nor the names of applications.
+#[test]
+#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+fn an_app_container_gets_nothing_that_was_typed_elsewhere() {
+    let settings =
+        "use_dictionary_suggest = false\nlearning_excluded_apps = ['C:\\excluded\\app.exe']\n";
+    // All there is to get: the suggestion, the policy, the order and the
+    // excluded applications. In the sandbox the word has the place that it had
+    // when it was chosen.
+    for (sandboxed, expected) in [(false, 100 + 1 + 2 + 4), (true, 300)] {
+        // Each has an engine of its own, so that no session ends before it
+        // has looked.
+        let engine = Engine::start_with_files("elsewhere", &[("kanade/settings.toml", settings)]);
+        let (_other, chosen) = choose_elsewhere(&engine, &engine_binary());
+        let look = [
+            OsStr::new("look"),
+            OsStr::new(&engine.endpoint),
+            OsStr::new("kanade-engine.exe"),
+            OsStr::new(&chosen),
+        ];
+        let found = if sandboxed {
+            sandbox::run(&stand_in_binary(), &look, Duration::from_secs(20)).unwrap()
+        } else {
+            let status = Command::new(stand_in_binary()).args(look).status();
+            status.unwrap().code().map(|code| code as u32)
+        };
+        assert_eq!(found, Some(expected), "events: {:?}", engine.events());
+    }
+}
+
+/// An application can be installed in a folder named after its version and
+/// started through a link to that folder. It then calls itself by the link.
+/// An exclusion of the path it had two versions ago holds all the same: the
+/// engine compares the path that the system has for the process as well.
+#[test]
+#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+fn an_exclusion_holds_for_a_later_version_that_is_started_through_a_link() {
+    let folder = tempfile::tempdir().unwrap();
+    // The system tells paths without short names, which a temporary folder
+    // may have in its own.
+    let root = std::fs::canonicalize(folder.path()).unwrap();
+    let root = root.to_str().unwrap().trim_start_matches(r"\\?\");
+    let installed = folder.path().join("1.2.3");
+    std::fs::create_dir(&installed).unwrap();
+    let engine_copy = installed.join("kanade-engine.exe");
+    std::fs::copy(engine_binary(), &engine_copy).unwrap();
+    std::fs::copy(stand_in_binary(), installed.join("tool.exe")).unwrap();
+    let linked = Command::new("cmd")
+        .args(["/d", "/c", "mklink", "/J"])
+        .args([&folder.path().join("current"), &installed])
+        .stdout(std::process::Stdio::null())
+        .status();
+    assert!(linked.unwrap().success());
+    // Where the application learns, the word is suggested and comes first.
+    // Elsewhere it keeps the place it had when it was chosen, and the engine
+    // says that the application does not learn: a frontend from before this
+    // comparison would not find itself among the exclusions.
+    let (learns, excluded) = (100 + 1 + 2 + 4, 300 + 4);
+    for (entry, started, expected) in [
+        (format!(r"{root}\other\tool.exe"), "current", learns),
+        (format!(r"{root}\1.0.0\tool.exe"), "current", excluded),
+        ("tool.exe".into(), "current", excluded),
+        // The other way round: the link is excluded, and the program started
+        // where it is.
+        (format!(r"{root}\current\tool.exe"), "1.2.3", excluded),
+        (format!(r"{root}\current\tool"), "1.2.3", excluded),
+    ] {
+        let settings =
+            format!("use_dictionary_suggest = false\nlearning_excluded_apps = ['{entry}']\n");
+        let engine = Engine::start_copy(&engine_copy, "linked", &settings);
+        let (_other, chosen) = choose_elsewhere(&engine, &engine_copy);
+        let result = Command::new(folder.path().join(started).join("tool.exe"))
+            .args(["look", &engine.endpoint, "kanade-engine.exe", &chosen])
+            .status();
+        assert_eq!(result.unwrap().code(), Some(expected), "{entry}");
+    }
 }
 
 /// Runs the stand-in frontend in an AppContainer against `engine`, which

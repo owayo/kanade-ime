@@ -1,4 +1,4 @@
-use crate::{Engine, InputChange, config};
+use crate::{Engine, InputChange, Origin, config};
 mod admin;
 mod dictionary;
 #[cfg(unix)]
@@ -79,7 +79,12 @@ enum Work {
         SyncSender<InputChange>,
     ),
     WorkerRunning(SyncSender<Option<bool>>),
-    Open(Hello, Instant, SyncSender<Result<Welcome, failure::Code>>),
+    Open(
+        Hello,
+        Origin,
+        Instant,
+        SyncSender<Result<Welcome, failure::Code>>,
+    ),
     Request(
         u64,
         Request,
@@ -604,7 +609,7 @@ pub fn serve(path: &Path, worker: &Path, data: &Path) -> anyhow::Result<()> {
     }
     engine.set_reranker(Some(Box::new(llm.service())));
     engine.set_calendar(crate::dates::Calendar::local());
-    engine.configure(in_force);
+    engine.configure(in_force.follow_links());
     engine.set_projects(projects);
     #[cfg(unix)]
     let listener = fatal(Event::FatalListener, UnixListener::bind(path))?;
@@ -827,7 +832,7 @@ fn turn(
                 recover(engine, connections, last_sync)?;
             }
         }
-        Ok(Work::Open(hello, deadline, reply)) => {
+        Ok(Work::Open(hello, origin, deadline, reply)) => {
             if Instant::now() > deadline {
                 // The connection has given up or is about to: while a worker
                 // is replaced this thread serves nobody. A session opened now
@@ -836,7 +841,7 @@ fn turn(
                 let _ = reply.send(Err(failure::Code::Unavailable));
                 return Ok(Flow::Continue);
             }
-            let result = engine.open(&hello);
+            let result = engine.open_from(&hello, origin);
             if let Err(mpsc::SendError(Ok(welcome))) = reply.send(result) {
                 // The handshake timed out while waiting for the engine.
                 // No connection took ownership of the session.
@@ -955,11 +960,22 @@ fn serve_connection(
         };
         return serve_management(&mut stream, &manage, tx, admin);
     }
+    #[cfg(windows)]
+    let origin = if stream.peer_is_sandboxed() {
+        Origin::Sandbox
+    } else {
+        Origin::Desktop {
+            program: stream.peer_program(),
+        }
+    };
+    #[cfg(unix)]
+    let origin = Origin::default();
     // Transfer ownership directly to the waiting connection. A buffered
     // welcome could be dropped after recv_timeout without closing its session.
     let (reply, response) = mpsc::sync_channel(0);
     tx.try_send(Work::Open(
         hello,
+        origin,
         Instant::now() + ipc::QUEUE_TIMEOUT,
         reply,
     ))
@@ -1082,7 +1098,9 @@ fn serve_management(
     admin: &Arc<admin::Administration>,
 ) -> io::Result<()> {
     #[cfg(windows)]
-    stream.verify_management_peer(&std::env::current_exe()?.with_file_name("kanade-ui.exe"))?;
+    stream
+        .verify_management_peer(&std::env::current_exe()?.with_file_name("kanade-ui.exe"))
+        .inspect_err(|_| record(Event::ManagementRefused))?;
     let body = admin.response(manage, tx)?;
     #[cfg(windows)]
     stream.begin(Duration::from_secs(5));
@@ -1123,7 +1141,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(0);
         drop(rx);
         let admitted = Instant::now() + ipc::QUEUE_TIMEOUT;
-        let work = Work::Open(hello, admitted, tx);
+        let work = Work::Open(hello, Origin::default(), admitted, tx);
         turn(
             &mut engine,
             Ok(work),
@@ -1173,7 +1191,7 @@ mod tests {
         // work, as it does while that thread replaces a worker.
         let (tx, rx) = mpsc::sync_channel(1);
         let expired = Instant::now() - Duration::from_millis(1);
-        let work = Work::Open(hello, expired, tx);
+        let work = Work::Open(hello, Origin::default(), expired, tx);
         turn(
             &mut engine,
             Ok(work),
@@ -1188,7 +1206,8 @@ mod tests {
         assert_eq!(engine.next_epoch, first_epoch);
         // One that is taken up in time is opened as before.
         let (tx, rx) = mpsc::sync_channel(1);
-        let work = Work::Open(hello, Instant::now() + ipc::QUEUE_TIMEOUT, tx);
+        let deadline = Instant::now() + ipc::QUEUE_TIMEOUT;
+        let work = Work::Open(hello, Origin::default(), deadline, tx);
         turn(
             &mut engine,
             Ok(work),
@@ -2112,7 +2131,8 @@ mod tests {
                 ..Default::default()
             };
             let (tx, rx) = mpsc::sync_channel(1);
-            self.turn(Work::Open(hello, Instant::now() + ipc::QUEUE_TIMEOUT, tx));
+            let deadline = Instant::now() + ipc::QUEUE_TIMEOUT;
+            self.turn(Work::Open(hello, Origin::default(), deadline, tx));
             let welcome = rx.try_recv().unwrap().unwrap();
             self.connection = welcome.connection;
             self.revision = Revision {
@@ -2466,6 +2486,7 @@ mod tests {
                 queue
                     .try_send(Work::Open(
                         Hello::for_input(),
+                        Origin::default(),
                         Instant::now() + QUEUE_TIMEOUT,
                         reply.clone(),
                     ))
@@ -2900,7 +2921,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let Work::Open(_, _, opened) = rx.recv_timeout(KEY_TIMEOUT).unwrap() else {
+            let Work::Open(_, _, _, opened) = rx.recv_timeout(KEY_TIMEOUT).unwrap() else {
                 panic!("each client must open a fresh session");
             };
             let welcome = Welcome {

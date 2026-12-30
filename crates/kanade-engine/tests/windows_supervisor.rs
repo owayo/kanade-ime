@@ -11,7 +11,7 @@ use kanade_ipc::{
     *,
 };
 use std::time::Duration;
-use windows_support::{Engine, label, terminate, wait_until};
+use windows_support::{Engine, children, label, leaves_crash_records, terminate, wait_until};
 
 #[derive(Default)]
 struct Editor(String);
@@ -151,6 +151,27 @@ fn an_unknown_mode_is_refused() {
     });
     assert_eq!(engine.exit_code(Duration::from_secs(10)), Some(64));
     assert!(engine.events().is_empty());
+}
+
+/// A crash record holds the stacks of a process, and these hold the reading
+/// that is being typed. The mode is checked and not a crash: where the mode
+/// is missing, a crash here would leave a record and might be sent on.
+#[test]
+#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+fn neither_the_engine_nor_its_worker_leaves_a_crash_record() {
+    use std::os::windows::process::CommandExt;
+    let supervisor = Engine::start_supervised_with("crash-record", |command| {
+        // CREATE_DEFAULT_ERROR_MODE, which a program gets at sign-in. The
+        // shell that runs this test may have another one to hand down.
+        command.creation_flags(0x0400_0000);
+    });
+    let engines = supervisor.supervised();
+    assert_eq!(engines.len(), 1);
+    let workers = children(engines[0], "kanade-mozc-worker.exe");
+    assert!(!workers.is_empty());
+    for process in [supervisor.id()].iter().chain(&engines).chain(&workers) {
+        assert!(!leaves_crash_records(*process), "{process}");
+    }
 }
 
 #[test]

@@ -102,6 +102,96 @@ fn all_known_apps_are_normal_except_exclusions_and_unknown_identities() {
         Privacy::Unknown
     );
 }
+/// An update moves many a Windows program to a folder named after its version.
+#[cfg(windows)]
+#[test]
+fn an_exclusion_outlives_an_update_of_the_program() {
+    let privacy = |excluded: &str| {
+        let client = Client::connect(wire(policy(true, &[excluded]), vec![])).unwrap();
+        client.privacy_for_app(r"C:\Apps\chat\app-4.36.9\chat.exe")
+    };
+    for excluded in [
+        r"C:\Apps\chat\app-4.36.9\chat.exe",
+        r"C:\Apps\chat\app-4.35.126\chat.exe",
+        "chat.exe",
+    ] {
+        assert_eq!(privacy(excluded), Privacy::Unknown, "{excluded}");
+    }
+    for excluded in [r"C:\Apps\mail\app-4.36.9\chat.exe", "mail.exe"] {
+        assert_eq!(privacy(excluded), Privacy::Normal, "{excluded}");
+    }
+    // The frontend runs in the application. An exclusion can also name the
+    // program by the path that the system has for this process.
+    let own = std::env::current_exe().unwrap();
+    let own = own.file_name().unwrap().to_str().unwrap();
+    assert_eq!(privacy(own), Privacy::Unknown);
+}
+#[cfg(not(windows))]
+#[test]
+fn an_exclusion_names_one_identity_in_full() {
+    let excluded = ["com.example.Chat-1.2"];
+    let client = Client::connect(wire(policy(true, &excluded), vec![])).unwrap();
+    assert_eq!(client.privacy_for_app(excluded[0]), Privacy::Unknown);
+    for app in ["com.example.Chat-1.3", "com.example.chat-1.2", "Chat-1.2"] {
+        assert_eq!(client.privacy_for_app(app), Privacy::Normal, "{app}");
+    }
+}
+/// The engine learns a choice as made in the field of the last key, unless
+/// it is told what the field is now. Older engines cannot be told.
+#[test]
+fn an_older_engine_gets_no_choice_from_a_field_that_has_turned_private() {
+    struct Doc(usize);
+    impl Document for Doc {
+        fn apply(&mut self, _: &KeyReply) -> bool {
+            self.0 += 1;
+            true
+        }
+        fn finish_reading(&mut self, _: &str) -> bool {
+            unreachable!()
+        }
+    }
+    use Privacy::{Normal, Password, Private, Unknown};
+    for (version, typed, now, allowed) in [
+        (SELECT_PRIVACY_VERSION, Normal, Private, true),
+        (SELECT_PRIVACY_VERSION, Normal, Unknown, true),
+        (SELECT_PRIVACY_VERSION, Normal, Password, false),
+        (CONVERSION_KEYS_VERSION, Normal, Normal, true),
+        (CONVERSION_KEYS_VERSION, Normal, Private, false),
+        (CONVERSION_KEYS_VERSION, Normal, Unknown, false),
+        (RESTORE_CURSOR_VERSION, Normal, Normal, true),
+        (RESTORE_CURSOR_VERSION, Normal, Private, false),
+        (RESTORE_CURSOR_VERSION, Normal, Unknown, false),
+        // It already knows not to learn from this field.
+        (RESTORE_CURSOR_VERSION, Private, Private, true),
+        (RESTORE_CURSOR_VERSION, Private, Password, false),
+    ] {
+        let mut peer = wire(policy(true, &[]), vec![]);
+        peer.welcome.version = version;
+        let context = Context {
+            app: "com.example.Editor".into(),
+            privacy: typed as i32,
+            ..Default::default()
+        };
+        peer.expected_context = Some(context.clone());
+        let mut client = Client::connect(peer).unwrap();
+        let mut document = Doc(0);
+        let key = Key {
+            text: "a".into(),
+            ..Default::default()
+        };
+        assert!(client.key(key, context, false, &mut document));
+        let case = format!("version {version}, {typed:?} to {now:?}");
+        assert_eq!(client.may_select(false, now), allowed, "{case}");
+        // A suggestion is for an ordinary field only.
+        assert_eq!(client.may_select(true, now), now == Normal, "{case}");
+        // The stand-in ends the test if it is asked for a refused choice.
+        if !allowed {
+            assert!(!client.select(CandidateHandle::default(), now, &mut document));
+            assert!(client.is_connected() && !client.is_held(), "{case}");
+            assert_eq!(document.0, 1);
+        }
+    }
+}
 #[test]
 fn keys_and_restore_share_the_utf8_application_limit() {
     #[derive(Default)]

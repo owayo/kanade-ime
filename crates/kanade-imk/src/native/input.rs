@@ -1,12 +1,13 @@
 use kanade_ipc::{
-    CandidateHandle, Context, Key,
+    CandidateHandle, Context, Key, Privacy,
     frontend::{Client, Document, Transport},
 };
 use std::cell::RefCell;
 
 pub(super) enum Input {
     Key(Key, Context),
-    Select(CandidateHandle),
+    /// The choice and what the field is now.
+    Select(CandidateHandle, Privacy),
 }
 
 pub(super) trait CandidateDocument: Document + Sized {
@@ -43,7 +44,7 @@ pub(super) trait CandidateDocument: Document + Sized {
     fn dispatch(&mut self, client: &mut Client<impl Transport>, input: Input) -> bool {
         let consumed = match input {
             Input::Key(key, context) => client.deliver(key, context, self),
-            Input::Select(handle) => client.select(handle, self),
+            Input::Select(handle, privacy) => client.select(handle, privacy, self),
         };
         // A held reading survives a disconnect, but its candidate handles do not.
         // Otherwise apply() already displayed the page for any remaining reading.
@@ -337,7 +338,10 @@ mod tests {
                 view.reject_once = false;
                 assert!(view.dispatch(&mut client, key()));
                 view.reject_once = true;
-                assert!(view.dispatch(&mut client, Input::Select(view.row.unwrap())));
+                assert!(view.dispatch(
+                    &mut client,
+                    Input::Select(view.row.unwrap(), Privacy::Normal)
+                ));
             } else {
                 assert!(view.dispatch(&mut client, key()));
             }
@@ -358,7 +362,7 @@ mod tests {
             let (mut old, mut view) = open_page(Some(reply(2, "", Some("仮名"))));
             view.reject_once = true;
             view.reactivate_on_edit = reactivated;
-            assert!(view.dispatch(&mut old, Input::Select(view.row.unwrap())));
+            assert!(view.dispatch(&mut old, Input::Select(view.row.unwrap(), Privacy::Normal)));
             let slot = RefCell::new(Some(Client::connect(Peer { selection: None }).unwrap()));
             assert!(!view.return_client(&slot, old));
             assert!(slot.borrow().as_ref().unwrap().is_connected());
@@ -387,7 +391,7 @@ mod tests {
         for click in [true, false] {
             let (mut client, mut view) = open_page(None);
             let input = if click {
-                Input::Select(view.row.unwrap())
+                Input::Select(view.row.unwrap(), Privacy::Normal)
             } else {
                 let key = Key {
                     special: SpecialKey::Down as i32,
@@ -412,7 +416,10 @@ mod tests {
     fn a_successful_click_uses_the_page_returned_with_the_commit() {
         for (remaining, commit) in [("", "仮名"), ("な", "蚊")] {
             let (mut client, mut view) = open_page(Some(reply(2, remaining, Some(commit))));
-            assert!(view.dispatch(&mut client, Input::Select(view.row.unwrap())));
+            assert!(view.dispatch(
+                &mut client,
+                Input::Select(view.row.unwrap(), Privacy::Normal)
+            ));
             assert!(!client.is_held());
             assert_eq!(view.commits, [commit]);
             assert_eq!(

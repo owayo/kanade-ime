@@ -22,3 +22,7 @@
 | 0018 | [正式版に同梱した Tsumugi を Hugging Face でも配布する](0018-tsumugi-hub.md) | 採用 |
 | 0019 | [入力のない間に行う履歴の保存だけを最大10秒待つ](0019-idle-sync.md) | 採用 |
 | 0020 | [学習の変更を同期してから読みごとに公開する](0020-learning-journal.md) | 採用 |
+| 0021 | [Windows で異常終了の記録を残さない](0021-crash-records.md) | 採用 |
+| 0022 | [サンドボックスの中のアプリには変換だけを提供する](0022-sandboxed-hosts.md) | 採用 |
+| 0023 | [候補の選択に入力欄の種類を添える](0023-selection-privacy.md) | 採用 |
+| 0024 | [Windows の学習の除外を、更新で変わるパスにも効かせる](0024-windows-learning-exclusions.md) | 採用 |

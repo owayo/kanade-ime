@@ -16,6 +16,8 @@ mod generated {
     include!("generated/kanade.rs");
 }
 pub use generated::*;
+#[cfg(any(windows, test))]
+mod app;
 pub mod diagnostics;
 pub mod frontend;
 #[cfg(unix)]
@@ -24,7 +26,8 @@ pub mod unix;
 pub mod windows;
 
 /// The newest version supported by this peer.
-pub const CURRENT_VERSION: u32 = CONVERSION_KEYS_VERSION;
+pub const CURRENT_VERSION: u32 = SELECT_PRIVACY_VERSION;
+pub const SELECT_PRIVACY_VERSION: u32 = 8;
 pub const CONVERSION_KEYS_VERSION: u32 = 7;
 pub const RESTORE_CURSOR_VERSION: u32 = 6;
 pub const LIVE_VERSION: u32 = 5;
@@ -215,6 +218,23 @@ impl CandidatePage {
     }
 }
 
+impl Privacy {
+    /// The stricter of the two. What either rules out stays ruled out.
+    pub fn stricter(self, other: Self) -> Self {
+        let rank = |privacy| match privacy {
+            Self::Normal => 0,
+            Self::Unknown => 1,
+            Self::Private => 2,
+            Self::Password => 3,
+        };
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
 /// Known applications learn by default, unless explicitly excluded. An absent
 /// or malformed identity never upgrades an unknown input context to normal.
 pub fn learning_app_allowed(app: &str, excluded: &[String]) -> bool {
@@ -222,13 +242,21 @@ pub fn learning_app_allowed(app: &str, excluded: &[String]) -> bool {
         && app.len() <= MAX_APP_BYTES
         && app.trim() == app
         && !app.chars().any(char::is_control)
-        && !excluded.iter().any(|value| {
-            if cfg!(windows) {
-                value.eq_ignore_ascii_case(app)
-            } else {
-                value == app
-            }
-        })
+        && !learning_app_excluded(app, excluded)
+}
+/// Whether one of the exclusions names this application. On Windows, where an
+/// application is the path of its program, an exclusion outlives an update
+/// that moves the program; see `app::names`. An application whose name cannot
+/// be told may be any of them.
+pub fn learning_app_excluded(app: &str, excluded: &[String]) -> bool {
+    if app.is_empty() {
+        return !excluded.is_empty();
+    }
+    #[cfg(windows)]
+    let names = app::names;
+    #[cfg(not(windows))]
+    let names = |entry: &str, app: &str| entry == app;
+    excluded.iter().any(|entry| names(entry, app))
 }
 
 impl Hello {
@@ -420,6 +448,7 @@ mod tests {
         assert_eq!(offer(1, 5), Some(LIVE_VERSION));
         assert_eq!(offer(1, 6), Some(RESTORE_CURSOR_VERSION));
         assert_eq!(offer(1, 7), Some(CONVERSION_KEYS_VERSION));
+        assert_eq!(offer(1, 8), Some(SELECT_PRIVACY_VERSION));
         assert_eq!(offer(2, 9), Some(CURRENT_VERSION));
         assert_eq!(offer(CURRENT_VERSION + 1, CURRENT_VERSION + 2), None);
         assert_eq!(offer(2, 1), None);

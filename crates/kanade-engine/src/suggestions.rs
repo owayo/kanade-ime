@@ -76,7 +76,7 @@ impl<C: ConversionEngine> Engine<C> {
         let applied = self.input.suggestions;
         session.version >= SUGGESTION_VERSION
             && session.privacy == Privacy::Normal
-            && self.settings.learning_allowed(&session.app)
+            && session.origin.may_learn(&session.app, &self.settings)
             && (applied.history || applied.dictionary)
             // A settings change can wait for the current composition's ACK. An
             // old list may include a source that the user has just switched off.

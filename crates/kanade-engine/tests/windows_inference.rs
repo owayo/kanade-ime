@@ -22,7 +22,9 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use windows_support::{Engine, MemoryLimit, children, terminate, troubled, wait_until};
+use windows_support::{
+    Engine, MemoryLimit, children, leaves_crash_records, terminate, troubled, wait_until,
+};
 
 const INFERENCE: &str = "kanade-llm-worker.exe";
 /// More than the runtime takes to load the model, and less than the worker
@@ -163,7 +165,11 @@ fn an_inference_worker_without_memory_is_recorded_and_waited_for_and_conversion_
         "no-memory",
         |data| installed(data, &model, &worker),
         |command| {
-            command.env("KANADE_LLM_WORKER", &worker);
+            use std::os::windows::process::CommandExt;
+            // CREATE_DEFAULT_ERROR_MODE, which a program gets at sign-in.
+            command
+                .env("KANADE_LLM_WORKER", &worker)
+                .creation_flags(0x0400_0000);
         },
     );
     let inference = || -> Vec<String> {
@@ -201,6 +207,8 @@ fn an_inference_worker_without_memory_is_recorded_and_waited_for_and_conversion_
     let [served] = children(engine.id(), INFERENCE)[..] else {
         panic!("expected one inference worker");
     };
+    // A crash record would hold the text it is given to score.
+    assert!(!leaves_crash_records(served));
     assert!(children(served, "conhost.exe").is_empty());
     assert_eq!(windows_support::console_windows(&[served]), 0);
     terminate(served);
@@ -298,6 +306,34 @@ fn an_inference_worker_without_memory_is_recorded_and_waited_for_and_conversion_
     assert_eq!(events.iter().filter(other).count(), 0, "{events:?}");
     let engines = |event: &&String| *event == "engine-started";
     assert_eq!(events.iter().filter(engines).count(), 1, "{events:?}");
+}
+
+/// The engine hands its own mode down to the worker. The worker does not rely
+/// on that: whoever starts it, it leaves no record of what it scores.
+#[test]
+#[ignore = "requires the inference worker (KANADE_LLM_WORKER)"]
+fn an_inference_worker_on_its_own_leaves_no_crash_record() {
+    use std::{
+        io::Read,
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+    };
+    let mut worker = Command::new(required("KANADE_LLM_WORKER"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        // CREATE_NO_WINDOW and CREATE_DEFAULT_ERROR_MODE.
+        .creation_flags(0x0800_0000 | 0x0400_0000)
+        .spawn()
+        .unwrap();
+    // It has greeted, and now waits for a request.
+    let mut greeting = [0; 1];
+    let output = worker.stdout.as_mut().unwrap();
+    output.read_exact(&mut greeting).unwrap();
+    let recorded = leaves_crash_records(worker.id());
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+    assert!(!recorded);
 }
 
 /// The runtime takes its memory through the C library and checks little of

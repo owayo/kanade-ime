@@ -586,8 +586,12 @@ impl Administration {
         };
         let (ack, done) = mpsc::sync_channel(1);
         let projects = change.as_ref().map(|(_, catalog)| catalog.clone());
-        tx.send(Work::Configure(settings.clone(), projects, ack))
-            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        tx.send(Work::Configure(
+            settings.clone().follow_links(),
+            projects,
+            ack,
+        ))
+        .map_err(|_| io::ErrorKind::BrokenPipe)?;
         self.llm.set_enabled(settings.llm);
         *current = Settings {
             config: settings,

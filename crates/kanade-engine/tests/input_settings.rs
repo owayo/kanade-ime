@@ -363,7 +363,8 @@ fn a_click_disables_learning_before_selection_after_another_session_typed() {
         let conversion = f.press(&mut peer, special(SpecialKey::Space));
         let handle = conversion.candidates.unwrap().items[1].handle;
         if privacy == Privacy::Normal {
-            // The page predates the exclusion. A click carries no new context.
+            // The frontend still reports the old policy. The engine must
+            // enforce the exclusion even for a click on an existing page.
             f.engine.configure(Config {
                 learning_excluded_apps: vec![APP.into()],
                 ..Default::default()
@@ -378,6 +379,7 @@ fn a_click_disables_learning_before_selection_after_another_session_typed() {
                 event_seq: peer.seq + 1,
                 handle,
                 submit: true,
+                privacy: peer.context.privacy,
             })),
         };
         let response = f.engine.handle(peer.connection, click).unwrap().unwrap();

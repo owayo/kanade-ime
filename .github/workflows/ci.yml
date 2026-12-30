@@ -194,6 +194,11 @@ jobs:
       - name: Test the Windows engine process with the pinned worker
         if: runner.os == 'Windows'
         run: cargo test --locked -p kanade-engine --test windows_pipe --test windows_supervisor --test windows_sandbox -- --ignored --test-threads 1
+      - name: Test that the inference worker leaves no crash record
+        if: runner.os == 'Windows'
+        env:
+          KANADE_LLM_WORKER: ${{ github.workspace }}/target/${{ matrix.target }}/release/kanade-llm-worker.exe
+        run: cargo test --locked -p kanade-engine --test windows_inference -- --ignored an_inference_worker_on_its_own
       - name: Test physical keypad input through TSF and the pinned worker
         if: runner.os == 'Windows'
         run: |

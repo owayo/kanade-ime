@@ -870,7 +870,7 @@ impl Pending {
             && session.snapshot.converting
             && session.privacy == Privacy::Normal
             && settings.llm
-            && settings.learning_allowed(&session.app)
+            && session.origin.may_learn(&session.app, settings)
             && (self.year.is_none() || settings.calculated_dates)
     }
 

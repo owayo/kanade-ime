@@ -325,7 +325,7 @@ fn failed_preview_ack_reports_disconnect_and_holds_the_reading_without_replay() 
     assert!(doc.recovered.is_empty());
 
     // The native document may have shown these handles before the ACK failed.
-    assert!(client.select(page(2).items[0].handle.unwrap(), &mut doc));
+    assert!(client.select(page(2).items[0].handle.unwrap(), Privacy::Normal, &mut doc));
     assert_eq!(
         client.poll_with_preview(&page(1), &mut doc).unwrap(),
         PreviewPoll::Ignored
@@ -371,7 +371,7 @@ fn acknowledged_preview_allows_selection_at_the_new_revision() {
     assert_eq!(calls.borrow().notifications.len(), 2);
     let handle = next.items[0].handle.unwrap();
     assert_eq!(handle.candidate_revision, 2);
-    assert!(client.select(handle, &mut doc));
+    assert!(client.select(handle, Privacy::Normal, &mut doc));
     assert_eq!(doc.edits, 3);
     assert!(matches!(
         &calls.borrow().exchanges[3].body,

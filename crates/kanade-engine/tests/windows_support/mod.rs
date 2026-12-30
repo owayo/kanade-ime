@@ -58,7 +58,15 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn NtSuspendProcess(process: Handle) -> i32;
     fn NtResumeProcess(process: Handle) -> i32;
+    fn NtQueryInformationProcess(
+        process: Handle,
+        class: u32,
+        information: *mut c_void,
+        length: u32,
+        returned: *mut u32,
+    ) -> i32;
 }
+const QUERY_INFORMATION: u32 = 0x0400;
 const SUSPEND_RESUME: u32 = 0x0800;
 const TERMINATE: u32 = 0x0001;
 const SET_QUOTA: u32 = 0x0100;
@@ -192,6 +200,20 @@ pub fn console_windows(processes: &[u32]) -> usize {
     unsafe { EnumWindows(visit, (&raw mut search) as isize) };
     search.found
 }
+/// Whether Windows records the process, its stacks included, when it ends
+/// abnormally.
+pub fn leaves_crash_records(process: u32) -> bool {
+    let handle = open(process, QUERY_INFORMATION);
+    let mut mode = 0u32;
+    // ProcessDefaultHardErrorMode
+    let status = unsafe {
+        NtQueryInformationProcess(handle, 12, (&raw mut mode).cast(), 4, std::ptr::null_mut())
+    };
+    unsafe { CloseHandle(handle) };
+    assert_eq!(status, 0);
+    // SEM_NOGPFAULTERRORBOX
+    mode & 0x0002 == 0
+}
 pub fn terminate(process: u32) {
     let handle = open(process, TERMINATE | SYNCHRONIZE);
     unsafe {
@@ -284,7 +306,10 @@ pub fn stand_in_binary() -> PathBuf {
 }
 /// An engine command on a private endpoint with its own data directory.
 pub fn engine_command(label: &str, data: &Path) -> Command {
-    let mut command = Command::new(engine_binary());
+    program_command(&engine_binary(), label, data)
+}
+fn program_command(program: &Path, label: &str, data: &Path) -> Command {
+    let mut command = Command::new(program);
     command
         .env("KANADE_INSTANCE", label)
         .env("KANADE_DATA_DIR", data)
@@ -316,8 +341,13 @@ impl Engine {
     }
     /// Starts the supervisor, which starts the engine as its child.
     pub fn start_supervised(name: &str) -> Self {
+        Self::start_supervised_with(name, |_| {})
+    }
+    /// The same with a command changed by `prepare`.
+    pub fn start_supervised_with(name: &str, prepare: impl FnOnce(&mut Command)) -> Self {
         let mut supervisor = Self::spawn_with(&label(name), |command| {
             command.arg("--supervise");
+            prepare(command);
         });
         supervisor.wait_for_start(1);
         supervisor
@@ -325,6 +355,17 @@ impl Engine {
     /// Starts with a command changed by `prepare`, and waits for it to serve.
     pub fn start_with(name: &str, prepare: impl FnOnce(&mut Command)) -> Self {
         let mut engine = Self::spawn_with(&label(name), prepare);
+        engine.wait_for_start(1);
+        engine
+    }
+    /// Starts a copy of the engine, whose neighbours are not those of the
+    /// build, with these settings.
+    pub fn start_copy(program: &Path, name: &str, settings: &str) -> Self {
+        let (label, data) = (label(name), tempfile::tempdir().unwrap());
+        std::fs::create_dir_all(data.path().join("kanade")).unwrap();
+        std::fs::write(data.path().join("kanade/settings.toml"), settings).unwrap();
+        let command = program_command(program, &label, data.path());
+        let mut engine = Self::spawn(command, &label, data);
         engine.wait_for_start(1);
         engine
     }
@@ -361,6 +402,9 @@ impl Engine {
     fn spawn_in(label: &str, data: tempfile::TempDir, prepare: impl FnOnce(&mut Command)) -> Self {
         let mut command = engine_command(label, data.path());
         prepare(&mut command);
+        Self::spawn(command, label, data)
+    }
+    fn spawn(mut command: Command, label: &str, data: tempfile::TempDir) -> Self {
         Self {
             child: command.spawn().unwrap(),
             endpoint: kanade_ipc::windows::instance_endpoint(label).unwrap(),

@@ -3,6 +3,8 @@ use anyhow::{Context, Result, bail};
 use kanade_engine::config::{Config, SettingsFields, SettingsQuery};
 use kanade_ipc::{self as ipc, manage::Action, *};
 use std::time::Duration;
+#[cfg(windows)]
+pub mod chosen_program;
 #[cfg(any(test, all(feature = "native", any(windows, target_os = "macos"))))]
 mod edit_buffer;
 pub mod models;
