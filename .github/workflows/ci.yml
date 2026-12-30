@@ -1,8 +1,19 @@
 name: CI
 on:
   push:
+    # Both stable and preview releases require a push run for the exact SHA.
     branches: [main]
   pull_request:
+    branches: [main]
+    paths:
+      - '**'
+      - '!README.md'
+      - '!README.*.md'
+      - '!docs/**'
+      # The DMG, installers and published model use these files.
+      - 'docs/distribution.md'
+      - 'docs/third-party.md'
+      - 'docs/tsumugi-license.md'
   workflow_dispatch:
 permissions:
   contents: read

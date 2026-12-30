@@ -69,6 +69,8 @@ make ci      # CI と同じ検査 (書き換えない)
 
 通常の CI では、Windows と macOS で設定画面と推論ワーカーの単体テストも実行します。推論モデルは不要です。macOS では固定版の Mozc ワーカーと辞書を用意し、訂正学習が編集の成功後にだけ残ることも確認します。対象のテストが 0 件なら検査は失敗します。
 
+`main` 宛てのプルリクエストで、ルートの README と `docs/` だけを変更した場合は通常の CI を省きます。ただし、配布物に使う `docs/distribution.md`、`docs/third-party.md`、`docs/tsumugi-license.md` のどれかが変われば実行します。`main` への push では文書だけの変更でも実行します。[正式版とプレビュー版の公開](distribution.md#インストーラーの公開)には、公開元のコミットで push 時の CI が成功している必要があります。
+
 | 手元で実行するコマンド | 初回 | 再実行 |
 |---|---:|---:|
 | `mise exec -- python .github/scripts/feature_tests.py settings` | 353 秒 | 5.5 秒 |

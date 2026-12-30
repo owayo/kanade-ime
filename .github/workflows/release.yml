@@ -206,17 +206,25 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Next version: $VERSION (JST yy.m.counter)"
-      - name: Update version metadata and push atomically
+      - name: Apply and verify the new version, including on dry runs
+        if: inputs.resume_tag == ''
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          set -euo pipefail
+          updated=$(cargo xtask bump-version)
+          test "$updated" = "$VERSION"
+          cargo xtask version
+          cargo metadata --locked --no-deps --format-version 1 |
+            python3 .github/scripts/check_release_version.py "$VERSION"
+      - name: Commit the checked version and push atomically
         id: push
         if: ${{ !inputs.dry_run && inputs.resume_tag == '' }}
         env:
-          VERSION: ${{ steps.bump.outputs.version }}
           TAG: ${{ steps.bump.outputs.tag }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
-          test "$(cargo xtask bump-version)" = "$VERSION"
-          cargo xtask version
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add Cargo.toml Cargo.lock packaging/macos/Info.plist packaging/macos/Settings.plist
