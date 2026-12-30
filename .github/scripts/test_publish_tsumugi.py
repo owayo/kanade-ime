@@ -57,6 +57,10 @@ class PublicationTests(unittest.TestCase):
         card = (self.dest / "README.md").read_text(encoding="utf8")
         for value in (TAG, MODEL["version"], MODEL["sha256"], "license: other"):
             self.assertIn(value, card)
+        files = "https://huggingface.co/owayo/Tsumugi/blob/main"
+        self.assertIn(f"license_link: {files}/LICENSE\n", card)
+        for filename in ("LICENSE", "NOTICE.md", "SHA256SUMS"):
+            self.assertIn(f"]({files}/{filename})", card)
         self.assertEqual(
             (self.dest / "SHA256SUMS").read_bytes(),
             f"{MODEL['sha256']}  tsumugi.gguf\n".encode(),

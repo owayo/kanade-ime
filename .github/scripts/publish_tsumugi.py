@@ -34,11 +34,12 @@ def release_tag(release, expected):
 def model_card(model, tag):
     """Describe the model separately from the installer version."""
     url = f"https://github.com/{REPO}"
+    files = "https://huggingface.co/owayo/Tsumugi/blob/main"
     return f"""---
 language: ja
 license: other
 license_name: kanade-model-1.0
-license_link: LICENSE
+license_link: {files}/LICENSE
 inference: false
 tags:
 - gguf
@@ -72,11 +73,11 @@ Kanade は登録済みの重みだけを読み込みます。モデルだけを�
 
 ## 利用条件
 
-重みには [Kanade モデルライセンス 1.0](LICENSE) が適用されます。
+重みには [Kanade モデルライセンス 1.0]({files}/LICENSE) が適用されます。
 個人の非業務・非収益利用と非営利の学術研究・教育、公式 Kanade での業務利用が認められます。
 公式 Kanade 以外での業務利用・収益利用には制限があります。取得・再配布の前に全文をお読みください。
 
-[学習に使った資料の出典と利用条件](NOTICE.md) · [チェックサム](SHA256SUMS)
+[学習に使った資料の出典と利用条件]({files}/NOTICE.md) · [チェックサム]({files}/SHA256SUMS)
 """
 
 
