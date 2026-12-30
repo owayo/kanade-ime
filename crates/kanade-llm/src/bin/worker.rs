@@ -573,6 +573,36 @@ mod llama {
             self.sequences[index] = sequence;
             self.wanted[index] = wanted as i8;
         }
+        /// Sequence zero holds the shared prompt. Each candidate starts at
+        /// the same position, but its logits occupy consecutive batch rows.
+        /// On overflow the caller can still use sequence zero unchanged.
+        fn pack_candidates(
+            &mut self,
+            base: usize,
+            cells: usize,
+            continuations: &[Option<Vec<i32>>],
+        ) -> Option<usize> {
+            if continuations.len() > limits::CANDIDATES || continuations.len() >= SEQUENCES as usize
+            {
+                return None;
+            }
+            let mut entries = 0;
+            for (index, tokens) in continuations.iter().enumerate() {
+                let Some(tokens) = tokens else { continue };
+                if !(1..limits::CONTINUATION_TOKENS).contains(&tokens.len())
+                    || base + tokens.len() > limits::CONTEXT_TOKENS as usize
+                    || entries + tokens.len() > self.tokens.len()
+                    || base + entries + tokens.len() > cells
+                {
+                    return None;
+                }
+                for (position, &token) in tokens.iter().enumerate() {
+                    self.set(entries, token, base + position, index as i32 + 1, true);
+                    entries += 1;
+                }
+            }
+            Some(entries)
+        }
         /// The first `entries` tokens as the runtime reads them. What is
         /// returned points into this batch and is for the call that follows.
         fn first(&mut self, entries: usize) -> sys::llama_batch {
@@ -728,6 +758,10 @@ mod llama {
                 {
                     return Err(Fault::ModelRejected);
                 }
+                // Decoding the character prior is expensive even on an idle CPU.
+                // Measure model and context setup only, but start any backoff
+                // when the worker is ready to score.
+                let setup = started.elapsed();
                 let key = c"tsumugi.char_prior.v1".as_ptr();
                 // SAFETY: the model is live and the first call only queries the length.
                 let size = sys::llama_model_meta_val_str(model, key, ptr::null_mut(), 0);
@@ -756,7 +790,7 @@ mod llama {
                 {
                     runtime.dot = Some((dot, preview.dot));
                 }
-                if let Some(n) = runtime.backoff.loaded(started, Instant::now()) {
+                if let Some(n) = runtime.backoff.loaded(setup, Instant::now()) {
                     runtime.set_threads(n);
                 }
                 Ok(runtime)
@@ -908,6 +942,15 @@ mod llama {
             self.decode(conditioning, 0, false)?;
             let first = self.log_probabilities(-1)?;
             let mut scores = vec![None; continuations.len()];
+            // SAFETY: the live context owns the unified KV buffer.
+            let cells = unsafe { sys::llama_n_ctx(self.context) } as usize;
+            if let Some(entries) = self.batch.pack_candidates(base, cells, continuations) {
+                if entries > 0 {
+                    self.score_batch(continuations, entries, &first, &mut scores)?;
+                }
+                return Ok((scores, evaluated + entries as u32));
+            }
+
             let mut groups = std::collections::BTreeMap::<i32, Vec<(usize, &[i32])>>::new();
             for (i, tokens) in continuations.iter().enumerate() {
                 if let Some(t) = tokens
@@ -946,27 +989,67 @@ mod llama {
                 let shared = if common >= 2 { common } else { 0 };
                 for &(i, tokens) in group {
                     let tail = &tokens[shared..];
-                    let end = self.end;
-                    let mut total = prefix_sum;
-                    if tail.is_empty() {
-                        total += branch[end as usize] as f64;
-                    } else {
+                    if !tail.is_empty() {
                         self.trim(base + shared)?;
                         self.decode(tail, base + shared, true)?;
                         evaluated += tail.len() as u32;
-                        total += branch[tail[0] as usize] as f64;
-                        for (j, t) in tail[1..].iter().chain(std::iter::once(&end)).enumerate() {
-                            total += self.log_probability(j as i32, *t)? as f64;
-                        }
                     }
-                    let total = total as f32;
-                    if !total.is_finite() || total > 0.0 {
-                        return Err(Fault::Internal);
-                    }
-                    scores[i] = Some(total);
+                    scores[i] = Some(self.score_tail(branch, prefix_sum, tail, 0)?);
                 }
             }
             Ok((scores, evaluated))
+        }
+        fn score_batch(
+            &mut self,
+            continuations: &[Option<Vec<i32>>],
+            entries: usize,
+            first: &[f32],
+            scores: &mut [Option<f32>],
+        ) -> Result<(), Fault> {
+            for (index, tokens) in continuations.iter().enumerate() {
+                if tokens.is_some() {
+                    // SAFETY: pack_candidates checked the sequence bound.
+                    // Unified KV shares the prompt cells until close().
+                    unsafe {
+                        sys::llama_memory_seq_cp(
+                            sys::llama_get_memory(self.context),
+                            0,
+                            index as i32 + 1,
+                            -1,
+                            -1,
+                        );
+                    }
+                }
+            }
+            self.decode_batch(entries, false)?;
+            let mut offset = 0;
+            for (score, tokens) in scores.iter_mut().zip(continuations) {
+                if let Some(tokens) = tokens {
+                    *score = Some(self.score_tail(first, 0.0, tokens, offset)?);
+                    offset += tokens.len();
+                }
+            }
+            Ok(())
+        }
+        /// The prompt or shared prefix predicts the first token. The last
+        /// row of this candidate predicts END, even for a single token.
+        fn score_tail(
+            &mut self,
+            branch: &[f32],
+            mut total: f64,
+            tail: &[i32],
+            offset: usize,
+        ) -> Result<f32, Fault> {
+            let end = self.end;
+            if let Some((&head, rest)) = tail.split_first() {
+                total += branch[head as usize] as f64;
+                for (j, &token) in rest.iter().chain(std::iter::once(&end)).enumerate() {
+                    total += self.log_probability((offset + j) as i32, token)? as f64;
+                }
+            } else {
+                total += branch[end as usize] as f64;
+            }
+            checked_score(total)
         }
         fn trim(&mut self, position: usize) -> Result<(), Fault> {
             // SAFETY: the context owns its KV memory. Sequence zero is the sole active sequence.
@@ -1010,7 +1093,7 @@ mod llama {
             }
             let batch = self.batch.first(entries);
             let start = Instant::now();
-            // SAFETY: both callers initialized the first `entries` in the
+            // SAFETY: all callers initialized the first `entries` in the
             // owned arrays and checked that they fit.
             let result = unsafe { sys::llama_decode(self.context, batch) };
             if let Some(threads) = self.backoff.observe(start, Instant::now(), entries) {
@@ -1099,6 +1182,13 @@ mod llama {
             self.free.push(sequence);
         }
     }
+    fn checked_score(total: f64) -> Result<f32, Fault> {
+        let score = total as f32;
+        if !score.is_finite() || score > 0.0 {
+            return Err(Fault::Internal);
+        }
+        Ok(score)
+    }
     fn log_sum_exp(logits: &[f32]) -> f64 {
         let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
         max + logits
@@ -1116,5 +1206,43 @@ mod llama {
             *slot = byte as c_char;
         }
         true
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn candidates_share_one_batch_with_independent_positions() {
+            let mut batch = Batch::new(limits::CONTEXT_TOKENS as usize);
+            let continuations = [Some(vec![5, 6]), None, Some(vec![5]), Some(vec![7, 8, 9])];
+            assert_eq!(batch.pack_candidates(20, 26, &continuations), Some(6));
+            assert_eq!(&batch.tokens[..6], &[5, 6, 5, 7, 8, 9]);
+            assert_eq!(&batch.positions[..6], &[20, 21, 20, 20, 21, 22]);
+            assert_eq!(&batch.sequences[..6], &[1, 1, 3, 4, 4, 4]);
+            assert_eq!(&batch.wanted[..6], &[1; 6]);
+            assert_eq!(batch.pack_candidates(20, 25, &continuations), None);
+            assert_eq!(batch.pack_candidates(20, 25, &[None, None]), Some(0));
+        }
+
+        #[test]
+        fn batch_limits_never_truncate_a_candidate() {
+            let mut batch = Batch::new(limits::CONTEXT_TOKENS as usize);
+            let mut candidates = vec![Some(vec![1; 35]); limits::CANDIDATES];
+            candidates[0] = Some(vec![1; 40]);
+            assert_eq!(batch.pack_candidates(192, 512, &candidates), Some(320));
+            candidates[0] = Some(vec![1; 41]);
+            assert_eq!(batch.pack_candidates(192, 1024, &candidates), None);
+            let too_many = vec![Some(vec![1]); limits::CANDIDATES + 1];
+            assert_eq!(batch.pack_candidates(1, 1024, &too_many), None);
+        }
+
+        #[test]
+        fn invalid_score_refuses_the_request() {
+            for score in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY, -f64::MAX, 0.5] {
+                assert_eq!(checked_score(score), Err(Fault::Internal));
+            }
+            assert_eq!(checked_score(-3.0), Ok(-3.0));
+        }
     }
 }

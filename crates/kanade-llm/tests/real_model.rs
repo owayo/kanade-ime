@@ -86,6 +86,70 @@ fn qualification_measures_the_real_runtime_and_model() {
     );
 }
 
+/// Force the sequential path with extra spellings, leaving the conditioning,
+/// the spellings under test and the end token identical in both requests.
+#[test]
+#[ignore = "needs KANADE_LLM_MODEL and the worker built with --features llama"]
+fn batched_candidates_match_sequential_scores_and_order() {
+    let mut worker = Worker::spawn(Path::new(WORKER)).unwrap();
+    // Compare grouping at a fixed thread count, independent of startup backoff.
+    worker.load(&model_path(), model(), 1).unwrap();
+    let timeout = Duration::from_secs(5);
+    let mut sample = job("明日は市民ホールで有名な作家の");
+    sample
+        .candidates
+        .extend(["口演", "好演", "こうえん", "高円", "コウエン"].map(String::from));
+    assert_eq!(sample.candidates.len(), limits::CANDIDATES);
+    let batched: Vec<_> = worker
+        .score(&sample, limits::BUDGET_MS, timeout)
+        .unwrap()
+        .into_iter()
+        .map(Option::unwrap)
+        .collect();
+
+    // Six long, distinct spellings exceed the batch limit together, while
+    // each is short enough to be scored. Verify this with the actual tokenizer.
+    let padding: Vec<_> = (0..6)
+        .map(|i| format!("{}{i}", model().profile.oversize.repeat(26)))
+        .collect();
+    let padded: Vec<_> = padding
+        .iter()
+        .map(|s| format!("{s}{}", sample.suffix))
+        .collect();
+    let tokens = worker.tokenize(&padded, timeout).unwrap();
+    let count: usize = tokens
+        .iter()
+        .map(|t| {
+            let len = t.as_ref().unwrap().len();
+            assert!((1..limits::CONTINUATION_TOKENS).contains(&len));
+            len
+        })
+        .sum();
+    assert!(count > limits::CONTEXT_TOKENS as usize, "{count} tokens");
+    let mut sequential = Vec::new();
+    for chunk in sample.candidates.chunks(limits::CANDIDATES - padding.len()) {
+        let reference = Job {
+            candidates: chunk.iter().chain(&padding).cloned().collect(),
+            ..sample.clone()
+        };
+        let scores = worker
+            .score(&reference, limits::BUDGET_MS, timeout)
+            .unwrap();
+        assert!(scores.iter().all(|s| s.is_some_and(f32::is_finite)));
+        sequential.extend(scores.into_iter().take(chunk.len()).map(Option::unwrap));
+    }
+    assert_eq!(batched.len(), sequential.len());
+    for (a, b) in batched.iter().zip(&sequential) {
+        assert!((a - b).abs() <= 0.02, "{a} {b}");
+    }
+    let order = |scores: &[f32]| {
+        let mut indices: Vec<_> = (0..scores.len()).collect();
+        indices.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+        indices
+    };
+    assert_eq!(order(&batched), order(&sequential));
+}
+
 /// A search decodes what its texts share once. Every text it returns must
 /// have the score that scoring the same texts whole gives them.
 #[test]
