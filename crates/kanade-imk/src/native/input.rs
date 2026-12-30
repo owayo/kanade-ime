@@ -176,7 +176,7 @@ mod tests {
             self.row = reply
                 .candidates
                 .as_ref()
-                .and_then(|page| page.items[0].handle);
+                .and_then(|page| page.items.first()?.handle);
             if let Some(commit) = &reply.commit {
                 self.commits.push(commit.value.clone());
             }
@@ -224,6 +224,7 @@ mod tests {
         enum Edit {
             Key,
             Live,
+            LiveScored,
             Sentence,
             Restore,
             Enter,
@@ -231,13 +232,14 @@ mod tests {
         for edit in [
             Edit::Key,
             Edit::Live,
+            Edit::LiveScored,
             Edit::Sentence,
             Edit::Restore,
             Edit::Enter,
         ] {
             let mut next = reply(2, "かな", None);
             next.preedit.as_mut().unwrap().segments[0].value = "仮名".into();
-            if matches!(edit, Edit::Live) {
+            if matches!(edit, Edit::Live | Edit::LiveScored) {
                 next.candidates = None;
             }
             let held = matches!(edit, Edit::Restore | Edit::Enter);
@@ -254,12 +256,19 @@ mod tests {
             };
             match edit {
                 Edit::Key => assert!(view.dispatch(&mut client, key(SpecialKey::Space))),
-                Edit::Live | Edit::Sentence => {
+                Edit::Live | Edit::LiveScored | Edit::Sentence => {
+                    // Only an explicit conversion polls with visible rows.
+                    // Both live edits leave the list closed.
+                    let current = if matches!(edit, Edit::Sentence) {
+                        reply(1, "かな", None).candidates.unwrap()
+                    } else {
+                        CandidatePage::default()
+                    };
                     let page = CandidatePage {
                         candidate_revision: 1,
                         live_delay_ms: if matches!(edit, Edit::Live) { 100 } else { 0 },
-                        refinement_pending: matches!(edit, Edit::Sentence),
-                        ..Default::default()
+                        refinement_pending: !matches!(edit, Edit::Live),
+                        ..current
                     };
                     assert!(client.poll_with_preview(&page, &mut view).is_err());
                 }
