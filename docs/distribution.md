@@ -1,6 +1,6 @@
 # 配布とインストール
 
-配布先はGitHub Releasesです。Apple Silicon Mac向けの正式版は通常、未署名・未公証のPKGです。公証付きで公開する版には、署名・公証済みのDMGを添付します。プレビュー版は未署名・未公証のPKGです。Windows x64向けのEXEは、32bitアプリ向け入力DLLを含むMSIを内包します。Windowsの署名状態は各Releaseの本文で確認できます。Linux、Intel Mac、Windows ARM64のインストーラーは作りません。
+インストーラーは GitHub Releases で配布します。Apple Silicon Mac向けの正式版は通常、未署名・未公証のPKGです。公証付きで公開する版には、署名・公証済みのDMGを添付します。プレビュー版は未署名・未公証のPKGです。Windows x64向けのEXEは、32bitアプリ向け入力DLLを含むMSIを内包します。Windowsの署名状態は各Releaseの本文で確認できます。Linux、Intel Mac、Windows ARM64のインストーラーは作りません。
 
 検証状況は[実装状況](https://github.com/owayo/kanade-ime/blob/main/docs/status.md)を確認してください。署名・公証とネイティブ入力の検証は、コンパイルとは別に行います。
 
@@ -127,6 +127,19 @@ WindowsはMSIの登録失敗の取り消しと、EXE経由の新規インスト�
 インストーラーは変形せずジョブ間で受け渡します。公開前に、インストーラーと同梱モデルの対象名・件数・通常ファイルであることを確認し、`SHA256SUMS-<バージョン>.txt`を作成します。公開後の照合対象は、名前、サイズ、状態とGitHubが返すSHA-256です。公開したインストーラーと`SHA256SUMS-<バージョン>.txt`は差し替えません。Release に後から足すのは、次の版で同梱するモデルの写しだけです。
 
 Homebrewとwingetの更新ジョブはありません。
+
+### Hugging Face への同期
+
+`main` で正式版の公開に成功すると、Release の `publish-tsumugi` ジョブが [owayo/Tsumugi](https://huggingface.co/owayo/Tsumugi) を更新します。対象は最新の正式版です。プレビュー版と下書きは公開しません。タグの `locks/llm.lock.toml` とサイズ・SHA-256 が一致する GGUF に、モデルカード、[利用条件](tsumugi-license.md)、出典、チェックサムを添えます。同期後に公開先の5ファイルを照合します。
+
+同期だけをやり直すには、Actions の Release で `main` を選び、`channel` を `model-only` にして `resume_tag` を空欄にします。新しいタグやインストーラーは作りません。次の1行目で取得と照合までを試し、成功後に2行目で公開できます。
+
+```bash
+gh workflow run release.yml --ref main -f channel=model-only -f dry_run=true
+gh workflow run release.yml --ref main -f channel=model-only -f dry_run=false
+```
+
+認証には [Hugging Face の Trusted Publishers](https://huggingface.co/docs/hub/trusted-publishers) を使います。モデルの設定で GitHub のリポジトリを `owayo/kanade-ime`、参照を `refs/heads/main`、ワークフローを `.github/workflows/release.yml` に限定します。長期トークンを GitHub に登録する必要はありません。
 
 ### タグ作成後に失敗した正式版を再開する
 

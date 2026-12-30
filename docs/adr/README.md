@@ -19,3 +19,4 @@
 | 0015 | [macOS の更新はエンジンの応答を確認するまで復元可能にする](0015-macos-update.md) | 採用 |
 | 0016 | [プロジェクト辞書の自動反映と管理操作を CLI から使えるようにする](0016-project-cli.md) | 採用 |
 | 0017 | [Windows で未確定の文字がある間だけページ送りと変換・無変換を扱う](0017-conversion-keys.md) | 採用 |
+| 0018 | [正式版に同梱した Tsumugi を Hugging Face でも配布する](0018-tsumugi-hub.md) | 採用 |
