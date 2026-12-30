@@ -1,6 +1,7 @@
 name: CI
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 permissions:
@@ -160,6 +161,11 @@ jobs:
         run: python .github/scripts/feature_tests.py settings
       - name: Test the inference worker without a model
         run: python .github/scripts/feature_tests.py inference
+      - name: Qualify the installer model with the Windows CPU worker
+        if: runner.os == 'Windows'
+        env:
+          KANADE_LLM_MODEL: ${{ github.workspace }}/artifacts/models/tsumugi.gguf
+        run: cargo test --release --locked --target ${{ matrix.target }} -p kanade-llm --features llama --test real_model -- --ignored --test-threads 1
       - name: Build the Windows native frontends
         if: runner.os == 'Windows'
         run: cargo build --release --locked --target ${{ matrix.target }} -p kanade-engine -p kanade-ui -p kanade-tip -p kanade-llm -p kanade-indexer --features kanade-ui/native,kanade-llm/llama

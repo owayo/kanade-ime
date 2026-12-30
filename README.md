@@ -21,6 +21,11 @@
   <a href="https://github.com/owayo/kanade-ime/releases/latest"><img src="https://img.shields.io/github/v/release/owayo/kanade-ime" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/owayo/kanade-ime" alt="License"></a>
 </p>
+
+<p align="center">
+  <a href="README.md">日本語</a> |
+  <a href="README.en.md">English</a>
+</p>
 <!-- standard:badges:end -->
 
 ---
@@ -48,19 +53,17 @@ Kanade は Windows と macOS で使える日本語入力 IME です。自分で�
 
 `Space` を押すと、まず Mozc の候補が表示されます。ローカル AI を有効にすると、Tsumugi が読みとカーソル直前の最大40文字を手掛かりに、端末の CPU で候補を比較します。空の入力欄でも、「くるまにのります」や「ざっしにのります」と一文ずつ入力すると、文の前半を使って後半の表記を選びます。AI が選び直した候補には「文脈」と「AI」のバッジが付きます。
 
-Windows と Mac のインストーラーには **Tsumugi 26.12.100**（約2,806万パラメータ、GGUF ファイル 66.5 MB）が入っています。モデルを別途ダウンロードする必要はありません。正式版に同梱したモデルの重みとチェックサムは [Hugging Face](https://huggingface.co/owayo/Tsumugi) でも入手できます。
+このソースから作る Windows と Mac のインストーラーには **Tsumugi 26.12.101**（約2,806万パラメータ、66.5 MB）が入ります。Kanade と Tsumugi の版番号は別々に進みます。お使いの版の同梱モデルは [GitHub Releases](https://github.com/owayo/kanade-ime/releases) の本文で確認できます。モデルを別途ダウンロードする必要はありません。正式版に同梱したモデルの重みとチェックサムは [Hugging Face](https://huggingface.co/owayo/Tsumugi) でも入手できます。
 
 ### Tsumugi の有効・無効で、一発変換はどれだけ変わるか
 
-Windows の[開発版（#223）](https://github.com/owayo/kanade-ime/commit/d7e4fedd83c3f1531e67a6b68dc516bf2d422583)で、Tsumugi 26.12.100 の設定だけを切り替えました。同じ読みと文脈を入力し、`Space` を1回押して候補の更新が終わった時点で、全文が原文かあらかじめ認めた表記と一致すれば正解です。
+[Windows 開発版](https://github.com/owayo/kanade-ime/commit/6c81ff2282e7dfaf27d3e7b82310bdfe628e8100) に Tsumugi 26.12.101 を登録し、AI 変換のオンとオフで同じ口語の合成例338件を比べました。`Space` を1回押し、候補の更新後に全文が許容した表記と一致した件数です。
 
 | 評価対象 | Tsumugi 無効 | Tsumugi 有効 |
 |---|---:|---:|
-| Wikipedia と青空文庫を中心とする6,600件 | 3,542件（53.67%） | 4,938件（74.82%） |
+| 口語338件（直前の文脈あり60件、なし278件） | 295件（87.28%） | 317件（93.79%） |
 
-有効にすると1,514件が新たに正解し、118件の正解を失いました。差し引き **1,396件増、21.15ポイントの上昇**です。6,600件のうち1,320件は開発時の調整にも使っています。
-
-Tsumugi を有効にしたまま [#223 の変更前後](docs/accuracy.md#入力欄の先頭から変換したときの比較)を比べた再測定では、どちらも4,938件が正解でした。
+有効にすると24件が新たに正解し、2件が不正解になりました。差し引き **22件増、6.51ポイントの上昇**です。口語の例には開発時に使ったものが含まれます。別の同音語テストでは、候補を固定した85問のうち、26.12.100 は81問、26.12.101 は85問で正しい表記を1位に選びました。[測定条件と比較](docs/accuracy.md#tsumugi-2612101-の実機検証)
 
 [Windows での変換精度と応答時間](docs/accuracy.md)・[モデルの仕様](docs/llm.md#tsumugi-model)・[学習に使った文章の出典](docs/third-party.md#tsumugi-training-data)
 

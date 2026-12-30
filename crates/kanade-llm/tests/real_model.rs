@@ -330,7 +330,7 @@ fn tsumugi_scores_match_the_training_implementation() {
             "",
             "を聞く",
             &["公園", "講演", "公演", "後援"],
-            &[3239521645, 3205055798, 3229501033, 3231749984],
+            &[3239501594, 3205065824, 3229449976, 3231768552],
         ),
         // A space in the context: mapped by the profile, as it was by the
         // engine before.
@@ -340,7 +340,7 @@ fn tsumugi_scores_match_the_training_implementation() {
             "",
             "で遊んだ",
             &["公園", "講演"],
-            &[3163324822, 3233806181],
+            &[3163362024, 3233671177],
         ),
         (
             "彼は",
@@ -348,7 +348,7 @@ fn tsumugi_scores_match_the_training_implementation() {
             "今日は",
             "を渡る",
             &["橋", "箸", "端"],
-            &[3201295510, 3223105088, 3236708066],
+            &[3172349807, 3236159758, 3231232167],
         ),
         (
             "",
@@ -356,7 +356,7 @@ fn tsumugi_scores_match_the_training_implementation() {
             "雑誌に",
             "",
             &["乗ります", "載ります"],
-            &[3239823455, 3114384908],
+            &[3239823478, 3114585586],
         ),
     ];
     let mut worker = Worker::spawn(Path::new(WORKER)).unwrap();
@@ -813,7 +813,10 @@ fn import_needs_consent_and_readiness_is_tied_to_every_identity() {
     // Editing a count, or re-declaring success for another build, is refused.
     let installed = |reason| (Lifecycle::Installed, reason);
     assert_eq!(
-        reason_after(&|v| v["evidence"]["measurement"]["ranking_top1"] = 85.into()),
+        reason_after(&|v| {
+            // A perfect score must still change when the report is edited.
+            v["evidence"]["measurement"]["ranking_top1"] = (measured.ranking_top1 ^ 1).into();
+        }),
         installed(Reason::ReportInvalid)
     );
     assert_eq!(

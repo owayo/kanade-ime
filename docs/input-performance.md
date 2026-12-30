@@ -75,7 +75,7 @@ Windows x64、Rust 1.100.1、Mozc 3.35.6354 の release ビルドを使った。
 
 別の日時に測定したため、この差から個別の修正の効果は推定できない。入力から実際の文書反映・描画までの時間は含まない。
 
-```sh
+```bash
 mise exec -- cargo xtask build-worker
 mise exec -- cargo run --release --locked -p kanade-eval -- bench
 mise exec -- cargo test --release --locked -p kanade-mozc --lib restore_tests -- --ignored --nocapture --test-threads=1
