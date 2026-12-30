@@ -51,6 +51,8 @@ Kanade keeps ordinary typing on your device. Diagnostic logs omit input, individ
 
 ### Bundled Tsumugi model
 
+Press `Space` to see Mozc’s candidates immediately. With AI conversion enabled, Tsumugi can use the beginning of the sentence to rank the rest, even in an empty field. Try くるまにのります and ざっしにのります as complete sentences. The 文脈 and AI badges mark choices that Tsumugi changed.
+
 Installers built from this source include Tsumugi 26.12.101 (28 million parameters, 66.5 MB). The app and model have independent versions. Check the [release notes](https://github.com/owayo/kanade-ime/releases) for the model in your installer. There is no separate download step. The latest stable model and its checksum are also on [Hugging Face](https://huggingface.co/owayo/Tsumugi).
 
 ### First conversion accuracy
@@ -82,6 +84,8 @@ Download the file for your system from **Assets** on the [latest GitHub release]
 | Windows (x86_64) | `kanade-ime-<version>-x86_64-pc-windows-msvc.exe` |
 <!-- standard:install:end -->
 
+If filenames omit the version, choose the EXE on Windows or the PKG or DMG on macOS. Before opening the installer, compare its SHA-256 digest with the entry in `SHA256SUMS-<version>.txt` or `SHA256SUMS` from the same release.
+
 ### Windows
 
 Install the [required runtimes](docs/distribution.md#windows), open the EXE and choose インストール. Check the release notes for signing status. Press `Win` + `Space` to select Kanade. If it is missing, sign out and back in and add it in Windows language settings.
@@ -110,7 +114,11 @@ Select Kanade in a text field, type `kurumaninorimasu`, press `Space` and confir
 | `F6` through `F10` | Change the character type |
 | Kanade の設定… in the Mac input menu | Open settings |
 
-Live conversion is off by default. Enable it under 入力・変換 → ライブ変換 to see a provisional conversion after three hiragana and a 300 ms pause. You can continue typing. You can select a candidate while the AI is scoring it.
+Live conversion is off by default. Enable it under 入力・変換 → ライブ変換 to see a provisional conversion after three hiragana and a 300 ms pause. Continue typing to extend the reading, or press `Enter` to confirm. You can change both the minimum length and the delay.
+
+You can choose a candidate while AI 評価中… is visible. AI 評価済み means scoring finished, even if the order stayed the same. If scoring fails or times out, the regular candidates remain available. If you see AI は設定が必要, open 入力・変換 to check what needs attention.
+
+When you choose and confirm a lower-ranked candidate, Kanade prioritizes it next time. Your latest choice comes first, followed by other choices in order of frequency. Accepting the first candidate with `Enter`, cancelling, or failing to commit an edit does not increase the count.
 
 ## Configuration
 

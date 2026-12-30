@@ -65,14 +65,14 @@ Kanade は Windows と macOS で使える日本語入力 IME です。自分で�
 
 有効にすると24件が新たに正解し、2件が不正解になりました。差し引き **22件増、6.51ポイントの上昇**です。口語の例には開発時に使ったものが含まれます。別の同音語テストでは、候補を固定した85問のうち、26.12.100 は81問、26.12.101 は85問で正しい表記を1位に選びました。[測定条件と比較](docs/accuracy.md#tsumugi-2612101-の実機検証)
 
-[Windows での変換精度と応答時間](docs/accuracy.md)・[モデルの仕様](docs/llm.md#tsumugi-model)・[学習に使った文章の出典](docs/third-party.md#tsumugi-training-data)
+[Windows での変換精度と応答時間](docs/accuracy.md)・[モデルの仕様](docs/llm.ja.md#tsumugi-の仕様)・[学習に使った文章の出典](docs/third-party.ja.md#tsumugi-の学習データ)
 
 ## 動作環境
 
 - **Windows x64** では、Microsoft Visual C++ 再頒布可能パッケージの x64 版と x86 版が必要です。32 ビットアプリ用の入力 DLL も同梱しています。
 - **Apple Silicon 搭載の Mac** では macOS 14 以降が必要です。
 
-Linux、Intel Mac、Windows ARM64 向けの配布物はありません。配布版の実機での確認状況は[実装状況と残作業](docs/status.md)にまとめています。
+Linux、Intel Mac、Windows ARM64 向けの配布物はありません。配布版の実機での確認状況は[実装状況と残作業](docs/status.ja.md)にまとめています。
 
 ## インストール
 
@@ -163,4 +163,4 @@ AI 変換を有効にしたまま Kanade を更新すると、モデルを再検
 [MIT](LICENSE)
 <!-- standard:license:end -->
 
-設定アプリのコードにはMITとApache-2.0を組み合わせた条件が適用されます。Mozc、依存コード、辞書の告知は[第三者のライセンス表示](docs/third-party.md)を参照してください。同梱の Tsumugi には別途[モデルの利用条件](docs/tsumugi-license.md)が適用されます。
+設定アプリのコードにはMITとApache-2.0を組み合わせた条件が適用されます。Mozc、依存コード、辞書の告知は[第三者のライセンス表示](docs/third-party.ja.md)を参照してください。同梱の Tsumugi には別途[モデルの利用条件](docs/tsumugi-license.md)が適用されます。
