@@ -581,14 +581,13 @@ pub enum Detail {
     /// One attempt to make a worker ready, and how long all of it took.
     /// `failure` is the step it stopped at and why. `attempt` counts the
     /// replacements tried for one failed worker; the engine's first worker
-    /// has none. `own_ms` is the part of the time that the engine itself
-    /// took, to read the artifact and to create the process. Nobody is
-    /// waited for in either, so no time limit bounds them, and a start that
-    /// was slow shows here whether a worker or this machine's disk was.
+    /// has none. `own_ms` holds the total verification time, the time within
+    /// it spent opening the executable, and the time to create the process.
+    /// None of these count against the worker's startup budget.
     Start {
         failure: Option<(Step, Outcome)>,
         elapsed_ms: u32,
-        own_ms: Option<(u32, u32)>,
+        own_ms: Option<(u32, u32, u32)>,
         attempt: Option<u32>,
     },
 }
@@ -615,7 +614,7 @@ impl Detail {
     }
     /// Adds to the record of a start what the engine itself took to read the
     /// artifact and to create the process. Any other record is left as it is.
-    pub fn with_own_work(self, verify: Duration, spawn: Duration) -> Self {
+    pub fn with_own_work(self, verify: Duration, verify_open: Duration, spawn: Duration) -> Self {
         match self {
             Self::Start {
                 failure,
@@ -625,7 +624,11 @@ impl Detail {
             } => Self::Start {
                 failure,
                 elapsed_ms,
-                own_ms: Some((milliseconds(verify), milliseconds(spawn))),
+                own_ms: Some((
+                    milliseconds(verify),
+                    milliseconds(verify_open),
+                    milliseconds(spawn),
+                )),
                 attempt,
             },
             other => other,
@@ -854,8 +857,11 @@ impl Line {
                     let _ = write!(line, " stage={} result={}", step.code(), outcome.code());
                 }
                 let _ = write!(line, " elapsed_ms={elapsed_ms}");
-                if let Some((verify, spawn)) = own_ms {
-                    let _ = write!(line, " verify_ms={verify} spawn_ms={spawn}");
+                if let Some((verify, verify_open, spawn)) = own_ms {
+                    let _ = write!(
+                        line,
+                        " verify_ms={verify} verify_open_ms={verify_open} spawn_ms={spawn}"
+                    );
                 }
                 attempt.map_or(Ok(()), |attempt| write!(line, " attempt={attempt}"))
             }
@@ -1300,10 +1306,22 @@ mod tests {
         assert_eq!(
             format(
                 Event::WorkerStarted,
-                at_sign_in.with_own_work(millis(17_500), millis(210)),
+                at_sign_in.with_own_work(millis(17_500), millis(13_000), millis(210)),
                 0
             ),
-            "7 pid=42 worker-started elapsed_ms=18012 verify_ms=17500 spawn_ms=210\n"
+            "7 pid=42 worker-started elapsed_ms=18012 verify_ms=17500 verify_open_ms=13000 spawn_ms=210\n"
+        );
+        assert_eq!(
+            format(
+                Event::WorkerRestarted,
+                Detail::start(None, millis(1830), Some(1)).with_own_work(
+                    millis(640),
+                    millis(350),
+                    millis(20)
+                ),
+                0
+            ),
+            "7 pid=42 worker-restarted elapsed_ms=1830 verify_ms=640 verify_open_ms=350 spawn_ms=20 attempt=1\n"
         );
         let unanswered = Detail::start(
             Some((Step::Version, Outcome::TimedOut)),
@@ -1313,14 +1331,14 @@ mod tests {
         assert_eq!(
             format(
                 Event::WorkerRestartFailed,
-                unanswered.with_own_work(millis(37_347), millis(12)),
+                unanswered.with_own_work(millis(37_347), millis(1_200), millis(12)),
                 0
             ),
-            "7 pid=42 worker-restart-failed stage=version result=timed-out elapsed_ms=67400 verify_ms=37347 spawn_ms=12 attempt=2\n"
+            "7 pid=42 worker-restart-failed stage=version result=timed-out elapsed_ms=67400 verify_ms=37347 verify_open_ms=1200 spawn_ms=12 attempt=2\n"
         );
         // Only the record of a start has such a part.
         let exit = Detail::ExitCode(1);
-        assert_eq!(exit.with_own_work(millis(1), millis(1)), exit);
+        assert_eq!(exit.with_own_work(millis(1), millis(1), millis(1)), exit);
         // A duration too long for the field is written as its largest value.
         assert_eq!(
             Detail::start(None, Duration::from_secs(u64::MAX), None),
@@ -1549,6 +1567,7 @@ mod tests {
             )
             .with_own_work(
                 Duration::from_millis(elapsed - 30_000),
+                Duration::from_millis((elapsed - 30_000) / 2),
                 Duration::from_millis(7),
             )
         };

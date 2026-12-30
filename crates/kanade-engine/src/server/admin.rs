@@ -11,7 +11,7 @@ pub(super) struct Administration {
     settings: Mutex<Settings>,
     /// `None` when the learning store could not be read at start.
     learning: Option<LearningService>,
-    project_reload: Arc<Mutex<Arc<kanade_indexer::Catalog>>>,
+    project_reload: Arc<Mutex<ProjectReload>>,
     project_jobs: OnceLock<io::Result<Arc<kanade_indexer::workflow::Service>>>,
     project_monitor: OnceLock<io::Result<kanade_indexer::monitor::Manager>>,
     dictionary: OnceLock<io::Result<dictionary::Service>>,
@@ -19,6 +19,12 @@ pub(super) struct Administration {
     llm: kanade_llm::Manager,
     /// How long a request waits for the engine to answer settings handed to it.
     patience: Duration,
+}
+/// Reloaders take only this lock, never the settings lock. A settings
+/// change takes both in that order: settings first, then the catalogue.
+struct ProjectReload {
+    enabled: bool,
+    catalog: Arc<kanade_indexer::Catalog>,
 }
 /// What the engine answered for settings handed to it: how far the input
 /// settings among them have reached the worker. `None` when it did not answer
@@ -103,6 +109,9 @@ impl Administration {
         projects: Arc<kanade_indexer::Catalog>,
         llm: kanade_llm::Manager,
     ) -> Self {
+        let enabled = settings
+            .as_ref()
+            .is_some_and(|config| config.project_dictionary);
         Self {
             data,
             settings: Mutex::new(Settings {
@@ -110,7 +119,10 @@ impl Administration {
                 config: settings.unwrap_or_else(config::Config::unreadable),
             }),
             learning,
-            project_reload: Arc::new(Mutex::new(projects)),
+            project_reload: Arc::new(Mutex::new(ProjectReload {
+                enabled,
+                catalog: projects,
+            })),
             project_jobs: OnceLock::new(),
             project_monitor: OnceLock::new(),
             dictionary: OnceLock::new(),
@@ -555,15 +567,38 @@ impl Administration {
         settings: config::Config,
         tx: &SyncSender<Work>,
     ) -> io::Result<Reach> {
+        // Serialize toggles with file notifications and scan completion. Send
+        // the freshly read (or empty) catalogue in the same turn as the flag.
+        let enabled = settings.project_dictionary;
+        let change = if enabled != current.config.project_dictionary {
+            let slot = self
+                .project_reload
+                .lock()
+                .map_err(|_| io::ErrorKind::Other)?;
+            let catalog = if enabled {
+                load_projects(&self.data)
+            } else {
+                Arc::default()
+            };
+            Some((slot, catalog))
+        } else {
+            None
+        };
         let (ack, done) = mpsc::sync_channel(1);
-        tx.send(Work::Configure(settings.clone(), ack))
+        let projects = change.as_ref().map(|(_, catalog)| catalog.clone());
+        tx.send(Work::Configure(settings.clone(), projects, ack))
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
         self.llm.set_enabled(settings.llm);
         *current = Settings {
             config: settings,
             unreadable: false,
         };
-        Ok(done.recv_timeout(self.patience).ok())
+        let reach = done.recv_timeout(self.patience).ok();
+        if let Some((mut slot, catalog)) = change {
+            // Even a late turn will precede subsequent reloads in the queue.
+            *slot = ProjectReload { enabled, catalog };
+        }
+        Ok(reach)
     }
     /// Shortens the wait for the engine's answer, for a test of an engine
     /// that does not give one.
@@ -587,13 +622,18 @@ impl Administration {
 
 fn reload_catalog(
     data: &std::path::Path,
-    reload: &Mutex<Arc<kanade_indexer::Catalog>>,
+    reload: &Mutex<ProjectReload>,
     tx: &SyncSender<Work>,
 ) -> io::Result<bool> {
     // Serialize explicit and notification reloads through publication, so an older
     // disk snapshot cannot overtake a newer one in the engine queue.
     let mut current = reload.lock().map_err(|_| io::ErrorKind::Other)?;
-    let catalog = kanade_indexer::Catalog::refresh(&data.join("kanade/projects"), &current);
+    // With candidates disabled there is nothing to publish or retry. An
+    // explicit reload succeeds without reading even a damaged generation.
+    if !current.enabled {
+        return Ok(false);
+    }
+    let catalog = kanade_indexer::Catalog::refresh(&data.join("kanade/projects"), &current.catalog);
     let invalid = catalog.is_err();
     let (catalog, retry) = catalog.unwrap_or_default();
     let catalog = Arc::new(catalog);
@@ -603,7 +643,7 @@ fn reload_catalog(
     done.recv_timeout(Duration::from_secs(5))
         .map_err(|_| io::ErrorKind::TimedOut)?;
     // Retain the old Arc until publication, then release it off the key thread.
-    *current = catalog;
+    current.catalog = catalog;
     // Unreadable approvals fail closed instead of retaining revoked vocabulary.
     if invalid {
         return Err(io::ErrorKind::InvalidData.into());

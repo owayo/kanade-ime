@@ -201,6 +201,8 @@ fn an_inference_worker_without_memory_is_recorded_and_waited_for_and_conversion_
     let [served] = children(engine.id(), INFERENCE)[..] else {
         panic!("expected one inference worker");
     };
+    assert!(children(served, "conhost.exe").is_empty());
+    assert_eq!(windows_support::console_windows(&[served]), 0);
     terminate(served);
     // Conversions go on, one after the other. The first meets the worker
     // that is gone; a second after that the next one starts another, which

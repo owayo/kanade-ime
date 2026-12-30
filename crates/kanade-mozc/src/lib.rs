@@ -79,6 +79,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OwnWork {
     pub verify: Duration,
+    /// Time inside `verify` spent opening the executable, even on error.
+    /// Zero if the manifest was rejected before attempting to open it.
+    pub verify_open: Duration,
     pub spawn: Duration,
 }
 /// A live worker that did not become ready. `stage` and `outcome` are the
@@ -278,6 +281,8 @@ enum Broken {
 }
 struct Job {
     #[cfg(feature = "fault-injection")]
+    before_sync_reply: Option<fault::SyncHook>,
+    #[cfg(feature = "fault-injection")]
     step: Step,
     input: Vec<u8>,
     response: SyncSender<std::result::Result<Vec<u8>, Broken>>,
@@ -312,6 +317,8 @@ struct Process {
     child: Reaped,
     #[cfg(feature = "fault-injection")]
     on_reply: Option<fault::ReplyHook>,
+    #[cfg(feature = "fault-injection")]
+    before_sync_reply: Option<fault::SyncHook>,
     probe: bool,
     /// The process stopped answering, its pipe broke or its transport is
     /// gone; it must be replaced.
@@ -421,10 +428,10 @@ impl Process {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            // CREATE_NO_WINDOW. The engine has no console to share, and a
-            // console window opened for the worker could be closed, which
-            // would end the worker.
-            command.creation_flags(0x0800_0000);
+            // This worker uses pipes and starts no console helpers. Avoid
+            // allocating even a hidden console and its host process.
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            command.creation_flags(DETACHED_PROCESS);
         }
         let mut child = Reaped(command.spawn().map_err(failed)?);
         let unpiped = || StartError::of(Step::Spawn, Error::Protocol);
@@ -444,6 +451,12 @@ impl Process {
                     if let Some(delay) = &mut delay {
                         delay.hold(job.step, result.is_ok());
                     }
+                    #[cfg(feature = "fault-injection")]
+                    if result.is_ok()
+                        && let Some(hook) = job.before_sync_reply
+                    {
+                        hook();
+                    }
                     let failed = result.is_err();
                     let _ = job.response.send(result);
                     if failed {
@@ -462,6 +475,8 @@ impl Process {
             child,
             #[cfg(feature = "fault-injection")]
             on_reply: None,
+            #[cfg(feature = "fault-injection")]
+            before_sync_reply: None,
             probe,
             failed: false,
             ended: false,
@@ -611,6 +626,12 @@ impl Process {
         let (tx, rx) = mpsc::sync_channel(1);
         let job = Job {
             #[cfg(feature = "fault-injection")]
+            before_sync_reply: if step == Step::Sync {
+                self.before_sync_reply.take()
+            } else {
+                None
+            },
+            #[cfg(feature = "fault-injection")]
             step,
             input,
             response: tx,
@@ -696,9 +717,12 @@ pub struct WorkerIdentity {
     pub protocol: u32,
 }
 pub fn verify_artifact(binary: &Path) -> Result<()> {
-    worker_identity(binary).map(drop)
+    worker_identity(binary, || File::open(binary)).map(drop)
 }
-fn worker_identity(binary: &Path) -> Result<WorkerIdentity> {
+fn worker_identity<R: io::Read>(
+    binary: &Path,
+    open: impl FnOnce() -> io::Result<R>,
+) -> Result<WorkerIdentity> {
     let adjacent = binary.with_file_name("manifest.json");
     let manifest_path = if adjacent.is_file() {
         adjacent
@@ -716,7 +740,7 @@ fn worker_identity(binary: &Path) -> Result<WorkerIdentity> {
     if lock["mozc"]["commit"].as_str() != Some(manifest.mozc_commit.as_str())
         || manifest.worker_protocol != 2
         || lock["mozc"]["tag"].as_str() != Some(manifest.tag.as_str())
-        || artifact_hash(binary)? != manifest.sha256
+        || artifact_hash(open()?)? != manifest.sha256
     {
         return Err(Error::Version);
     }
@@ -736,11 +760,10 @@ fn worker_identity(binary: &Path) -> Result<WorkerIdentity> {
         protocol: manifest.worker_protocol,
     })
 }
-fn artifact_hash(path: &Path) -> io::Result<String> {
-    use std::io::Read;
-    let mut file = File::open(path)?;
+fn artifact_hash(mut file: impl io::Read) -> io::Result<String> {
     let mut digest = Sha256::new();
-    let mut buffer = [0u8; 65536];
+    // Fewer reads of a cold executable on a busy disk. Keep the MiB off the stack.
+    let mut buffer = vec![0u8; 1 << 20];
     loop {
         let len = file.read(&mut buffer)?;
         if len == 0 {
@@ -987,6 +1010,24 @@ impl Mozc {
             .answered(Step::DictionaryControl, waited, limit);
         Ok(dictionary::Reload { generation, state })
     }
+    /// The engine is idle, with no request waiting for this disk write. Keep
+    /// waiting for the one outstanding reply even if new input queues behind it.
+    pub fn sync_idle_history(&mut self) -> Result<()> {
+        self.sync_with_limit(Duration::from_secs(10))
+    }
+
+    fn sync_with_limit(&mut self, limit: Duration) -> Result<()> {
+        self.process.call(
+            Step::Sync,
+            pb::Input {
+                r#type: Op::SyncData as i32,
+                ..Default::default()
+            },
+            limit,
+        )?;
+        Ok(())
+    }
+
     /// Explicit administration; never called while a document edit is pending.
     pub fn clear_learning(&mut self, kind: LearningKind) -> Result<()> {
         let (step, op) = match kind {
@@ -1052,19 +1093,18 @@ impl Mozc {
         budget: Duration,
         input: InputSettings,
     ) -> std::result::Result<Self, StartError> {
-        let verify = || {
+        let open = || {
             #[cfg(feature = "fault-injection")]
             if !probe {
                 fault::hold_verification();
             }
-            worker_identity(binary)
+            File::open(binary)
         };
-        Self::launch_verified(verify, binary, profile, probe, budget, input)
+        Self::launch_with_open(open, binary, profile, probe, budget, input)
     }
-    /// `launch`, with the reading of the artifact passed in. A test puts a
-    /// slow one in its place.
-    fn launch_verified(
-        verify: impl FnOnce() -> Result<WorkerIdentity>,
+    /// Tests can delay the open or supply a reader that fails partway through.
+    fn launch_with_open<R: io::Read>(
+        open: impl FnOnce() -> io::Result<R>,
         binary: &Path,
         profile: &Path,
         probe: bool,
@@ -1073,7 +1113,12 @@ impl Mozc {
     ) -> std::result::Result<Self, StartError> {
         let mut own = OwnWork::default();
         let began = Instant::now();
-        let identity = verify();
+        let identity = worker_identity(binary, || {
+            let opening = Instant::now();
+            let file = open();
+            own.verify_open = opening.elapsed();
+            file
+        });
         own.verify = began.elapsed();
         let identity =
             identity.map_err(|error| StartError::of(Step::VerifyArtifact, error).after(own))?;
@@ -1771,14 +1816,7 @@ impl ConversionEngine for Mozc {
         Ok(())
     }
     fn sync(&mut self) -> Result<()> {
-        self.call(
-            Step::Sync,
-            pb::Input {
-                r#type: Op::SyncData as i32,
-                ..Default::default()
-            },
-        )?;
-        Ok(())
+        self.sync_with_limit(self.limit())
     }
     fn set_deadline(&mut self, deadline: Option<Instant>) {
         self.deadline = deadline;
@@ -2198,7 +2236,7 @@ mod start_tests {
                 "worker_protocol": 2,
                 "mozc_commit": lock["mozc"]["commit"].as_str().unwrap(),
                 "tag": lock["mozc"]["tag"].as_str().unwrap(),
-                "sha256": artifact_hash(binary).unwrap(),
+                "sha256": artifact_hash(File::open(binary).unwrap()).unwrap(),
             })
             .to_string(),
         )
@@ -2253,6 +2291,55 @@ mod start_tests {
         assert!(!answers.admit(quiet + second * 20));
     }
     #[test]
+    fn artifact_hash_covers_the_partial_chunk_after_a_full_mib() {
+        let bytes = vec![0x5a; (1 << 20) + 7];
+        assert_eq!(
+            artifact_hash(&bytes[..]).unwrap(),
+            "5add959c11c85f8873ee0e5f04eec5c99b1d60d78ac26bbee99fc66edc5bc7ea"
+        );
+    }
+    #[test]
+    fn verification_reads_in_mib_chunks_and_stops_on_a_read_error() {
+        const READ_DELAY: Duration = Duration::from_millis(10);
+        struct BrokenWorker(bool);
+        impl io::Read for BrokenWorker {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                assert_eq!(buffer.len(), 1 << 20);
+                if self.0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                self.0 = true;
+                std::thread::sleep(READ_DELAY);
+                buffer[..3].copy_from_slice(b"abc");
+                Ok(3)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        let binary = temp.path().join("worker");
+        // Even a prefix matching the manifest must not be accepted on error.
+        fs::write(&binary, b"abc").unwrap();
+        describe(&binary);
+        let failure = Mozc::launch_with_open(
+            || Ok(BrokenWorker(false)),
+            &binary,
+            &profile,
+            false,
+            Duration::ZERO,
+            InputSettings::default(),
+        )
+        .err()
+        .expect("a worker started");
+        assert_eq!(
+            (failure.stage, failure.outcome),
+            (Step::VerifyArtifact, Outcome::Io)
+        );
+        assert!(matches!(failure.error, Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof));
+        assert!(failure.own.verify >= failure.own.verify_open + READ_DELAY);
+        assert_eq!(failure.own.spawn, Duration::ZERO);
+        assert!(!profile.exists());
+    }
+    #[test]
     fn a_worker_that_cannot_be_verified_or_created_is_named_by_that_step() {
         let temp = tempfile::tempdir().unwrap();
         let profile = temp.path().join("profile");
@@ -2288,6 +2375,7 @@ mod start_tests {
             stopped_at(&binary),
             (Step::VerifyArtifact, Outcome::Mismatch, Error::Version)
         ));
+        assert!(!profile.exists());
         // It is that file, and the system cannot run it.
         describe(&binary);
         assert!(matches!(
@@ -2329,7 +2417,7 @@ mod start_tests {
             let binary = binary.to_owned();
             move || {
                 std::thread::sleep(reading);
-                worker_identity(&binary)
+                File::open(&binary)
             }
         };
         let start = |binary: &Path| {
@@ -2337,7 +2425,7 @@ mod start_tests {
             // alone takes longer.
             let plain = InputSettings::default();
             let budget = Duration::ZERO;
-            Mozc::launch_verified(slowly(binary), binary, &profile, false, budget, plain)
+            Mozc::launch_with_open(slowly(binary), binary, &profile, false, budget, plain)
                 .err()
                 .expect("a worker started")
         };
@@ -2349,17 +2437,21 @@ mod start_tests {
             (Step::Spawn, Outcome::Io),
             "{failure}"
         );
-        assert!(failure.own.verify >= reading);
+        assert!(failure.own.verify >= failure.own.verify_open);
+        assert!(failure.own.verify_open >= reading);
         // A reading that fails says how long it was tried, and nothing was
         // created after it.
-        let missing = temp.path().join("absent/kanade-mozc-worker");
+        // The manifest exists, so opening the missing executable is attempted.
+        let missing = binary.with_file_name("missing-worker");
         let failure = start(&missing);
         assert_eq!(
             (failure.stage, failure.outcome),
             (Step::VerifyArtifact, Outcome::Io),
             "{failure}"
         );
-        assert!(failure.own.verify >= reading);
+        assert!(failure.own.verify >= failure.own.verify_open);
+        assert!(failure.own.verify_open >= reading);
+        assert!(matches!(failure.error, Error::Io(e) if e.kind() == io::ErrorKind::NotFound));
         assert_eq!(failure.own.spawn, Duration::ZERO);
     }
 }
@@ -3004,10 +3096,10 @@ mod deadline_tests {
         let reading = budget + Duration::from_millis(100);
         let slow = || {
             std::thread::sleep(reading);
-            worker_identity(&binary)
+            File::open(&binary)
         };
         let began = Instant::now();
-        let started = Mozc::launch_verified(slow, &binary, &profile, false, budget, plain());
+        let started = Mozc::launch_with_open(slow, &binary, &profile, false, budget, plain());
         let Err(failure) = started else {
             panic!("a worker that stopped answering became ready");
         };
@@ -3033,10 +3125,10 @@ mod deadline_tests {
         let reading = Duration::from_millis(250);
         let slow = || {
             std::thread::sleep(reading);
-            worker_identity(&binary)
+            File::open(&binary)
         };
         let mut mozc =
-            Mozc::launch_verified(slow, &binary, &profile, false, PATIENT, plain()).unwrap();
+            Mozc::launch_with_open(slow, &binary, &profile, false, PATIENT, plain()).unwrap();
         assert!(mozc.own_work().verify >= reading);
         mozc.set_request_timeout(PATIENT);
         assert_eq!(mozc.create_session().unwrap(), SessionId(7));
@@ -3319,12 +3411,12 @@ mod evaluation_settings_tests {
         let reading = budget + Duration::from_millis(300);
         let slow = || {
             std::thread::sleep(reading);
-            worker_identity(&binary)
+            File::open(&binary)
         };
         let plain = InputSettings::default();
         let began = Instant::now();
         let mut mozc =
-            Mozc::launch_verified(slow, &binary, profile.path(), false, budget, plain).unwrap();
+            Mozc::launch_with_open(slow, &binary, profile.path(), false, budget, plain).unwrap();
         assert!(began.elapsed() >= reading);
         let own = mozc.own_work();
         assert!(

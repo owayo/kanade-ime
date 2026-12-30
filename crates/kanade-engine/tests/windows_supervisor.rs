@@ -126,7 +126,12 @@ fn an_engine_that_cannot_start_is_tried_again_and_each_exit_is_recorded() {
         assert!(
             matches!(
                 durations.as_deref(),
-                Some([("elapsed_ms", _), ("verify_ms", _), ("spawn_ms", 0)])
+                Some([
+                    ("elapsed_ms", _),
+                    ("verify_ms", _),
+                    ("verify_open_ms", 0),
+                    ("spawn_ms", 0)
+                ])
             ),
             "{failed}"
         );
@@ -263,11 +268,20 @@ fn an_engine_starts_although_its_worker_takes_longer_to_verify_than_a_start_may_
         .iter()
         .find(|event| event.starts_with("worker-started "))
         .expect("the start of the worker is recorded");
-    let [(_, elapsed), (_, verify), (_, spawn)] = numbers(ready)[..] else {
+    let [
+        ("elapsed_ms", elapsed),
+        ("verify_ms", verify),
+        ("verify_open_ms", opened),
+        ("spawn_ms", spawn),
+    ] = numbers(ready)[..]
+    else {
         panic!("{events:?}");
     };
     let reading = reading.as_millis() as u32;
-    assert!(verify >= reading && elapsed >= verify + spawn, "{events:?}");
+    assert!(
+        verify >= opened && opened >= reading && elapsed >= verify + spawn,
+        "{events:?}"
+    );
     assert!(elapsed - verify < 30_000, "{events:?}");
     // And the engine converts.
     let pipe = wait_until(Duration::from_secs(10), || supervisor.pipe().is_ok());

@@ -236,10 +236,10 @@ impl Worker {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            // CREATE_NO_WINDOW. The engine has no console to share, and a
-            // console window opened for a worker could be closed, which
-            // would end the worker.
-            command.creation_flags(0x0800_0000);
+            // This worker uses pipes and starts no console helpers. Avoid
+            // allocating even a hidden console and its host process.
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            command.creation_flags(DETACHED_PROCESS);
         }
         let mut child = command.spawn().map_err(|_| unstarted())?;
         let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
