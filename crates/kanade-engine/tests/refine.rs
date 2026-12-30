@@ -336,6 +336,7 @@ impl ConversionEngine for Backend {
 
 #[derive(Default)]
 struct Script {
+    inputs: u32,
     jobs: Vec<Job>,
     cancelled: Vec<u64>,
     takes: u32,
@@ -370,6 +371,10 @@ const SHOWN: f32 = -20.0;
 #[derive(Clone, Default)]
 struct Reranker(Arc<Mutex<Script>>);
 impl Rerank for Reranker {
+    fn note_input(&self) -> bool {
+        self.0.lock().unwrap().inputs += 1;
+        false
+    }
     fn setup_required(&self) -> bool {
         self.0.lock().unwrap().setup_required
     }
@@ -646,6 +651,38 @@ fn values(page: &CandidatePage) -> Vec<&str> {
 }
 fn page(reply: &KeyReply) -> &CandidatePage {
     reply.candidates.as_ref().unwrap()
+}
+
+#[test]
+fn only_an_enabled_normal_context_signals_activity_and_retries_do_not_repeat_it() {
+    for (enabled, privacy, excluded, expected) in [
+        (false, Privacy::Normal, false, 0),
+        (true, Privacy::Private, false, 0),
+        (true, Privacy::Unknown, false, 0),
+        (true, Privacy::Password, false, 0),
+        (true, Privacy::Normal, true, 0),
+        (true, Privacy::Normal, false, 1),
+    ] {
+        let mut config = settings(enabled);
+        if excluded {
+            config.learning_excluded_apps.push(APP.into());
+        }
+        let mut f = fixture(config);
+        f.context.privacy = privacy as i32;
+        let request = f.request(Key {
+            text: "あ".into(),
+            ..Default::default()
+        });
+        if privacy == Privacy::Password {
+            assert_eq!(f.send(request).err(), Some(failure::Code::Privacy));
+        } else {
+            f.send(request.clone()).unwrap();
+            f.send(request).unwrap();
+        }
+        let script = f.llm.0.lock().unwrap();
+        assert_eq!(script.inputs, expected);
+        assert_eq!(script.offered, 0);
+    }
 }
 
 #[test]

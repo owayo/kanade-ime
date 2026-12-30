@@ -21,7 +21,7 @@ impl Polling {
         focused: impl FnOnce() -> Option<bool>,
     ) -> Focus {
         let attempts = self.attempts.get();
-        let expired = attempts >= 12;
+        let expired = attempts + 1 >= CandidatePage::REFINEMENT_POLLS;
         if expired {
             // Even the final bundleIdentifier call may throw. Keep the timer
             // identity in the slot until the reentrancy check below.
@@ -219,7 +219,7 @@ mod tests {
                 },
             )
         };
-        for _ in 0..12 {
+        for _ in 1..24 {
             assert!(matches!(tick(), Focus::Retry));
             assert!(!stopped.get());
         }

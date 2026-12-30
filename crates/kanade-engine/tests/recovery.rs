@@ -120,7 +120,11 @@ impl ConversionEngine for Backend {
                 ..Default::default()
             });
         }
-        reading.push_str(&key.text);
+        if key.special() == SpecialKey::Backspace {
+            reading.pop();
+        } else {
+            reading.push_str(&key.text);
+        }
         Ok(self.snapshot(id))
     }
     fn select(&mut self, _: SessionId, _: &str) -> Result<Snapshot> {
@@ -180,6 +184,27 @@ impl ConversionEngine for Backend {
 struct Peer {
     connection: u64,
     revision: Revision,
+    event_seq: u64,
+}
+impl Peer {
+    fn edit(
+        &mut self,
+        engine: &mut Engine<impl ConversionEngine>,
+        key: Key,
+        privacy: Privacy,
+    ) -> KeyReply {
+        let context = Context {
+            app: ALLOWED.into(),
+            privacy: privacy as i32,
+            ..Default::default()
+        };
+        self.event_seq += 1;
+        let request = key_in(self.revision, self.event_seq, key, false, context);
+        let edit = reply(engine.handle(self.connection, request));
+        engine.handle(self.connection, ack(&edit, true)).unwrap();
+        self.revision = edit.revision.unwrap();
+        edit
+    }
 }
 fn engine() -> (Engine<Backend>, Calls) {
     let backend = Backend::default();
@@ -197,6 +222,7 @@ fn open(engine: &mut Engine<impl ConversionEngine>, max_version: u32) -> Peer {
     assert_eq!(welcome.version, max_version);
     Peer {
         connection: welcome.connection,
+        event_seq: 0,
         revision: Revision {
             connection: welcome.connection,
             context: 1,
@@ -248,8 +274,11 @@ fn typed(text: &str) -> Key {
     }
 }
 fn enter() -> Key {
+    special(SpecialKey::Enter)
+}
+fn special(special: SpecialKey) -> Key {
     Key {
-        special: SpecialKey::Enter as i32,
+        special: special as i32,
         ..Default::default()
     }
 }
@@ -435,10 +464,6 @@ fn reconnect_edits_the_acknowledged_reading_at_the_same_cursor() {
     let profile = tempfile::tempdir().unwrap();
     let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
     let engine = RefCell::new(Engine::new(worker, None));
-    let special = |key: SpecialKey| Key {
-        special: key as i32,
-        ..Default::default()
-    };
     for (keys, initial, cursor, edit, expected, after) in [
         ("kana", "かな", 1, special(SpecialKey::Backspace), "な", 0),
         ("kana", "かな", 0, special(SpecialKey::Delete), "な", 0),
@@ -489,11 +514,7 @@ fn restore_counts_a_surrogate_pair_as_one_mozc_cursor_step() {
     let id = worker.create_session().unwrap();
     let restored = worker.restore_at(id, "あ😀い", 3).unwrap();
     assert_eq!(restored.preedit.cursor_utf16, 3);
-    let backspace = Key {
-        special: SpecialKey::Backspace as i32,
-        ..Default::default()
-    };
-    let edit = worker.key(id, &backspace, "").unwrap();
+    let edit = worker.key(id, &special(SpecialKey::Backspace), "").unwrap();
     assert_eq!(reading(&edit.preedit), "あい");
     assert_eq!(edit.preedit.cursor_utf16, 1);
     worker.delete_session(id).unwrap();
@@ -841,6 +862,190 @@ fn suggestion_requests_follow_each_peer_after_applying_privacy() {
         ..config
     });
     type_normal(&mut engine, "suggest:false");
+}
+
+#[test]
+fn suggestion_requests_stop_above_twenty_characters_and_resume_on_backspace() {
+    let (mut engine, calls) = engine();
+    let mut peer = open(&mut engine, CURRENT_VERSION);
+    let mut check = |key, expected| {
+        calls.lock().unwrap().clear();
+        peer.edit(&mut engine, key, Privacy::Normal);
+        assert_eq!(*calls.lock().unwrap(), ["privacy:Normal", expected, "key"]);
+    };
+    // A supplementary character counts once, independently of UTF-8 and UTF-16 size.
+    check(typed("あいうえおかきくけこ"), "suggest:true");
+    check(typed("さしすせそたちつ😀"), "suggest:true");
+    check(typed("あ"), "suggest:true");
+    check(typed("い"), "suggest:false");
+    check(typed("う"), "suggest:false");
+    check(special(SpecialKey::Backspace), "suggest:false");
+    check(special(SpecialKey::Backspace), "suggest:true");
+    check(typed("あ"), "suggest:false");
+    for key in [SpecialKey::Tab, SpecialKey::Down, SpecialKey::Escape] {
+        check(special(key), "suggest:false");
+    }
+    calls.lock().unwrap().clear();
+    peer.edit(
+        &mut engine,
+        special(SpecialKey::Backspace),
+        Privacy::Private,
+    );
+    assert_eq!(
+        *calls.lock().unwrap(),
+        ["privacy:Private", "suggest:false", "key"]
+    );
+}
+
+#[test]
+fn pending_romaji_can_shrink_the_reading_to_twenty_characters() {
+    let (mut engine, calls) = engine();
+    let mut peer = open(&mut engine, CURRENT_VERSION);
+    for text in ["あいうえおかきくけこ", "さしすせそたちつて", "ｓｈ"] {
+        peer.edit(&mut engine, typed(text), Privacy::Normal);
+    }
+    // With 19 kana and a pending 'sh', 'i' can still produce the 20th kana.
+    calls.lock().unwrap().clear();
+    peer.edit(&mut engine, typed("i"), Privacy::Normal);
+    assert_eq!(count(&calls, "suggest:true"), 1);
+}
+
+// The final 'e' completes a pending romaji consonant at the twentieth character.
+const TWENTY: &str = "kyouhaiitenkinanodedenshaninotte";
+
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn long_reading_suggestions_and_edit_keys() {
+    let profile = tempfile::tempdir().unwrap();
+    let mut worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
+    worker.set_privacy(Privacy::Normal).unwrap();
+    let id = worker.create_session().unwrap();
+    let keys: Vec<_> = TWENTY.chars().map(|ch| typed(&ch.to_string())).collect();
+    let reference: Vec<_> = keys
+        .iter()
+        .map(|key| worker.key_with_suggestions(id, key, "", true).unwrap())
+        .collect();
+    worker.delete_session(id).unwrap();
+    let mut engine = Engine::new(worker, None);
+    let mut peer = open(&mut engine, CURRENT_VERSION);
+    for (key, expected) in keys.iter().zip(&reference) {
+        let edit = peer.edit(&mut engine, key.clone(), Privacy::Normal);
+        assert_eq!(edit.preedit.as_ref(), Some(&expected.preedit));
+        let mut seen = std::collections::BTreeSet::new();
+        let expected = expected
+            .candidates
+            .iter()
+            .filter(|item| seen.insert(item.value.as_str()))
+            .take(3)
+            .map(|item| (&item.value, &item.reading));
+        let shown = edit
+            .candidates
+            .iter()
+            .flat_map(|page| &page.items)
+            .map(|item| (&item.value, &item.reading));
+        assert!(shown.eq(expected));
+    }
+    let before = reference.last().unwrap();
+    assert_eq!(reading(&before.preedit).chars().count(), 20);
+    assert!(before.suggesting);
+    let over = peer.edit(&mut engine, typed("i"), Privacy::Normal);
+    assert_eq!(reading(over.preedit.as_ref().unwrap()).chars().count(), 21);
+    assert!(over.candidates.is_none());
+    let short = peer.edit(&mut engine, special(SpecialKey::Backspace), Privacy::Normal);
+    assert_eq!(short.preedit.as_ref(), Some(&before.preedit));
+    assert!(
+        short
+            .candidates
+            .is_some_and(|page| page.suggestion && !page.items.is_empty())
+    );
+    engine.close(peer.connection);
+
+    // Compare to a client without suggestion support in the same normal context.
+    for key in [
+        SpecialKey::Tab,
+        SpecialKey::Down,
+        SpecialKey::Escape,
+        SpecialKey::Space,
+    ] {
+        let mut run = |version| {
+            let mut peer = open(&mut engine, version);
+            for input in &keys {
+                peer.edit(&mut engine, input.clone(), Privacy::Normal);
+            }
+            let over = peer.edit(&mut engine, typed("i"), Privacy::Normal);
+            assert!(over.candidates.is_none());
+            let result = peer.edit(&mut engine, special(key), Privacy::Normal);
+            engine.close(peer.connection);
+            result
+        };
+        let actual = run(CURRENT_VERSION);
+        let expected = run(RESTORE_VERSION);
+        assert_eq!(actual.consumed, expected.consumed);
+        assert_eq!(actual.commit, expected.commit);
+        assert_eq!(actual.preedit, expected.preedit);
+        assert_eq!(
+            actual.candidates.map(|page| page.suggestion),
+            expected.candidates.map(|page| page.suggestion)
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the locked Mozc artifact, run in release mode with --nocapture"]
+fn benchmark_long_reading_suggestions() {
+    let profile = tempfile::tempdir().unwrap();
+    let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
+    let mut engine = Engine::new(worker, None);
+    let mut peer = open(&mut engine, CURRENT_VERSION);
+    let text = format!("{TWENTY}kouenniikimasu").repeat(3);
+    let keys: Vec<_> = text.chars().map(|ch| typed(&ch.to_string())).collect();
+    let mut times = [Vec::new(), Vec::new()];
+    for pair in 0..11 {
+        // Alternate the order, warm up both modes once and time each key including ACK.
+        for normal in [pair % 2 == 0, pair % 2 != 0] {
+            let privacy = if normal {
+                Privacy::Normal
+            } else {
+                Privacy::Private
+            };
+            let mut saw_suggestions = false;
+            for input in &keys {
+                let start = Instant::now();
+                let edit = peer.edit(&mut engine, input.clone(), privacy);
+                let elapsed = start.elapsed();
+                assert!(edit.consumed && edit.commit.is_none());
+                if reading(edit.preedit.as_ref().unwrap()).chars().count() > 20 {
+                    assert!(edit.candidates.is_none());
+                    if pair > 0 {
+                        times[usize::from(normal)].push(elapsed);
+                    }
+                } else {
+                    saw_suggestions |= edit.candidates.is_some_and(|page| page.suggestion);
+                }
+            }
+            assert_eq!(saw_suggestions, normal);
+            let reset = peer.edit(&mut engine, special(SpecialKey::Escape), privacy);
+            assert!(reset.preedit.unwrap().segments.is_empty());
+        }
+    }
+    let mut p95 = [Duration::ZERO; 2];
+    for (slot, samples) in times.iter_mut().enumerate() {
+        samples.sort_unstable();
+        let n = samples.len();
+        p95[slot] = samples[n * 95 / 100];
+        println!(
+            "{}",
+            serde_json::json!({
+                "metric": "engine_key_and_ack_us", "normal": slot == 1,
+                "min_reading_chars": 21, "samples": n, "p50": samples[n / 2].as_micros(),
+                "p95": p95[slot].as_micros(), "p99": samples[n * 99 / 100].as_micros()
+            })
+        );
+    }
+    assert!(
+        p95[1] <= p95[0] * 2,
+        "normal p95 exceeded twice the private p95"
+    );
 }
 
 #[test]

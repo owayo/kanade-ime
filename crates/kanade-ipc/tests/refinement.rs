@@ -147,6 +147,16 @@ fn reranked_page() -> CandidatePage {
 }
 
 #[test]
+fn refinement_polls_cover_the_score_lifetime_without_changing_live_preview_delay() {
+    let mut pending = page(1);
+    assert_eq!(pending.poll_interval_ms(), Some(30));
+    assert_eq!(CandidatePage::REFINEMENT_POLLS, 24);
+    pending.live_delay_ms = 180;
+    assert_eq!(pending.poll_interval_ms(), Some(180));
+    assert_eq!(page(2).poll_interval_ms(), None);
+}
+
+#[test]
 fn candidate_updates_do_not_edit_acknowledge_or_consume_a_key_sequence() {
     let next = reranked_page();
     let (mut client, mut doc, calls) =

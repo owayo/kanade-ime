@@ -23,6 +23,7 @@ type Answer = Result<Option<Alternatives>, RefinementOutcome>;
 
 struct Input {
     preedit: Preedit,
+    segment: Option<u64>,
     context: String,
     fixed: Fixed,
     policy: Preview,
@@ -39,10 +40,18 @@ struct Request {
 
 pub(super) struct Ticket {
     // Only the ticket and a running search hold this input.
-    _input: Arc<Input>,
-    // Disconnecting wakes a score wait, including when a session goes away.
-    _cancel: SyncSender<()>,
+    input: Arc<Input>,
+    cancel: Option<SyncSender<()>>,
     result: Receiver<Scan>,
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        // Disconnect first so the service sees cancellation even when the
+        // ticket disappears between a pending take and the start of a wait.
+        drop(self.cancel.take());
+        self.input.llm.wake_waiters();
+    }
 }
 
 impl Ticket {
@@ -62,6 +71,9 @@ impl Request {
 
     fn ready(&self) -> Option<Arc<Input>> {
         let input = self.input.upgrade()?;
+        if self.cancelled() {
+            return None;
+        }
         let outcome = if Instant::now() >= self.expires {
             RefinementOutcome::TimedOut
         } else if input.llm.setup_required() || input.llm.paused() {
@@ -89,29 +101,31 @@ impl Request {
                 }
             }
         };
+        // Start only the computation. A focused frontend still has to poll
+        // the current revision before either result can affect the document.
+        if let Some(id) = input.segment
+            && !self.cancelled()
+            && Instant::now() < self.expires
+            && let Scan::Finished(text, _) = &result
+            && match text {
+                Some(text) => *text == kanade_ipc::surface(&input.preedit),
+                None => !input.fixed.years,
+            }
+        {
+            input.llm.start_reserved(id);
+        }
         let _ = self.reply.try_send(result);
     }
 
-    // Rerank exposes only a nonblocking take. Back off while that one job
-    // is pending and wake immediately on cancellation. Idle workers sleep
-    // on the request channel with no timer.
     fn score(&self, mut scoring: Scoring, llm: &(dyn Rerank + Sync)) -> Scan {
-        let cancelled = || self.cancelled();
-        let mut delay = Duration::from_millis(1);
         loop {
-            let previous = scoring.work.as_ref().map(|(id, _)| *id);
-            match scoring.advance(llm, cancelled) {
+            match scoring.advance(llm, || self.cancelled()) {
                 Scan::Waiting => {
-                    if previous != scoring.work.as_ref().map(|(id, _)| *id) {
-                        delay = Duration::from_millis(1);
-                    }
-                    let wait =
-                        delay.min(scoring.deadline().saturating_duration_since(Instant::now()));
-                    if self.cancelled.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
-                        scoring.cancel(llm);
-                        return Scan::Finished(None, RefinementOutcome::Unspecified);
-                    }
-                    delay = (delay * 2).min(Duration::from_millis(8));
+                    let (id, _) = scoring
+                        .work
+                        .as_ref()
+                        .expect("waiting for a submitted score");
+                    llm.wait_for_score(*id, scoring.deadline(), &self.cancelled);
                 }
                 finished => return finished,
             }
@@ -148,13 +162,9 @@ impl Worker {
         self.jobs.take();
     }
 
-    pub(super) fn submit(
-        &mut self,
-        preedit: &Preedit,
-        pending: &Pending,
-        policy: Preview,
-        llm: Arc<dyn Rerank + Sync>,
-    ) -> Option<Ticket> {
+    // Set up the receiver when settings change. No process or profile is
+    // created here, and the first key never has to create a thread.
+    pub(crate) fn listen(&mut self) {
         // Replacing a waiting request does not send another wakeup, so it
         // cannot detect a receiver lost while the slot was occupied.
         if self.thread.as_ref().is_some_and(JoinHandle::is_finished) {
@@ -165,20 +175,43 @@ impl Worker {
             // A previous probe may still be starting up after a settings
             // change. Do not join it or start a second thread beside it.
             if self.thread.is_some() {
-                return None;
+                return;
             }
             let (tx, requests) = Requests::channel();
             let binary = self.binary.clone();
             let scratch = self.scratch.clone();
-            let thread = std::thread::Builder::new()
+            let Ok(thread) = std::thread::Builder::new()
                 .name(diagnostics::Thread::SENTENCE_SEARCH.into())
                 .spawn(move || run(&binary, scratch.as_deref(), requests, IDLE))
-                .ok()?;
+            else {
+                return;
+            };
             self.thread = Some(thread);
             self.jobs = Some(tx);
         }
+    }
+
+    pub(crate) fn note_input(&self) {
+        if let Some(jobs) = &self.jobs
+            && let Ok(mut last) = jobs.last_input.try_lock()
+            && last.replace(Instant::now()).is_none()
+        {
+            // One outstanding signal suffices even when a search is queued.
+            let _ = jobs.ready.try_send(());
+        }
+    }
+
+    pub(super) fn submit(
+        &mut self,
+        preedit: &Preedit,
+        pending: &Pending,
+        policy: Preview,
+        llm: Arc<dyn Rerank + Sync>,
+    ) -> Option<Ticket> {
+        self.listen();
         let input = Arc::new(Input {
             preedit: preedit.clone(),
+            segment: pending.segment,
             context: pending.context.clone(),
             fixed: pending.fixed(),
             policy,
@@ -195,8 +228,8 @@ impl Worker {
         };
         match self.jobs.as_ref()?.try_send(request) {
             Ok(()) => Some(Ticket {
-                _input: input,
-                _cancel: cancel,
+                input,
+                cancel: Some(cancel),
                 result,
             }),
             Err(TrySendError::Full(_)) => None,
@@ -223,11 +256,12 @@ fn open(binary: &Path, scratch: Option<&Path>) -> kanade_mozc::Result<(Mozc, tem
     Ok((mozc, profile))
 }
 
-// Signal an occupied slot, not a particular request. Until the receiver
-// takes the slot we can replace an abandoned request without another wakeup.
+// A single wakeup covers both activity and work. A preparation signal never
+// occupies the request slot or replaces an acknowledged conversion.
 struct Queue {
     ready: SyncSender<()>,
     pending: Mutex<Option<Request>>,
+    last_input: Mutex<Option<Instant>>,
 }
 
 impl Queue {
@@ -245,8 +279,8 @@ impl Queue {
                     .reply
                     .try_send(Scan::Finished(None, RefinementOutcome::TimedOut));
             }
-        } else {
-            self.ready.try_send(())?;
+        } else if let Err(error @ TrySendError::Disconnected(_)) = self.ready.try_send(()) {
+            return Err(error);
         }
         *slot = Some(request);
         Ok(())
@@ -266,6 +300,7 @@ impl Requests {
         let tx = Arc::new(Queue {
             ready,
             pending: Mutex::new(None),
+            last_input: Mutex::new(None),
         });
         let owner = Arc::downgrade(&tx);
         (tx, Self { jobs, owner })
@@ -275,10 +310,20 @@ impl Requests {
         self.owner.strong_count() == 0
     }
 
+    #[cfg(test)]
     fn next<T>(&self, process: &mut Option<T>, idle: Duration) -> Option<Request> {
-        // Start the clock only after the previous search. Discarded jobs
-        // must not keep a process alive. Once cold, sleep without a timer.
-        let since = Instant::now();
+        self.next_with_start(process, idle, || None)
+    }
+
+    fn next_with_start<T>(
+        &self,
+        process: &mut Option<T>,
+        idle: Duration,
+        mut start: impl FnMut() -> Option<T>,
+    ) -> Option<Request> {
+        // Count only completed searches, warm starts and eligible input.
+        // Discarded requests cannot extend the idle period.
+        let mut since = Instant::now();
         loop {
             if process.is_some() {
                 match self.jobs.recv_timeout(idle.saturating_sub(since.elapsed())) {
@@ -294,12 +339,23 @@ impl Requests {
             } else {
                 self.jobs.recv().ok()?;
             }
-            let request = self.owner.upgrade()?.pending.lock().ok()?.take()?;
+            let request = self.owner.upgrade()?.pending.lock().ok()?.take();
+            let activity = self.owner.upgrade()?.last_input.lock().ok()?.take();
             if self.stopped() {
                 return None;
             }
-            if request.ready().is_some() {
-                return Some(request);
+            let request = request.filter(|request| request.ready().is_some());
+            if let Some(at) = activity {
+                since = since.max(at);
+            }
+            if process.is_none()
+                && (request.is_some() || activity.is_some_and(|at| at.elapsed() < idle))
+            {
+                *process = start();
+                since = Instant::now();
+            }
+            if request.is_some() {
+                return request;
             }
         }
     }
@@ -336,14 +392,17 @@ impl Requests {
 fn run(binary: &Path, scratch: Option<&Path>, requests: Requests, idle: Duration) {
     let mut process = None;
     let mut retry_at = Instant::now();
-    while let Some(request) = requests.next(&mut process, idle) {
-        if process.is_none() && Instant::now() >= retry_at {
-            process = open(binary, scratch).ok();
-            if process.is_none() {
-                diagnostics::record(diagnostics::Event::ProbeCallFailed);
-                retry_at = Instant::now() + RETRY_DELAY;
-            }
+    while let Some(request) = requests.next_with_start(&mut process, idle, || {
+        if Instant::now() < retry_at {
+            return None;
         }
+        let process = open(binary, scratch).ok();
+        if process.is_none() {
+            diagnostics::record(diagnostics::Event::ProbeCallFailed);
+            retry_at = Instant::now() + RETRY_DELAY;
+        }
+        process
+    }) {
         let Some((backend, _profile)) = &mut process else {
             let _ = request
                 .reply
@@ -406,6 +465,7 @@ mod tests {
             revision: Default::default(),
             candidate_revision: 0,
             started: expires - Duration::from_millis(limits::RESULT_TTL_MS),
+            segment: None,
             context: String::new(),
             year: None,
             learned: None,
@@ -436,6 +496,52 @@ mod tests {
                 model(),
             )
             .unwrap()
+    }
+
+    #[test]
+    fn a_preparation_signal_uses_no_request_slot_or_conversion_deadline() {
+        let (tx, requests) = Requests::channel();
+        let mut worker = Worker::new(Path::new("unused"));
+        worker.jobs = Some(tx);
+        worker.note_input();
+        worker.note_input();
+        let mut process = None;
+        let mut ticket = None;
+        let request = requests
+            .next_with_start(&mut process, IDLE, || {
+                // A real request while the background start is in progress.
+                worker.note_input();
+                ticket = Some(submit(&mut worker, Instant::now() + WAIT));
+                Some(())
+            })
+            .unwrap();
+        assert!(process.is_some());
+        assert!(request.ready().is_some());
+        assert!(matches!(ticket.unwrap().poll(), Scan::Waiting));
+    }
+
+    #[test]
+    fn a_preparation_signal_survives_a_full_queue_without_replacing_the_search() {
+        let (tx, requests) = Requests::channel();
+        let mut worker = Worker::new(Path::new("unused"));
+        worker.jobs = Some(tx);
+        for before in [true, false] {
+            if before {
+                worker.note_input();
+            }
+            let ticket = submit(&mut worker, Instant::now() + WAIT);
+            worker.note_input();
+            let request = requests.next(&mut Some(()), IDLE).unwrap();
+            assert!(request.ready().is_some());
+            assert!(matches!(ticket.poll(), Scan::Waiting));
+        }
+        worker.note_input();
+        worker.stop();
+        assert!(
+            requests
+                .next_with_start(&mut None::<()>, IDLE, || panic!("stopped"))
+                .is_none()
+        );
     }
 
     #[test]
@@ -953,6 +1059,18 @@ mod tests {
                 .unwrap()
                 .path()
         };
+        // Typing alone, without any search, must release the temporary profile too.
+        worker.note_input();
+        let limit = Instant::now() + WAIT;
+        while entries(&scratch) == 0 && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(entries(&scratch), 1);
+        while entries(&scratch) != 0 && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(entries(&scratch), 0);
+        assert!(engine.backend.running().unwrap());
         let first = search(worker);
         assert!(search(worker) == first);
         let limit = Instant::now() + WAIT;

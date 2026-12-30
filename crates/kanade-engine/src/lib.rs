@@ -235,10 +235,15 @@ impl<C: ConversionEngine> Engine<C> {
             refine::cancel(self.llm.as_deref(), session);
         }
         self.llm = llm.map(std::sync::Arc::from);
-        if self.llm.is_none()
-            && let Some(probe) = &mut self.probe
-        {
-            probe.stop();
+        self.update_probe_listener();
+    }
+    fn update_probe_listener(&mut self) {
+        if let Some(probe) = &mut self.probe {
+            if self.settings.llm && self.llm.is_some() {
+                probe.listen();
+            } else {
+                probe.stop();
+            }
         }
     }
     /// Keeps the disposable profile of the sentence search under `directory`
@@ -249,6 +254,7 @@ impl<C: ConversionEngine> Engine<C> {
         if let Some(probe) = &mut self.probe {
             probe.keep_profiles_in(directory);
         }
+        self.update_probe_listener();
     }
     pub fn set_date(&mut self, date: Option<dates::Date>) {
         self.date = date.map(dates::Calendar::fixed);
@@ -292,14 +298,12 @@ impl<C: ConversionEngine> Engine<C> {
             }
         }
         if !settings.llm {
-            if let Some(probe) = &mut self.probe {
-                probe.stop();
-            }
             for session in self.sessions.values_mut() {
                 refine::cancel(self.llm.as_deref(), session);
             }
         }
         self.settings = settings;
+        self.update_probe_listener();
         self.settle_input()
     }
     /// Tells the worker the saved input settings if it does not type that way
@@ -535,7 +539,8 @@ impl<C: ConversionEngine> Engine<C> {
         key: &Key,
         preceding: &str,
     ) -> Result<Snapshot, Code> {
-        let suggest = self.suggestions_enabled(session);
+        let suggest = self.suggestions_enabled(session)
+            && suggestions::request_for_key(&session.snapshot, key);
         self.backend
             .key_with_suggestions(session.id, key, preceding, suggest)
             .map_err(|_| Code::Unavailable)
@@ -601,6 +606,16 @@ impl<C: ConversionEngine> Engine<C> {
         self.backend
             .set_privacy(privacy)
             .map_err(|_| Code::Unavailable)?;
+        // Only the qualified service may also wake the probe. Neither gets
+        // text here. The search and its deadline still belong to a conversion.
+        if privacy == Privacy::Normal
+            && self.settings.llm
+            && let Some(llm) = &self.llm
+            && llm.note_input()
+            && let Some(probe) = &self.probe
+        {
+            probe.note_input();
+        }
         let same_context = session.privacy == privacy && session.app == context.app;
         if privacy != Privacy::Normal || !same_context {
             session.selection_intents.clear();

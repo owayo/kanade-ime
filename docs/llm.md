@@ -32,7 +32,9 @@ flowchart LR
 
 The service holds up to two runnable jobs and two reserved segment jobs. The key loop copies a few short strings and later looks up the result. Both operations take a lock that is only held for a few memory operations. Spawning, loading, hashing, timeouts and restarts happen on the service and management threads.
 
-When a sentence preview is possible, the service validates the focused segment immediately and reserves its ticket. The first poll for candidate order makes the reservation runnable. This happens on a list-only poll or if the sentence search leaves the conversion unchanged. A preview that replaces the conversion needs no segment score. A reservation keeps its original expiry and cannot displace a full queue. Cancel, reset and worker failure also discard reservations. See [ADR 0004](adr/0004-segment-fallback.md).
+With reranking enabled and a qualified model available, a key in an eligible normal context can signal the inference and probe threads to start in parallel. The signal carries no text. Each worker idles out ten minutes after the latest eligible key, completed start or completed work. After failure, a new scoring request must arrive after the retry delay before inference restarts. See [ADR 0011](adr/0011-probe-lifetime.md).
+
+When a sentence preview is possible, the service validates the focused segment immediately and reserves its ticket. The search thread waits for a score or cancellation. If the search leaves the conversion unchanged it asks the service to run the reserved job immediately. A list-only poll can also start the job. When the queue is full a later poll can retry. Native frontends check every 30 ms for up to 24 polls. The 700 ms result lifetime still applies. A preview that replaces the conversion needs no segment score. A reservation keeps its original expiry and cannot displace a full queue. Cancel, reset and worker failure also discard reservations. See [ADR 0004](adr/0004-segment-fallback.md).
 
 ### Building the worker on Windows
 
@@ -70,7 +72,7 @@ Tsumugi scores a replacement for the focused segment using the last 40 character
 U+E080 context U+E081 KATAKANA-READING U+E082 surface END
 ```
 
-The worker sums continuation log probabilities, including end token 259. It omits the context marker for empty context and adds no start token. Request fields reserve U+E080–U+E08F.
+The worker sums continuation log probabilities, including end token 259. For segment ranking it shares the context across candidate sequences and evaluates their continuations in one batch if both the batch and the cache have room. Larger sets use the sequential path. It omits the context marker for empty context and adds no start token. Request fields reserve U+E080–U+E08F.
 
 ## Privacy and bounds
 
@@ -96,7 +98,7 @@ Where the text fails, no part of it is sent. Japanese is written without spaces,
 | Candidates per job | 9 |
 | Search | 8 segments of at most 64 spellings, 16 spans, 9 returned texts |
 | Prompt / continuation tokens | 192 / 112; a longer request is refused, not truncated |
-| Context size, threads | 320 tokens for one text. Qualification and live inference use half the logical CPUs available to the worker, rounded down, with a minimum of one thread and a maximum of four. When a CPU decode takes at least 32 ms (70 ms for more than 16 tokens), the worker uses one thread for the remaining batches and nearby requests. A model load taking at least 125 ms starts in this mode too. After at least three seconds, a gap of 400 ms since the last batch allows the next request to try the original thread count. During continuous input the worker tries again after 30 seconds at the next request boundary. The deadlines and search width stay the same. The texts of a search share 1,024 stored tokens in at most 128 sequences |
+| Context size, threads | 320 tokens for one text. Qualification and live inference use half the logical CPUs available to the worker, rounded down, with a minimum of one thread and a maximum of four. When a CPU decode takes at least 32 ms (70 ms for more than 16 tokens), the worker uses one thread for the remaining batches and nearby requests. If loading the model and preparing the inference context take at least 125 ms, the worker starts in this mode too. This timing excludes decoding the character prior. After at least three seconds, a gap of 400 ms since the last batch allows the next request to try the original thread count. During continuous input the worker tries again after 30 seconds at the next request boundary. The deadlines and search width stay the same. The texts of a search share 1,024 stored tokens in at most 128 sequences |
 | Time budget inside the worker | 500 ms, enforced by the runtime's abort callback |
 | Hard timeout in the parent | 900 ms, then the process is killed |
 | Result lifetime | 700 ms from submission |

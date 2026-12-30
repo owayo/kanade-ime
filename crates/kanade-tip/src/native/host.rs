@@ -3602,7 +3602,7 @@ fn candidate_polling_deadline_survives_refused_clicks_and_reads() -> Result<()> 
         (false, &[][..]),
         (true, &[]),
         (false, &[2]),
-        (false, &[11, 12, 13]),
+        (false, &[22, 23, 24]),
     ] {
         with_host(|host| unsafe {
             let manager: ITfThreadMgr =
@@ -3611,7 +3611,7 @@ fn candidate_polling_deadline_survives_refused_clicks_and_reads() -> Result<()> 
             let shared = &host.tip.shared;
             shared.manager.replace(Some(manager));
             let mut listener = listener()?;
-            let polls = 13 - refused_ticks.len();
+            let polls = 24 - refused_ticks.len();
             let server = std::thread::spawn(move || {
                 let pipe = accept_session(&mut listener)?;
                 // A refused read must skip only that tick's engine request.
@@ -3637,7 +3637,7 @@ fn candidate_polling_deadline_survives_refused_clicks_and_reads() -> Result<()> 
             let mut ticks = 0;
             let start = std::time::Instant::now();
             while shared.page.borrow().refinement_pending
-                && ticks < 13
+                && ticks < 24
                 && start.elapsed() < Duration::from_secs(2)
             {
                 let mut message = MSG::default();
@@ -3663,7 +3663,7 @@ fn candidate_polling_deadline_survives_refused_clicks_and_reads() -> Result<()> 
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
-            assert_eq!(ticks, 13);
+            assert_eq!(ticks, 24);
             assert!(!shared.page.borrow().refinement_pending);
             assert_eq!(
                 shared.page.borrow().refinement_outcome(),

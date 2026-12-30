@@ -5,6 +5,7 @@ use hasami::kana::reading_key;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -65,7 +66,19 @@ struct ProjectTerms {
 struct GenerationIndex {
     generation: u64,
     digest: [u8; 32],
-    terms: BTreeMap<String, Vec<String>>,
+    /// Unique pairs ordered by canonical reading, then spelling.
+    terms: Box<[Term]>,
+}
+impl GenerationIndex {
+    fn values<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a String> {
+        let start = self
+            .terms
+            .partition_point(|term| term.reading.as_str() < key);
+        self.terms[start..]
+            .iter()
+            .take_while(move |term| term.reading == key)
+            .map(|term| &term.value)
+    }
 }
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -454,8 +467,7 @@ impl Catalog {
             .projects
             .iter()
             .filter(|p| p.project.apps.iter().any(|a| a == app))
-            .filter_map(|p| p.index.terms.get(&key))
-            .flatten()
+            .flat_map(|p| p.index.values(&key))
             .take(16)
             .cloned()
             .collect();
@@ -516,34 +528,49 @@ fn generation_index(
     if generation.approval != approval {
         return Ok(None);
     }
-    let mut terms = BTreeMap::<String, Vec<String>>::new();
-    for term in generation.files.into_values().flatten().take(50_000) {
-        if valid_term(&term) {
-            terms
-                .entry(reading_key(&term.reading))
-                .or_default()
-                .push(term.value);
-        }
-    }
-    for values in terms.values_mut() {
-        values.sort();
-        values.dedup();
-    }
     Ok(Some(Arc::new(GenerationIndex {
         generation: number,
         digest,
-        terms,
+        terms: index_terms(generation.files.into_values().flatten()),
     })))
 }
+
+fn index_terms(terms: impl IntoIterator<Item = Term>) -> Box<[Term]> {
+    // Apply the input bound before validation or sorting, in file order.
+    let mut terms: Vec<_> = terms
+        .into_iter()
+        .take(50_000)
+        .filter_map(|mut term| {
+            if let Cow::Owned(reading) = validated_reading(&term)? {
+                term.reading = reading;
+            }
+            Some(term)
+        })
+        .collect();
+    terms.sort_unstable_by(|a, b| (&a.reading, &a.value).cmp(&(&b.reading, &b.value)));
+    terms.dedup();
+    terms.into_boxed_slice()
+}
+
 pub fn valid_term(term: &Term) -> bool {
-    !term.value.is_empty()
-        && term.value.chars().count() <= 64
-        && !term.value.chars().any(char::is_whitespace)
-        && !term.reading.is_empty()
-        && term.reading.chars().count() <= 128
-        && reading_key(&term.reading)
-            .chars()
-            .all(|c| matches!(c, 'ァ'..='ヺ' | 'ー'))
+    validated_reading(term).is_some()
+}
+
+fn validated_reading(term: &Term) -> Option<Cow<'_, str>> {
+    if term.value.is_empty()
+        || term.value.chars().count() > 64
+        || term.value.chars().any(char::is_whitespace)
+        || term.reading.is_empty()
+        || term.reading.chars().count() > 128
+    {
+        return None;
+    }
+    let canonical = |text: &str| text.chars().all(|c| matches!(c, 'ァ'..='ヺ' | 'ー'));
+    if canonical(&term.reading) {
+        return Some(Cow::Borrowed(&term.reading));
+    }
+    let key = reading_key(&term.reading);
+    canonical(&key).then_some(Cow::Owned(key))
 }
 #[cfg(test)]
 mod catalog_tests;

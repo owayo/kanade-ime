@@ -28,6 +28,17 @@ struct RenderResources {
     accent: ID2D1SolidColorBrush,
 }
 
+impl RenderResources {
+    fn resize(&self, dimensions: LPARAM) -> Result<()> {
+        // WM_SIZE packs the client width and height in pixels, independent of DPI.
+        let size = D2D_SIZE_U {
+            width: (dimensions.0 as u32 & 0xffff).max(1),
+            height: (dimensions.0 as u32 >> 16).max(1),
+        };
+        unsafe { self.target.Resize(&size) }
+    }
+}
+
 #[derive(Clone, Default)]
 struct DisplayRow {
     number: Option<u32>,
@@ -402,7 +413,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 Rc::increment_strong_count(state);
             }
             let state = unsafe { Rc::from_raw(state) };
-            let expired = state.polls.get() >= 12;
+            let expired = state.polls.get() + 1 >= ipc::CandidatePage::REFINEMENT_POLLS;
             if expired || state.once.get() {
                 unsafe {
                     let _ = KillTimer(Some(hwnd), w.0);
@@ -444,9 +455,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 state.clear_page();
             }
         }
-        WM_SIZE | WM_DPICHANGED => {
-            if let Some(state) = unsafe { state.as_ref() }
-                && let Ok(mut target) = state.target.try_borrow_mut()
+        WM_SIZE | WM_DPICHANGED if !state.is_null() => {
+            // Keep the state alive across the native resize, as in WM_PAINT.
+            unsafe { Rc::increment_strong_count(state) };
+            let state = unsafe { Rc::from_raw(state) };
+            if let Ok(mut target) = state.target.try_borrow_mut()
+                && let Some(resources) = target.as_ref()
+                && (msg == WM_DPICHANGED || resources.resize(l).is_err())
             {
                 target.take();
             }
@@ -544,6 +559,8 @@ impl Paint {
                 },
             )?
         };
+        #[cfg(test)]
+        tests::record(|stats| stats.targets += 1);
         let ink = unsafe {
             target.CreateSolidColorBrush(
                 &D2D1_COLOR_F {
@@ -726,6 +743,7 @@ mod tests {
     pub(super) struct Stats {
         pub(super) labels: usize,
         pub(super) footers: usize,
+        pub(super) targets: usize,
         pub(super) brushes: usize,
         pub(super) positions: usize,
     }
@@ -982,14 +1000,16 @@ mod tests {
     }
 
     #[test]
-    fn popup_reuses_brushes_until_resize_dpi_change_or_draw_failure() -> Result<()> {
+    fn popup_reuses_brushes_across_resizes_until_dpi_change_or_draw_failure() -> Result<()> {
         host::hidden_desktop(|| unsafe {
             let mut window = CandidateWindow::new(HWND::default(), None, |_| {}, |_| {})?;
             let mut page = nine_rows();
             page.items.truncate(2);
             let mut caret = RECT::default();
+            STATS.take();
             window.show(&page, caret)?;
             window.state.draw(window.hwnd)?;
+            assert_eq!((STATS.get().targets, STATS.get().brushes), (1, 2));
             STATS.take();
             page.selected = 1;
             window.show(&page, caret)?;
@@ -1005,8 +1025,17 @@ mod tests {
             window.show(&page, caret)?;
             window.state.draw(window.hwnd)?;
             assert_eq!(window.state.drawing()?.text.borrow().GetFontSize(), 24.0);
-            assert_eq!(STATS.get().brushes, 2);
+            assert_eq!((STATS.get().targets, STATS.get().brushes), (0, 0));
             assert_eq!(STATS.get().labels, 0);
+
+            let mut larger = nine_rows();
+            larger.items.first_mut().ok_or_else(failure)?.value = "漢".repeat(20);
+            for next in [&larger, &page, &larger, &page] {
+                window.show(next, caret)?;
+                window.state.draw(window.hwnd)?;
+            }
+            assert_eq!((STATS.get().targets, STATS.get().brushes), (0, 0));
+            STATS.take();
 
             let mut rect = RECT::default();
             GetWindowRect(window.hwnd, &mut rect)?;
@@ -1018,7 +1047,7 @@ mod tests {
             );
             assert!(window.state.target.borrow().is_none());
             window.state.draw(window.hwnd)?;
-            assert_eq!(STATS.get().brushes, 4);
+            assert_eq!((STATS.get().targets, STATS.get().brushes), (1, 2));
 
             // A second BeginDraw before EndDraw makes Direct2D report a drawing error.
             window
@@ -1032,13 +1061,40 @@ mod tests {
             assert!(window.state.draw(window.hwnd).is_err());
             assert!(window.state.target.borrow().is_none());
             window.state.draw(window.hwnd)?;
-            assert_eq!(STATS.get().brushes, 6);
+            assert_eq!((STATS.get().targets, STATS.get().brushes), (2, 4));
 
             window.hide();
             assert!(window.state.page.borrow().is_none());
             window.show(&page, caret)?;
             assert!(IsWindowVisible(window.hwnd).as_bool());
             assert_eq!(STATS.get().labels, 2);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn popup_discards_a_target_that_cannot_resize() -> Result<()> {
+        host::hidden_desktop(|| unsafe {
+            let mut window = CandidateWindow::new(HWND::default(), None, |_| {}, |_| {})?;
+            let mut page = nine_rows();
+            window.show(&page, RECT::default())?;
+            window.state.draw(window.hwnd)?;
+            let target = window
+                .state
+                .target
+                .borrow()
+                .as_ref()
+                .ok_or_else(failure)?
+                .target
+                .clone();
+            // Direct2D cannot resize a target in the middle of a drawing operation.
+            target.BeginDraw();
+            page.items.truncate(1);
+            window.show(&page, RECT::default())?;
+            let _ = target.EndDraw(None, None);
+            assert!(window.state.target.borrow().is_none());
+            window.state.draw(window.hwnd)?;
+            assert!(window.state.target.borrow().is_some());
             Ok(())
         })
     }
@@ -1214,12 +1270,21 @@ mod tests {
     ) -> Result<Vec<[u8; 4]>> {
         let state = &window.state;
         let resources = state.create_target_with(window.hwnd, properties)?;
+        draw_pixels(state, &resources, width, height)
+    }
+
+    fn draw_pixels(
+        state: &Paint,
+        resources: &RenderResources,
+        width: i32,
+        height: i32,
+    ) -> Result<Vec<[u8; 4]>> {
         let interop: ID2D1GdiInteropRenderTarget = resources.target.cast()?;
         let current = state.page.borrow().clone().ok_or_else(failure)?;
         unsafe {
             resources.target.BeginDraw();
             let drawing = state.drawing()?;
-            drawing.draw_page(&resources, &current, &drawing.text.borrow());
+            drawing.draw_page(resources, &current, &drawing.text.borrow());
             let image = interop.GetDC(D2D1_DC_INITIALIZE_MODE_COPY).and_then(|dc| {
                 let image = pixels(dc, width, height);
                 interop.ReleaseDC(None)?;
@@ -1228,6 +1293,48 @@ mod tests {
             resources.target.EndDraw(None, None)?;
             image
         }
+    }
+
+    #[test]
+    fn resized_popup_matches_a_fresh_target_after_shrinking_and_growing() -> Result<()> {
+        host::hidden_desktop(|| unsafe {
+            let mut window = CandidateWindow::new(HWND::default(), None, |_| {}, |_| {})?;
+            let mut large = nine_rows();
+            large.items.truncate(4);
+            let first = large.items.first_mut().ok_or_else(failure)?;
+            first.value = "漢".repeat(20);
+            first.ai_recommended = true;
+            let mut small = nine_rows();
+            small.items.truncate(1);
+            small.font_size = 12.0;
+
+            window.show(&large, RECT::default())?;
+            let properties = D2D1_RENDER_TARGET_PROPERTIES {
+                usage: D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE,
+                ..Paint::target_properties(GetDpiForWindow(window.hwnd).max(96) as f32)
+            };
+            let initial = window.state.create_target_with(window.hwnd, properties)?;
+            window.state.target.replace(Some(initial));
+            for page in [&small, &large] {
+                window.show(page, RECT::default())?;
+                let mut rect = RECT::default();
+                GetClientRect(window.hwnd, &mut rect)?;
+                let (width, height) = (rect.right, rect.bottom);
+                let target = window.state.target.borrow();
+                let resources = target.as_ref().ok_or_else(failure)?;
+                let size = resources.target.GetPixelSize();
+                assert_eq!((size.width as i32, size.height as i32), (width, height));
+                let resized = draw_pixels(&window.state, resources, width, height)?;
+                let fresh = popup_pixels(&window, properties, width, height)?;
+                assert!(
+                    fresh
+                        .iter()
+                        .any(|[b, g, r, _]| *b < 120 && *g < 120 && *r < 120)
+                );
+                assert!(resized == fresh);
+            }
+            Ok(())
+        })
     }
 
     #[test]

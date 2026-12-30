@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard, mpsc::Receiver},
     time::{Duration, Instant},
 };
 
@@ -32,16 +32,23 @@ pub enum Poll {
     Gone,
 }
 
-/// The engine-facing interface. Every method is non-blocking in practice: it
-/// takes a lock that is only ever held for a few memory operations.
+/// Only the background search may wait for scores. The input thread only
+/// takes a lock held for a few memory operations.
 pub trait Rerank: Send {
+    /// A normal input context is active. No text, ticket or scoring deadline.
+    /// Return true only when a qualified service also permits preparing the probe.
+    fn note_input(&self) -> bool {
+        false
+    }
     /// Queues a job. `None` when the service is inactive or the job is refused.
     fn submit(&self, job: Job) -> Option<u64>;
     /// A segment order used only if the frontend asks for the list.
-    /// A service may defer the work until the first take.
+    /// A service may defer the work until start_reserved or the first take.
     fn reserve(&self, job: Job) -> Option<u64> {
         self.submit(job)
     }
+    /// Start a fallback if there is space. Never consume a completed answer.
+    fn start_reserved(&self, _id: u64) {}
     fn submit_sentence(&self, job: Job) -> Option<u64> {
         self.submit(job)
     }
@@ -52,6 +59,15 @@ pub trait Rerank: Send {
         None
     }
     fn take(&self, id: u64) -> Poll;
+    /// Called only after take returned Pending. Implementations without
+    /// completion signals retry after a short, cancellable pause.
+    fn wait_for_score(&self, _id: u64, deadline: Instant, cancelled: &Receiver<()>) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let _ = cancelled.recv_timeout(remaining.min(Duration::from_millis(2)));
+    }
+    /// The ticket was dropped. Wake a service waiting on its own condition
+    /// variable so it can observe the disconnected cancellation channel.
+    fn wake_waiters(&self) {}
     /// Drops a queued job or discards the result of a running one.
     fn cancel(&self, id: u64);
     /// The model the settings switched on is not served until the user acts
@@ -355,6 +371,7 @@ struct State {
     results: VecDeque<(u64, Outcome)>,
     next: u64,
     health: Health,
+    last_use: Instant,
     spawner: Option<Box<dyn Spawner>>,
     running: bool,
     stop: bool,
@@ -368,6 +385,11 @@ struct State {
     retry_at: Option<Instant>,
 }
 impl State {
+    fn pending(&self, id: u64) -> bool {
+        self.queue.iter().any(|queued| queued.id == id)
+            || (self.active == Some(id) && !self.discard_active)
+    }
+
     fn publish(&mut self, id: u64, found: Outcome) {
         self.results.push_back((id, found));
         while self.results.len() > MAX_RESULTS {
@@ -422,6 +444,7 @@ impl Service {
                 results: VecDeque::new(),
                 next: 0,
                 health: Health::Inactive,
+                last_use: Instant::now(),
                 spawner: Some(Box::new(spawner)),
                 running: false,
                 stop: false,
@@ -526,6 +549,19 @@ fn reset(state: &mut State) {
     state.retry_at = None;
 }
 impl Service {
+    fn queue_reserved(&self, state: &mut State, id: u64) -> Option<Poll> {
+        let index = state.reserved.iter().position(|item| item.id == id)?;
+        let item = state.reserved.remove(index)?;
+        if item.submitted.elapsed() >= self.0.shared.tuning.result_ttl
+            || state.queue.len() >= limits::QUEUE
+        {
+            return Some(Poll::Gone);
+        }
+        state.queue.push_back(item);
+        self.0.shared.wake.notify_all();
+        Some(Poll::Pending)
+    }
+
     fn enqueue(&self, work: Work, reserve: bool) -> Option<u64> {
         let valid = match &work {
             Work::Score { job, sentence } => job.valid_for(*sentence),
@@ -587,6 +623,29 @@ impl Service {
     }
 }
 impl Rerank for Service {
+    fn note_input(&self) -> bool {
+        // Preparation is optional. A busy service can pick up a later key or job.
+        let Ok(mut state) = self.0.shared.state.try_lock() else {
+            return false;
+        };
+        if state.target.is_none()
+            || state.setup_required
+            || state.waiting()
+            || !matches!(
+                state.health,
+                Health::Idle | Health::Starting | Health::Running
+            )
+        {
+            return false;
+        }
+        state.last_use = Instant::now();
+        if state.health == Health::Idle {
+            state.health = Health::Starting;
+            drop(state);
+            self.0.shared.wake.notify_one();
+        }
+        true
+    }
     fn reserve(&self, job: Job) -> Option<u64> {
         self.enqueue(
             Work::Score {
@@ -617,20 +676,42 @@ impl Rerank for Service {
     fn submit_search(&self, lattice: Lattice) -> Option<u64> {
         self.enqueue(Work::Search(lattice), false)
     }
+    fn start_reserved(&self, id: u64) {
+        let mut state = self.0.shared.lock();
+        // Leave a full queue and its reservation alone until the first poll.
+        if state.queue.len() < limits::QUEUE {
+            let _ = self.queue_reserved(&mut state, id);
+        }
+    }
+    fn wait_for_score(&self, id: u64, deadline: Instant, cancelled: &Receiver<()>) {
+        let shared = &self.0.shared;
+        let state = shared.lock();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        // Check the predicate under the same lock used to publish, discard
+        // and signal cancellation. An answer between take and wait is ready.
+        drop(
+            shared
+                .wake
+                .wait_timeout_while(state, remaining, |state| {
+                    state.pending(id)
+                        && matches!(
+                            cancelled.try_recv(),
+                            Err(std::sync::mpsc::TryRecvError::Empty)
+                        )
+                })
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+    }
+    fn wake_waiters(&self) {
+        // Disconnect happens outside the service. Synchronize with the
+        // predicate above so a disconnect cannot fall between check and wait.
+        let _state = self.0.shared.lock();
+        self.0.shared.wake.notify_all();
+    }
     fn take(&self, id: u64) -> Poll {
         let mut state = self.0.shared.lock();
-        if let Some(index) = state.reserved.iter().position(|item| item.id == id)
-            && let Some(item) = state.reserved.remove(index)
-        {
-            if item.submitted.elapsed() >= self.0.shared.tuning.result_ttl
-                || state.queue.len() >= limits::QUEUE
-            {
-                return Poll::Gone;
-            }
-            state.queue.push_back(item);
-            drop(state);
-            self.0.shared.wake.notify_all();
-            return Poll::Pending;
+        if let Some(status) = self.queue_reserved(&mut state, id) {
+            return status;
         }
         if let Some(index) = state.results.iter().position(|(done, _)| *done == id) {
             return match state.results.remove(index) {
@@ -639,9 +720,7 @@ impl Rerank for Service {
                 None => Poll::Gone,
             };
         }
-        if state.queue.iter().any(|queued| queued.id == id)
-            || (state.active == Some(id) && !state.discard_active)
-        {
+        if state.pending(id) {
             Poll::Pending
         } else {
             Poll::Gone
@@ -655,6 +734,8 @@ impl Rerank for Service {
         if state.active == Some(id) {
             state.discard_active = true;
         }
+        drop(state);
+        self.0.shared.wake.notify_all();
     }
     fn setup_required(&self) -> bool {
         let state = self.0.shared.lock();
@@ -683,10 +764,6 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
     let mut generation = 0;
     // Failures in a row, with no request between them that a worker answered.
     let mut failures = 0u32;
-    // A worker that was released for being idle, or that failed, is started
-    // again by the next job and not before.
-    let mut on_demand = false;
-    let mut last_use = Instant::now();
     let mut cache: VecDeque<([u8; 32], Cached)> = VecDeque::new();
     // Identity of the model and profile the running backend was started for.
     let mut identity = [0u8; 32];
@@ -706,13 +783,20 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                     && now.saturating_duration_since(item.submitted) >= tuning.result_ttl
                 {
                     state.queue.pop_front();
+                    shared.wake.notify_all();
                     continue;
                 }
                 let target = state.target.clone();
                 let wait = match (target, backend.is_some()) {
                     (None, _) => None,
                     (Some(_), false) if matches!(state.health, Health::Faulted(_)) => None,
-                    (Some(_), false) if on_demand && state.queue.is_empty() => None,
+                    // Only activation and input after idle can request a start
+                    // without a job. Backoff always requires a fresh job.
+                    (Some(_), false)
+                        if state.health != Health::Starting && state.queue.is_empty() =>
+                    {
+                        None
+                    }
                     (Some(target), false) => match state.retry_at {
                         Some(at) if now < at => Some(at - now),
                         _ => {
@@ -734,7 +818,7 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                             state.discard_active = false;
                             break Action::Score(queued);
                         }
-                        let idle = now.saturating_duration_since(last_use);
+                        let idle = now.saturating_duration_since(state.last_use);
                         if idle >= tuning.idle {
                             state.health = Health::Idle;
                             break Action::Sleep;
@@ -772,11 +856,9 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                 backend = None;
                 cache.clear();
                 failures = 0;
-                on_demand = false;
             }
             Action::Sleep => {
                 backend = None;
-                on_demand = true;
             }
             Action::Start(target, probe) => {
                 if let Some(queued) = probe {
@@ -798,6 +880,9 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                     };
                     let mut state = shared.lock();
                     state.active = None;
+                    // A cache hit, expiry or rejection can finish this job.
+                    // Waiters recheck the state once this lock is released.
+                    shared.wake.notify_all();
                     if state.stop || state.generation != generation {
                         continue;
                     }
@@ -824,7 +909,6 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                     state.queue.push_front(queued);
                     state.health = Health::Starting;
                 }
-                on_demand = false;
                 identity = served(target.model);
                 let began = Instant::now();
                 let started = spawner.start(&target.path, target.model, &target.worker_sha256);
@@ -834,6 +918,10 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                 }
                 let mut state = shared.lock();
                 let current = state.generation == generation;
+                if current && started.is_err() {
+                    // Both a rejected model and a failed start drop the queue.
+                    shared.wake.notify_all();
+                }
                 let outdated = match started {
                     Ok(started) if current => {
                         // Which attempt in a row this was, after failures.
@@ -844,7 +932,7 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                         // it scores. Only an answer ends a row of failures:
                         // one that loads and then fails its first request
                         // would otherwise be started again for every job.
-                        last_use = Instant::now();
+                        state.last_use = Instant::now();
                         backend = Some(started);
                         state.health = Health::Running;
                         state.retry_at = None;
@@ -860,7 +948,6 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                     }
                     Err(StartError::Failed) => {
                         failures += 1;
-                        on_demand = true;
                         if current {
                             postpone(&mut state, tuning.wait(failures));
                         }
@@ -875,7 +962,8 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
             Action::Score(queued) => {
                 let mut outcome = None;
                 // A request older than the display deadline is not worth scoring.
-                if queued.submitted.elapsed() <= tuning.result_ttl {
+                let fresh = queued.submitted.elapsed() <= tuning.result_ttl;
+                if fresh {
                     let key = digest(&identity, &queued.work);
                     if let Some((_, known)) = cache.iter().find(|(cached, _)| *cached == key)
                         && let Some(restored) = known.restore(&queued.work)
@@ -915,14 +1003,13 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                                 backend = None;
                                 cache.clear();
                                 failures += 1;
-                                on_demand = true;
                             }
                         }
                     }
-                    last_use = Instant::now();
                 }
                 let mut state = shared.lock();
-                if state.generation == generation {
+                if state.generation == generation && fresh {
+                    state.last_use = Instant::now();
                     if let Some(found) = outcome
                         && state.active == Some(queued.id)
                         && !state.discard_active
@@ -934,6 +1021,8 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                     }
                 }
                 state.active = None;
+                drop(state);
+                shared.wake.notify_all();
             }
         }
     }
@@ -1080,6 +1169,7 @@ mod tests {
         stops: Arc<AtomicU32>,
         /// Start attempts that fail before one succeeds.
         failing_starts: u32,
+        start_gate: Option<Arc<ScoreGate>>,
         reject: bool,
         delay: Duration,
         gate: Option<Arc<ScoreGate>>,
@@ -1164,6 +1254,9 @@ mod tests {
             if let Some(worker) = &self.worker {
                 check_worker(worker, worker_sha256)?;
             }
+            if let Some(gate) = &self.start_gate {
+                gate.enter().map_err(|_| StartError::Failed)?;
+            }
             let attempt = self.starts.fetch_add(1, Ordering::SeqCst);
             self.models.lock().unwrap().push(model.id);
             if self.reject {
@@ -1234,6 +1327,85 @@ mod tests {
         }
     }
 
+    fn signal(service: &Service) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !service.note_input() {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+    }
+
+    fn idle_now(service: &Service) {
+        service.0.shared.lock().last_use -= service.0.shared.tuning.idle;
+        service.0.shared.wake.notify_one();
+        until(service, |health| health == Health::Idle);
+    }
+
+    #[test]
+    fn typing_wakes_an_idle_worker_without_submitting_a_job_or_starting_its_deadline() {
+        let gate = Arc::new(ScoreGate::default());
+        let script = Script {
+            start_gate: Some(gate.clone()),
+            ..Default::default()
+        };
+        let service = Service::with(
+            script.clone(),
+            Tuning {
+                idle: Duration::from_secs(5),
+                ..Tuning::default()
+            },
+        );
+        gate.release(1);
+        service.activate("model".into(), tsumugi());
+        until(&service, |health| health == Health::Running);
+        idle_now(&service);
+
+        signal(&service);
+        gate.wait_entered(2);
+        // The restart outlasts an entire scoring budget, before the conversion.
+        for _ in 0..9 {
+            std::thread::sleep(Duration::from_millis(100));
+            signal(&service);
+        }
+        assert_eq!(service.scored(), 0);
+        assert_eq!(service.health(), Health::Starting);
+        gate.release(1);
+        let id = service.submit(job("a")).unwrap();
+        assert!(matches!(wait(&service, id), Poll::Ready(_)));
+        assert_eq!(script.starts.load(Ordering::SeqCst), 2);
+        assert_eq!(service.scored(), 1);
+
+        // Even typing without a conversion postpones the next idle stop.
+        service.0.shared.lock().last_use -= Duration::from_secs(1);
+        let before = Instant::now();
+        signal(&service);
+        assert!(service.0.shared.lock().last_use >= before);
+        idle_now(&service);
+        service.deactivate();
+        assert!(!service.note_input());
+    }
+
+    #[test]
+    fn input_alone_cannot_bypass_qualification_or_retry_a_failed_worker() {
+        let script = Script {
+            failing_starts: 1,
+            ..Default::default()
+        };
+        let service = Service::with(script.clone(), tuning());
+        assert!(!service.note_input());
+        service.set_setup_required(true);
+        assert!(!service.note_input());
+        assert_eq!(script.starts.load(Ordering::SeqCst), 0);
+        service.activate("model".into(), tsumugi());
+        until(&service, |health| health == Health::Backoff);
+        assert!(!service.note_input());
+        end_wait(&service);
+        assert!(!service.note_input());
+        assert_eq!(script.starts.load(Ordering::SeqCst), 1);
+        let id = service.submit(job("a")).unwrap();
+        assert!(matches!(wait(&service, id), Poll::Ready(_)));
+    }
+
     #[test]
     fn only_the_last_client_releases_the_scoring_thread() {
         for deactivate in [false, true] {
@@ -1302,6 +1474,106 @@ mod tests {
         assert!(matches!(wait(&service, deferred), Poll::Ready(_)));
         assert_eq!(service.take(deferred), Poll::Gone);
         assert_eq!(service.scored(), 2);
+    }
+
+    #[test]
+    fn waiting_for_a_score_ends_on_completion_cancellation_or_loss_of_the_worker() {
+        use std::sync::mpsc;
+        for action in [
+            "complete",
+            "cancel",
+            "disconnect",
+            "switch",
+            "disable",
+            "crash",
+            "failed start",
+            "rejected start",
+        ] {
+            let gate = Arc::new(ScoreGate::default());
+            let starting = matches!(action, "failed start" | "rejected start");
+            let script = Script {
+                start_gate: starting.then(|| gate.clone()),
+                gate: (!starting).then(|| gate.clone()),
+                failing_starts: u32::from(action == "failed start"),
+                reject: action == "rejected start",
+                crashes: Arc::new(AtomicU32::new(u32::from(action == "crash"))),
+                ..Default::default()
+            };
+            let service = Service::with(script, tuning());
+            service.activate("model".into(), tsumugi());
+            let id = service.submit_sentence(job("waiting")).unwrap();
+            gate.wait_entered(1);
+            let (ticket, cancelled) = mpsc::sync_channel(0);
+            let (entered, starting) = mpsc::sync_channel(0);
+            let (done, finished) = mpsc::sync_channel(1);
+            let waiter = service.clone();
+            let thread = std::thread::spawn(move || {
+                entered.send(()).unwrap();
+                waiter.wait_for_score(id, Instant::now() + tuning().result_ttl, &cancelled);
+                done.send(waiter.take(id)).unwrap();
+            });
+            let limit = Duration::from_secs(5);
+            starting.recv_timeout(limit).unwrap();
+            match action {
+                "complete" | "crash" | "failed start" | "rejected start" => gate.release(1),
+                "cancel" => service.cancel(id),
+                "disconnect" => {
+                    drop(ticket);
+                    service.wake_waiters();
+                }
+                "switch" => service.activate("other".into(), tsumugi()),
+                "disable" => service.deactivate(),
+                _ => unreachable!(),
+            }
+            let result = finished.recv_timeout(limit).expect(action);
+            match action {
+                "complete" => assert!(matches!(result, Poll::Ready(_))),
+                "disconnect" => assert_eq!(result, Poll::Pending),
+                _ => assert_eq!(result, Poll::Gone),
+            }
+            gate.release(1);
+            thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn early_segment_scoring_never_displaces_jobs_or_consumes_a_result() {
+        let gate = Arc::new(ScoreGate::default());
+        let service = Service::with(
+            Script {
+                gate: Some(gate.clone()),
+                ..Default::default()
+            },
+            tuning(),
+        );
+        service.activate("model".into(), tsumugi());
+        let active = service.submit(job("active")).unwrap();
+        gate.wait_entered(1);
+        let reserved = service.reserve(job("reserved")).unwrap();
+        let queued: Vec<_> = (0..limits::QUEUE)
+            .map(|n| service.submit(job(&n.to_string())).unwrap())
+            .collect();
+        service.start_reserved(reserved);
+        assert!(queued.iter().all(|&id| service.take(id) == Poll::Pending));
+        assert_eq!(service.0.shared.lock().reserved[0].id, reserved);
+        gate.release(1 + limits::QUEUE);
+        assert!(matches!(wait(&service, active), Poll::Ready(_)));
+        for id in queued {
+            assert!(matches!(wait(&service, id), Poll::Ready(_)));
+        }
+        assert_eq!(service.take(reserved), Poll::Pending);
+        gate.release(1);
+        assert!(matches!(wait(&service, reserved), Poll::Ready(_)));
+
+        let early = service.reserve(job("early")).unwrap();
+        service.start_reserved(early);
+        gate.wait_entered(3 + limits::QUEUE);
+        gate.release(1);
+        let (_ticket, cancelled) = std::sync::mpsc::sync_channel(0);
+        service.wait_for_score(early, Instant::now() + Duration::from_secs(5), &cancelled);
+        service.start_reserved(early);
+        assert!(matches!(service.take(early), Poll::Ready(_)));
+        assert_eq!(service.take(early), Poll::Gone);
     }
 
     #[test]

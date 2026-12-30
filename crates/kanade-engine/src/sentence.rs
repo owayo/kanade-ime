@@ -726,6 +726,8 @@ pub(super) struct Pending {
     revision: Revision,
     candidate_revision: u64,
     started: Instant,
+    /// A reserved segment job, owned and cancelled by the refinement.
+    pub(super) segment: Option<u64>,
     context: String,
     year: Option<String>,
     learned: Option<usize>,
@@ -839,6 +841,7 @@ impl Pending {
             revision: session.revision,
             candidate_revision: session.candidate_revision,
             started: Instant::now(),
+            segment: None,
             context,
             year,
             learned,

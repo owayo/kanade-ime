@@ -142,6 +142,41 @@ fn approved_external_project_uses_word_readings_and_override_precedence() {
 
 #[test]
 #[ignore = "requires extended astro-sight; set KANADE_ASTRO_SIGHT"]
+fn unchanged_cli_scan_restores_a_temporarily_missing_project() {
+    let analyzer = std::env::var_os("KANADE_ASTRO_SIGHT").expect("set KANADE_ASTRO_SIGHT");
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    let data = temp.path().join("data");
+    let projects = data.join("kanade/projects");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("sample.rs"), "pub struct CacheRequest;\n").unwrap();
+    let cli = |args: &[&str]| run(&data, Path::new(&analyzer), args);
+    cli(&["approve", "sample", root.to_str().unwrap(), "editor"]);
+    cli(&["index", "sample"]);
+    let before = Catalog::load(&projects).unwrap();
+    let away = temp.path().join("away");
+    std::fs::rename(&root, &away).unwrap();
+    let (missing, _) = Catalog::refresh(&projects, &before).unwrap();
+    assert!(missing.lookup("editor", "キャッシュリクエスト").is_empty());
+    std::fs::rename(&away, &root).unwrap();
+
+    #[cfg(not(windows))]
+    let changes = kanade_indexer::watch::catalog_changes(&projects).unwrap();
+    cli(&["index", "sample"]);
+    #[cfg(not(windows))]
+    assert!(changes.wait(std::time::Duration::from_secs(30)).unwrap());
+    let current: u64 = read_json(&projects.join("sample/current.json")).unwrap();
+    assert_eq!(current, 1);
+    let (restored, retry) = Catalog::refresh(&projects, &missing).unwrap();
+    assert!(!retry);
+    assert_eq!(
+        restored.lookup("editor", "キャッシュリクエスト"),
+        ["CacheRequest"]
+    );
+}
+
+#[test]
+#[ignore = "requires extended astro-sight; set KANADE_ASTRO_SIGHT"]
 fn partial_index_matches_full_after_changing_and_clearing_shared_readings() {
     let analyzer = std::env::var_os("KANADE_ASTRO_SIGHT").expect("set KANADE_ASTRO_SIGHT");
     let analyzer = Path::new(&analyzer);
@@ -179,6 +214,7 @@ fn partial_index_matches_full_after_changing_and_clearing_shared_readings() {
         assert!(catalog.lookup("editor", stale).is_empty());
         cli(&["index", "sample"]);
         assert_eq!(partial.files, snapshot().files);
+        assert_eq!(partial.generation, snapshot().generation);
     }
 
     // With matching overrides the unrequested file is reused.
@@ -186,6 +222,7 @@ fn partial_index_matches_full_after_changing_and_clearing_shared_readings() {
     std::fs::write(root.join("b.rs"), "pub struct JsonParser;\n").unwrap();
     cli(&["index", "sample", "a.rs"]);
     assert_eq!(snapshot().files, previous.files);
+    assert_eq!(snapshot().generation, previous.generation);
 
     // Rewriting only the public fields simulates a generation without the digest.
     write_json(&current(), &snapshot()).unwrap();

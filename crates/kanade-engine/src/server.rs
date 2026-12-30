@@ -72,7 +72,12 @@ enum Work {
     Projects(Arc<kanade_indexer::Catalog>, SyncSender<()>),
     /// Saved settings, answered with how far the input settings among them
     /// have reached the worker.
-    Configure(config::Config, SyncSender<InputChange>),
+    Configure(
+        config::Config,
+        // On a toggle the corresponding catalogue takes effect in the same turn.
+        Option<Arc<kanade_indexer::Catalog>>,
+        SyncSender<InputChange>,
+    ),
     WorkerRunning(SyncSender<Option<bool>>),
     Open(Hello, Instant, SyncSender<Result<Welcome, failure::Code>>),
     Request(
@@ -124,20 +129,14 @@ fn search_profiles(data: &Path) -> PathBuf {
     let _ = std::fs::remove_dir_all(&directory);
     directory
 }
-/// Reads the settings file and starts the learning store. Neither one that
-/// exists but cannot be read stops the engine, or is written while it runs:
-/// it may come from a newer version or be under repair. Settings that cannot
-/// be read are `None`, and the engine keeps every optional feature off; a
-/// store that cannot be read leaves Kanade's correction learning off.
-fn open_stores(
-    data: &Path,
-) -> anyhow::Result<(
-    Option<config::Config>,
-    Option<kanade_learn::service::LearningService>,
-)> {
-    let settings = config::Config::load(&settings_file(data))
+/// An unreadable file is left untouched and keeps optional features off.
+fn load_settings(data: &Path) -> Option<config::Config> {
+    config::Config::load(&settings_file(data))
         .inspect_err(|_| record(Event::SettingsUnreadable))
-        .ok();
+        .ok()
+}
+/// An unreadable store disables correction learning without stopping conversion.
+fn open_learning(data: &Path) -> anyhow::Result<Option<kanade_learn::service::LearningService>> {
     let path = learning_file(data);
     let learning = match kanade_learn::Store::load(&path) {
         // A store that was read is not reported as unreadable when only its
@@ -156,7 +155,43 @@ fn open_stores(
             None
         }
     };
-    Ok((settings, learning))
+    Ok(learning)
+}
+fn load_projects(data: &Path) -> Arc<kanade_indexer::Catalog> {
+    Arc::new(kanade_indexer::Catalog::load(&data.join("kanade/projects")).unwrap_or_default())
+}
+/// Only failure to spawn should run the loader on this thread. A panic
+/// in a loader that did start must propagate as it would on the caller.
+fn finish_load<T>(
+    task: io::Result<std::thread::ScopedJoinHandle<'_, T>>,
+    load: impl FnOnce() -> T,
+) -> T {
+    match task {
+        Ok(handle) => handle
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        Err(_) => load(),
+    }
+}
+/// The worker needs settings at start. All other data need only be ready
+/// when the engine accepts its first connection.
+fn start_with_data<B, L: Send, P: Send + Default>(
+    learning: impl Fn() -> L + Sync,
+    projects: Option<impl Fn() -> P + Sync>,
+    start: impl FnOnce() -> B,
+) -> (B, L, P) {
+    std::thread::scope(|scope| {
+        let learner = std::thread::Builder::new().spawn_scoped(scope, &learning);
+        let index = projects
+            .as_ref()
+            .map(|load| (std::thread::Builder::new().spawn_scoped(scope, load), load));
+        let backend = start();
+        let learning = finish_load(learner, &learning);
+        let projects = index
+            .map(|(task, load)| finish_load(task, load))
+            .unwrap_or_default();
+        (backend, learning, projects)
+    })
 }
 /// Replaces a failed worker. One failed attempt does not end the engine: a
 /// fresh process can answer its first calls slowly, and exiting leaves every
@@ -176,15 +211,18 @@ fn restart(
         let failure = match attempt() {
             Ok(own) => {
                 let detail = Detail::start(None, started.elapsed(), Some(round));
-                let detail = detail.with_own_work(own.verify, own.spawn);
+                let detail = detail.with_own_work(own.verify, own.verify_open, own.spawn);
                 report(Event::WorkerRestarted, detail);
                 return Ok(());
             }
             Err(failure) => failure,
         };
         let stopped_at = Some((failure.stage, failure.outcome));
-        let detail = Detail::start(stopped_at, started.elapsed(), Some(round))
-            .with_own_work(failure.own.verify, failure.own.spawn);
+        let detail = Detail::start(stopped_at, started.elapsed(), Some(round)).with_own_work(
+            failure.own.verify,
+            failure.own.verify_open,
+            failure.own.spawn,
+        );
         if round == ATTEMPTS {
             report(Event::FatalWorkerRestart, detail);
             return Err(failure);
@@ -287,8 +325,7 @@ fn settle(
     }
     Ok(())
 }
-/// One admitted connection. The slot is returned when its thread ends,
-/// however it ends: a panic there must not use up the limit for good.
+/// One admitted connection. A panic while serving it also returns the slot.
 struct Slot(Arc<AtomicUsize>);
 impl Slot {
     const LIMIT: usize = 32;
@@ -306,15 +343,15 @@ impl Drop for Slot {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
-/// The engine session of one connection. It is closed when the connection's
-/// thread ends, however it ends, so the session cannot outlive its frontend.
+/// The engine session of one connection. It closes before its thread can
+/// serve another frontend, including when the handler unwinds.
 struct Leaving<'a>(&'a SyncSender<Work>, u64);
 impl Drop for Leaving<'_> {
     fn drop(&mut self) {
         let _ = self.0.send(Work::Close(self.1));
     }
 }
-/// A connection's entry in the table, removed when its thread ends.
+/// A connection's entry in the table, removed when the handler returns.
 struct Admitted<'a>(&'a Mutex<Connections>, u64);
 impl Drop for Admitted<'_> {
     fn drop(&mut self) {
@@ -323,31 +360,85 @@ impl Drop for Admitted<'_> {
         }
     }
 }
-/// Hands one accepted peer to its own thread, or turns it away.
-fn admit(
-    stream: NativeStream,
-    active: &Arc<AtomicUsize>,
-    tx: &SyncSender<Work>,
-    administration: &Arc<admin::Administration>,
-    connections: &Arc<Mutex<Connections>>,
-) {
-    let Some(slot) = Slot::take(active) else {
-        // Dropping the stream closes it; the frontend tries again later.
-        record(Event::ConnectionRefusedAtCapacity);
-        return;
-    };
-    let tx = tx.clone();
-    let administration = administration.clone();
-    let connections = connections.clone();
-    let spawned = std::thread::Builder::new()
-        .name(Thread::CONNECTION.into())
-        .spawn(move || {
-            let _slot = slot;
-            let _ = serve_connection(stream, &tx, &administration, &connections);
-        });
-    if spawned.is_err() {
-        // This peer is lost, with its slot returned. Later ones may fare better.
-        record(Event::ConnectionThreadFailed);
+type AdmittedPeer = (NativeStream, Slot);
+
+/// Only idle threads queue here, never clients. An open connection can wait
+/// indefinitely for input without holding up another peer's handshake.
+struct ConnectionThreads {
+    active: Arc<AtomicUsize>,
+    ready: mpsc::Receiver<SyncSender<AdmittedPeer>>,
+    returning: SyncSender<SyncSender<AdmittedPeer>>,
+    serve: Arc<dyn Fn(NativeStream) + Send + Sync>,
+    #[cfg(test)]
+    spawned: usize,
+}
+impl ConnectionThreads {
+    const IDLE: usize = 4;
+
+    fn new(serve: impl Fn(NativeStream) + Send + Sync + 'static) -> Self {
+        let (returning, ready) = mpsc::sync_channel(Self::IDLE);
+        let mut pool = Self {
+            active: Arc::default(),
+            ready,
+            returning,
+            serve: Arc::new(serve),
+            #[cfg(test)]
+            spawned: 0,
+        };
+        for _ in 0..Self::IDLE {
+            let (worker, next) = mpsc::sync_channel(1);
+            if let Err(event) = pool.spawn(move || next.recv().ok()) {
+                record(event);
+                break;
+            }
+            let _ = pool.returning.try_send(worker);
+        }
+        pool
+    }
+
+    fn admit(&mut self, stream: NativeStream) -> Result<(), Event> {
+        let slot = Slot::take(&self.active).ok_or(Event::ConnectionRefusedAtCapacity)?;
+        let mut peer = (stream, slot);
+        if let Ok(worker) = self.ready.try_recv() {
+            // Each mailbox is offered once, empty. Only a failed handoff
+            // returns ownership: never retry an accepted connection.
+            match worker.send(peer) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::SendError(undelivered)) => peer = undelivered,
+            }
+        }
+        self.spawn(move || Some(peer))
+    }
+
+    fn spawn(
+        &mut self,
+        first: impl FnOnce() -> Option<AdmittedPeer> + Send + 'static,
+    ) -> Result<(), Event> {
+        let serve = self.serve.clone();
+        let returning = self.returning.clone();
+        std::thread::Builder::new()
+            .name(Thread::CONNECTION.into())
+            .spawn(move || {
+                let mut peer = first();
+                while let Some((stream, slot)) = peer {
+                    serve(stream);
+                    // All per-connection state was local to serve. Offer
+                    // this thread before releasing the slot, or exit when
+                    // enough are waiting or the listener has stopped.
+                    let (worker, next) = mpsc::sync_channel(1);
+                    if returning.try_send(worker).is_err() {
+                        break;
+                    }
+                    drop(slot);
+                    peer = next.recv().ok();
+                }
+            })
+            .map_err(|_| Event::ConnectionThreadFailed)?;
+        #[cfg(test)]
+        {
+            self.spawned += 1;
+        }
+        Ok(())
     }
 }
 /// Panics close together mean that the state of this process cannot be
@@ -395,15 +486,6 @@ fn contain(
         }
     }
 }
-/// Only the two immutable OnceLocks are independent of the worker's settings
-/// and profile. The scope joins the loader even on a failed start. If no
-/// thread is available, Engine::new still loads both before we bind.
-fn start_with_preload<T>(load: impl FnOnce() + Send, start: impl FnOnce() -> T) -> T {
-    std::thread::scope(|scope| {
-        let _ = std::thread::Builder::new().spawn_scoped(scope, load);
-        start()
-    })
-}
 
 fn start_worker(
     worker: &Path,
@@ -416,8 +498,11 @@ fn start_worker(
     // defaults first, and nothing is written a second time for them.
     let backend = Mozc::start_with(worker, profile, input).inspect_err(|failure| {
         let stopped_at = Some((failure.stage, failure.outcome));
-        let detail = Detail::start(stopped_at, started.elapsed(), None)
-            .with_own_work(failure.own.verify, failure.own.spawn);
+        let detail = Detail::start(stopped_at, started.elapsed(), None).with_own_work(
+            failure.own.verify,
+            failure.own.verify_open,
+            failure.own.spawn,
+        );
         record_with(Event::FatalWorkerStart, detail);
     })?;
     // How long the first worker took is recorded as for a replacement. At
@@ -426,7 +511,7 @@ fn start_worker(
     let detail = Detail::start(None, started.elapsed(), None);
     record_with(
         Event::WorkerStarted,
-        detail.with_own_work(own.verify, own.spawn),
+        detail.with_own_work(own.verify, own.verify_open, own.spawn),
     );
     Ok(backend)
 }
@@ -484,19 +569,19 @@ pub fn serve(path: &Path, worker: &Path, data: &Path) -> anyhow::Result<()> {
         )?;
         lock
     };
-    let (settings, learning) = open_stores(data)?;
+    let settings = load_settings(data);
     let in_force = settings.clone().unwrap_or_else(config::Config::unreadable);
     let project_changes = kanade_indexer::watch::catalog_changes(&data.join("kanade/projects"));
     let profile = data.join("mozc");
-    let backend = start_with_preload(
-        || {
-            crate::english::Spellings::bundled();
-            kanade_emoji::Catalog::bundled();
-        },
+    let (backend, learning, projects) = start_with_data(
+        || open_learning(data),
+        in_force
+            .project_dictionary
+            .then_some(|| load_projects(data)),
         || start_worker(worker, &profile, in_force.input()),
-    )?;
-    let projects =
-        Arc::new(kanade_indexer::Catalog::load(&data.join("kanade/projects")).unwrap_or_default());
+    );
+    let learning = learning?;
+    let backend = backend?;
     // Model records are read and the worker is started on background threads.
     let llm = kanade_llm::Manager::open(
         data.join("kanade/llm"),
@@ -614,15 +699,23 @@ pub fn serve(path: &Path, worker: &Path, data: &Path) -> anyhow::Result<()> {
         #[allow(clippy::print_stderr, reason = "fixed message without project data")]
         Err(_) => eprintln!("project notifications unavailable; explicit reload required"),
     }
-    let active = Arc::new(AtomicUsize::new(0));
     let connections = Arc::new(Mutex::new(Connections::default()));
     let editing = connections.clone();
     std::thread::Builder::new()
         .name(Thread::LISTENER.into())
         .spawn(move || {
+            let engine = tx.clone();
+            let mut pool = ConnectionThreads::new(move |stream| {
+                let _ = serve_connection(stream, &engine, &administration, &connections);
+            });
+            let mut admit = |stream| {
+                if let Err(event) = pool.admit(stream) {
+                    record(event);
+                }
+            };
             #[cfg(unix)]
             for stream in listener.incoming().flatten() {
-                admit(stream, &active, &tx, &administration, &connections);
+                admit(stream);
             }
             // One peer that cannot be accepted says nothing about the next.
             // Only a listener that stays unable to offer a pipe instance ends
@@ -637,7 +730,7 @@ pub fn serve(path: &Path, worker: &Path, data: &Path) -> anyhow::Result<()> {
                     match listener.accept() {
                         Ok(stream) => {
                             failures = 0;
-                            admit(stream, &active, &tx, &administration, &connections);
+                            admit(stream);
                         }
                         Err(Refusal::Peer(_)) => {
                             failures = 0;
@@ -717,7 +810,10 @@ fn turn(
             engine.set_projects(projects);
             let _ = ack.send(());
         }
-        Ok(Work::Configure(settings, ack)) => {
+        Ok(Work::Configure(settings, projects, ack)) => {
+            if let Some(projects) = projects {
+                engine.set_projects(projects);
+            }
             let change = engine.configure(settings);
             let _ = ack.send(change);
             if change == InputChange::Failed {
@@ -790,7 +886,10 @@ fn turn(
                 engine.composing(),
                 Instant::now(),
             ) {
-                if engine.sync().is_err() {
+                // This turn has no caller waiting for a reply. Open and Request
+                // keep their queue deadlines while the worker writes history.
+                // Saved settings and session cleanup still run in order afterwards.
+                if engine.backend.sync_idle_history().is_err() {
                     record(Event::SyncFailed);
                     recover(engine, connections, last_sync)?;
                 }
@@ -869,8 +968,21 @@ fn serve_connection(
         .recv_timeout(ipc::REQUEST_TIMEOUT)
         .map_err(|_| io::ErrorKind::TimedOut)?
         .map_err(|_| io::ErrorKind::InvalidData)?;
+    serve_session(stream, welcome, tx, admin, connections)
+}
+
+fn serve_session(
+    stream: NativeStream,
+    welcome: Welcome,
+    tx: &SyncSender<Work>,
+    admin: &Arc<admin::Administration>,
+    connections: &Mutex<Connections>,
+) -> io::Result<()> {
     let id = welcome.connection;
     let _leaving = Leaving(tx, id);
+    // Drop the stream before Leaving queues Close. During a long idle sync,
+    // even that send can block on a full queue after the peer's wait ends.
+    let mut stream = stream;
     connections
         .lock()
         .map_err(|_| io::ErrorKind::Other)?
@@ -981,29 +1093,6 @@ fn serve_management(
 mod tests {
     use super::*;
     use kanade_ipc::diagnostics::{Outcome, Step};
-    #[test]
-    fn dictionary_loading_overlaps_worker_start_and_finishes_even_if_it_fails() {
-        for outcome in [Ok(()), Err(Step::VerifyArtifact)] {
-            let (loading, entered) = mpsc::channel();
-            let (release, wait) = mpsc::channel();
-            let (finished, completion) = mpsc::channel();
-            let limit = Duration::from_secs(5);
-            let result = start_with_preload(
-                move || {
-                    loading.send(()).unwrap();
-                    wait.recv_timeout(limit).unwrap();
-                    finished.send(()).unwrap();
-                },
-                || {
-                    entered.recv_timeout(limit).unwrap();
-                    release.send(()).unwrap();
-                    outcome
-                },
-            );
-            completion.try_recv().unwrap();
-            assert_eq!(result, outcome);
-        }
-    }
     #[test]
     fn unreadable_settings_do_not_bypass_worker_verification() {
         let data = tempfile::tempdir().unwrap();
@@ -1179,9 +1268,46 @@ mod tests {
         assert_eq!(search_profiles(data.path()), directory);
     }
     #[test]
+    fn startup_loads_both_stores_during_worker_start_and_skips_disabled_projects() {
+        for enabled in [false, true] {
+            let (entered, wait) = mpsc::channel();
+            let (backend, learning, projects) = start_with_data(
+                || {
+                    entered.send(1).unwrap();
+                    42
+                },
+                enabled.then_some(|| {
+                    entered.send(2).unwrap();
+                    91
+                }),
+                || {
+                    let mut started = 0;
+                    for _ in 0..if enabled { 2 } else { 1 } {
+                        started += wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
+                    assert_eq!(started, if enabled { 3 } else { 1 });
+                    Err::<(), _>(Step::VerifyArtifact)
+                },
+            );
+            assert_eq!(backend, Err(Step::VerifyArtifact));
+            assert_eq!(learning, 42);
+            assert_eq!(projects, if enabled { 91 } else { 0 });
+            assert!(wait.try_recv().is_err());
+        }
+    }
+    #[test]
+    fn a_failed_loader_thread_reads_the_store_on_the_caller() {
+        let caller = std::thread::current().id();
+        let result = finish_load(Err(io::ErrorKind::WouldBlock.into()), || {
+            std::thread::current().id()
+        });
+        assert_eq!(result, caller);
+    }
+    #[test]
     fn files_that_cannot_be_read_neither_stop_the_engine_nor_are_written() {
         let data = tempfile::tempdir().unwrap();
-        let (settings, learning) = open_stores(data.path()).unwrap();
+        let settings = load_settings(data.path());
+        let learning = open_learning(data.path()).unwrap();
         assert!(settings.unwrap().learning, "a first start has the defaults");
         assert!(learning.is_some());
         drop(learning);
@@ -1199,7 +1325,8 @@ mod tests {
         ] {
             std::fs::write(&settings_file, settings_text).unwrap();
             std::fs::write(&learning_file, learning_text).unwrap();
-            let (settings, learning) = open_stores(data.path()).unwrap();
+            let settings = load_settings(data.path());
+            let learning = open_learning(data.path()).unwrap();
             assert!(settings.is_none());
             assert!(learning.is_none());
             assert_eq!(
@@ -1231,7 +1358,8 @@ mod tests {
             store.pointer_mut(pointer).unwrap()["future_counter"] = 7.into();
             let original = serde_json::to_vec_pretty(&store).unwrap();
             std::fs::write(&path, &original).unwrap();
-            let (settings, learning) = open_stores(data.path()).unwrap();
+            let settings = load_settings(data.path());
+            let learning = open_learning(data.path()).unwrap();
             assert!(settings.unwrap().learning);
             let unreadable = learning.is_none();
             drop(learning);
@@ -1246,7 +1374,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut expected = legacy_learning_store();
         std::fs::write(&path, expected.to_string()).unwrap();
-        let (_, learning) = open_stores(data.path()).unwrap();
+        let learning = open_learning(data.path()).unwrap();
         let learning = learning.unwrap();
         learning.flush().unwrap();
         drop(learning);
@@ -1284,7 +1412,7 @@ mod tests {
         let engine = std::thread::spawn(move || {
             let mut configured = vec![];
             while let Ok(work) = rx.recv() {
-                if let Work::Configure(settings, ack) = work {
+                if let Work::Configure(settings, _, ack) = work {
                     configured.push(settings);
                     let _ = ack.send(InputChange::Applied);
                 }
@@ -1398,7 +1526,10 @@ mod tests {
                     if let Work::Projects(catalog, ack) = work {
                         published.send(catalog).unwrap();
                         ack.send(()).unwrap();
-                    } else if let Work::Configure(settings, ack) = work {
+                    } else if let Work::Configure(settings, catalog, ack) = work {
+                        if let Some(catalog) = catalog {
+                            published.send(catalog).unwrap();
+                        }
                         configured.push(settings);
                         match answers.pop_front() {
                             Some(answer) => drop(ack.send(answer)),
@@ -1460,6 +1591,14 @@ mod tests {
             drop(self.tx);
             self.engine.join().unwrap()
         }
+        fn with_projects() -> Self {
+            let managed = Self::new(&[InputChange::Applied]);
+            managed
+                .change(serde_json::json!({"project_dictionary":true}))
+                .unwrap();
+            managed.projects.try_recv().unwrap();
+            managed
+        }
         fn approve_project(&self) -> PathBuf {
             let data = self.data.path().join("kanade/projects");
             let root = self.data.path().join("source");
@@ -1496,9 +1635,47 @@ mod tests {
         .unwrap();
     }
     #[test]
+    fn projects_load_on_enable_and_release_on_disable() {
+        use kanade_indexer::write_json;
+        use serde_json::{Value, json};
+        let managed = Managed::new(&[InputChange::Applied; 3]);
+        let folder = managed.approve_project();
+        let current = folder.join("current.json");
+        let reload = || {
+            let reply = managed
+                .ask(manage::Action::ReloadProjects, Value::Null)
+                .unwrap();
+            assert_eq!(reply["reloaded"], true);
+            assert!(managed.projects.try_recv().is_err());
+        };
+        let set = |enabled| {
+            let reply = managed
+                .change(json!({"project_dictionary":enabled}))
+                .unwrap();
+            assert_eq!(reply["input"], "applied");
+            managed
+                .projects
+                .try_recv()
+                .unwrap()
+                .lookup("com.example.Editor", "サンプル")
+        };
+        // No readable generation yet. Both a notification and an explicit
+        // reload are complete without retry or publication while disabled.
+        assert!(!managed.admin.reload_projects(&managed.tx).unwrap());
+        reload();
+        write_generation(&folder, 1, "First");
+        write_json(&current, &1u64).unwrap();
+        assert_eq!(set(true), ["First"]);
+        assert!(set(false).is_empty());
+        write_generation(&folder, 2, "Second");
+        write_json(&current, &2u64).unwrap();
+        reload();
+        assert_eq!(set(true), ["Second"]);
+    }
+    #[test]
     fn project_reload_reports_when_the_engine_keeps_the_previous_generation() {
         use kanade_indexer::write_json;
-        let managed = Managed::new(&[]);
+        let managed = Managed::with_projects();
         let folder = managed.approve_project();
         let current = folder.join("current.json");
         let reload = |reloaded: bool, expected: &str| {
@@ -1526,7 +1703,7 @@ mod tests {
         use kanade_indexer::{Registry, directory_binding, write_json};
         use manage::Action::{EditProject, ReloadProjects};
         use serde_json::{Value, json};
-        let managed = Managed::new(&[]);
+        let managed = Managed::with_projects();
         let folder = managed.approve_project();
         let data = folder.parent().unwrap();
         let mut registry = Registry::load(data).unwrap();
@@ -1569,7 +1746,7 @@ mod tests {
         use kanade_indexer::write_json;
         use manage::Action::{EditProject, ListProjects, ReloadProjects};
         use serde_json::{Value, json};
-        let managed = Managed::new(&[]);
+        let managed = Managed::with_projects();
         let folder = managed.approve_project();
         let current = folder.join("current.json");
         write_generation(&folder, 1, "First");
@@ -1915,6 +2092,19 @@ mod tests {
             )
             .unwrap();
         }
+        fn idle(&mut self, seconds: u64) {
+            // Age both timestamps, preserving the order of the input and sync.
+            let interval = Duration::from_secs(seconds);
+            self.engine.last_activity -= interval;
+            self.last_sync -= interval;
+            turn(
+                &mut self.engine,
+                Err(mpsc::RecvTimeoutError::Timeout),
+                &mut self.last_sync,
+                &Mutex::default(),
+            )
+            .unwrap();
+        }
         fn connect(&mut self) {
             let hello = Hello {
                 min_version: CURRENT_VERSION,
@@ -1940,10 +2130,9 @@ mod tests {
             self.turn(Work::Request(self.connection, request, deadline, tx));
             rx.try_recv().unwrap()
         }
-        /// Sends a key and returns its reply without acknowledging it.
-        fn send(&mut self, key: Key) -> KeyReply {
+        fn next_key(&mut self, key: Key) -> request::Body {
             self.seq += 1;
-            let reply = self.request(request::Body::Key(KeyRequest {
+            request::Body::Key(KeyRequest {
                 revision: Some(self.revision),
                 event_seq: self.seq,
                 key: Some(key),
@@ -1952,7 +2141,12 @@ mod tests {
                     ..Default::default()
                 }),
                 passed_through: false,
-            }));
+            })
+        }
+        /// Sends a key and returns its reply without acknowledging it.
+        fn send(&mut self, key: Key) -> KeyReply {
+            let body = self.next_key(key);
+            let reply = self.request(body);
             let Some(response::Body::Key(reply)) = reply.unwrap().unwrap().body else {
                 panic!("expected a key reply");
             };
@@ -1987,7 +2181,7 @@ mod tests {
         }
         fn configure(&mut self, settings: config::Config) -> InputChange {
             let (tx, rx) = mpsc::sync_channel(1);
-            self.turn(Work::Configure(settings, tx));
+            self.turn(Work::Configure(settings, None, tx));
             rx.try_recv().unwrap()
         }
     }
@@ -2004,35 +2198,23 @@ mod tests {
         let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
         let mut driven = Driven::start(Engine::new(worker, None));
         let (tx, rx) = mpsc::channel();
-        kanade_mozc::fault::on_reply(&mut driven.engine.backend, move |step, _| {
+        kanade_mozc::fault::on_reply(&mut driven.engine.backend, move |step, limit| {
             if step == Step::Sync {
-                tx.send(()).unwrap();
+                tx.send(limit).unwrap();
             }
         });
-        let idle = |driven: &mut Driven, seconds| {
-            // Age both timestamps, preserving the order of the input and sync.
-            let interval = Duration::from_secs(seconds);
-            driven.engine.last_activity -= interval;
-            driven.last_sync -= interval;
-            turn(
-                &mut driven.engine,
-                Err(mpsc::RecvTimeoutError::Timeout),
-                &mut driven.last_sync,
-                &Mutex::default(),
-            )
-            .unwrap();
-        };
-        idle(&mut driven, 30);
+
+        driven.idle(30);
         assert_eq!(rx.try_iter().count(), 0);
 
         driven.typed("a");
-        idle(&mut driven, 30);
+        driven.idle(30);
         assert_eq!(rx.try_iter().count(), 0);
         driven.special(SpecialKey::Enter);
-        idle(&mut driven, 5);
-        assert_eq!(rx.try_iter().count(), 1);
+        driven.idle(5);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Duration::from_secs(10)]);
 
-        idle(&mut driven, 30);
+        driven.idle(30);
         assert_eq!(rx.try_iter().count(), 0);
         driven.typed("b");
         driven.special(SpecialKey::Enter);
@@ -2041,8 +2223,8 @@ mod tests {
             driven.configure(config::Config::default()),
             InputChange::Applied
         );
-        idle(&mut driven, 30);
-        assert_eq!(rx.try_iter().count(), 1);
+        driven.idle(30);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Duration::from_secs(10)]);
 
         // Applying deferred input settings already synchronized the history.
         driven.typed("a");
@@ -2052,7 +2234,7 @@ mod tests {
         };
         assert_eq!(driven.configure(settings), InputChange::Deferred);
         driven.special(SpecialKey::Enter);
-        idle(&mut driven, 30);
+        driven.idle(30);
         assert_eq!(rx.try_iter().count(), 0);
 
         // An explicit clear flushes immediately and needs no idle repeat.
@@ -2065,8 +2247,9 @@ mod tests {
             reply,
         ));
         assert_eq!(cleared.try_recv().unwrap(), Ok(()));
-        assert_eq!(rx.try_iter().count(), 1);
-        idle(&mut driven, 30);
+        assert!(rx.try_recv().unwrap() <= WORKER_TIMEOUT);
+        assert!(rx.try_recv().is_err());
+        driven.idle(30);
         assert_eq!(rx.try_iter().count(), 0);
 
         turn(
@@ -2076,8 +2259,181 @@ mod tests {
             &Mutex::default(),
         )
         .unwrap();
-        assert_eq!(rx.try_iter().count(), 1);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [WORKER_TIMEOUT]);
     }
+    #[test]
+    #[ignore = "requires the locked Mozc worker"]
+    fn slow_idle_sync_preserves_sessions_and_refuses_only_expired_requests() {
+        let profile = tempfile::tempdir().unwrap();
+        let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
+        let mut driven = Driven::start(Engine::new(worker, None));
+        let key = |driven: &mut Driven| Request {
+            body: Some(driven.next_key(Key {
+                text: "a".into(),
+                ..Default::default()
+            })),
+        };
+        let first = driven.connection;
+        let expired_key = key(&mut driven);
+        driven.connect();
+        driven.typed("a");
+        driven.special(SpecialKey::Enter);
+        let second = driven.connection;
+        let timely_key = key(&mut driven);
+        let (queue, waiting) = mpsc::channel();
+        let (expired, refused) = mpsc::sync_channel(1);
+        let (timely, answered) = mpsc::sync_channel(1);
+        let settings = config::Config {
+            punctuation_method: kanade_mozc::PunctuationMethod::CommaPeriod,
+            ..Default::default()
+        };
+        let wanted = settings.input();
+        let (ack, confirmation) = mpsc::sync_channel(1);
+        drop(confirmation);
+        // Both peers queue while the transport holds the same real sync reply.
+        kanade_mozc::fault::before_next_sync_reply(&mut driven.engine.backend, move || {
+            queue
+                .send(Work::Request(
+                    first,
+                    expired_key,
+                    Instant::now() + QUEUE_TIMEOUT,
+                    expired,
+                ))
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(800));
+            queue
+                .send(Work::Request(
+                    second,
+                    timely_key,
+                    Instant::now() + QUEUE_TIMEOUT,
+                    timely,
+                ))
+                .unwrap();
+            queue.send(Work::Configure(settings, None, ack)).unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+        });
+        let before = kanade_mozc::fault::worker_calls();
+        driven.idle(30);
+        assert!(driven.engine.sessions.contains_key(&first));
+        assert!(driven.engine.sessions.contains_key(&second));
+        driven.turn(waiting.try_recv().unwrap());
+        assert_eq!(refused.try_recv().unwrap(), Err(failure::Code::Unavailable));
+        // Only the sync reached the worker.
+        assert_eq!(kanade_mozc::fault::worker_calls(), before + 1);
+        driven.turn(waiting.try_recv().unwrap());
+        let response = answered.try_recv().unwrap().unwrap().unwrap();
+        let Some(response::Body::Key(reply)) = response.body else {
+            panic!("expected a key reply");
+        };
+        assert_eq!(displayed(&reply), "あ");
+        driven.revision = reply.revision.unwrap();
+        // A saved change still takes effect after this composition, even if
+        // the app that saved it stopped waiting for confirmation.
+        driven.turn(waiting.try_recv().unwrap());
+        assert_ne!(driven.engine.input, wanted);
+        driven.acknowledge(&reply);
+        driven.turn(Work::Close(first));
+        assert!(!driven.engine.sessions.contains_key(&first));
+        assert_eq!(inserted(&driven.special(SpecialKey::Enter)), Some("あ"));
+        assert_eq!(driven.engine.input, wanted);
+    }
+
+    #[test]
+    #[ignore = "requires the locked Mozc worker and waits for an idle sync timeout"]
+    fn a_stalled_idle_sync_releases_a_waiting_peer_then_replaces_the_worker() {
+        let data = tempfile::tempdir().unwrap();
+        let worker =
+            Mozc::start(&kanade_mozc::default_worker(), &data.path().join("mozc")).unwrap();
+        let mut driven = Driven::start(Engine::new(worker, None));
+        driven.typed("a");
+        driven.special(SpecialKey::Enter);
+        let llm = kanade_llm::Manager::open(
+            data.path().join("kanade/llm"),
+            data.path().join("no-worker"),
+            false,
+        );
+        let admin = Arc::new(admin::Administration::new(
+            data.path().to_owned(),
+            None,
+            None,
+            Arc::default(),
+            llm,
+        ));
+        #[cfg(unix)]
+        let (server, mut client) = NativeStream::pair().unwrap();
+        #[cfg(windows)]
+        let (server, mut client) = {
+            use ipc::windows::{Listener, Program, instance_endpoint};
+            let name = instance_endpoint(&format!("idle-sync-{}", std::process::id())).unwrap();
+            let mut listener = Listener::bind_to(&name).unwrap();
+            let program = Program::Win32(std::env::current_exe().unwrap());
+            let client = NativeStream::connect_to(&name, &program).unwrap();
+            (listener.accept().unwrap(), client)
+        };
+        // The key fills the queue. Enqueuing Close must not hold the peer open.
+        let (tx, work) = mpsc::sync_channel(1);
+        let welcome = driven.engine.open(&Hello::for_input()).unwrap();
+        let connection = std::thread::spawn(move || {
+            serve_session(server, welcome, &tx, &admin, &Mutex::default())
+        });
+        let guard = Duration::from_secs(5);
+        #[cfg(unix)]
+        client.set_read_timeout(Some(guard)).unwrap();
+        #[cfg(windows)]
+        client.begin(guard);
+        let welcome: Response = ipc::receive(&mut client).unwrap();
+        let Some(response::Body::Welcome(welcome)) = welcome.body else {
+            panic!("expected a welcome");
+        };
+        let (notify, syncing) = mpsc::channel();
+        kanade_mozc::fault::before_next_sync_reply(&mut driven.engine.backend, move || {
+            notify.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(10_300));
+        });
+        let peer = std::thread::spawn(move || {
+            syncing.recv_timeout(guard).unwrap();
+            #[cfg(windows)]
+            client.begin(guard);
+            let started = Instant::now();
+            ipc::send(
+                &mut client,
+                &Request {
+                    body: Some(request::Body::Key(KeyRequest {
+                        revision: Some(Revision {
+                            connection: welcome.connection,
+                            context: 1,
+                            composition: 0,
+                        }),
+                        event_seq: 1,
+                        key: Some(Key {
+                            text: "a".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })),
+                },
+            )
+            .unwrap();
+            assert!(ipc::receive::<Response, _>(&mut client).is_err());
+            started.elapsed()
+        });
+        driven.idle(30);
+        let waited = peer.join().unwrap();
+        assert!(waited < KEY_TIMEOUT, "peer waited {waited:?}");
+        assert!(driven.engine.sessions.is_empty());
+        assert!(driven.engine.backend.running().unwrap());
+        let before = kanade_mozc::fault::worker_calls();
+        driven.turn(work.recv_timeout(guard).unwrap());
+        driven.turn(work.recv_timeout(guard).unwrap());
+        assert_eq!(
+            connection.join().unwrap().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(kanade_mozc::fault::worker_calls(), before);
+        driven.connect();
+        assert_eq!(displayed(&driven.typed("a")), "あ");
+    }
+
     #[test]
     #[ignore = "requires the locked Mozc worker"]
     fn a_connection_queued_during_a_slow_close_gets_its_own_worker_budget() {
@@ -2312,6 +2668,7 @@ mod tests {
     /// What the attempts in these tests took of the engine's own time.
     const OWN: OwnWork = OwnWork {
         verify: Duration::from_millis(37_347),
+        verify_open: Duration::from_millis(10_012),
         spawn: Duration::from_millis(12),
     };
     /// A new worker that did not become ready, stopped at `stage`.
@@ -2371,7 +2728,7 @@ mod tests {
         // Every one of them says what the engine itself took of the time.
         for detail in [slow, unstartable, replaced] {
             assert!(
-                matches!(detail, Detail::Start { own_ms, .. } if own_ms == Some((37_347, 12))),
+                matches!(detail, Detail::Start { own_ms, .. } if own_ms == Some((37_347, 10_012, 12))),
                 "{detail:?}"
             );
         }
@@ -2484,5 +2841,182 @@ mod tests {
         assert!(Slot::take(&active).is_some());
         drop(slots);
         assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    fn stream_pair() -> (NativeStream, NativeStream) {
+        #[cfg(unix)]
+        {
+            let (server, client) = NativeStream::pair().unwrap();
+            client.set_read_timeout(Some(KEY_TIMEOUT)).unwrap();
+            (server, client)
+        }
+        #[cfg(windows)]
+        {
+            use ipc::windows::{Listener, Program, instance_endpoint};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let label = format!(
+                "reuse-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            let name = instance_endpoint(&label).unwrap();
+            let mut listener = Listener::bind_to(&name).unwrap();
+            let program = Program::Win32(std::env::current_exe().unwrap());
+            let client = NativeStream::connect_to(&name, &program).unwrap();
+            (listener.accept().unwrap(), client)
+        }
+    }
+
+    fn wait_for_slots(pool: &ConnectionThreads, count: usize) {
+        let until = Instant::now() + KEY_TIMEOUT;
+        while pool.active.load(Ordering::Acquire) != count {
+            assert!(Instant::now() < until, "connection slot not returned");
+            std::thread::yield_now();
+        }
+    }
+
+    // The macOS engine only accepts peers from the signed bundle. An
+    // unsigned UnixStream::pair in this test binary cannot identify one.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn connection_threads_reuse_only_the_threads_across_a_hundred_sessions() {
+        let managed = Managed::new(&[]);
+        let admin = managed.admin.clone();
+        let (tx, rx) = mpsc::sync_channel(4);
+        let editing = Arc::new(Mutex::new(Connections::default()));
+        let connections = editing.clone();
+        let mut pool = ConnectionThreads::new(move |stream| {
+            serve_connection(stream, &tx, &admin, &connections).unwrap();
+        });
+        assert_eq!(pool.spawned, ConnectionThreads::IDLE);
+        for id in 1..=100 {
+            let (server, mut client) = stream_pair();
+            pool.admit(server).unwrap();
+            let hello = Hello::for_input();
+            ipc::send(
+                &mut client,
+                &Request {
+                    body: Some(request::Body::Hello(hello)),
+                },
+            )
+            .unwrap();
+            let Work::Open(_, _, opened) = rx.recv_timeout(KEY_TIMEOUT).unwrap() else {
+                panic!("each client must open a fresh session");
+            };
+            let welcome = Welcome {
+                version: CURRENT_VERSION,
+                connection: id,
+                ..Default::default()
+            };
+            opened.send(Ok(welcome.clone())).unwrap();
+            let reply: Response = ipc::receive(&mut client).unwrap();
+            assert_eq!(reply.body, Some(response::Body::Welcome(welcome)));
+
+            // Alternate groups of ordinary and protected fields so each
+            // waiting thread sees both, with and without preceding text.
+            let context = if ((id - 1) / ConnectionThreads::IDLE as u64).is_multiple_of(2) {
+                Context {
+                    privacy: Privacy::Normal as i32,
+                    preceding_text: "example".into(),
+                    ..Default::default()
+                }
+            } else {
+                Context {
+                    privacy: Privacy::Private as i32,
+                    ..Default::default()
+                }
+            };
+            let request = Request {
+                body: Some(request::Body::Key(KeyRequest {
+                    revision: Some(Revision {
+                        connection: id,
+                        context: 1,
+                        composition: 0,
+                    }),
+                    event_seq: 1,
+                    key: Some(Key::default()),
+                    context: Some(context),
+                    ..Default::default()
+                })),
+            };
+            ipc::send(&mut client, &request).unwrap();
+            let Work::Request(session, received, _, reply) = rx.recv_timeout(KEY_TIMEOUT).unwrap()
+            else {
+                panic!("expected this session's request");
+            };
+            assert_eq!(session, id);
+            assert!(received == request);
+            reply
+                .send(Ok(Some(Response {
+                    body: Some(response::Body::Key(KeyReply::default())),
+                })))
+                .unwrap();
+            ipc::receive::<Response, _>(&mut client).unwrap();
+            ipc::send(
+                &mut client,
+                &Request {
+                    body: Some(request::Body::Close(true)),
+                },
+            )
+            .unwrap();
+            assert!(
+                matches!(rx.recv_timeout(KEY_TIMEOUT), Ok(Work::Close(session)) if session == id)
+            );
+            wait_for_slots(&pool, 0);
+            assert!(editing.lock().unwrap().open.is_empty());
+        }
+        assert_eq!(pool.spawned, ConnectionThreads::IDLE);
+    }
+
+    #[test]
+    fn connection_threads_recover_the_peer_when_an_idle_thread_is_gone() {
+        let (tx, rx) = mpsc::channel();
+        let mut pool = ConnectionThreads::new(move |mut stream| {
+            let hello: Request = ipc::receive(&mut stream).unwrap();
+            tx.send(hello).unwrap();
+        });
+        // Substitute a receiver that exited immediately before handoff.
+        assert_eq!(pool.ready.try_iter().count(), ConnectionThreads::IDLE);
+        let (gone, receiver) = mpsc::sync_channel(1);
+        drop(receiver);
+        pool.returning.try_send(gone).unwrap();
+        let (server, mut client) = stream_pair();
+        pool.admit(server).unwrap();
+        let request = Request {
+            body: Some(request::Body::Hello(Hello::for_input())),
+        };
+        ipc::send(&mut client, &request).unwrap();
+        assert_eq!(rx.recv_timeout(KEY_TIMEOUT).unwrap(), request);
+        wait_for_slots(&pool, 0);
+        assert_eq!(pool.spawned, ConnectionThreads::IDLE + 1);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn connection_threads_refuse_the_33rd_peer_and_replace_a_panicked_thread() {
+        let (tx, rx) = mpsc::channel();
+        let mut pool = ConnectionThreads::new(move |_| {
+            let (release, gate) = mpsc::channel();
+            tx.send(release).unwrap();
+            assert!(!gate.recv().unwrap_or(false), "injected connection failure");
+        });
+        let mut peers = Vec::new();
+        for _ in 0..32 {
+            pool.admit(stream_pair().0).unwrap();
+            peers.push(rx.recv_timeout(KEY_TIMEOUT).unwrap());
+        }
+        assert!(matches!(
+            pool.admit(stream_pair().0),
+            Err(Event::ConnectionRefusedAtCapacity)
+        ));
+        peers.pop().unwrap().send(true).unwrap();
+        wait_for_slots(&pool, 31);
+        pool.admit(stream_pair().0).unwrap();
+        peers.push(rx.recv_timeout(KEY_TIMEOUT).unwrap());
+        for peer in peers {
+            peer.send(false).unwrap();
+        }
+        wait_for_slots(&pool, 0);
+        assert_eq!(pool.ready.try_iter().count(), ConnectionThreads::IDLE);
     }
 }
