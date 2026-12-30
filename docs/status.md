@@ -10,6 +10,25 @@ Ordinary conversion, acknowledged candidate-selection and correction learning, s
 
 Windows distribution requires native testing of x64 hosts with x64/x86 applications, AppContainer named-pipe access and UILess candidates. ARM64 hosts and the ARM64X forwarder are outside the release scope. macOS requires native testing of InputMethodKit registration, client exceptions and focus preservation. The Developer ID distribution path also requires signing and notarization checks. Developer builds do not imply these distribution requirements have been completed.
 
+## Input latency and memory (v26.12.108 follow-up)
+
+The [investigation](https://github.com/owayo/kanade-ime/issues/294) covers startup, typing, candidate display, local inference and learning. These checks used synthetic input, disposable profiles and isolated Windows x64 processes. Other builds were running during the first measurements. Repeat latency measurements on a quiet machine before comparing absolute times across releases.
+
+| Check | Result |
+| --- | --- |
+| Reading longer than 20 characters, release engine and Mozc, key through acknowledgement, 1,060 samples per mode | p95 of 164 µs with normal input and 160 µs with predictions off. The timer excludes frontend IPC. |
+| Engine private memory, release, 20 keys and a commit, three seconds idle with no existing learning, model or project data | 1.46 MiB |
+| Startup through the first key, 11 alternating launches per case | Median 502 ms with no projects and 513 ms with eight approved projects of 10,000 terms each. The startup check samples readiness every 20 ms. |
+| Windows mode icon in a fresh release test process, 300 ms after drawing | Private memory increased by 404 KiB and the thread count stayed at five. In 40 comparisons the maximum alpha difference from Direct2D was at most 2 out of 255. |
+| Saving one selection with 1,000 and 10,000 learning records | 56 allocations in each case, down from 3,396 and 33,404. The first journal append including its header used 397 and 402 bytes. |
+| Delayed idle sync on the real worker | A 1.3 s delay preserved other sessions. A 10.3 s delay triggered replacement. Expired keys stayed unsent. |
+
+With 32 CPU load threads and other builds running, 70 connection handshakes had a median of 195 µs and p95 of 5.43 ms. After the builds finished, the same test measured a median of 141 µs and p95 of 187 µs, within the 1 ms target. With no concurrent builds, the startup medians above were 91.1 ms without projects and 92.6 ms with all eight.
+
+The Windows test client alternated between the previous and updated release builds with the bundled model and real workers. For 24 conversions, the mean time from acknowledgement to receiving the refined page fell from 85.6 ms to 59.6 ms. The client polled at the respective frontend intervals of 60 and 30 ms. The displayed text, selection and candidate order matched in all 24 comparisons. In a separate instrumented run, the search thread woke within 64 µs of score publication. With the test builds' idle period shortened to three seconds, six conversions after idle averaged 383.4 ms before the change and 91.4 ms after it. These measurements exclude native window painting.
+
+Do not infer sign-in disk behavior from the synthetic launches. Separating file open time from verification still needs repeated sign-ins. Contrast themes and scaling on a real taskbar, changing the default input method, and end-to-end inference latency on both desktop platforms need separate checks.
+
 ## Measured locally
 
 Opt-in live conversion (protocol 5) passed Windows x64 tests with the locked Mozc worker for continued typing, multi-segment Enter, editing, digits, F10, explicit conversion, preferred spelling, stale polls, suggestion selection and protocol 4 fallback. All 18 worker-backed selection and learning tests and 18 named-pipe tests passed, including a single marked spelling followed by one commit. Scripted tests cover preview ACK rejection, retries, stale revisions and exclusions. On x64 and x86, an in-process TSF host with a scripted peer dispatched the real window timer, retained its original composition, committed once and skipped the preview when the input scope became private. The Apple Silicon IMK target passed a cross-platform cargo check. Installed Windows applications and native macOS behavior still need desktop verification.
