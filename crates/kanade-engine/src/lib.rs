@@ -1,4 +1,13 @@
 // SPDX-License-Identifier: MIT
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::dbg_macro,
+        clippy::disallowed_types
+    )
+)]
 use kanade_ipc::*;
 use kanade_learn::{Detector, Evidence, service::LearningService};
 use kanade_mozc::{ConversionEngine, SessionId, Snapshot};
@@ -82,6 +91,7 @@ impl Engine<kanade_mozc::Mozc> {
 }
 struct Pending {
     undo_mozc_commit: bool,
+    focused_segment: usize,
     seq: u64,
     revision: Revision,
     commit: Option<Commit>,
@@ -96,7 +106,7 @@ struct VisibleCommit {
     anchor: String,
     remaining: u32,
     deleting: bool,
-    history_reading: Option<String>,
+    history_word: Option<Word>,
 }
 impl VisibleCommit {
     fn remaining_in(&self, preceding: &str) -> Option<u32> {
@@ -266,10 +276,15 @@ impl<C: ConversionEngine> Engine<C> {
             refine::cancel(self.llm.as_deref(), session);
         }
         self.llm = llm.map(std::sync::Arc::from);
-        if self.llm.is_none()
-            && let Some(probe) = &mut self.probe
-        {
-            probe.stop();
+        self.update_probe_listener();
+    }
+    fn update_probe_listener(&mut self) {
+        if let Some(probe) = &mut self.probe {
+            if self.settings.llm && self.llm.is_some() {
+                probe.listen();
+            } else {
+                probe.stop();
+            }
         }
     }
     /// Keeps the disposable profile of the sentence search under `directory`
@@ -280,6 +295,7 @@ impl<C: ConversionEngine> Engine<C> {
         if let Some(probe) = &mut self.probe {
             probe.keep_profiles_in(directory);
         }
+        self.update_probe_listener();
     }
     pub fn set_date(&mut self, date: Option<dates::Date>) {
         self.date = date.map(dates::Calendar::fixed);
@@ -311,7 +327,7 @@ impl<C: ConversionEngine> Engine<C> {
             if !settings.use_history_suggest
                 && let Some(visible) = &mut session.visible
             {
-                visible.history_reading = None;
+                visible.history_word = None;
             }
             if !session.origin.may_learn(&session.app, &settings) {
                 session.selection_intents.clear();
@@ -323,14 +339,12 @@ impl<C: ConversionEngine> Engine<C> {
             }
         }
         if !settings.llm {
-            if let Some(probe) = &mut self.probe {
-                probe.stop();
-            }
             for session in self.sessions.values_mut() {
                 refine::cancel(self.llm.as_deref(), session);
             }
         }
         self.settings = settings;
+        self.update_probe_listener();
         self.settle_input()
     }
     /// Tells the worker the saved input settings if it does not type that way
@@ -578,7 +592,8 @@ impl<C: ConversionEngine> Engine<C> {
         key: &Key,
         preceding: &str,
     ) -> Result<Snapshot, Code> {
-        let suggest = self.suggestions_enabled(session);
+        let suggest = self.suggestions_enabled(session)
+            && suggestions::request_for_key(&session.snapshot, key);
         self.backend
             .key_with_suggestions(session.id, key, preceding, suggest)
             .map_err(|_| Code::Unavailable)
@@ -651,6 +666,16 @@ impl<C: ConversionEngine> Engine<C> {
         self.backend
             .set_privacy(privacy)
             .map_err(|_| Code::Unavailable)?;
+        // Only the qualified service may also wake the probe. Neither gets
+        // text here. The search and its deadline still belong to a conversion.
+        if privacy == Privacy::Normal
+            && self.settings.llm
+            && let Some(llm) = &self.llm
+            && llm.note_input()
+            && let Some(probe) = &self.probe
+        {
+            probe.note_input();
+        }
         let same_context = session.privacy == privacy && session.app == app;
         if privacy != Privacy::Normal || !same_context {
             session.selection_intents.clear();
@@ -732,11 +757,7 @@ impl<C: ConversionEngine> Engine<C> {
             };
             self.apply_suggestion(session, action)?
         } else {
-            let choice = session.choices[slot].clone();
-            let snapshot = self.choose(session, &choice, select.submit)?;
-            candidates::remember_selection(session, &choice);
-            session.selected_choice = slot;
-            snapshot
+            self.select_slot(session, slot, select.submit)?
         };
         session.automatic = false;
         session.manual = snapshot.converting;
@@ -862,16 +883,28 @@ impl<C: ConversionEngine> Engine<C> {
                 learning.learned(receipt, corrections, pending.selections, now);
             }
             session.visible = if allowed && !commit.transient {
+                // 文書の照合には確定全体を使う。履歴には選んだ文節だけを登録し、
+                // 同じキーで確定した句読点や他の文節を含めない。全文候補は一語になる。
+                let history_word = if commit.synthetic
+                    && self.input.suggestions.history
+                    && self.settings.use_history_suggest
+                {
+                    let index = if commit.words.len() == 1 {
+                        0
+                    } else {
+                        pending.focused_segment
+                    };
+                    commit.words.into_iter().nth(index)
+                } else {
+                    None
+                };
                 Some(VisibleCommit {
                     receipt,
                     anchor: pending.preceding,
                     remaining: utf16_len(&commit.value),
                     value: commit.value,
                     deleting: false,
-                    history_reading: (commit.synthetic
-                        && self.input.suggestions.history
-                        && self.settings.use_history_suggest)
-                        .then_some(commit.reading),
+                    history_word,
                 })
             } else {
                 None
@@ -929,7 +962,7 @@ impl<C: ConversionEngine> Engine<C> {
                 session
                     .selection_intents
                     .iter()
-                    .filter(|word| commit.words.contains(word))
+                    .filter(|word| candidates::contains_selection(&commit.words, word))
                     .cloned()
                     .collect()
             })
@@ -972,6 +1005,7 @@ impl<C: ConversionEngine> Engine<C> {
         };
         session.pending = Some(Pending {
             undo_mozc_commit: snapshot.undo_mozc_commit,
+            focused_segment: session.snapshot.focused_segment,
             seq,
             revision: session.revision,
             preceding: if snapshot.commit.is_some() {
@@ -988,6 +1022,9 @@ impl<C: ConversionEngine> Engine<C> {
         // by later synthetic previews or no-op commands. The retry cache keeps it.
         if !snapshot.synthetic_preview {
             session.preview_base = None;
+        } else if session.preview_base.is_none() {
+            // 全文候補の順序と ACK 用の文節位置を読み終えてから元の応答を移す。
+            session.preview_base = Some(std::mem::take(&mut session.snapshot));
         }
         session.snapshot = Snapshot {
             commit: None,

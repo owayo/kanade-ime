@@ -1,4 +1,13 @@
 // SPDX-License-Identifier: MIT
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::dbg_macro,
+        clippy::disallowed_types
+    )
+)]
 //! Only this crate knows the upstream protocol or candidate IDs.
 pub mod dictionary;
 #[cfg(feature = "fault-injection")]
@@ -56,6 +65,8 @@ pub enum Error {
     Version,
     #[error("candidate is no longer valid")]
     StaleCandidate,
+    #[error("worker declined the prediction history entry")]
+    HistoryRejected,
     #[error("reading cannot be rebuilt as typed")]
     Unrestorable,
 }
@@ -68,6 +79,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OwnWork {
     pub verify: Duration,
+    /// Time inside `verify` spent opening the executable, even on error.
+    /// Zero if the manifest was rejected before attempting to open it.
+    pub verify_open: Duration,
     pub spawn: Duration,
 }
 /// A live worker that did not become ready. `stage` and `outcome` are the
@@ -176,6 +190,8 @@ pub trait ConversionEngine {
     fn probe_binary(&self) -> Option<&Path> {
         None
     }
+    /// A rejected word leaves the session usable. Other errors can indicate
+    /// that the worker did not answer or returned an invalid reply.
     fn add_history(&mut self, reading: &str, value: &str) -> Result<()>;
     fn create_session(&mut self) -> Result<SessionId>;
     fn delete_session(&mut self, session: SessionId) -> Result<()>;
@@ -265,6 +281,8 @@ enum Broken {
 }
 struct Job {
     #[cfg(feature = "fault-injection")]
+    before_sync_reply: Option<fault::SyncHook>,
+    #[cfg(feature = "fault-injection")]
     step: Step,
     input: Vec<u8>,
     response: SyncSender<std::result::Result<Vec<u8>, Broken>>,
@@ -299,6 +317,8 @@ struct Process {
     child: Reaped,
     #[cfg(feature = "fault-injection")]
     on_reply: Option<fault::ReplyHook>,
+    #[cfg(feature = "fault-injection")]
+    before_sync_reply: Option<fault::SyncHook>,
     probe: bool,
     /// The process stopped answering, its pipe broke or its transport is
     /// gone; it must be replaced.
@@ -408,10 +428,10 @@ impl Process {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            // CREATE_NO_WINDOW. The engine has no console to share, and a
-            // console window opened for the worker could be closed, which
-            // would end the worker.
-            command.creation_flags(0x0800_0000);
+            // This worker uses pipes and starts no console helpers. Avoid
+            // allocating even a hidden console and its host process.
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            command.creation_flags(DETACHED_PROCESS);
         }
         let mut child = Reaped(command.spawn().map_err(failed)?);
         let unpiped = || StartError::of(Step::Spawn, Error::Protocol);
@@ -431,6 +451,12 @@ impl Process {
                     if let Some(delay) = &mut delay {
                         delay.hold(job.step, result.is_ok());
                     }
+                    #[cfg(feature = "fault-injection")]
+                    if result.is_ok()
+                        && let Some(hook) = job.before_sync_reply
+                    {
+                        hook();
+                    }
                     let failed = result.is_err();
                     let _ = job.response.send(result);
                     if failed {
@@ -449,6 +475,8 @@ impl Process {
             child,
             #[cfg(feature = "fault-injection")]
             on_reply: None,
+            #[cfg(feature = "fault-injection")]
+            before_sync_reply: None,
             probe,
             failed: false,
             ended: false,
@@ -471,7 +499,12 @@ impl Process {
         let output = pb::Output::decode(reply.as_slice())
             .ok()
             .filter(|output| {
-                output.error_code.unwrap_or(0) == 0 && !(session.is_some() && output.id == Some(0))
+                // ADD_USER_HISTORY has no session. Mozc answers SESSION_FAILURE
+                // for words the predictor declines, such as identifiers starting with '_'.
+                let declined = step == Step::AddHistory
+                    && output.error_code() == pb::output::ErrorCode::SessionFailure;
+                (output.error_code.unwrap_or(0) == 0 || declined)
+                    && !(session.is_some() && output.id == Some(0))
             })
             .ok_or(Fault {
                 step,
@@ -593,6 +626,12 @@ impl Process {
         let (tx, rx) = mpsc::sync_channel(1);
         let job = Job {
             #[cfg(feature = "fault-injection")]
+            before_sync_reply: if step == Step::Sync {
+                self.before_sync_reply.take()
+            } else {
+                None
+            },
+            #[cfg(feature = "fault-injection")]
             step,
             input,
             response: tx,
@@ -678,9 +717,12 @@ pub struct WorkerIdentity {
     pub protocol: u32,
 }
 pub fn verify_artifact(binary: &Path) -> Result<()> {
-    worker_identity(binary).map(drop)
+    worker_identity(binary, || File::open(binary)).map(drop)
 }
-fn worker_identity(binary: &Path) -> Result<WorkerIdentity> {
+fn worker_identity<R: io::Read>(
+    binary: &Path,
+    open: impl FnOnce() -> io::Result<R>,
+) -> Result<WorkerIdentity> {
     let adjacent = binary.with_file_name("manifest.json");
     let manifest_path = if adjacent.is_file() {
         adjacent
@@ -698,7 +740,7 @@ fn worker_identity(binary: &Path) -> Result<WorkerIdentity> {
     if lock["mozc"]["commit"].as_str() != Some(manifest.mozc_commit.as_str())
         || manifest.worker_protocol != 2
         || lock["mozc"]["tag"].as_str() != Some(manifest.tag.as_str())
-        || artifact_hash(binary)? != manifest.sha256
+        || artifact_hash(open()?)? != manifest.sha256
     {
         return Err(Error::Version);
     }
@@ -718,11 +760,10 @@ fn worker_identity(binary: &Path) -> Result<WorkerIdentity> {
         protocol: manifest.worker_protocol,
     })
 }
-fn artifact_hash(path: &Path) -> io::Result<String> {
-    use std::io::Read;
-    let mut file = File::open(path)?;
+fn artifact_hash(mut file: impl io::Read) -> io::Result<String> {
     let mut digest = Sha256::new();
-    let mut buffer = [0u8; 65536];
+    // Fewer reads of a cold executable on a busy disk. Keep the MiB off the stack.
+    let mut buffer = vec![0u8; 1 << 20];
     loop {
         let len = file.read(&mut buffer)?;
         if len == 0 {
@@ -769,14 +810,47 @@ pub fn default_worker() -> PathBuf {
     }
     PathBuf::from("artifacts/mozc").join(name)
 }
+
+// CommandRewriter's command flag is not exposed in CandidateWord. The
+// locked-worker contract checks this description against an unfiltered reply.
+const SETTINGS_COMMAND_DESCRIPTION: &str = "設定を変更します";
+
 #[derive(Default)]
 struct Session {
-    last: Snapshot,
+    // 表示候補は ID 照合用の候補から作る。確定はその応答だけに載せる。
+    preedit: Preedit,
+    selected: usize,
     candidates: Vec<pb::CandidateWord>,
     focused_id: Option<i32>,
     suggestion_sources: Option<SuggestionSettings>,
 }
 impl Session {
+    fn set_candidates(&mut self, words: pb::CandidateList, mut selected: usize) -> usize {
+        // Resolve the worker's ID before removing any rows. Only the display
+        // index changes; subsequent commands still need the original IDs.
+        self.focused_id = Self::focused_conversion_id(&words);
+        self.candidates = words.candidates;
+        let mut visible = 0;
+        self.candidates.retain(|candidate| {
+            let command = candidate
+                .annotation
+                .as_ref()
+                .is_some_and(|a| a.description() == SETTINGS_COMMAND_DESCRIPTION);
+            if !command {
+                visible += 1;
+                return true;
+            }
+            if visible < selected {
+                selected -= 1;
+            }
+            if candidate.id == self.focused_id {
+                self.focused_id = None;
+            }
+            false
+        });
+        selected.min(visible.saturating_sub(1))
+    }
+
     fn focused_conversion_id(words: &pb::CandidateList) -> Option<i32> {
         // Only this index addresses the flattened list. The candidate
         // window may group rows, and the display default of zero does
@@ -791,10 +865,53 @@ impl Session {
             .filter(|&id| id >= 0)
     }
 
-    fn conversion_id(&self, value: &str) -> Option<i32> {
-        if !self.last.converting {
-            return None;
+    fn focused_segment(&self) -> Option<usize> {
+        self.preedit.segments.iter().position(|s| s.focused)
+    }
+
+    fn suggesting(&self) -> bool {
+        self.suggestion_sources.is_some() && !self.candidates.is_empty()
+    }
+
+    fn displayed_snapshot(&self) -> Snapshot {
+        let focus = self.focused_segment();
+        let suggesting = self.suggesting();
+        let candidates = self
+            .candidates
+            .iter()
+            .map(|c| FocusCandidate {
+                value: c.value.clone().unwrap_or_default(),
+                reading: c.key.clone().unwrap_or_else(|| {
+                    if suggesting {
+                        ipc::reading(&self.preedit)
+                    } else {
+                        focus
+                            .map(|i| self.preedit.segments[i].reading.clone())
+                            .unwrap_or_default()
+                    }
+                }),
+                annotation: c
+                    .annotation
+                    .as_ref()
+                    .and_then(|a| a.description.clone())
+                    .unwrap_or_default(),
+                transliteration: c.id.is_some_and(|id| id < 0),
+                history_deletable: !suggesting && c.id == Some(0),
+            })
+            .collect();
+        Snapshot {
+            focused_segment: focus.unwrap_or(0),
+            converting: focus.is_some(),
+            suggesting,
+            preedit: self.preedit.clone(),
+            candidates,
+            selected: self.selected,
+            ..Default::default()
         }
+    }
+
+    fn conversion_id(&self, value: &str) -> Option<i32> {
+        self.focused_segment()?;
         // The engine keeps the first occurrence of each spelling, even
         // when preferences or the model change the displayed row order.
         self.candidates
@@ -807,25 +924,15 @@ impl Session {
         let Some(id) = self.focused_id else {
             return false;
         };
-        let index = self.last.focused_segment;
         displayed.converting
             && !displayed.synthetic_preview
-            && displayed.focused_segment == index
-            && displayed.preedit == self.last.preedit
+            && displayed.preedit == self.preedit
             && self
-                .last
                 .preedit
                 .segments
-                .get(index)
+                .get(displayed.focused_segment)
                 .is_some_and(|segment| segment.focused && segment.value == value)
-            && self
-                .last
-                .preedit
-                .segments
-                .iter()
-                .filter(|s| s.focused)
-                .count()
-                == 1
+            && self.preedit.segments.iter().filter(|s| s.focused).count() == 1
             && self.conversion_id(value) == Some(id)
     }
 }
@@ -903,6 +1010,24 @@ impl Mozc {
             .answered(Step::DictionaryControl, waited, limit);
         Ok(dictionary::Reload { generation, state })
     }
+    /// The engine is idle, with no request waiting for this disk write. Keep
+    /// waiting for the one outstanding reply even if new input queues behind it.
+    pub fn sync_idle_history(&mut self) -> Result<()> {
+        self.sync_with_limit(Duration::from_secs(10))
+    }
+
+    fn sync_with_limit(&mut self, limit: Duration) -> Result<()> {
+        self.process.call(
+            Step::Sync,
+            pb::Input {
+                r#type: Op::SyncData as i32,
+                ..Default::default()
+            },
+            limit,
+        )?;
+        Ok(())
+    }
+
     /// Explicit administration; never called while a document edit is pending.
     pub fn clear_learning(&mut self, kind: LearningKind) -> Result<()> {
         let (step, op) = match kind {
@@ -968,19 +1093,18 @@ impl Mozc {
         budget: Duration,
         input: InputSettings,
     ) -> std::result::Result<Self, StartError> {
-        let verify = || {
+        let open = || {
             #[cfg(feature = "fault-injection")]
             if !probe {
                 fault::hold_verification();
             }
-            worker_identity(binary)
+            File::open(binary)
         };
-        Self::launch_verified(verify, binary, profile, probe, budget, input)
+        Self::launch_with_open(open, binary, profile, probe, budget, input)
     }
-    /// `launch`, with the reading of the artifact passed in. A test puts a
-    /// slow one in its place.
-    fn launch_verified(
-        verify: impl FnOnce() -> Result<WorkerIdentity>,
+    /// Tests can delay the open or supply a reader that fails partway through.
+    fn launch_with_open<R: io::Read>(
+        open: impl FnOnce() -> io::Result<R>,
         binary: &Path,
         profile: &Path,
         probe: bool,
@@ -989,7 +1113,12 @@ impl Mozc {
     ) -> std::result::Result<Self, StartError> {
         let mut own = OwnWork::default();
         let began = Instant::now();
-        let identity = verify();
+        let identity = worker_identity(binary, || {
+            let opening = Instant::now();
+            let file = open();
+            own.verify_open = opening.elapsed();
+            file
+        });
         own.verify = began.elapsed();
         let identity =
             identity.map_err(|error| StartError::of(Step::VerifyArtifact, error).after(own))?;
@@ -1207,6 +1336,11 @@ impl Mozc {
         config.history_learning_level =
             Some(mozc::config::config::HistoryLearningLevel::DefaultHistory as i32);
         config.incognito_mode = Some(false);
+        // An older client could pause all suggestions by selecting a Mozc
+        // command. An absent field already means false and needs no reload.
+        if config.presentation_mode() {
+            config.presentation_mode = Some(false);
+        }
         input.write(&mut config);
         input.suggestions.write(&mut config);
         // SET_CONFIG reloads history even for an identical config. Before a
@@ -1262,7 +1396,12 @@ impl Mozc {
                 r#type: Op::SendCommand as i32,
                 id: Some(id.0),
                 command: Some(command),
-                request_suggestion: sources.is_none().then_some(false),
+                // Mozc checks request_suggestion only for keys. MOVE_CURSOR
+                // must not leave an unseen suggestion active after restore.
+                context: sources.is_none().then(|| pb::Context {
+                    suppress_suggestion: Some(true),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         )?;
@@ -1289,18 +1428,11 @@ impl Mozc {
             // System chords and keypad events owned by the application
             // cannot edit or disturb the worker's current composition.
             let session = self.sessions.get_mut(&id).ok_or(Error::Protocol)?;
-            if session.last.suggesting && session.suggestion_sources != sources {
-                session.last.suggesting = false;
-                session.last.candidates.clear();
+            if session.suggesting() && session.suggestion_sources != sources {
                 session.candidates.clear();
                 session.suggestion_sources = None;
             }
-            return Ok(Snapshot {
-                consumed: false,
-                commit: None,
-                undo_mozc_commit: false,
-                ..session.last.clone()
-            });
+            return Ok(session.displayed_snapshot());
         }
         let special = match SpecialKey::try_from(key.special).map_err(|_| Error::Protocol)? {
             SpecialKey::None
@@ -1322,6 +1454,10 @@ impl Mozc {
             SpecialKey::Delete => Some(pb::key_event::SpecialKey::Del),
             SpecialKey::Home => Some(pb::key_event::SpecialKey::Home),
             SpecialKey::End => Some(pb::key_event::SpecialKey::End),
+            SpecialKey::PageUp => Some(pb::key_event::SpecialKey::PageUp),
+            SpecialKey::PageDown => Some(pb::key_event::SpecialKey::PageDown),
+            SpecialKey::Henkan => Some(pb::key_event::SpecialKey::Henkan),
+            SpecialKey::Muhenkan => Some(pb::key_event::SpecialKey::Muhenkan),
         };
         let mut event = pb::KeyEvent {
             special_key: special.map(|s| s as i32),
@@ -1340,10 +1476,14 @@ impl Mozc {
         // inserting it during conversion. Send just its normalized text and
         // input style in that state, so a keypad digit types while number-row
         // shortcuts and the worker's selection configuration keep working.
-        if self.sessions.get(&id).is_some_and(|s| s.last.converting)
-            && ipc::frontend::is_keypad(key)
+        if ipc::frontend::is_keypad(key)
             && let [digit @ b'1'..=b'9'] = key.text.as_bytes()
             && self.input.numpad != NumpadCharacterForm::PlatformDefault
+            && self
+                .sessions
+                .get(&id)
+                .and_then(Session::focused_segment)
+                .is_some()
         {
             use pb::key_event::InputStyle;
             let (text, style) = match self.input.numpad {
@@ -1415,11 +1555,10 @@ impl Mozc {
             .and_then(|window| window.focused_index)
             .or(words.focused_index)
             .unwrap_or(0) as usize;
-        session.focused_id = Session::focused_conversion_id(&words);
         let suggestion_list = words.category() == pb::Category::Suggestion;
         // The worker emits all_candidate_words for every active conversion or
         // suggestion. IDs from an older reply cannot identify a current row.
-        session.candidates = words.candidates;
+        session.selected = session.set_candidates(words, selected);
         session.suggestion_sources =
             sources.filter(|_| suggestion_list && output.preedit.is_some());
         if suggestion_list {
@@ -1432,22 +1571,20 @@ impl Mozc {
                 session.candidates.clear();
             }
         }
-        let suggesting = suggestion_list && !session.candidates.is_empty();
-        let preedit = output
+        session.preedit = output
             .preedit
-            .as_ref()
             .map(|p| {
                 let text: String = p.segment.iter().map(|s| s.value.as_str()).collect();
                 Preedit {
                     cursor_utf16: ipc::scalar_to_utf16(&text, p.cursor as usize),
                     segments: p
                         .segment
-                        .iter()
+                        .into_iter()
                         .map(|s| Segment {
-                            reading: s.key.clone().unwrap_or_else(|| s.value.clone()),
-                            value: s.value.clone(),
+                            reading: s.key.unwrap_or_else(|| s.value.clone()),
                             focused: s.annotation == 2,
                             value_utf16: ipc::utf16_len(&s.value),
+                            value: s.value,
                         })
                         .collect(),
                 }
@@ -1459,54 +1596,21 @@ impl Mozc {
             value: r.value,
             words: r
                 .tokens
-                .iter()
+                .into_iter()
                 .map(|t| Word {
-                    reading: t.key.clone().unwrap_or_default(),
-                    value: t.value.clone().unwrap_or_default(),
+                    reading: t.key.unwrap_or_default(),
+                    value: t.value.unwrap_or_default(),
                 })
                 .collect(),
             synthetic: false,
             transient: false,
         });
-        let candidates = session
-            .candidates
-            .iter()
-            .map(|c| FocusCandidate {
-                value: c.value.clone().unwrap_or_default(),
-                reading: c.key.clone().unwrap_or_else(|| {
-                    if suggesting {
-                        return ipc::reading(&preedit);
-                    }
-                    preedit
-                        .segments
-                        .iter()
-                        .find(|s| s.focused)
-                        .map(|s| s.reading.clone())
-                        .unwrap_or_default()
-                }),
-                annotation: c
-                    .annotation
-                    .as_ref()
-                    .and_then(|a| a.description.clone())
-                    .unwrap_or_default(),
-                transliteration: c.id.is_some_and(|id| id < 0),
-                history_deletable: !suggesting && c.id == Some(0),
-            })
-            .collect();
-        let snapshot = Snapshot {
-            synthetic_preview: false,
+        Ok(Snapshot {
             undo_mozc_commit,
             consumed: output.consumed.unwrap_or(false),
-            focused_segment: preedit.segments.iter().position(|s| s.focused).unwrap_or(0),
-            converting: preedit.segments.iter().any(|s| s.focused),
-            suggesting,
-            preedit,
             commit,
-            candidates,
-            selected,
-        };
-        session.last = snapshot.clone();
-        Ok(snapshot)
+            ..session.displayed_snapshot()
+        })
     }
     /// Flush before reload: reloading first can discard unsaved Mozc learning.
     pub fn reload(&mut self) -> Result<()> {
@@ -1526,7 +1630,7 @@ impl Mozc {
         if self.learning != Some(true) || !self.input.suggestions.history {
             return Ok(());
         }
-        self.call(
+        let output = self.call(
             Step::AddHistory,
             pb::Input {
                 r#type: Op::AddUserHistory as i32,
@@ -1537,6 +1641,9 @@ impl Mozc {
                 ..Default::default()
             },
         )?;
+        if output.error_code() == pb::output::ErrorCode::SessionFailure {
+            return Err(Error::HistoryRejected);
+        }
         Ok(())
     }
     pub fn shutdown(&mut self) -> Result<()> {
@@ -1659,7 +1766,7 @@ impl ConversionEngine for Mozc {
         let candidate = self
             .sessions
             .get(&id)
-            .filter(|s| s.last.suggesting && s.suggestion_sources == sources)
+            .filter(|s| s.suggesting() && s.suggestion_sources == sources)
             .and_then(|s| {
                 s.candidates
                     .iter()
@@ -1699,18 +1806,17 @@ impl ConversionEngine for Mozc {
         Ok(())
     }
     fn undo_learning(&mut self, id: SessionId) -> Result<()> {
+        // 未確定文字があるときの REVERT はその読みを消すだけ。
+        // 入力待ちに戻してから、反映されなかった確定の学習を戻す。
+        let session = self.sessions.get(&id).ok_or(Error::Protocol)?;
+        if !session.preedit.segments.is_empty() {
+            self.command(Step::Revert, id, SessionOp::Revert, None)?;
+        }
         self.command(Step::Revert, id, SessionOp::Revert, None)?;
         Ok(())
     }
     fn sync(&mut self) -> Result<()> {
-        self.call(
-            Step::Sync,
-            pb::Input {
-                r#type: Op::SyncData as i32,
-                ..Default::default()
-            },
-        )?;
-        Ok(())
+        self.sync_with_limit(self.limit())
     }
     fn set_deadline(&mut self, deadline: Option<Instant>) {
         self.deadline = deadline;
@@ -1740,7 +1846,7 @@ impl Mozc {
             || self
                 .sessions
                 .get(&id)
-                .is_none_or(|session| !session.last.preedit.segments.is_empty())
+                .is_none_or(|session| !session.preedit.segments.is_empty())
         {
             return Err(Error::Protocol);
         }
@@ -1902,6 +2008,49 @@ mod selection_tests {
     }
 
     #[test]
+    fn settings_commands_leave_ordinary_ids_and_display_order_intact() {
+        let mut command = word(1, "設定");
+        command.annotation = Some(pb::Annotation {
+            description: Some("設定を変更します".into()),
+            ..Default::default()
+        });
+        let mut words = pb::CandidateList {
+            focused_index: Some(3),
+            candidates: vec![
+                word(0, "甲"),
+                command.clone(),
+                pb::CandidateWord {
+                    id: Some(2),
+                    ..command
+                },
+                word(7, "設定"),
+                word(-1, "セッテイ"),
+            ],
+            ..Default::default()
+        };
+        let mut session = Session::default();
+        session.preedit.segments.push(Segment {
+            focused: true,
+            ..Default::default()
+        });
+        assert_eq!(session.set_candidates(words.clone(), 3), 1);
+        assert_eq!(
+            session.candidates,
+            [word(0, "甲"), word(7, "設定"), word(-1, "セッテイ")]
+        );
+        assert_eq!(session.conversion_id("設定"), Some(7));
+        assert_eq!(session.focused_id, Some(7));
+        // The window can group rows. Only the flattened focus proves an ID.
+        assert_eq!(session.set_candidates(words.clone(), 0), 0);
+        assert_eq!(session.focused_id, Some(7));
+        words.candidates.truncate(3);
+        words.focused_index = Some(2);
+        assert_eq!(session.set_candidates(words, 2), 0);
+        assert_eq!(session.focused_id, None);
+        assert_eq!(session.conversion_id("設定"), None);
+    }
+
+    #[test]
     fn focus_requires_an_explicit_index_and_an_ordinary_id() {
         let mut words = pb::CandidateList {
             candidates: vec![word(0, "甲"), word(7, "乙"), word(-1, "キノエ")],
@@ -1930,25 +2079,20 @@ mod selection_tests {
         let mut current = Session {
             candidates: vec![word(4, "構成"), word(7, "校正"), word(9, "校正")],
             focused_id: Some(7),
-            last: Snapshot {
-                converting: true,
-                focused_segment: 1,
-                preedit: Preedit {
-                    segments: [false, true]
-                        .map(|focused| Segment {
-                            focused,
-                            value: "校正".into(),
-                            reading: "こうせい".into(),
-                            value_utf16: 2,
-                        })
-                        .into(),
-                    ..Default::default()
-                },
+            preedit: Preedit {
+                segments: [false, true]
+                    .map(|focused| Segment {
+                        focused,
+                        value: "校正".into(),
+                        reading: "こうせい".into(),
+                        value_utf16: 2,
+                    })
+                    .into(),
                 ..Default::default()
             },
             ..Default::default()
         };
-        let displayed = current.last.clone();
+        let displayed = current.displayed_snapshot();
         assert!(current.is_selected(&displayed, "校正"));
         assert!(!current.is_selected(&displayed, "構成"));
         current.focused_id = Some(9);
@@ -1962,7 +2106,7 @@ mod selection_tests {
         changed = displayed.clone();
         changed.synthetic_preview = true;
         assert!(!current.is_selected(&changed, "校正"));
-        current.last.preedit.segments[1].reading = "こうしょう".into();
+        current.preedit.segments[1].reading = "こうしょう".into();
         assert!(!current.is_selected(&displayed, "校正"));
     }
 }
@@ -2040,6 +2184,41 @@ mod key_tests {
     }
 }
 
+#[test]
+#[ignore = "requires the locked worker; make contract"]
+fn worker_exit_distinguishes_frame_boundaries_truncation_and_invalid_lengths() {
+    use std::io::Write;
+    let binary = default_worker();
+    verify_artifact(&binary).unwrap();
+    let exit = |bytes: &[u8]| {
+        let profile = tempfile::tempdir().unwrap();
+        let mut worker = Command::new(&binary)
+            .arg(profile.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        worker.stdin.take().unwrap().write_all(bytes).unwrap();
+        worker.wait().unwrap().code().unwrap()
+    };
+    let mut request = Vec::new();
+    ipc::send(
+        &mut request,
+        &pb::Input {
+            r#type: Op::GetServerVersion as i32,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(exit(&[]), 0);
+    assert_eq!(exit(&request), 0);
+    assert_eq!(exit(&request[..3]), 7);
+    assert_eq!(exit(&request[..request.len() - 1]), 7);
+    assert_eq!(exit(&0u32.to_le_bytes()), 8);
+    assert_eq!(exit(&(ipc::MAX_FRAME as u32 + 1).to_le_bytes()), 8);
+}
+
 /// Starts that end before any worker answers, on every platform: nothing
 /// here needs a program that can run.
 #[cfg(test)]
@@ -2057,7 +2236,7 @@ mod start_tests {
                 "worker_protocol": 2,
                 "mozc_commit": lock["mozc"]["commit"].as_str().unwrap(),
                 "tag": lock["mozc"]["tag"].as_str().unwrap(),
-                "sha256": artifact_hash(binary).unwrap(),
+                "sha256": artifact_hash(File::open(binary).unwrap()).unwrap(),
             })
             .to_string(),
         )
@@ -2112,6 +2291,55 @@ mod start_tests {
         assert!(!answers.admit(quiet + second * 20));
     }
     #[test]
+    fn artifact_hash_covers_the_partial_chunk_after_a_full_mib() {
+        let bytes = vec![0x5a; (1 << 20) + 7];
+        assert_eq!(
+            artifact_hash(&bytes[..]).unwrap(),
+            "5add959c11c85f8873ee0e5f04eec5c99b1d60d78ac26bbee99fc66edc5bc7ea"
+        );
+    }
+    #[test]
+    fn verification_reads_in_mib_chunks_and_stops_on_a_read_error() {
+        const READ_DELAY: Duration = Duration::from_millis(10);
+        struct BrokenWorker(bool);
+        impl io::Read for BrokenWorker {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                assert_eq!(buffer.len(), 1 << 20);
+                if self.0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                self.0 = true;
+                std::thread::sleep(READ_DELAY);
+                buffer[..3].copy_from_slice(b"abc");
+                Ok(3)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let profile = temp.path().join("profile");
+        let binary = temp.path().join("worker");
+        // Even a prefix matching the manifest must not be accepted on error.
+        fs::write(&binary, b"abc").unwrap();
+        describe(&binary);
+        let failure = Mozc::launch_with_open(
+            || Ok(BrokenWorker(false)),
+            &binary,
+            &profile,
+            false,
+            Duration::ZERO,
+            InputSettings::default(),
+        )
+        .err()
+        .expect("a worker started");
+        assert_eq!(
+            (failure.stage, failure.outcome),
+            (Step::VerifyArtifact, Outcome::Io)
+        );
+        assert!(matches!(failure.error, Error::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof));
+        assert!(failure.own.verify >= failure.own.verify_open + READ_DELAY);
+        assert_eq!(failure.own.spawn, Duration::ZERO);
+        assert!(!profile.exists());
+    }
+    #[test]
     fn a_worker_that_cannot_be_verified_or_created_is_named_by_that_step() {
         let temp = tempfile::tempdir().unwrap();
         let profile = temp.path().join("profile");
@@ -2147,6 +2375,7 @@ mod start_tests {
             stopped_at(&binary),
             (Step::VerifyArtifact, Outcome::Mismatch, Error::Version)
         ));
+        assert!(!profile.exists());
         // It is that file, and the system cannot run it.
         describe(&binary);
         assert!(matches!(
@@ -2188,7 +2417,7 @@ mod start_tests {
             let binary = binary.to_owned();
             move || {
                 std::thread::sleep(reading);
-                worker_identity(&binary)
+                File::open(&binary)
             }
         };
         let start = |binary: &Path| {
@@ -2196,7 +2425,7 @@ mod start_tests {
             // alone takes longer.
             let plain = InputSettings::default();
             let budget = Duration::ZERO;
-            Mozc::launch_verified(slowly(binary), binary, &profile, false, budget, plain)
+            Mozc::launch_with_open(slowly(binary), binary, &profile, false, budget, plain)
                 .err()
                 .expect("a worker started")
         };
@@ -2208,17 +2437,21 @@ mod start_tests {
             (Step::Spawn, Outcome::Io),
             "{failure}"
         );
-        assert!(failure.own.verify >= reading);
+        assert!(failure.own.verify >= failure.own.verify_open);
+        assert!(failure.own.verify_open >= reading);
         // A reading that fails says how long it was tried, and nothing was
         // created after it.
-        let missing = temp.path().join("absent/kanade-mozc-worker");
+        // The manifest exists, so opening the missing executable is attempted.
+        let missing = binary.with_file_name("missing-worker");
         let failure = start(&missing);
         assert_eq!(
             (failure.stage, failure.outcome),
             (Step::VerifyArtifact, Outcome::Io),
             "{failure}"
         );
-        assert!(failure.own.verify >= reading);
+        assert!(failure.own.verify >= failure.own.verify_open);
+        assert!(failure.own.verify_open >= reading);
+        assert!(matches!(failure.error, Error::Io(e) if e.kind() == io::ErrorKind::NotFound));
         assert_eq!(failure.own.spawn, Duration::ZERO);
     }
 }
@@ -2365,6 +2598,79 @@ mod deadline_tests {
             error_code: Some(1),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_system_chord_keeps_the_page_without_repeating_a_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let binary = worker(temp.path(), &[version(), session(1)], "answer 1");
+        let mut mozc = Mozc::launch(
+            &binary,
+            &temp.path().join("profile"),
+            false,
+            PATIENT,
+            plain(),
+        )
+        .unwrap();
+        let id = mozc.create_session().unwrap();
+        let chord = Key {
+            text: "s".into(),
+            modifiers: ipc::MOD_META,
+            ..Default::default()
+        };
+        let mut output = done();
+        output.consumed = Some(true);
+        output.result = Some(pb::Result {
+            value: "前".into(),
+            ..Default::default()
+        });
+        output.preedit = Some(pb::Preedit {
+            cursor: 2,
+            segment: vec![pb::preedit::Segment {
+                annotation: 2,
+                key: Some("こうせい".into()),
+                value: "校正".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut words = pb::CandidateList {
+            focused_index: Some(1),
+            category: Some(pb::Category::Conversion as i32),
+            ..Default::default()
+        };
+        for (id, value) in [(0, "構成"), (7, "校正"), (-1, "コウセイ")] {
+            words.candidates.push(pb::CandidateWord {
+                id: Some(id),
+                value: Some(value.into()),
+                ..Default::default()
+            });
+        }
+        words.candidates[1].annotation = Some(pb::Annotation {
+            description: Some("注釈".into()),
+            ..Default::default()
+        });
+        output.all_candidate_words = Some(words);
+        let mut page = mozc.snapshot(id, output.clone(), None).unwrap();
+        assert!(page.consumed && page.undo_mozc_commit && page.commit.take().is_some());
+        assert_eq!(page.selected, 1);
+        assert_eq!(page.candidates[1].reading, "こうせい");
+        assert_eq!(page.candidates[1].annotation, "注釈");
+        assert!(page.candidates[0].history_deletable && page.candidates[2].transliteration);
+        page.consumed = false;
+        page.undo_mozc_commit = false;
+        assert_eq!(mozc.key(id, &chord, "").unwrap(), page);
+
+        output.all_candidate_words.as_mut().unwrap().category =
+            Some(pb::Category::Suggestion as i32);
+        output.preedit.as_mut().unwrap().segment[0].annotation = 0;
+        let suggestions = mozc
+            .snapshot(id, output, Some(plain().suggestions))
+            .unwrap();
+        assert!(suggestions.suggesting && !suggestions.candidates[0].history_deletable);
+        let hidden = mozc.key_with_suggestions(id, &chord, "", false).unwrap();
+        assert!(!hidden.suggesting && hidden.candidates.is_empty() && hidden.commit.is_none());
+        assert_eq!(mozc.key(id, &chord, "").unwrap(), hidden);
     }
 
     #[test]
@@ -2790,10 +3096,10 @@ mod deadline_tests {
         let reading = budget + Duration::from_millis(100);
         let slow = || {
             std::thread::sleep(reading);
-            worker_identity(&binary)
+            File::open(&binary)
         };
         let began = Instant::now();
-        let started = Mozc::launch_verified(slow, &binary, &profile, false, budget, plain());
+        let started = Mozc::launch_with_open(slow, &binary, &profile, false, budget, plain());
         let Err(failure) = started else {
             panic!("a worker that stopped answering became ready");
         };
@@ -2819,10 +3125,10 @@ mod deadline_tests {
         let reading = Duration::from_millis(250);
         let slow = || {
             std::thread::sleep(reading);
-            worker_identity(&binary)
+            File::open(&binary)
         };
         let mut mozc =
-            Mozc::launch_verified(slow, &binary, &profile, false, PATIENT, plain()).unwrap();
+            Mozc::launch_with_open(slow, &binary, &profile, false, PATIENT, plain()).unwrap();
         assert!(mozc.own_work().verify >= reading);
         mozc.set_request_timeout(PATIENT);
         assert_eq!(mozc.create_session().unwrap(), SessionId(7));
@@ -2959,6 +3265,67 @@ mod restore_tests;
 #[cfg(test)]
 mod evaluation_settings_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the locked worker; make contract"]
+    fn restart_recovers_suggestions_paused_by_a_legacy_command() {
+        let profile = tempfile::tempdir().unwrap();
+        let mut mozc = Mozc::start(&default_worker(), profile.path()).unwrap();
+        mozc.set_privacy(Privacy::Normal).unwrap();
+        let id = mozc.create_session().unwrap();
+        mozc.restore(id, "よそく").unwrap();
+        // Inspect the unfiltered reply so a change to CommandRewriter's
+        // description fails the contract when the pinned worker is updated.
+        let raw = mozc
+            .call(
+                Step::SendKey,
+                pb::Input {
+                    r#type: Op::SendKey as i32,
+                    id: Some(id.0),
+                    key: Some(pb::KeyEvent {
+                        special_key: Some(pb::key_event::SpecialKey::Space as i32),
+                        activated: Some(true),
+                        mode: Some(pb::CompositionMode::Hiragana as i32),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        mozc.snapshot(id, raw.clone(), None).unwrap();
+        let words = raw.all_candidate_words.unwrap();
+        let command = words
+            .candidates
+            .iter()
+            .find(|c| c.value() == "サジェスト機能の一時停止")
+            .unwrap();
+        assert_eq!(
+            command.annotation.as_ref().unwrap().description(),
+            SETTINGS_COMMAND_DESCRIPTION
+        );
+        let ordinary = words.candidates.iter().filter(|c| c.id != command.id);
+        assert!(mozc.sessions[&id].candidates.iter().eq(ordinary));
+        // Bypass the adapter's selection lookup just as an older release did.
+        mozc.command(
+            Step::SelectCandidate,
+            id,
+            SessionOp::SelectCandidate,
+            command.id,
+        )
+        .unwrap();
+        assert!(mozc.submit(id).unwrap().commit.is_none());
+        let suggestions = |mozc: &mut Mozc, id| {
+            mozc.restore_reading(id, "にほんご", 4, mozc.suggestion_sources())
+                .unwrap()
+                .suggesting
+        };
+        assert!(!suggestions(&mut mozc, id));
+        mozc.restart().unwrap();
+        mozc.set_privacy(Privacy::Normal).unwrap();
+        let id = mozc.create_session().unwrap();
+        assert!(suggestions(&mut mozc, id));
+    }
+
     #[test]
     #[ignore = "requires the locked worker; make contract"]
     fn partial_suggestion_returns_its_commit_and_remaining_composition_together() {
@@ -3044,12 +3411,12 @@ mod evaluation_settings_tests {
         let reading = budget + Duration::from_millis(300);
         let slow = || {
             std::thread::sleep(reading);
-            worker_identity(&binary)
+            File::open(&binary)
         };
         let plain = InputSettings::default();
         let began = Instant::now();
         let mut mozc =
-            Mozc::launch_verified(slow, &binary, profile.path(), false, budget, plain).unwrap();
+            Mozc::launch_with_open(slow, &binary, profile.path(), false, budget, plain).unwrap();
         assert!(began.elapsed() >= reading);
         let own = mozc.own_work();
         assert!(

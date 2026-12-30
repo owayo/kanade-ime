@@ -19,7 +19,7 @@ use std::{
         OnceLock,
         mpsc::{self, SyncSender},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -86,6 +86,8 @@ pub enum Event {
     WorkerCallSlow,
     RequestExpiredInQueue,
     RequestAbandonedByConnection,
+    /// An engine refusal ended an editing session, including a one-way ACK.
+    RequestRejected,
     SyncFailed,
     // The inference worker of the optional local model. It is off the key
     // path, so none of these says anything about conversion.
@@ -126,6 +128,8 @@ pub enum Event {
     /// The learning store could not be read. The engine converts without
     /// Kanade's correction learning and leaves the file as it is.
     LearningStoreUnreadable,
+    /// The learning thread could not classify corrections. Choices still work.
+    CorrectionDictionaryUnreadable,
     FatalAlreadyRunning,
     FatalSocketDirectory,
     FatalConfiguration,
@@ -187,6 +191,7 @@ impl Event {
             Self::WorkerCallSlow => "worker-call-slow",
             Self::RequestExpiredInQueue => "request-expired-in-queue",
             Self::RequestAbandonedByConnection => "request-abandoned-by-connection",
+            Self::RequestRejected => "request-rejected",
             Self::SyncFailed => "sync-failed",
             Self::InferenceWorkerStarted => "inference-worker-started",
             Self::InferenceCallFailed => "inference-call-failed",
@@ -202,6 +207,7 @@ impl Event {
             Self::RecoveredFromPanic => "recovered-from-panic",
             Self::SettingsUnreadable => "settings-unreadable",
             Self::LearningStoreUnreadable => "learning-store-unreadable",
+            Self::CorrectionDictionaryUnreadable => "correction-dictionary-unreadable",
             Self::FatalAlreadyRunning => "fatal-already-running",
             Self::FatalSocketDirectory => "fatal-socket-directory",
             Self::FatalConfiguration => "fatal-configuration",
@@ -532,6 +538,30 @@ impl Outcome {
     }
 }
 
+/// Only the protocol variant can supply this name. The payload never enters
+/// the diagnostics queue.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RequestKind(&'static str);
+
+impl crate::Request {
+    pub fn diagnostic_kind(&self) -> RequestKind {
+        use crate::request::Body;
+        RequestKind(match &self.body {
+            Some(Body::Hello(_)) => "hello",
+            Some(Body::Key(_)) => "key",
+            Some(Body::Select(_)) => "select",
+            Some(Body::Ack(_)) => "ack",
+            Some(Body::Reset(_)) => "reset",
+            Some(Body::Close(_)) => "close",
+            Some(Body::Manage(_)) => "manage",
+            Some(Body::Poll(_)) => "poll",
+            Some(Body::Restore(_)) => "restore",
+            Some(Body::RuntimeStatus(_)) => "runtime-status",
+            None => "missing",
+        })
+    }
+}
+
 /// What an event may carry besides its name: numbers and predefined names.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Detail {
@@ -540,6 +570,10 @@ pub enum Detail {
     ExitCode(u32),
     Count(u32),
     Site(Site),
+    Rejected {
+        request: RequestKind,
+        code: crate::failure::Code,
+    },
     /// A call to the worker that returned no reply: which call, how it
     /// ended, how long the caller waited and how long it was allowed to wait.
     Call {
@@ -551,14 +585,13 @@ pub enum Detail {
     /// One attempt to make a worker ready, and how long all of it took.
     /// `failure` is the step it stopped at and why. `attempt` counts the
     /// replacements tried for one failed worker; the engine's first worker
-    /// has none. `own_ms` is the part of the time that the engine itself
-    /// took, to read the artifact and to create the process. Nobody is
-    /// waited for in either, so no time limit bounds them, and a start that
-    /// was slow shows here whether a worker or this machine's disk was.
+    /// has none. `own_ms` holds the total verification time, the time within
+    /// it spent opening the executable, and the time to create the process.
+    /// None of these count against the worker's startup budget.
     Start {
         failure: Option<(Step, Outcome)>,
         elapsed_ms: u32,
-        own_ms: Option<(u32, u32)>,
+        own_ms: Option<(u32, u32, u32)>,
         attempt: Option<u32>,
     },
 }
@@ -585,7 +618,7 @@ impl Detail {
     }
     /// Adds to the record of a start what the engine itself took to read the
     /// artifact and to create the process. Any other record is left as it is.
-    pub fn with_own_work(self, verify: Duration, spawn: Duration) -> Self {
+    pub fn with_own_work(self, verify: Duration, verify_open: Duration, spawn: Duration) -> Self {
         match self {
             Self::Start {
                 failure,
@@ -595,7 +628,11 @@ impl Detail {
             } => Self::Start {
                 failure,
                 elapsed_ms,
-                own_ms: Some((milliseconds(verify), milliseconds(spawn))),
+                own_ms: Some((
+                    milliseconds(verify),
+                    milliseconds(verify_open),
+                    milliseconds(spawn),
+                )),
                 attempt,
             },
             other => other,
@@ -668,24 +705,25 @@ pub fn start(component: Component, directory: Option<&Path>) {
         let (tx, rx) = mpsc::sync_channel::<Message>(64);
         let _ = std::thread::Builder::new()
             .name(Thread::DIAGNOSTICS.into())
-            .spawn(move || {
-                let mut run = Run::default();
-                let pid = std::process::id();
-                while let Ok(message) = rx.recv() {
-                    let (lines, done) = match message {
-                        Message::Event(event, detail, at) => (run.accept(event, detail, at), None),
-                        Message::Flush(done) => (run.finish(), Some(done)),
-                    };
-                    for line in lines {
-                        let _ = append(&path, &line.format(pid));
-                    }
-                    if let Some(done) = done {
-                        let _ = done.send(());
-                    }
-                }
-            });
+            .spawn(move || write_events(&path, rx));
         tx
     });
+}
+fn write_events(path: &Path, queue: mpsc::Receiver<Message>) {
+    let mut run = Run::default();
+    let pid = std::process::id();
+    for message in queue {
+        let (lines, done) = match message {
+            Message::Event(event, detail, at) => (run.accept(event, detail, at), None),
+            Message::Flush(done) => (run.finish(), Some(done)),
+        };
+        for line in lines {
+            let _ = append(path, &line.format(pid));
+        }
+        if let Some(done) = done {
+            let _ = done.send(());
+        }
+    }
 }
 /// Queues an event without blocking. Safe on a key-handling thread.
 pub fn record(event: Event) {
@@ -705,9 +743,26 @@ pub fn record_with(event: Event, detail: Detail) {
 /// only; never call this while handling a key.
 pub fn flush(limit: Duration) {
     if let Some(queue) = QUEUE.get() {
-        let (done, wait) = mpsc::sync_channel(1);
-        if queue.try_send(Message::Flush(done)).is_ok() {
-            let _ = wait.recv_timeout(limit);
+        flush_queue(queue, limit);
+    }
+}
+fn flush_queue(queue: &SyncSender<Message>, limit: Duration) {
+    // Waiting for a slot and for the writer's reply share the exit budget.
+    let started = Instant::now();
+    let remaining = || limit.saturating_sub(started.elapsed());
+    let (done, wait) = mpsc::sync_channel(1);
+    let mut message = Message::Flush(done);
+    while !remaining().is_zero() {
+        match queue.try_send(message) {
+            Ok(()) => {
+                let _ = wait.recv_timeout(remaining());
+                return;
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => return,
+            Err(mpsc::TrySendError::Full(retry)) => {
+                message = retry;
+                std::thread::sleep(remaining().min(Duration::from_millis(1)));
+            }
         }
     }
 }
@@ -772,6 +827,12 @@ impl Line {
             Detail::ExitCode(code) if code < 0x1_0000 => write!(line, " code={code}"),
             Detail::ExitCode(code) => write!(line, " code={code:#010x}"),
             Detail::Count(count) => write!(line, " count={count}"),
+            Detail::Rejected { request, code } => write!(
+                line,
+                " request={} code={}",
+                request.0,
+                code.as_str_name().to_ascii_lowercase()
+            ),
             Detail::Site(site) => write!(
                 line,
                 " thread={} at={}:{}",
@@ -800,8 +861,11 @@ impl Line {
                     let _ = write!(line, " stage={} result={}", step.code(), outcome.code());
                 }
                 let _ = write!(line, " elapsed_ms={elapsed_ms}");
-                if let Some((verify, spawn)) = own_ms {
-                    let _ = write!(line, " verify_ms={verify} spawn_ms={spawn}");
+                if let Some((verify, verify_open, spawn)) = own_ms {
+                    let _ = write!(
+                        line,
+                        " verify_ms={verify} verify_open_ms={verify_open} spawn_ms={spawn}"
+                    );
                 }
                 attempt.map_or(Ok(()), |attempt| write!(line, " attempt={attempt}"))
             }
@@ -866,7 +930,7 @@ impl Run {
 }
 
 fn append(path: &Path, line: &str) -> io::Result<()> {
-    use std::io::{Seek, SeekFrom, Write};
+    use std::io::{Read, Seek, SeekFrom, Write};
     let mut options = std::fs::OpenOptions::new();
     // Windows append-only handles cannot truncate a full log. The exclusive
     // lock protects both rollover and the seek/write pair from other writers.
@@ -887,10 +951,22 @@ fn append(path: &Path, line: &str) -> io::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    if file.metadata()?.len() >= MAX_BYTES {
-        file.set_len(0)?;
+    let room = MAX_BYTES
+        .checked_sub(line.len() as u64)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    if file.seek(SeekFrom::End(0))? > room {
+        // Keep up to half the log. Read one extra byte so a line starting
+        // exactly at the cutoff survives. Discard any unfinished last line.
+        let size = room.min(MAX_BYTES / 2) as usize + 1;
+        let mut tail = vec![0; size];
+        file.seek(SeekFrom::End(-(size as i64)))?;
+        file.read_exact(&mut tail)?;
+        let start = tail.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let end = tail.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        file.rewind()?;
+        file.write_all(&tail[start..end])?;
+        file.set_len((end - start) as u64)?;
     }
-    file.seek(SeekFrom::End(0))?;
     file.write_all(line.as_bytes())
 }
 
@@ -963,6 +1039,62 @@ mod tests {
         );
     }
     #[test]
+    fn a_rejected_request_keeps_only_its_kind_and_failure_code() {
+        use crate::{Context, Key, KeyRequest, Request, SpecialKey, failure::Code, request::Body};
+
+        let request = Request {
+            body: Some(Body::Key(KeyRequest {
+                key: Some(Key {
+                    text: "ひみつ".into(),
+                    special: SpecialKey::Enter as i32,
+                    modifiers: crate::MOD_CONTROL,
+                    ..Default::default()
+                }),
+                context: Some(Context {
+                    app: "example-editor".into(),
+                    preceding_text: "文書の内容".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        };
+        let event = Event::RequestRejected;
+        let rejected = |request, code| Detail::Rejected { request, code };
+        let key = rejected(request.diagnostic_kind(), Code::Unavailable);
+        let mut run = Run::default();
+        let lines = run.accept(event, key, 10);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0].format(42),
+            "10 pid=42 request-rejected request=key code=unavailable\n"
+        );
+        for at in [11, 12] {
+            assert!(run.accept(event, key, at).is_empty());
+        }
+        let ack = Request {
+            body: Some(Body::Ack(crate::Ack::default())),
+        };
+        let lines = run.accept(
+            event,
+            rejected(ack.diagnostic_kind(), Code::Unavailable),
+            13,
+        );
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0].format(42),
+            "12 pid=42 request-rejected request=key code=unavailable repeated=2\n"
+        );
+        assert_eq!(
+            lines[1].format(42),
+            "13 pid=42 request-rejected request=ack code=unavailable\n"
+        );
+        let lines = run.accept(event, rejected(ack.diagnostic_kind(), Code::Stale), 14);
+        assert_eq!(
+            lines[0].format(42),
+            "14 pid=42 request-rejected request=ack code=stale\n"
+        );
+    }
+    #[test]
     fn lines_hold_only_time_process_and_a_predefined_name() {
         let line = line(7, Event::FatalWorkerRestart, 2);
         assert_eq!(
@@ -982,6 +1114,86 @@ mod tests {
             "7 pid=42 fatal-worker-restart repeated=2\n".repeat(2)
         );
         std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn rollover_keeps_whole_lines_and_the_reason_for_the_next_exit_code() {
+        let path = std::env::temp_dir().join(format!("kanade-rollover-{}", std::process::id()));
+        let old = line(1, Event::EngineStarted, 0).format(42);
+        let size = MAX_BYTES as usize - 1;
+        let mut initial = old.repeat(size / old.len());
+        initial.insert_str(0, &"0".repeat(size % old.len()));
+        std::fs::write(&path, initial).unwrap();
+
+        let reason = line(2, Event::FatalWorkerRestart, 0).format(42);
+        let mut exit = line(3, Event::EngineExited, 0);
+        exit.detail = Detail::ExitCode(1);
+        append(&path, &reason).unwrap();
+        let after_reason = std::fs::metadata(&path).unwrap().len();
+        append(&path, &exit.format(43)).unwrap();
+        let log = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let retained = log
+            .strip_suffix(&format!("{reason}{}", exit.format(43)))
+            .unwrap();
+        assert_eq!(retained, old.repeat(MAX_BYTES as usize / 2 / old.len()));
+        assert!(after_reason <= MAX_BYTES && log.len() as u64 <= MAX_BYTES);
+    }
+    #[test]
+    fn rollover_keeps_a_line_at_the_cutoff_and_discards_an_unfinished_tail() {
+        let path = std::env::temp_dir().join(format!("kanade-tail-{}", std::process::id()));
+        let kept = line(1, Event::FatalWorkerRestart, 0).format(42);
+        let mut old = vec![b'x'; MAX_BYTES as usize / 2 - 1];
+        old.push(b'\n');
+        old.extend_from_slice(kept.as_bytes());
+        old.resize(MAX_BYTES as usize, b'x');
+        std::fs::write(&path, old).unwrap();
+        let next = line(2, Event::EngineStarted, 0).format(43);
+        append(&path, &next).unwrap();
+        let log = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(log, kept + &next);
+    }
+    #[test]
+    fn exit_waits_for_room_in_a_full_queue_and_for_the_writer() {
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("kanade-flush-{pid}"));
+        let (queue, writer) = mpsc::sync_channel(2);
+        // Only a flush writes the count of the repeated event.
+        for at in 1..=2 {
+            queue
+                .try_send(Message::Event(Event::FatalWorkerRestart, Detail::None, at))
+                .unwrap();
+        }
+        let (finished, wait) = mpsc::channel();
+        let log = path.clone();
+        let exiting = std::thread::spawn(move || {
+            flush_queue(&queue, Duration::from_secs(5));
+            finished.send(std::fs::read_to_string(log)).unwrap();
+        });
+        assert!(matches!(
+            wait.recv_timeout(Duration::from_millis(30)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        write_events(&path, writer);
+        exiting.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            wait.recv().unwrap().unwrap(),
+            format!(
+                "1 pid={pid} fatal-worker-restart\n2 pid={pid} fatal-worker-restart repeated=1\n"
+            )
+        );
+    }
+    #[test]
+    fn exit_gives_up_when_a_full_queue_stays_full() {
+        let (queue, _writer) = mpsc::sync_channel(1);
+        queue
+            .try_send(Message::Event(Event::EngineStopped, Detail::None, 1))
+            .unwrap();
+        let limit = Duration::from_millis(10);
+        let started = Instant::now();
+        flush_queue(&queue, limit);
+        assert!(started.elapsed() >= limit);
     }
     #[test]
     fn numbers_follow_the_event_name() {
@@ -1098,10 +1310,22 @@ mod tests {
         assert_eq!(
             format(
                 Event::WorkerStarted,
-                at_sign_in.with_own_work(millis(17_500), millis(210)),
+                at_sign_in.with_own_work(millis(17_500), millis(13_000), millis(210)),
                 0
             ),
-            "7 pid=42 worker-started elapsed_ms=18012 verify_ms=17500 spawn_ms=210\n"
+            "7 pid=42 worker-started elapsed_ms=18012 verify_ms=17500 verify_open_ms=13000 spawn_ms=210\n"
+        );
+        assert_eq!(
+            format(
+                Event::WorkerRestarted,
+                Detail::start(None, millis(1830), Some(1)).with_own_work(
+                    millis(640),
+                    millis(350),
+                    millis(20)
+                ),
+                0
+            ),
+            "7 pid=42 worker-restarted elapsed_ms=1830 verify_ms=640 verify_open_ms=350 spawn_ms=20 attempt=1\n"
         );
         let unanswered = Detail::start(
             Some((Step::Version, Outcome::TimedOut)),
@@ -1111,14 +1335,14 @@ mod tests {
         assert_eq!(
             format(
                 Event::WorkerRestartFailed,
-                unanswered.with_own_work(millis(37_347), millis(12)),
+                unanswered.with_own_work(millis(37_347), millis(1_200), millis(12)),
                 0
             ),
-            "7 pid=42 worker-restart-failed stage=version result=timed-out elapsed_ms=67400 verify_ms=37347 spawn_ms=12 attempt=2\n"
+            "7 pid=42 worker-restart-failed stage=version result=timed-out elapsed_ms=67400 verify_ms=37347 verify_open_ms=1200 spawn_ms=12 attempt=2\n"
         );
         // Only the record of a start has such a part.
         let exit = Detail::ExitCode(1);
-        assert_eq!(exit.with_own_work(millis(1), millis(1)), exit);
+        assert_eq!(exit.with_own_work(millis(1), millis(1), millis(1)), exit);
         // A duration too long for the field is written as its largest value.
         assert_eq!(
             Detail::start(None, Duration::from_secs(u64::MAX), None),
@@ -1347,6 +1571,7 @@ mod tests {
             )
             .with_own_work(
                 Duration::from_millis(elapsed - 30_000),
+                Duration::from_millis((elapsed - 30_000) / 2),
                 Duration::from_millis(7),
             )
         };

@@ -147,6 +147,16 @@ fn reranked_page() -> CandidatePage {
 }
 
 #[test]
+fn refinement_polls_cover_the_score_lifetime_without_changing_live_preview_delay() {
+    let mut pending = page(1);
+    assert_eq!(pending.poll_interval_ms(), Some(30));
+    assert_eq!(CandidatePage::REFINEMENT_POLLS, 24);
+    pending.live_delay_ms = 180;
+    assert_eq!(pending.poll_interval_ms(), Some(180));
+    assert_eq!(page(2).poll_interval_ms(), None);
+}
+
+#[test]
 fn candidate_updates_do_not_edit_acknowledge_or_consume_a_key_sequence() {
     let next = reranked_page();
     let (mut client, mut doc, calls) =
@@ -427,6 +437,7 @@ fn rejected_preview_never_returns_a_page_or_replays_the_edit() {
     doc.reject = true;
     assert!(client.poll_with_preview(&page(1), &mut doc).is_err());
     assert!(client.edit_rejected());
+    assert!(!client.is_held());
     assert_eq!(
         client.poll_with_preview(&page(1), &mut doc).unwrap(),
         PreviewPoll::Ignored
@@ -437,6 +448,46 @@ fn rejected_preview_never_returns_a_page_or_replays_the_edit() {
         &calls.borrow().notifications[1].body,
         Some(request::Body::Ack(ack)) if ack.event_seq == 2 && !ack.applied
     ));
+}
+
+#[test]
+fn refused_preview_holds_only_a_verified_unchanged_surface() {
+    for lost_ack in [false, true] {
+        let (mut client, mut doc, calls) = prepared(vec![Ok(sentence_preview())]);
+        calls.borrow_mut().fail_next_notify = lost_ack;
+        doc.reject = true;
+        assert!(client.poll_with_preview(&page(1), &mut doc).is_err());
+        assert!(client.edit_rejected() && !client.is_held());
+        client.hold_rejected_preview("春".into());
+        assert!(!client.is_connected() && client.is_held() && !client.edit_rejected());
+        assert_eq!(
+            client.poll_with_preview(&page(1), &mut doc).unwrap(),
+            PreviewPoll::Ignored
+        );
+        let enter = Key {
+            special: SpecialKey::Enter as i32,
+            ..Default::default()
+        };
+        assert!(client.key(enter, Context::default(), false, &mut doc));
+        assert_eq!(doc.recovered, ["春"]);
+        assert!(!client.is_held());
+        let calls = calls.borrow();
+        assert_eq!(calls.exchanges.len(), 3);
+        assert_eq!(calls.notifications.len(), 2);
+        assert!(matches!(
+            &calls.notifications[1].body,
+            Some(request::Body::Ack(ack)) if ack.event_seq == 2 && !ack.applied
+        ));
+    }
+}
+
+#[test]
+fn ordinary_key_rejection_cannot_be_held_as_a_preview() {
+    let (mut client, mut doc, _) = prepared(vec![Ok(sentence_preview())]);
+    doc.reject = true;
+    assert!(client.key(Key::default(), Context::default(), false, &mut doc));
+    client.hold_rejected_preview("春".into());
+    assert!(client.edit_rejected() && !client.is_held());
 }
 
 #[test]

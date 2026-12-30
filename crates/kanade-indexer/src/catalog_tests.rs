@@ -1,13 +1,108 @@
 // SPDX-License-Identifier: MIT
 use super::*;
-use std::{cell::Cell, time::Instant};
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+    time::Instant,
+};
 
 thread_local! {
     pub(super) static PARSES: Cell<usize> = const { Cell::new(0) };
+    // Count just this test thread, and only after building the synthetic input.
+    static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-fn publish(data: &Path, projects: &[Project], number: u64, count: usize) {
-    let terms = (0..count)
+struct IndexAllocator;
+#[global_allocator]
+static ALLOCATOR: IndexAllocator = IndexAllocator;
+
+fn note_allocation() {
+    let _ = ALLOCATIONS.try_with(|count| {
+        if let Some(n) = count.get() {
+            count.set(Some(n.wrapping_add(1)));
+        }
+    });
+}
+
+// SAFETY: Every request is forwarded unchanged to System. The counter is
+// constant-initialized and never allocates or panics in the allocator.
+unsafe impl GlobalAlloc for IndexAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        note_allocation();
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        note_allocation();
+        unsafe { System.realloc(ptr, layout, size) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[test]
+fn index_matches_the_previous_order_and_limit() {
+    let canonical = ('ァ'..='ヺ').chain(['ー']).collect::<String>();
+    assert_eq!(reading_key(&canonical), canonical);
+    let mut terms: Vec<_> = [
+        ("かーど", "Card"),
+        ("カード", "Card"),
+        ("ｶｰﾄﾞ", "Alias"),
+        ("カード", "Zulu"),
+        ("ひらがな", "Kana"),
+        ("カタカナ", "invalid value"),
+        ("a", "Latin"),
+        ("", "Empty"),
+    ]
+    .into_iter()
+    .map(|(reading, value)| Term {
+        reading: reading.into(),
+        value: value.into(),
+    })
+    .collect();
+    terms.extend((terms.len()..50_001).rev().map(|i| Term {
+        reading: "プロジェクト".into(),
+        value: format!("Value{i}"),
+    }));
+    let mut old = BTreeMap::<String, Vec<String>>::new();
+    for term in terms.iter().take(50_000) {
+        let key = reading_key(&term.reading);
+        if !term.reading.is_empty()
+            && !term.value.chars().any(char::is_whitespace)
+            && key.chars().all(|c| matches!(c, 'ァ'..='ヺ' | 'ー'))
+        {
+            old.entry(key).or_default().push(term.value.clone());
+        }
+    }
+    let expected: Vec<_> = old
+        .into_iter()
+        .flat_map(|(reading, mut values)| {
+            values.sort();
+            values.dedup();
+            values.into_iter().map(move |value| Term {
+                reading: reading.clone(),
+                value,
+            })
+        })
+        .collect();
+    let index = index_terms(terms);
+    assert_eq!(index.len(), expected.len());
+    assert!(index.iter().eq(&expected));
+}
+
+#[test]
+fn canonical_index_reuses_the_generation_strings() {
+    let terms = synthetic_terms(1, 10_000);
+    ALLOCATIONS.set(Some(0));
+    let index = index_terms(terms);
+    let allocations = ALLOCATIONS.replace(None).unwrap();
+    assert_eq!(index.len(), 10_000);
+    // One fifth of the previous 91,358 allocations for 10,000 distinct keys.
+    assert!(allocations <= 91_358 / 5, "{allocations} allocations");
+}
+
+fn synthetic_terms(number: u64, count: usize) -> Vec<Term> {
+    (0..count)
         .map(|n| Term {
             reading: format!("{n:04}")
                 .bytes()
@@ -20,7 +115,11 @@ fn publish(data: &Path, projects: &[Project], number: u64, count: usize) {
                 .collect(),
             value: format!("Value{number}_{n}"),
         })
-        .collect();
+        .collect()
+}
+
+fn publish(data: &Path, projects: &[Project], number: u64, count: usize) {
+    let terms = synthetic_terms(number, count);
     let mut generation = Generation {
         generation: number,
         approval: 0,

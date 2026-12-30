@@ -47,12 +47,19 @@ fn convert(client: &mut Client<Pipe>, editor: &mut Editor) -> bool {
 fn count(events: &[String], event: &str) -> usize {
     events.iter().filter(|line| *line == event).count()
 }
-/// The names of the events, without what they carry. An answer that came
-/// late and in time is left out: a loaded machine records some while a
-/// worker starts, and they change nothing of what happened.
-fn names(events: &[String]) -> Vec<&str> {
+/// Each engine checks the optional dictionary asynchronously, even if the
+/// worker cannot start. The learning log has its own single-event test.
+fn startup_events(events: &[String]) -> impl Iterator<Item = &str> {
     events
         .iter()
+        .map(String::as_str)
+        .filter(|event| *event != "correction-dictionary-unreadable")
+}
+
+/// Keep the startup sequence independent of slow successful calls.
+fn names(events: &[String]) -> Vec<&str> {
+    assert!(count(events, "correction-dictionary-unreadable") <= 1);
+    startup_events(events)
         .map(|event| event.split(' ').next().unwrap_or_default())
         .filter(|name| *name != "worker-call-slow")
         .collect()
@@ -87,10 +94,9 @@ fn an_engine_that_cannot_start_is_tried_again_and_each_exit_is_recorded() {
     );
     let events = supervisor.events();
     // The engine says why it could not start; the supervisor says how it
-    // ended and that it started it again. Nothing else is written.
-    assert!(events.len() >= 7, "{events:?}");
-    let (names, details): (Vec<_>, Vec<_>) = events[..7]
-        .iter()
+    // ended and that it started it again.
+    let (names, details): (Vec<_>, Vec<_>) = startup_events(&events)
+        .take(7)
         .map(|event| event.split_once(' ').unwrap_or((event, "")))
         .unzip();
     assert_eq!(
@@ -120,7 +126,12 @@ fn an_engine_that_cannot_start_is_tried_again_and_each_exit_is_recorded() {
         assert!(
             matches!(
                 durations.as_deref(),
-                Some([("elapsed_ms", _), ("verify_ms", _), ("spawn_ms", 0)])
+                Some([
+                    ("elapsed_ms", _),
+                    ("verify_ms", _),
+                    ("verify_open_ms", 0),
+                    ("spawn_ms", 0)
+                ])
             ),
             "{failed}"
         );
@@ -278,11 +289,20 @@ fn an_engine_starts_although_its_worker_takes_longer_to_verify_than_a_start_may_
         .iter()
         .find(|event| event.starts_with("worker-started "))
         .expect("the start of the worker is recorded");
-    let [(_, elapsed), (_, verify), (_, spawn)] = numbers(ready)[..] else {
+    let [
+        ("elapsed_ms", elapsed),
+        ("verify_ms", verify),
+        ("verify_open_ms", opened),
+        ("spawn_ms", spawn),
+    ] = numbers(ready)[..]
+    else {
         panic!("{events:?}");
     };
     let reading = reading.as_millis() as u32;
-    assert!(verify >= reading && elapsed >= verify + spawn, "{events:?}");
+    assert!(
+        verify >= opened && opened >= reading && elapsed >= verify + spawn,
+        "{events:?}"
+    );
     assert!(elapsed - verify < 30_000, "{events:?}");
     // And the engine converts.
     let pipe = wait_until(Duration::from_secs(10), || supervisor.pipe().is_ok());

@@ -1,4 +1,13 @@
 // SPDX-License-Identifier: MIT
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::dbg_macro,
+        clippy::disallowed_types
+    )
+)]
 //! Optional local reranking of existing conversion candidates.
 //!
 //! The default build contains model management, qualification and a bounded

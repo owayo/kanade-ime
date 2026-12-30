@@ -1,7 +1,18 @@
 // SPDX-License-Identifier: MIT
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::dbg_macro,
+        clippy::disallowed_types
+    )
+)]
 //! 訂正の判定材料は一時的に保持し、学習記録には個々の語だけを残す。
+mod journal;
 pub mod service;
 use hasami::{Analyzer, ime::TermShape, kana::reading_key};
+use journal::{Delta, Journal};
 use kanade_ipc::{Commit, Privacy, Word, utf16_len};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -257,6 +268,23 @@ pub struct Record {
     #[serde(default)]
     pub last_selected: u64,
 }
+impl Record {
+    fn valid(&self, id: u64, next_id: u64) -> bool {
+        id != 0
+            && self.id == id
+            && id <= next_id
+            && (self.selection_count == 0) == (self.last_selected == 0)
+            && (self.selection_count == 0
+                || (!self.vocabulary
+                    && self.correction.rejected.is_none()
+                    && (id..=next_id).contains(&self.last_selected)
+                    && valid_selection(&self.correction.reading, &self.correction.accepted)))
+    }
+}
+// Quoted decimal key, colon, record, and a comma (except for the first entry).
+fn record_bytes(record: &Record) -> io::Result<usize> {
+    Ok(record.id.to_string().len() + 4 + serde_json::to_vec(record)?.len())
+}
 struct SelectionUndo {
     id: u64,
     version: u64,
@@ -293,6 +321,10 @@ pub struct Store {
     blocked: Vec<String>,
     #[serde(skip)]
     index: BTreeMap<String, Arc<ReadingIndex>>,
+    // Transferred to the writer on startup. Public edits invalidate the
+    // disk position so a modified or relocated store starts with a snapshot.
+    #[serde(skip)]
+    journal: Option<Journal>,
     #[cfg(test)]
     #[serde(skip)]
     rebuilds: usize,
@@ -342,6 +374,15 @@ impl ReadingIndex {
             .collect();
     }
 }
+impl Change {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Correction(id) => *id,
+            Self::Selection(undo) => undo.id,
+        }
+    }
+}
+
 impl Store {
     fn rebuild_index(&mut self) {
         #[cfg(test)]
@@ -367,6 +408,7 @@ impl Store {
         };
         // 上限ちょうどのファイルと、上限を超えたファイルを区別する。
         let mut data = Vec::new();
+        let modified = file.metadata()?.modified()?;
         file.take(MAX_STORE_BYTES as u64 + 1)
             .read_to_end(&mut data)?;
         if data.len() > MAX_STORE_BYTES {
@@ -378,19 +420,14 @@ impl Store {
             return Err(io::ErrorKind::InvalidData.into());
         }
         // 削除で欠番は生じるが、既存の ID を再利用したり別の記録を消したりしてはならない。
-        if store.records.iter().any(|(&id, r)| {
-            id == 0
-                || r.id != id
-                || id > store.next_id
-                || (r.selection_count == 0) != (r.last_selected == 0)
-                || (r.selection_count > 0
-                    && (r.vocabulary
-                        || r.correction.rejected.is_some()
-                        || !(id..=store.next_id).contains(&r.last_selected)
-                        || !valid_selection(&r.correction.reading, &r.correction.accepted)))
-        }) {
+        if store
+            .records
+            .iter()
+            .any(|(&id, r)| !r.valid(id, store.next_id))
+        {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        Journal::recover(&mut store, path, &data, modified)?;
         store.rebuild_index();
         Ok(store)
     }
@@ -432,6 +469,7 @@ impl Store {
         time: u64,
         mut bytes: Option<usize>,
     ) -> Vec<Change> {
+        self.journal = None;
         let mut changes = vec![];
         let mut touched = BTreeMap::new();
         for word in selections {
@@ -528,13 +566,11 @@ impl Store {
         // Even a choice rejected for size consumes its sequence number.
         *bytes += version.to_string().len() - self.next_id.to_string().len();
         self.next_id = version;
-        let mut next = *bytes + serde_json::to_vec(&record)?.len();
+        let mut next = *bytes + record_bytes(&record)?;
         if let Some(old) = self.records.get(&record.id) {
-            next -= serde_json::to_vec(old)?.len();
-        } else {
-            // Compact JSON uses a quoted decimal map key, a colon and, for
-            // every entry after the first, a comma.
-            next += record.id.to_string().len() + 3 + usize::from(!self.records.is_empty());
+            next -= record_bytes(old)?;
+        } else if self.records.is_empty() {
+            next -= 1;
         }
         if next > MAX_STORE_BYTES {
             return Err(io::ErrorKind::InvalidData.into());
@@ -566,17 +602,41 @@ impl Store {
             }
         }
     }
-    pub fn undo(&mut self, id: u64) -> bool {
-        let removed = self.records.remove(&id).is_some();
-        if removed {
-            self.rebuild_index();
+    // 取り消しでは既存 ID の復元と削除だけが起こる。全変更を反映してから
+    // 読みごとに一度、残った ID から順位・語彙・却下した表記を計算し直す。
+    fn refresh_after_removal(&mut self, key: &str) {
+        let Some(entry) = self.index.get_mut(key) else {
+            return;
+        };
+        let entry = Arc::make_mut(entry);
+        entry.ids.retain(|id| self.records.contains_key(id));
+        if entry.ids.is_empty() {
+            self.index.remove(key);
+        } else {
+            entry.refresh(&self.records);
         }
-        removed
+    }
+    pub fn undo(&mut self, id: u64) -> bool {
+        let Some(record) = self.records.remove(&id) else {
+            return false;
+        };
+        self.journal = None;
+        self.refresh_after_removal(&reading_key(&record.correction.reading));
+        true
     }
     pub fn delete_reading(&mut self, reading: &str) {
+        self.journal = None;
         let key = reading_key(reading);
-        self.records.retain(|_, r| r.correction.reading != key);
-        self.rebuild_index();
+        if let Some(entry) = self.index.get(&key) {
+            // 旧形式では正規化した索引と保存済みの読みが異なることがある。
+            // これまでと同じ読みの記録だけを削除する。
+            for id in &entry.ids {
+                if self.records[id].correction.reading == key {
+                    self.records.remove(id);
+                }
+            }
+            self.refresh_after_removal(&key);
+        }
     }
     pub fn blocked_readings(&self) -> &[String] {
         &self.blocked
@@ -595,6 +655,7 @@ impl Store {
     }
     pub fn unblock_reading(&mut self, reading: &str) -> io::Result<()> {
         let key = block_reading_key(reading)?;
+        self.journal = None;
         let before = self.blocked.len();
         self.blocked.retain(|entry| entry != &key);
         if self.blocked.len() == before {
@@ -603,6 +664,7 @@ impl Store {
         Ok(())
     }
     pub fn clear(&mut self) {
+        self.journal = None;
         self.records.clear();
         self.index.clear();
     }
@@ -642,29 +704,7 @@ impl Store {
         Ok(data)
     }
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        self.save_with_len(path).map(|_| ())
-    }
-    fn save_with_len(&self, path: &Path) -> io::Result<usize> {
-        // 除外の追加や取消処理でも、次回起動時に読めるサイズを超えないようにする。
-        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        let data = self.encode()?;
-        fs::create_dir_all(parent)?;
-        let temp = path.with_extension("next");
-        let mut options = File::options();
-        options.create(true).truncate(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            options.mode(0o600);
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-        }
-        let mut file = options.open(&temp)?;
-        file.write_all(&data)?;
-        file.sync_all()?;
-        fs::rename(temp, path)?;
-        #[cfg(unix)]
-        File::open(parent)?.sync_all()?;
-        Ok(data.len())
+        Journal::checkpoint(self, path).map(|_| ())
     }
 }
 /// 除外と解除は、候補選択を記録するときと同じかなの読みで照合する。
@@ -815,6 +855,50 @@ mod tests {
         assert_eq!(store.records[&2].selection_count, 2);
         assert_eq!(store.records[&5].selection_count, 0);
     }
+    #[test]
+    fn removing_a_reading_preserves_legacy_spellings_that_share_its_index() {
+        let mut store = Store::default();
+        store.record_selection(selected("校正"), 0).unwrap();
+        store.record_selection(selected("構成"), 0).unwrap();
+        store.records.get_mut(&1).unwrap().correction.reading = "ｺｳｾｲ".into();
+        store.rebuild_index();
+        store.delete_reading("こうせい");
+        assert_eq!(store.preferences("こうせい"), ["校正"]);
+        assert!(store.undo(1));
+        assert!(store.preferences("こうせい").is_empty());
+        assert_eq!(store.rebuilds, 1);
+    }
+
+    #[test]
+    fn deleting_one_record_promotes_the_next_entry_and_preserves_other_readings() {
+        let mut store = Store::default();
+        for i in 0..33 {
+            store
+                .record_selection(selected(&format!("候補{i}")), 0)
+                .unwrap();
+        }
+        let other = Word {
+            reading: "ことば".into(),
+            value: "言葉".into(),
+        };
+        store.record_selection(other, 0).unwrap();
+        let untouched = store.index[&reading_key("ことば")].clone();
+        assert_eq!(store.preferences("こうせい").len(), 32);
+        assert!(store.undo(33));
+        let preferences = store.preferences("こうせい");
+        assert_eq!(preferences.len(), 32);
+        assert_eq!(preferences[0], "候補31");
+        assert_eq!(preferences[31], "候補0");
+        store.delete_reading("ｺｳｾｲ");
+        assert!(store.preferences("こうせい").is_empty());
+        assert_eq!(store.records.len(), 1);
+        assert!(Arc::ptr_eq(
+            &untouched,
+            &store.index[&reading_key("ことば")]
+        ));
+        assert_eq!(store.rebuilds, 0);
+    }
+
     #[test]
     fn explicit_choices_aggregate_frequency_but_the_latest_choice_wins() {
         let mut store = Store::default();

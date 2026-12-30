@@ -1,3 +1,12 @@
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::print_stdout,
+        clippy::print_stderr,
+        clippy::dbg_macro,
+        clippy::disallowed_types
+    )
+)]
 //! The engine process.
 //!
 //! On Windows it is built for the windowed subsystem and so never owns a
@@ -31,7 +40,6 @@ fn serve(data: &std::path::Path) -> u8 {
         }
         // The reason for an exit is recorded where it is known.
         Err(error) => {
-            eprintln!("Error: {error:?}");
             if error.is::<kanade_engine::server::AlreadyRunning>() {
                 exit::ALREADY_RUNNING
             } else {
@@ -56,7 +64,10 @@ fn main() -> ExitCode {
         #[cfg(windows)]
         Some(mode) if mode == "--supervise" => kanade_engine::supervisor::run(),
         Some(_) => {
-            eprintln!("usage: kanade-engine [--supervise]");
+            #[allow(clippy::print_stderr, reason = "fixed CLI usage without arguments")]
+            {
+                eprintln!("usage: kanade-engine [--supervise]");
+            }
             exit::USAGE
         }
     };

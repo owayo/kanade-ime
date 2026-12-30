@@ -109,12 +109,14 @@ struct Trace {
     finished: Vec<Instant>,
     takes: usize,
     cancelled: usize,
+    promoted: Vec<u64>,
 }
 
 #[derive(Clone, Default)]
 pub(super) struct Model {
     trace: Arc<Mutex<Trace>>,
     delay: Duration,
+    keep_original: bool,
     pending: Option<SyncSender<()>>,
 }
 
@@ -126,7 +128,7 @@ impl Model {
             &mut Conversion,
             &input.preedit,
             &input.context,
-            input.years,
+            input.fixed,
             &input.policy,
             None,
             || Some(()),
@@ -137,6 +139,9 @@ impl Model {
 }
 
 impl Rerank for Model {
+    fn start_reserved(&self, id: u64) {
+        self.trace.lock().unwrap().promoted.push(id);
+    }
     fn submit(&self, job: Job) -> Option<u64> {
         let mut trace = self.trace.lock().unwrap();
         trace.started.push(Instant::now());
@@ -157,8 +162,8 @@ impl Rerank for Model {
         let ready = trace.started[id as usize - 1] + self.delay;
         trace.finished.push(ready);
         let mut scores = vec![Some(-40.0); trace.counts[id as usize - 1]];
-        if let Some(second) = scores.get_mut(1) {
-            *second = Some(0.0);
+        if let Some(best) = scores.get_mut(usize::from(!self.keep_original)) {
+            *best = Some(0.0);
         }
         Poll::Ready(scores)
     }
@@ -176,6 +181,13 @@ struct Fixture {
 }
 
 impl Fixture {
+    fn add_segment_reservation(&mut self) {
+        // The two-window fixture contains punctuation, so its reading is
+        // eligible for sentence scoring only. Supply a segment ticket here.
+        let session = self.engine.sessions.get_mut(&self.connection).unwrap();
+        session.sentence.as_mut().unwrap().segment = Some(100);
+    }
+
     fn new(model: Model) -> (Self, Requests) {
         let mut engine = Engine::new(Conversion, None);
         engine.set_preview(TEST_POLICY);
@@ -300,11 +312,58 @@ fn only_a_successful_ack_starts_one_search_without_a_poll() {
     assert!(requests.try_recv().is_none());
 }
 
+#[test]
+fn a_pending_sentence_rechecks_privacy_at_ack_and_poll() {
+    for privacy in [Privacy::Private, Privacy::Unknown] {
+        // Keep the page and its revisions valid to isolate the second privacy
+        // check from the one that decides whether to prepare a sentence.
+        let (mut f, requests) = Fixture::new(Model::default());
+        f.engine.sessions.get_mut(&f.connection).unwrap().privacy = privacy;
+        assert!(f.send(f.ack.clone()).is_none());
+        assert!(requests.try_recv().is_none());
+
+        let (mut f, requests) = Fixture::new(Model::default());
+        assert!(f.send(f.ack.clone()).is_none());
+        let queued = requests.try_recv().unwrap();
+        f.engine.sessions.get_mut(&f.connection).unwrap().privacy = privacy;
+        assert!(matches!(
+            f.send(f.poll.clone()),
+            Some(response::Body::Candidates(update)) if !update.pending && update.candidates.is_none()
+        ));
+        queued.execute(|_, _| panic!("the protected conversion must not reach the probe"));
+    }
+}
+
 fn worker(requests: Requests, model: Model) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let request = requests.recv_timeout(Duration::from_secs(2)).unwrap();
         request.execute(|input, deadline| model.search(input, deadline));
     })
+}
+
+#[test]
+fn an_unchanged_sentence_starts_the_reserved_segment_before_a_poll() {
+    for scored in [false, true] {
+        let model = Model {
+            keep_original: true,
+            ..Default::default()
+        };
+        let (mut f, requests) = Fixture::new(model.clone());
+        f.add_segment_reservation();
+        f.send(f.ack.clone());
+        let queued = requests.try_recv().unwrap();
+        queued.execute(|input, deadline| {
+            if scored {
+                model.search(input, deadline)
+            } else {
+                Ok(None)
+            }
+        });
+        assert_eq!(model.trace.lock().unwrap().promoted, [100]);
+        let session = &f.engine.sessions[&f.connection];
+        assert_eq!(session.last_seq(), 1);
+        assert!(session.pending.is_none() && !session.snapshot.synthetic_preview);
+    }
 }
 
 #[test]
@@ -315,12 +374,14 @@ fn immediate_and_delayed_scores_finish_both_windows_before_the_first_poll() {
             ..Model::default()
         };
         let (mut f, requests) = Fixture::new(model.clone());
+        f.add_segment_reservation();
         let background = worker(requests, model.clone());
         assert!(f.send(f.ack.clone()).is_none());
         background.join().unwrap();
         {
             let trace = model.trace.lock().unwrap();
             assert_eq!(trace.finished.len(), 2);
+            assert!(trace.promoted.is_empty());
             assert_eq!(trace.started.len(), 2);
             assert!(trace.started[1] >= trace.finished[0]);
             if delay.is_zero() {

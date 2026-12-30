@@ -15,6 +15,7 @@ mod install;
 mod mozc;
 mod notices;
 mod package;
+mod privacy;
 mod protocol;
 mod version;
 mod windows_package;
@@ -137,6 +138,10 @@ fn generate(root: &Path, output: &Path) -> Result<()> {
         .protoc_executable(protoc_bin_vendored::protoc_bin_path()?)
         .out_dir(target)
         .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
+        .field_attribute(
+            "kanade.Management.correction_dictionary",
+            "#[serde(default)]",
+        )
         .field_attribute("kanade.Hello.management_only", "#[serde(default)]")
         .field_attribute("kanade.Welcome.space_event", "#[serde(default)]")
         .field_attribute("kanade.KeyPolicySummary.idle_space", "#[serde(default)]")
@@ -592,6 +597,7 @@ fn task() -> Result<()> {
             mozc::update(&root, mozc::UPSTREAM, !arguments.is_empty())
         }
         Some("verify") => {
+            privacy::check(&root)?;
             version::check(&root)?;
             emoji::verify(&root)?;
             verify(&root)
@@ -600,6 +606,7 @@ fn task() -> Result<()> {
         Some("contract") => contract::run(&root),
         Some("check-bazel-paths") => check_bazel_paths(&root),
         Some("check") => {
+            privacy::check(&root)?;
             contract::check(&root)?;
             version::check(&root)?;
             emoji::verify(&root)?;

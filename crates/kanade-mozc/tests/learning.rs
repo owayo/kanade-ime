@@ -22,7 +22,11 @@ fn type_text(mozc: &mut Mozc, id: SessionId, text: &str) -> Snapshot {
 }
 
 fn conversion(mozc: &mut Mozc, id: SessionId) -> Snapshot {
-    type_text(mozc, id, "kami");
+    convert(mozc, id, "kami")
+}
+
+fn convert(mozc: &mut Mozc, id: SessionId, text: &str) -> Snapshot {
+    type_text(mozc, id, text);
     mozc.key(
         id,
         &Key {
@@ -42,6 +46,44 @@ fn sources(history: bool, dictionary: bool, size: u32) -> InputSettings {
             size,
         },
         ..Default::default()
+    }
+}
+
+#[test]
+#[ignore = "requires the locked Mozc artifact; make contract"]
+fn conversion_excludes_settings_commands_and_keeps_suggestions() {
+    let profile = tempfile::tempdir().unwrap();
+    let mut mozc = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
+    mozc.set_privacy(Privacy::Normal).unwrap();
+    let id = mozc.create_session().unwrap();
+    for (text, spelling) in [
+        ("himitsu", "秘密"),
+        ("yosoku", "予測"),
+        ("purezen", "プレゼン"),
+        ("puraibasi-", "プライバシー"),
+        ("komando", "コマンド"),
+    ] {
+        let converted = convert(&mut mozc, id, text);
+        assert!(converted.converting);
+        assert!(converted.candidates.iter().any(|c| c.value == spelling));
+        assert!(
+            converted
+                .candidates
+                .iter()
+                .all(|c| c.annotation != "設定を変更します")
+        );
+        for command in ["シークレットモードをオン", "サジェスト機能の一時停止"]
+        {
+            assert!(converted.candidates.iter().all(|c| c.value != command));
+            assert!(matches!(
+                mozc.select(id, command),
+                Err(Error::StaleCandidate)
+            ));
+        }
+        mozc.select(id, spelling).unwrap();
+        assert_eq!(mozc.submit(id).unwrap().commit.unwrap().value, spelling);
+        assert!(type_text(&mut mozc, id, "nihongo").suggesting);
+        mozc.reset(id).unwrap();
     }
 }
 
@@ -187,6 +229,25 @@ fn dictionary_suggestions_commit_the_requested_id_and_expire_with_the_reply() {
     mozc.set_suggestions(false);
     let offline = type_text(&mut mozc, id, "nihon");
     assert!(!offline.suggesting && offline.candidates.is_empty());
+}
+
+#[test]
+#[ignore = "requires the locked Mozc artifact; make contract"]
+fn rejected_history_entry_leaves_the_session_ready_for_input() {
+    let profile = tempfile::tempdir().unwrap();
+    let mut mozc = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
+    mozc.set_privacy(Privacy::Normal).unwrap();
+    let id = mozc.create_session().unwrap();
+    for value in ["_Identifier", "仮名。"] {
+        assert!(matches!(
+            mozc.add_history("かな", value),
+            Err(Error::HistoryRejected)
+        ));
+    }
+    assert_eq!(
+        kanade_ipc::surface(&type_text(&mut mozc, id, "n").preedit),
+        "ｎ"
+    );
 }
 
 #[test]

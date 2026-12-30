@@ -73,6 +73,7 @@ pub fn macos(root: &Path, debug: bool) -> Result<()> {
         fs::copy(source.join(name), bin.join(name))?;
     }
     analyzer::package(root, &bin.join("kanade-project-analyzer"), &resources)?;
+    dictionary::package(root, &resources)?;
     let settings = bundle.join("Helpers/Settings.app");
     fs::create_dir_all(settings.join("Contents/MacOS"))?;
     fs::copy(

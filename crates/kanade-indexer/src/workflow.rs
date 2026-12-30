@@ -186,8 +186,7 @@ pub fn index_once(
 ) -> Result<usize> {
     let project = registry_project(data, query)?;
     let update = changed.map_or(scan::Update::Full, scan::Update::Manual);
-    scan::index_bound(data, &project, binary, &Control::new(), update)
-        .map(scan::PublishedIndex::report_terms)
+    scan::index_bound(data, &project, binary, None, update).map(scan::PublishedIndex::report_terms)
 }
 
 /// The standalone CLI saves the edit without starting the engine's queue.
@@ -454,7 +453,7 @@ fn run(job: Job, data: &Path, analyzer: &Path, state: &Mutex<State>, notify: &im
         };
         ensure!(!job.control.cancelled(), "index cancelled");
         update(state, job.id, |slot| slot.status.state = Stage::Indexing);
-        scan::index_bound(data, &project, analyzer, &job.control, job.update)
+        scan::index_bound(data, &project, analyzer, Some(&job.control), job.update)
     })();
     match outcome {
         Ok(published) => {
@@ -830,7 +829,14 @@ mod tests {
         let cancelled = Control::new();
         assert!(cancelled.cancel());
         assert!(
-            scan::index_bound(&data, &project, &analyzer, &cancelled, scan::Update::Full).is_err()
+            scan::index_bound(
+                &data,
+                &project,
+                &analyzer,
+                Some(&cancelled),
+                scan::Update::Full
+            )
+            .is_err()
         );
         assert_eq!(std::fs::read(&pointer).unwrap(), before);
         let previous = crate::Catalog::load(&data).unwrap();
@@ -841,7 +847,7 @@ mod tests {
                 &data,
                 &project,
                 &analyzer,
-                &Control::new(),
+                Some(&Control::new()),
                 scan::Update::Full
             )
             .is_err()

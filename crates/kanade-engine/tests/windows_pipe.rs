@@ -551,6 +551,13 @@ fn a_slow_replacement_worker_is_waited_for_and_the_reading_is_restored() {
     };
     assert_eq!(count("engine-started"), 1, "{events:?}");
     assert_eq!(count("worker-call-timed-out"), 1, "{events:?}");
+    assert_eq!(count("request-rejected"), 1, "{events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|event| event == "request-rejected request=key code=unavailable"),
+        "{events:?}"
+    );
     assert_eq!(count("worker-restarted"), 1, "{events:?}");
     assert!(!events.iter().any(gave_up), "{events:?}");
     assert_eq!(children(engine.id(), WORKER).len(), 1);
@@ -635,7 +642,11 @@ fn a_worker_that_ends_is_replaced_and_the_engine_stays() {
         events
             .iter()
             .filter(|event| event.starts_with(name))
-            .filter(|event| event.contains(" verify_ms=") && event.contains(" spawn_ms="))
+            .filter(|event| {
+                event.contains(" verify_ms=")
+                    && event.contains(" verify_open_ms=")
+                    && event.contains(" spawn_ms=")
+            })
             .count()
     };
     assert_eq!(started("worker-started elapsed_ms="), 1, "{events:?}");
@@ -808,12 +819,10 @@ fn an_engine_started_at_sign_in_has_no_console_window_to_close() {
     };
     // A console window can be closed, and closing it ends every process
     // attached to it without a record. The engine gets no console at all.
-    // Its worker is a console program and gets one without a window, so that
-    // a helper it starts does not open a window of its own.
+    // The worker communicates only through pipes and needs no console host.
     assert!(children(engine.id(), "conhost.exe").is_empty());
-    let mut tree = vec![engine.id(), worker];
-    tree.extend(children(worker, "conhost.exe"));
-    assert_eq!(windows_support::console_windows(&tree), 0);
+    assert!(children(worker, "conhost.exe").is_empty());
+    assert_eq!(windows_support::console_windows(&[engine.id(), worker]), 0);
 }
 
 #[cfg(feature = "fault-injection")]

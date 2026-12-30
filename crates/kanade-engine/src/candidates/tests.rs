@@ -3,6 +3,37 @@ use kanade_mozc::FocusCandidate;
 
 mod live_preview;
 
+#[test]
+fn a_selection_must_match_the_same_contiguous_span_of_complete_words() {
+    let word = |reading: &str, value: &str| Word {
+        reading: reading.into(),
+        value: value.into(),
+    };
+    let words = [
+        word("きょう", "今日"),
+        word("かんじ", "漢字"),
+        word("を", "を"),
+        word("かく", "書く"),
+    ];
+    assert!(contains_selection(&words, &word("かんじを", "漢字を")));
+    assert!(contains_selection(
+        &words,
+        &word("かんじをかく", "漢字を書く")
+    ));
+    for selection in [
+        word("かんじ", "漢字を"),
+        word("かんじを", "漢字"),
+        word("かんじかく", "漢字書く"),
+        word("じを", "字を"),
+        word("かんじを", "感じを"),
+        word("かんじが", "漢字を"),
+    ] {
+        assert!(!contains_selection(&words, &selection));
+    }
+    let missing = [word("かんじ", "漢字"), Word::default(), word("を", "を")];
+    assert!(!contains_selection(&missing, &word("かんじを", "漢字を")));
+}
+
 fn conversion(parts: &[(&str, &str)], values: &[&str]) -> Snapshot {
     let focused_segment = parts.len() - 1;
     Snapshot {

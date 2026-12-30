@@ -1,13 +1,10 @@
 //! Real TSF managers with isolated documents. The key sink uses an in-process
 //! TIP and opens only the test's own endpoint.
 use super::*;
-use kanade_ipc::{
-    frontend::Transport,
-    windows::{Listener, Program, instance_endpoint},
-};
+use kanade_ipc::windows::{Listener, Program, instance_endpoint};
 use windows::{
     Win32::{
-        System::Variant::{VARENUM, VARIANT, VT_EMPTY},
+        System::Variant::{VARENUM, VARIANT, VT_EMPTY, VT_I4},
         UI::WindowsAndMessaging::*,
     },
     core::{BSTR, PCWSTR, PWSTR},
@@ -98,6 +95,8 @@ struct Store {
     compositions: Cell<u32>,
     ends: Cell<u32>,
     no_layout: Cell<bool>,
+    text_rect: Cell<RECT>,
+    layout_locks: RefCell<Vec<u32>>,
     busy: Cell<bool>,
     readonly: Cell<bool>,
 }
@@ -543,16 +542,12 @@ impl ITextStoreACP_Impl for Store_Impl {
         rect: *mut RECT,
         clipped: *mut BOOL,
     ) -> Result<()> {
+        self.layout_locks.borrow_mut().push(self.lock.get());
         if self.no_layout.get() {
             return Err(TS_E_NOLAYOUT.into());
         }
         unsafe {
-            *rect = RECT {
-                left: 10,
-                top: 10,
-                right: 20,
-                bottom: 30,
-            };
+            *rect = self.text_rect.get();
             *clipped = false.into();
         }
         Ok(())
@@ -574,6 +569,7 @@ thread_local! {
     // Windows can accept SetKeyboardState on an inactive desktop and read
     // back all keys released. Only the synthetic host supplies its own state.
     pub(super) static HOST_KEYBOARD: Cell<Option<[u8; 256]>> = const { Cell::new(None) };
+    pub(super) static PRECEDING_REQUESTS: Cell<usize> = const { Cell::new(0) };
     static ENDPOINT: RefCell<Option<String>> = const { RefCell::new(None) };
     static OPENS: Cell<usize> = const { Cell::new(0) };
     static START_PROBES: Cell<usize> = const { Cell::new(0) };
@@ -582,6 +578,8 @@ thread_local! {
     static FAIL_ACK: Cell<bool> = const { Cell::new(false) };
     static CLOSE_AFTER_PROBE: Cell<bool> = const { Cell::new(false) };
     static HELLOS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static LAYOUT_ADVISES: Cell<usize> = const { Cell::new(0) };
+    pub(super) static LAYOUT_UNADVISES: Cell<usize> = const { Cell::new(0) };
 }
 
 /// A real pipe whose peer can disappear immediately after a successful probe.
@@ -637,6 +635,13 @@ fn open_pipe(allow_start: bool) -> Option<Pipe> {
     Pipe::connect_to(&name, &Program::Win32(std::env::current_exe().ok()?)).ok()
 }
 
+impl Shared {
+    // Some fixtures start with an existing connection before testing routing.
+    fn connect(&self, allow_start: bool) -> Connection {
+        self.connect_if(allow_start, |_| true)
+    }
+}
+
 struct Host {
     tip: ComObject<Tip>,
     owner_id: u32,
@@ -646,6 +651,54 @@ struct Host {
 }
 
 impl Host {
+    fn check_display_attribute(&self, expected: VARENUM) -> Result<()> {
+        unsafe {
+            let property = self.context.GetProperty(&GUID_PROP_ATTRIBUTE)?;
+            let range = self.context.GetStart(self.owner_cookie)?;
+            let acp = range.cast::<ITfRangeACP>()?;
+            // Read each unit after the store's initial "AB". A single read
+            // over a mixed range could miss a partially cleared attribute.
+            for offset in 2..self.store.end() {
+                acp.SetExtent(offset, 1)?;
+                let value = property.GetValue(self.owner_cookie, &range)?;
+                assert_eq!(value.Anonymous.Anonymous.vt, expected);
+            }
+        }
+        Ok(())
+    }
+
+    fn display_ranges(&self) -> Result<Vec<(i32, i32, i32)>> {
+        unsafe {
+            let property = self.context.GetProperty(&GUID_PROP_ATTRIBUTE)?;
+            let document = self.context.GetStart(self.owner_cookie)?;
+            document
+                .cast::<ITfRangeACP>()?
+                .SetExtent(0, self.store.end())?;
+            let mut ranges = None;
+            property.EnumRanges(self.owner_cookie, &mut ranges, &document)?;
+            let ranges = ranges.ok_or_else(failure)?;
+            let mut result = Vec::new();
+            loop {
+                let mut slot = [None];
+                let mut fetched = 0;
+                ranges.Next(&mut slot, &mut fetched)?;
+                let Some(range) = slot[0].take() else {
+                    return Ok(result);
+                };
+                let (mut start, mut length) = (0, 0);
+                range
+                    .cast::<ITfRangeACP>()?
+                    .GetExtent(&mut start, &mut length)?;
+                let value = property.GetValue(self.owner_cookie, &range)?;
+                if value.Anonymous.Anonymous.vt == VT_EMPTY {
+                    continue;
+                }
+                assert_eq!(value.Anonymous.Anonymous.vt, VT_I4);
+                result.push((start, length, value.Anonymous.Anonymous.Anonymous.lVal));
+            }
+        }
+    }
+
     fn composition_ranges(&self) -> Result<Vec<(i32, i32)>> {
         unsafe {
             let views = self
@@ -750,6 +803,13 @@ fn test_document(
             compositions: Cell::new(0),
             ends: Cell::new(0),
             no_layout: Cell::new(false),
+            text_rect: Cell::new(RECT {
+                left: 10,
+                top: 10,
+                right: 20,
+                bottom: 30,
+            }),
+            layout_locks: RefCell::default(),
             busy: Cell::new(false),
             readonly: Cell::new(false),
         });
@@ -775,7 +835,22 @@ fn test_document(
     }
 }
 
+// Win32 focus can make TSF switch back to the window's own document while
+// dispatching messages, overriding the test's ITfThreadMgr::SetFocus.
 fn with_host(check: impl FnOnce(&Host) -> Result<()>) -> Result<()> {
+    with_host_window(|host, _| check(host))
+}
+
+// Give caret hints a real owner, including when testing their suppression.
+fn with_hint_host(check: impl FnOnce(&Host) -> Result<()>) -> Result<()> {
+    with_host_window(|host, window| unsafe {
+        let _ = SetFocus(Some(window));
+        assert!(GetFocus() == window);
+        check(host)
+    })
+}
+
+fn with_host_window(check: impl FnOnce(&Host, HWND) -> Result<()>) -> Result<()> {
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let result = (|| unsafe {
         let manager: ITfThreadMgr =
@@ -785,7 +860,6 @@ fn with_host(check: impl FnOnce(&Host) -> Result<()>) -> Result<()> {
             .cast::<ITfThreadMgrEx>()?
             .ActivateEx(&mut id, TF_TMAE_NOACTIVATETIP)?;
         let (documents, host) = test_document(&manager, id, test_tip(&manager)?)?;
-        // The tooltip needs a focus owner on this thread.
         let window = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             windows::core::w!("STATIC"),
@@ -800,15 +874,14 @@ fn with_host(check: impl FnOnce(&Host) -> Result<()>) -> Result<()> {
             None,
             None,
         )?;
-        let _ = SetFocus(Some(window));
-        assert!(GetFocus() == window);
         OPENS.set(0);
         HINTS.set(0);
         START_PROBES.set(0);
         CLOSE_AFTER_PROBE.set(false);
         HELLOS.set(0);
         let keyboard = HOST_KEYBOARD.replace(Some([0; 256]));
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&host)));
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&host, window)));
         HOST_KEYBOARD.set(keyboard);
         ENDPOINT.with_borrow_mut(Option::take);
         drop(host);
@@ -923,6 +996,57 @@ impl HostKey {
 }
 
 #[test]
+fn key_routing_conversion_keys_belong_to_the_tip_only_while_composing() -> Result<()> {
+    with_host(|host| {
+        let server = serve_keys(
+            &[
+                Reply::Compose,
+                Reply::Candidates,
+                Reply::Candidates,
+                Reply::Candidates,
+                Reply::Compose,
+                Reply::Commit,
+                Reply::Pass,
+                Reply::Pass,
+                Reply::Pass,
+                Reply::Pass,
+            ],
+            None,
+            &[
+                SpecialKey::None,
+                SpecialKey::Henkan,
+                SpecialKey::PageDown,
+                SpecialKey::PageUp,
+                SpecialKey::Muhenkan,
+                SpecialKey::Enter,
+                SpecialKey::Henkan,
+                SpecialKey::PageDown,
+                SpecialKey::PageUp,
+                SpecialKey::Muhenkan,
+            ],
+        )?;
+        press(&host.tip, &host.context, starter()?)?;
+        set_held(usize::from(VK_CONTROL.0), true)?;
+        let shortcut = KeySource::Hook.key(usize::from(VK_PRIOR.0), true);
+        assert!(!shortcut.down(host, false)?);
+        shortcut.check_up(host, false)?;
+        set_held(usize::from(VK_CONTROL.0), false)?;
+        for composing in [true, false] {
+            for vk in [VK_CONVERT, VK_NEXT, VK_PRIOR, VK_NONCONVERT] {
+                let key = KeySource::Hook.key(usize::from(vk.0), true);
+                assert_eq!(key.down(host, false)?, composing);
+                key.check_up(host, composing)?;
+            }
+            if composing {
+                press(&host.tip, &host.context, 0x0d)?;
+            }
+        }
+        host.tip.shared.client.borrow_mut().take();
+        finish(server)
+    })
+}
+
+#[test]
 fn key_routing_repeat_after_composition_ends() -> Result<()> {
     for source in [KeySource::Wpf, KeySource::Hook] {
         for (vk, replies) in [
@@ -971,6 +1095,7 @@ fn key_routing_resumes_after_windows_key_release_even_without_a_tip_key_up() -> 
         for side in [VK_LWIN, VK_RWIN] {
             with_host(|host| {
                 let server = serve(&[Reply::Pass, Reply::Commit])?;
+                assert!(host.tip.shared.connect(false) == Connection::Attached);
                 let win = source.key(usize::from(side.0), true);
                 let letter = source.key(starter()?, false);
                 assert!(!win.down(host, false)?);
@@ -1131,6 +1256,21 @@ fn key_routing_wpf_passes_standalone_shift_downs_and_up() -> Result<()> {
 }
 
 #[test]
+fn tsf_document_focus_is_independent_of_win32_focus() -> Result<()> {
+    with_host(|host| unsafe {
+        assert!(GetFocus().is_invalid());
+        let manager: ITfThreadMgr =
+            CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+        let document = host.context.GetDocumentMgr()?;
+        manager.SetFocus(&document)?;
+        dispatch_pending();
+        assert!(manager.GetFocus()? == document);
+        assert!(GetFocus().is_invalid());
+        Ok(())
+    })
+}
+
+#[test]
 fn key_routing_host_owns_its_keyboard_state() -> Result<()> {
     with_host(|_| {
         let vk = usize::from(VK_F24.0);
@@ -1169,7 +1309,6 @@ fn key_routing_engine_decline_then_consumed_repeat() -> Result<()> {
 #[test]
 fn key_routing_prediction_uses_the_keyboard_layout() -> Result<()> {
     with_host(|host| {
-        let server = serve(&[])?;
         set_held(usize::from(VK_SHIFT.0), true)?;
         // Shift+0 produces no character on JIS. Use a reserved VK on layouts
         // where it does produce a character.
@@ -1179,8 +1318,8 @@ fn key_routing_prediction_uses_the_keyboard_layout() -> Result<()> {
             .ok_or_else(failure)?;
         assert!(!host.test(vk)?);
         host.check_up(vk, false)?;
-        host.tip.shared.client.borrow_mut().take();
-        finish(server)
+        assert_eq!(OPENS.get(), 0);
+        Ok(())
     })
 }
 
@@ -1246,7 +1385,7 @@ fn key_routing_down_after_focus_moves_to_a_password_field() -> Result<()> {
 
 #[test]
 fn outage_drops_starters_once_and_leaves_backspace_to_the_application() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let vk = starter()?;
         for i in 0..3 {
             assert!(host.test(vk)?);
@@ -1276,7 +1415,7 @@ fn outage_drops_starters_once_and_leaves_backspace_to_the_application() -> Resul
 #[test]
 fn protected_or_unreadable_field_passes_the_key_without_a_start_or_hint() -> Result<()> {
     for case in 0..6 {
-        with_host(|host| {
+        with_hint_host(|host| {
             match case {
                 0 => host.store.set_scope(IS_PASSWORD),
                 1 => host.store.readonly.set(true),
@@ -1300,7 +1439,7 @@ fn protected_or_unreadable_field_passes_the_key_without_a_start_or_hint() -> Res
 #[test]
 fn key_routing_down_passes_a_claim_in_a_newly_protected_field() -> Result<()> {
     for connected in [false, true] {
-        with_host(|host| {
+        with_hint_host(|host| {
             let vk = starter()?;
             let server = connected.then(|| serve(&[])).transpose()?;
             assert!(host.test(vk)?);
@@ -1340,8 +1479,34 @@ fn key_routing_down_ends_the_displayed_mark_in_a_newly_protected_field() -> Resu
 }
 
 #[test]
-fn key_routing_down_passes_a_field_protected_during_reconnection() -> Result<()> {
+fn passed_backspace_rechecks_a_field_that_became_a_password_during_test() -> Result<()> {
     with_host(|host| {
+        // Only the handshake is allowed. The first scope read succeeds, then
+        // the host protects the field before the pass-through observation.
+        let server = serve(&[])?;
+        assert!(host.tip.shared.connect(false) == Connection::Attached);
+        let store = host.store.clone();
+        host.store.callback.set(Some((
+            DuringEdit::AfterReadLock,
+            Box::new(move || {
+                store.set_scope(IS_PASSWORD);
+                Ok(())
+            }),
+        )));
+        assert!(!host.test(8)?);
+        assert_eq!(HELLOS.get(), 1);
+        assert!(host.tip.shared.field.get() == FieldScope::Bypass);
+        assert!(host.tip.shared.client.borrow().is_none());
+        assert_eq!(host.store.preceding_reads.get(), 0);
+        assert!(!host.down(8)?);
+        host.check_up(8, false)?;
+        finish(server)
+    })
+}
+
+#[test]
+fn key_routing_down_passes_a_field_protected_during_reconnection() -> Result<()> {
+    with_hint_host(|host| {
         let vk = starter()?;
         assert!(host.test(vk)?);
         let server = serve(&[])?;
@@ -1367,6 +1532,7 @@ enum Reply {
     Candidates,
     Suggestion,
     LiveTimer,
+    ModelTimer,
     LivePreview,
     ModelPreview,
     ModelPreviewWithoutAck,
@@ -1380,7 +1546,9 @@ enum Reply {
     UnackedCompose,
     ConvertedWithoutAck,
     Converted,
+    Segments(usize),
     CommitConverted,
+    CommitDisplayed(&'static str),
     Cancel,
     Commit,
     PrivateCommit,
@@ -1666,6 +1834,7 @@ fn reply_to_policy(
                 Reply::Compose
                     | Reply::PrivateCompose
                     | Reply::Converted
+                    | Reply::Segments(_)
                     | Reply::CommitAndCompose
                     | Reply::Restore
                     | Reply::UnackedCompose
@@ -1673,10 +1842,13 @@ fn reply_to_policy(
                     | Reply::Candidates
                     | Reply::Suggestion
                     | Reply::LiveTimer
+                    | Reply::ModelTimer
                     | Reply::LivePreview
             );
         let (reading, surface, width) = if step == Reply::LiveTimer {
             ("かんじ", "かんじ", 3)
+        } else if step == Reply::ModelTimer {
+            ("じ", "時", 1)
         } else if model_preview {
             ("じ", "字", 1)
         } else if matches!(
@@ -1690,6 +1862,7 @@ fn reply_to_policy(
         let commit = matches!(
             step,
             Reply::Commit
+                | Reply::CommitDisplayed(_)
                 | Reply::CommitConverted
                 | Reply::Select
                 | Reply::SelectPrivate
@@ -1706,18 +1879,35 @@ fn reply_to_policy(
                     revision: key.revision,
                     event_seq: key.event_seq,
                     consumed: commit || composing || step == Reply::Cancel,
-                    preedit: composing.then(|| Preedit {
-                        segments: vec![ipc::Segment {
-                            reading: reading.into(),
-                            value: surface.into(),
-                            value_utf16: width,
-                            ..Default::default()
-                        }],
-                        cursor_utf16: width,
-                    }),
+                    preedit: if let Reply::Segments(focus) = step {
+                        Some(Preedit {
+                            segments: [("きょうははな", "今日は🌸"), ("はれです", "晴れです")]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, (reading, value))| ipc::Segment {
+                                    reading: reading.into(),
+                                    value: value.into(),
+                                    value_utf16: ipc::utf16_len(value),
+                                    focused: focus == i,
+                                })
+                                .collect(),
+                            cursor_utf16: 9,
+                        })
+                    } else {
+                        composing.then(|| Preedit {
+                            segments: vec![ipc::Segment {
+                                reading: reading.into(),
+                                value: surface.into(),
+                                value_utf16: width,
+                                ..Default::default()
+                            }],
+                            cursor_utf16: width,
+                        })
+                    },
                     commit: commit.then(|| ipc::Commit {
                         value: match step {
                             Reply::CommitConverted => "漢字",
+                            Reply::CommitDisplayed(surface) => surface,
                             Reply::Wide => "\u{3000}",
                             Reply::PadCommit => "１",
                             _ => "字",
@@ -1731,7 +1921,11 @@ fn reply_to_policy(
                             live_delay_ms: 100,
                             ..Default::default()
                         })
-                    } else if model_preview || matches!(step, Reply::Candidates | Reply::Suggestion)
+                    } else if model_preview
+                        || matches!(
+                            step,
+                            Reply::Candidates | Reply::ModelTimer | Reply::Suggestion
+                        )
                     {
                         let candidate_revision = if model_preview { 2 } else { 1 };
                         Some(ipc::CandidatePage {
@@ -1740,13 +1934,21 @@ fn reply_to_policy(
                                     candidate_revision,
                                     ..test_candidate()
                                 }),
-                                value: "字".into(),
+                                value: if step == Reply::ModelTimer {
+                                    "時"
+                                } else {
+                                    "字"
+                                }
+                                .into(),
                                 number: u32::from(step != Reply::Suggestion),
                                 ..Default::default()
                             }],
                             candidate_revision,
                             total: 1,
-                            refinement_pending: step == Reply::Candidates,
+                            refinement_pending: matches!(
+                                step,
+                                Reply::Candidates | Reply::ModelTimer
+                            ),
                             suggestion: step == Reply::Suggestion,
                             ..Default::default()
                         })
@@ -2121,7 +2323,7 @@ fn reentry_commands_follow_a_queued_starter_during_commit() -> Result<()> {
 
 #[test]
 fn reentry_mode_queue_passes_modifiers_and_untranslated_keys() -> Result<()> {
-    with_host(|host| unsafe {
+    with_hint_host(|host| unsafe {
         let server = serve(&[Reply::Commit])?;
         let keys = host.tip.to_interface();
         let context = host.context.clone();
@@ -2228,7 +2430,7 @@ fn reentry_discard_notice_uses_the_input_monitor_after_focus_loss() -> Result<()
         unsafe { (*(data.0 as *mut Vec<HMONITOR>)).push(screen) };
         true.into()
     }
-    with_host(|_| unsafe {
+    with_hint_host(|_| unsafe {
         let field = GetFocus();
         let mut screens: Vec<HMONITOR> = Vec::new();
         EnumDisplayMonitors(
@@ -2716,7 +2918,7 @@ fn reentry_enter_keeps_the_conversion_after_a_lost_ack() -> Result<()> {
 
 #[test]
 fn reentry_lost_reply_shows_hint_and_the_next_success_clears_it() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let original = serve(&[Reply::Commit, Reply::Lose])?;
         let vk = starter()?;
         assert!(host.test(vk)?);
@@ -2750,6 +2952,79 @@ fn reentry_lost_reply_shows_hint_and_the_next_success_clears_it() -> Result<()> 
 }
 
 #[test]
+fn reentry_deactivate_during_conversion_end() -> Result<()> {
+    // Enter, the half/full-width key and a taskbar click each request one
+    // commit, even if writing the result reenters Deactivate.
+    for key in [Some(0x0d), Some(0xf3), None] {
+        with_hint_host(|host| unsafe {
+            let manager: ITfThreadMgr =
+                CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+            let tid = host.tip.shared.tid.get();
+            let mode = input_mode::Mode::attach(&manager, tid, &host.tip.to_interface())?;
+            let switch = mode.switch();
+            let original = switch.japanese();
+            host.tip.mode.replace(Some(mode));
+            switch.apply(tid, input_mode::Command::On)?;
+            let item = language_bar::Item::add(
+                &manager,
+                tid,
+                switch.clone(),
+                language_bar::MenuHost {
+                    available: Box::new(|| false),
+                    open: Box::new(|| Err(failure())),
+                    status: Box::new(ipc::RuntimeStatus::default),
+                },
+            )?;
+            let button = item.button().to_interface::<ITfLangBarItemButton>();
+            host.tip.button.replace(Some(item));
+            let server = serve_keys(
+                &[Reply::Converted, Reply::CommitConverted],
+                None,
+                &[SpecialKey::None, SpecialKey::Enter],
+            )?;
+            press(&host.tip, &host.context, starter()?)?;
+            assert_eq!(host.composition_ranges()?, [(2, 2)]);
+
+            let processor = host.tip.to_interface::<ITfTextInputProcessorEx>();
+            host.store.callback.set(Some((
+                DuringEdit::SetText,
+                Box::new(move || processor.Deactivate()),
+            )));
+            if let Some(vk) = key {
+                assert!(host.test(vk)? && host.down(vk)?);
+                host.check_up(vk, false)?;
+            } else {
+                button.OnClick(TF_LBI_CLK_LEFT, POINT::default(), std::ptr::null())?;
+            }
+            switch.apply(
+                tid,
+                if original {
+                    input_mode::Command::On
+                } else {
+                    input_mode::Command::Off
+                },
+            )?;
+            assert!(host.tip.mode.borrow().is_none());
+            assert!(button.GetText().is_err());
+            assert!(host.tip.shared.client.borrow().is_none());
+            assert!(host.composition_ranges()?.is_empty());
+            assert_eq!(host.store.ends.get(), 1);
+            assert!(
+                host.store
+                    .text
+                    .borrow()
+                    .iter()
+                    .copied()
+                    .eq("AB漢字".encode_utf16())
+            );
+            assert_eq!(HINTS.get(), 0);
+            finish(server)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn reentry_mode_switch_follows_queued_text() -> Result<()> {
     for (mode_key, turn_on_again) in [
         (0xf3, false),
@@ -2759,7 +3034,7 @@ fn reentry_mode_switch_follows_queued_text() -> Result<()> {
         (0xc0, false),
         (0x1a, true),
     ] {
-        with_host(|host| unsafe {
+        with_hint_host(|host| unsafe {
             let manager: ITfThreadMgr =
                 CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
             let mode = input_mode::Mode::attach(
@@ -3014,6 +3289,153 @@ fn test_candidate() -> ipc::CandidateHandle {
     }
 }
 
+#[test]
+fn candidate_layout_uses_the_view_when_only_tsf_has_focus() -> Result<()> {
+    with_host(|host| unsafe {
+        let server = serve(&[Reply::Candidates, Reply::Cancel])?;
+        let shared = &host.tip.shared;
+        host.store.no_layout.set(true);
+        press(&host.tip, &host.context, starter()?)?;
+        shared.stop_refinement();
+        let anchor = shared.anchor.get().position();
+        assert_eq!((anchor.left, anchor.top), (400, 300));
+        let deferred = shared
+            .layout
+            .borrow()
+            .as_ref()
+            .ok_or_else(failure)?
+            .observer
+            .to_interface::<ITfEditSession>();
+        press(&host.tip, &host.context, usize::from(VK_ESCAPE.0))?;
+        assert!(shared.layout.borrow().is_none());
+        host.store.layout_locks.borrow_mut().clear();
+        deferred.DoEditSession(host.owner_cookie)?;
+        assert!(host.store.layout_locks.borrow().is_empty());
+        shared.client.borrow_mut().take();
+        finish(server)
+    })
+}
+
+#[test]
+fn candidate_layout_rechecks_the_view_when_the_store_releases_its_lock() -> Result<()> {
+    with_host(|host| unsafe {
+        let server = serve(&[Reply::Candidates, Reply::Commit])?;
+        let shared = &host.tip.shared;
+        let store = host.store.clone();
+        store.no_layout.set(true);
+        let sink = store.sink.borrow().clone().ok_or_else(failure)?;
+        host.store.callback.set(Some((
+            DuringEdit::AfterWriteLock,
+            Box::new(move || {
+                store.no_layout.set(false);
+                sink.OnLayoutChange(TS_LC_CHANGE, 1)
+            }),
+        )));
+        press(&host.tip, &host.context, starter()?)?;
+        shared.stop_refinement();
+        dispatch_pending();
+        assert_eq!(shared.anchor.get().position(), host.store.text_rect.get());
+        assert_eq!(
+            *host.store.layout_locks.borrow(),
+            [TS_LF_READWRITE.0, TS_LF_READ.0]
+        );
+        press(&host.tip, &host.context, 0x0d)?;
+        shared.client.borrow_mut().take();
+        finish(server)
+    })
+}
+
+#[test]
+fn candidate_layout_follows_late_and_moving_text_until_commit_or_focus_loss() -> Result<()> {
+    for delayed in [false, true] {
+        with_hint_host(|host| unsafe {
+            LAYOUT_ADVISES.set(0);
+            LAYOUT_UNADVISES.set(0);
+            SetWindowPos(GetFocus(), None, 60, 80, 120, 60, SWP_NOACTIVATE)?;
+            let server = serve(if delayed {
+                &[Reply::Candidates, Reply::Candidates]
+            } else {
+                &[Reply::Candidates, Reply::Candidates, Reply::Commit]
+            })?;
+            let shared = &host.tip.shared;
+            let store = &host.store;
+            let key = starter()?;
+            store.no_layout.set(delayed);
+            press(&host.tip, &host.context, key)?;
+            shared.stop_refinement();
+            // Parallel hosts have the same class but a different UI thread.
+            let mut after = None;
+            let popup = loop {
+                let hwnd = FindWindowExW(
+                    None,
+                    after,
+                    windows::core::w!("KanadeCandidateWindow"),
+                    None,
+                )?;
+                if GetWindowThreadProcessId(hwnd, None)
+                    == windows::Win32::System::Threading::GetCurrentThreadId()
+                {
+                    break hwnd;
+                }
+                after = Some(hwnd);
+            };
+            let position = || -> Result<_> {
+                assert!(IsWindowVisible(popup).as_bool());
+                let mut rect = RECT::default();
+                GetWindowRect(popup, &mut rect)?;
+                Ok((rect.left, rect.top))
+            };
+            assert_eq!(position()?, if delayed { (60, 144) } else { (10, 34) });
+            let sink = store.sink.borrow().clone().ok_or_else(failure)?;
+            let notify = || -> Result<()> {
+                sink.OnLayoutChange(TS_LC_CHANGE, 1)?;
+                dispatch_pending();
+                Ok(())
+            };
+            store.no_layout.set(false);
+            let reads = store.preceding_reads.get();
+            store.layout_locks.borrow_mut().clear();
+            notify()?;
+            assert_eq!(position()?, (10, 34));
+            store.text_rect.set(RECT {
+                left: 100,
+                top: 110,
+                right: 110,
+                bottom: 130,
+            });
+            notify()?;
+            assert_eq!(position()?, (100, 134));
+            assert_eq!(*store.layout_locks.borrow(), [TS_LF_READ.0; 2]);
+            assert_eq!(store.preceding_reads.get(), reads);
+            assert_eq!(store.ends.get(), 0);
+
+            // Another page on the same composition must reuse the sink,
+            // but must not reuse the previous position after a failed read.
+            store.no_layout.set(true);
+            press(&host.tip, &host.context, key)?;
+            shared.stop_refinement();
+            assert_eq!(position()?, (60, 144));
+            assert_eq!((LAYOUT_ADVISES.get(), LAYOUT_UNADVISES.get()), (1, 0));
+            if delayed {
+                host.tip
+                    .to_interface::<ITfKeyEventSink>()
+                    .OnSetFocus(false)?;
+            } else {
+                press(&host.tip, &host.context, 0x0d)?;
+            }
+            assert_eq!((LAYOUT_ADVISES.get(), LAYOUT_UNADVISES.get()), (1, 1));
+            store.layout_locks.borrow_mut().clear();
+            store.no_layout.set(false);
+            notify()?;
+            assert!(store.layout_locks.borrow().is_empty());
+            assert!(!IsWindowVisible(popup).as_bool());
+            shared.client.borrow_mut().take();
+            finish(server)
+        })?;
+    }
+    Ok(())
+}
+
 fn check_refused_candidate_read(action: fn(&Rc<Shared>), expected_discards: usize) -> Result<()> {
     for queued in [true, false] {
         with_host(|host| unsafe {
@@ -3061,6 +3483,50 @@ fn check_refused_candidate_read(action: fn(&Rc<Shared>), expected_discards: usiz
             assert_eq!(host.store.ends.get(), 1);
             assert_eq!(HELLOS.get(), 1);
             shared.client.borrow_mut().take();
+            finish(server)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn candidate_click_and_poll_disconnect_when_the_field_becomes_a_password() -> Result<()> {
+    for poll in [false, true] {
+        with_host(|host| unsafe {
+            let manager: ITfThreadMgr =
+                CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+            manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+            let shared = &host.tip.shared;
+            shared.manager.replace(Some(manager));
+            // The peer rejects any selection or poll after the first ACK.
+            let server = serve(&[Reply::Candidates])?;
+            press(&host.tip, &host.context, starter()?)?;
+            assert!(shared.page.borrow().refinement_pending);
+            assert_eq!(
+                shared
+                    .page
+                    .borrow()
+                    .items
+                    .first()
+                    .and_then(|row| row.handle),
+                Some(test_candidate())
+            );
+            assert!(shared.observed.borrow().privacy() == Privacy::Normal);
+            let displayed = host.store.text.borrow().clone();
+            let reads = host.store.preceding_reads.get();
+            host.store.set_scope(IS_PASSWORD);
+            if poll {
+                shared.poll_refinement(false);
+            } else {
+                assert!(!shared.choose_now(test_candidate()));
+            }
+            assert!(shared.field.get() == FieldScope::Bypass);
+            assert!(shared.client.borrow().is_none());
+            assert!(shared.page.borrow().items.is_empty());
+            assert!(!shared.page.borrow().refinement_pending);
+            assert_eq!(host.store.ends.get(), 1);
+            assert!(host.store.text.borrow().as_slice() == displayed);
+            assert_eq!(host.store.preceding_reads.get(), reads);
             finish(server)
         })?;
     }
@@ -3145,7 +3611,7 @@ fn candidate_polling_deadline_survives_refused_clicks_and_reads() -> Result<()> 
         (false, &[][..]),
         (true, &[]),
         (false, &[2]),
-        (false, &[11, 12, 13]),
+        (false, &[22, 23, 24]),
     ] {
         with_host(|host| unsafe {
             let manager: ITfThreadMgr =
@@ -3154,7 +3620,7 @@ fn candidate_polling_deadline_survives_refused_clicks_and_reads() -> Result<()> 
             let shared = &host.tip.shared;
             shared.manager.replace(Some(manager));
             let mut listener = listener()?;
-            let polls = 13 - refused_ticks.len();
+            let polls = 24 - refused_ticks.len();
             let server = std::thread::spawn(move || {
                 let pipe = accept_session(&mut listener)?;
                 // A refused read must skip only that tick's engine request.
@@ -3180,7 +3646,7 @@ fn candidate_polling_deadline_survives_refused_clicks_and_reads() -> Result<()> 
             let mut ticks = 0;
             let start = std::time::Instant::now();
             while shared.page.borrow().refinement_pending
-                && ticks < 13
+                && ticks < 24
                 && start.elapsed() < Duration::from_secs(2)
             {
                 let mut message = MSG::default();
@@ -3206,7 +3672,7 @@ fn candidate_polling_deadline_survives_refused_clicks_and_reads() -> Result<()> 
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
-            assert_eq!(ticks, 13);
+            assert_eq!(ticks, 24);
             assert!(!shared.page.borrow().refinement_pending);
             assert_eq!(
                 shared.page.borrow().refinement_outcome(),
@@ -3331,7 +3797,10 @@ fn suggestion_uiless_abort_keeps_the_reading() -> Result<()> {
 fn dispatch_live_timer(host: &Host) {
     let shared = &host.tip.shared;
     assert_eq!(shared.page.borrow().live_delay_ms, 100);
-    let reads = host.store.preceding_reads.get();
+    // When rechecking a rejected preview, TSF may fetch a wider block from
+    // the store even for IsEmpty or GetText on the owned mark. Count Kanade's
+    // context requests independently of how TSF satisfies a range query.
+    let reads = PRECEDING_REQUESTS.get();
     let start = std::time::Instant::now();
     while shared.page.borrow().live_delay_ms != 0
         && start.elapsed() < std::time::Duration::from_secs(1)
@@ -3344,7 +3813,8 @@ fn dispatch_live_timer(host: &Host) {
         }
     }
     assert_eq!(shared.page.borrow().live_delay_ms, 0);
-    assert_eq!(host.store.preceding_reads.get(), reads);
+    assert_eq!(PRECEDING_REQUESTS.get(), reads);
+    assert!(!shared.observed.borrow().surrounding_available);
 }
 
 // Replace one UTF-16 unit without ending the composition.
@@ -3431,7 +3901,11 @@ fn model_preview_notifies_once_with_fresh_handles_unless_focus_left() -> Result<
             shared
                 .ui_manager
                 .replace(Some(notifications.to_interface()));
-            let server = serve(&[Reply::Candidates, Reply::ModelPreview])?;
+            let server = serve(if leave {
+                &[Reply::Candidates, Reply::ModelPreview, Reply::Commit]
+            } else {
+                &[Reply::Candidates, Reply::ModelPreview]
+            })?;
             press(&host.tip, &host.context, starter()?)?;
             if leave {
                 let owner = shared.clone();
@@ -3448,6 +3922,7 @@ fn model_preview_notifies_once_with_fresh_handles_unless_focus_left() -> Result<
             if leave {
                 assert_eq!(*notifications.events.borrow(), [first, ("end", None)]);
                 assert!(shared.page.borrow().items.is_empty());
+                assert_eq!(String::from_utf16_lossy(&host.store.text.borrow()), "AB字");
             } else {
                 let handle = ipc::CandidateHandle {
                     candidate_revision: 2,
@@ -3477,7 +3952,12 @@ fn model_preview_notifies_once_with_fresh_handles_unless_focus_left() -> Result<
 
 #[test]
 fn model_preview_replaces_only_the_owned_mark() -> Result<()> {
-    for (replaced, refuse_first_read) in [(false, false), (true, false), (false, true)] {
+    for (replaced, refused_lock) in [
+        (false, None),
+        (true, None),
+        (false, Some(0)), // scope read
+        (false, Some(1)), // preview write
+    ] {
         with_host(|host| unsafe {
             let manager: ITfThreadMgr =
                 CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
@@ -3493,9 +3973,10 @@ fn model_preview_replaces_only_the_owned_mark() -> Result<()> {
             if replaced {
                 replace_mark_tail(host)?;
             }
-            if refuse_first_read {
-                host.store.reject_lock_after.set(Some(0));
+            if refused_lock.is_some() {
+                host.store.reject_lock_after.set(refused_lock);
                 shared.poll_refinement(false);
+                assert_eq!(host.store.reject_lock_after.get(), None);
                 assert!(shared.page.borrow().refinement_pending);
                 assert_eq!(shared.page.borrow().candidate_revision, 1);
                 assert_eq!(host.store.ends.get(), 0);
@@ -3516,6 +3997,169 @@ fn model_preview_replaces_only_the_owned_mark() -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+#[test]
+fn refused_preview_lock_keeps_the_session_for_enter() -> Result<()> {
+    for live in [false, true] {
+        with_host(|host| unsafe {
+            let manager: ITfThreadMgr =
+                CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+            manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+            let shared = &host.tip.shared;
+            shared.manager.replace(Some(manager));
+            // No poll or negative ACK may intervene before Enter.
+            let server = serve(if live {
+                &[Reply::LiveTimer, Reply::CommitDisplayed("かんじ")]
+            } else {
+                &[Reply::ModelTimer, Reply::CommitDisplayed("時")]
+            })?;
+            press(&host.tip, &host.context, starter()?)?;
+            let mark = shared.composition.borrow().clone().ok_or_else(failure)?;
+            let displayed = host.store.text.borrow().clone();
+            host.store.refusal.set(Some(Refusal::WriteLock));
+            if live {
+                dispatch_live_timer(host);
+            } else {
+                shared.poll_refinement(true);
+                assert_eq!(
+                    shared
+                        .page
+                        .borrow()
+                        .items
+                        .first()
+                        .and_then(|row| row.handle),
+                    Some(test_candidate())
+                );
+                assert_eq!(
+                    shared.page.borrow().refinement_outcome(),
+                    ipc::RefinementOutcome::TimedOut
+                );
+            }
+            assert!(host.store.refusal.get().is_none());
+            assert!(shared.composition.borrow().as_ref() == Some(&mark));
+            assert_eq!(host.store.ends.get(), 0);
+            assert!(host.store.text.borrow().as_slice() == displayed);
+            press(&host.tip, &host.context, 0x0d)?;
+            assert_eq!(host.store.ends.get(), 1);
+            assert_eq!(HELLOS.get(), 1);
+            assert!(host.store.text.borrow().as_slice() == displayed);
+            shared.client.borrow_mut().take();
+            finish(server)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn refused_preview_text_keeps_the_displayed_spelling_for_enter() -> Result<()> {
+    for live in [false, true] {
+        with_host(|host| unsafe {
+            let manager: ITfThreadMgr =
+                CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+            manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+            let shared = &host.tip.shared;
+            shared.manager.replace(Some(manager));
+            let server = serve_edits(
+                if live {
+                    &[Reply::LiveTimer, Reply::LivePreview]
+                } else {
+                    &[Reply::ModelTimer, Reply::ModelPreview]
+                },
+                Some(2),
+            )?;
+            press(&host.tip, &host.context, starter()?)?;
+            let mark = shared.composition.borrow().clone().ok_or_else(failure)?;
+            let displayed = host.store.text.borrow().clone();
+            host.store.refusal.set(Some(Refusal::SetText));
+            if live {
+                dispatch_live_timer(host);
+            } else {
+                shared.poll_refinement(false);
+            }
+            finish(server)?;
+            assert!(host.store.refusal.get().is_none());
+            assert!(shared.composition.borrow().as_ref() == Some(&mark));
+            assert_eq!(host.store.ends.get(), 0);
+            assert!(host.store.text.borrow().as_slice() == displayed);
+            assert!(shared.client.borrow().as_ref().is_some_and(Client::is_held));
+            assert!(shared.page.borrow().items.is_empty());
+            let fresh = serve(&[])?;
+            press(&host.tip, &host.context, 0x0d)?;
+            assert_eq!(host.store.ends.get(), 1);
+            assert!(host.store.text.borrow().as_slice() == displayed);
+            shared.client.borrow_mut().take();
+            finish(fresh)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn preview_skips_a_mark_protected_after_the_scope_read() -> Result<()> {
+    with_host(|host| unsafe {
+        let manager: ITfThreadMgr =
+            CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+        manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+        let shared = &host.tip.shared;
+        shared.manager.replace(Some(manager));
+        let server = serve(&[Reply::ModelTimer])?;
+        press(&host.tip, &host.context, starter()?)?;
+        let store = host.store.clone();
+        host.store.callback.set(Some((
+            DuringEdit::AfterReadLock,
+            Box::new(move || {
+                store.set_scope(IS_PASSWORD);
+                Ok(())
+            }),
+        )));
+        shared.poll_refinement(false);
+        assert!(shared.field.get() == FieldScope::Bypass);
+        assert!(shared.client.borrow().is_none());
+        assert_eq!(host.store.ends.get(), 1);
+        assert_eq!(String::from_utf16_lossy(&host.store.text.borrow()), "AB時");
+        finish(server)
+    })
+}
+
+#[test]
+fn preview_failure_after_the_host_changed_text_ends_the_mark() -> Result<()> {
+    with_host(|host| unsafe {
+        let manager: ITfThreadMgr =
+            CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+        manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+        let shared = &host.tip.shared;
+        shared.manager.replace(Some(manager));
+        let server = serve_edits(&[Reply::ModelTimer, Reply::ModelPreview], Some(2))?;
+        press(&host.tip, &host.context, starter()?)?;
+        let store = host.store.clone();
+        host.store.callback.set(Some((
+            DuringEdit::SetText,
+            Box::new(move || {
+                let sink = store.sink.borrow().clone().ok_or_else(failure)?;
+                store.callback.set(Some((
+                    DuringEdit::AfterWriteLock,
+                    Box::new(move || {
+                        sink.OnTextChange(
+                            TEXT_STORE_TEXT_CHANGE_FLAGS(0),
+                            &TS_TEXTCHANGE {
+                                acpStart: 2,
+                                acpOldEnd: 3,
+                                acpNewEnd: 3,
+                            },
+                        )
+                    }),
+                )));
+                Err(failure())
+            }),
+        )));
+        shared.poll_refinement(false);
+        assert!(host.store.callback.take().is_none());
+        assert!(shared.client.borrow().is_none());
+        assert_eq!(host.store.ends.get(), 1);
+        assert_eq!(String::from_utf16_lossy(&host.store.text.borrow()), "AB字");
+        finish(server)
+    })
 }
 
 #[test]
@@ -3790,6 +4434,7 @@ fn reentry_candidate_click_finalize_and_expired_poll_follow_the_ack() -> Result<
 fn reentry_owner_termination_discards_the_checked_out_client() -> Result<()> {
     for point in [DuringEdit::SetText, DuringEdit::AfterWriteLock] {
         with_host(|host| unsafe {
+            host.tip.shared.attribute.set(1);
             let owner: ITfContextOwnerCompositionServices = host.context.cast()?;
             let store = host.store.clone();
             host.store.callback.set(Some((
@@ -3814,6 +4459,7 @@ fn reentry_owner_termination_discards_the_checked_out_client() -> Result<()> {
             assert_eq!(host.store.compositions.get(), 0);
             assert!(host.tip.shared.client.borrow().is_none());
             assert!(host.tip.shared.preedit.borrow().segments.is_empty());
+            host.check_display_attribute(VT_EMPTY)?;
             finish(server)?;
             check_connected_commit(&host.tip, &host.context)?;
             assert!(
@@ -3999,6 +4645,199 @@ fn edit_recovery_acknowledges_text_despite_caret_failure() -> Result<()> {
 }
 
 #[test]
+fn display_attribute_clears_on_commit() -> Result<()> {
+    check_display_end(&[Reply::Compose, Reply::Commit], "AB字", |host| {
+        press(&host.tip, &host.context, 0x0d)
+    })
+}
+
+#[test]
+fn display_attribute_clears_on_focus_loss() -> Result<()> {
+    check_display_end(&[Reply::Compose], "ABじ", |host| {
+        let keys: ITfKeyEventSink = host.tip.to_interface();
+        unsafe { keys.OnSetFocus(false) }
+    })
+}
+
+#[test]
+fn display_attribute_clears_on_owner_termination() -> Result<()> {
+    for changed in [false, true] {
+        let expected = if changed { "AB漢C" } else { "AB漢字" };
+        check_display_end(&[Reply::Converted], expected, |host| {
+            if changed {
+                replace_mark_tail(host)?;
+            }
+            let owner: ITfContextOwnerCompositionServices = host.context.cast()?;
+            unsafe { owner.TerminateComposition(None) }
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn display_attribute_clears_when_the_field_becomes_protected() -> Result<()> {
+    for (password, deferred) in [(true, false), (false, false), (true, true)] {
+        check_display_end(&[Reply::Converted], "AB漢字", |host| {
+            assert!(host.test(0x0d)?);
+            if password {
+                host.store.set_scope(IS_PASSWORD);
+            } else {
+                host.store.range_readonly.set(Some(true));
+            }
+            if deferred {
+                host.store.refusal.set(Some(Refusal::WriteLock));
+            }
+            assert!(!host.down(0x0d)?);
+            if deferred {
+                dispatch_pending();
+            }
+            host.check_up(0x0d, false)
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn display_attributes_are_enumerable_and_resolvable_by_guid() -> Result<()> {
+    with_host(|host| unsafe {
+        let provider: ITfDisplayAttributeProvider = host.tip.to_interface();
+        let attributes = provider.EnumDisplayAttributeInfo()?;
+        let mut slots = [None, None, None];
+        let mut fetched = 0;
+        attributes.Next(&mut slots, &mut fetched)?;
+        assert_eq!(fetched, 2);
+        let input = slots[0].take().ok_or_else(failure)?.GetGUID()?;
+        let target = slots[1].take().ok_or_else(failure)?.GetGUID()?;
+        assert_ne!(input, target);
+        for (guid, kind, bold) in [
+            (input, TF_ATTR_INPUT, false),
+            (target, TF_ATTR_TARGET_CONVERTED, true),
+        ] {
+            let info = provider.GetDisplayAttributeInfo(&guid)?;
+            assert_eq!(info.GetGUID()?, guid);
+            let mut value = TF_DISPLAYATTRIBUTE::default();
+            info.GetAttributeInfo(&mut value)?;
+            assert_eq!(value.bAttr, kind);
+            assert_eq!(value.lsStyle, TF_LS_SOLID);
+            assert_eq!(value.fBoldLine.as_bool(), bold);
+        }
+        attributes.Reset()?;
+        attributes.Skip(1)?;
+        let copy = attributes.Clone()?;
+        for enumerator in [attributes, copy] {
+            enumerator.Next(&mut slots[..1], &mut fetched)?;
+            assert_eq!(fetched, 1);
+            assert_eq!(slots[0].take().ok_or_else(failure)?.GetGUID()?, target);
+            enumerator.Next(&mut slots[..1], &mut fetched)?;
+            assert_eq!(fetched, 0);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn display_attributes_follow_segment_focus_in_utf16() -> Result<()> {
+    with_host(|host| {
+        // Test activation supplies the two display atoms without installing the TIP.
+        host.tip.shared.attribute.set(1);
+        host.tip.shared.target_attribute.set(2);
+        let server = serve_keys(
+            &[
+                Reply::Compose,
+                Reply::Segments(0),
+                Reply::Segments(1),
+                Reply::Segments(0),
+                Reply::Compose,
+                Reply::Commit,
+            ],
+            None,
+            &[
+                SpecialKey::None,
+                SpecialKey::Space,
+                SpecialKey::Right,
+                SpecialKey::Left,
+                SpecialKey::Escape,
+                SpecialKey::Enter,
+            ],
+        )?;
+        press(&host.tip, &host.context, starter()?)?;
+        assert_eq!(host.display_ranges()?, [(2, 1, 1)]);
+        for (vk, first, second) in [(0x20, 2, 1), (0x27, 1, 2), (0x25, 2, 1)] {
+            press(&host.tip, &host.context, vk)?;
+            assert_eq!(host.composition_ranges()?, [(2, 9)]);
+            assert_eq!(host.display_ranges()?, [(2, 5, first), (7, 4, second)]);
+        }
+        press(&host.tip, &host.context, 0x1b)?;
+        assert_eq!(host.display_ranges()?, [(2, 1, 1)]);
+        press(&host.tip, &host.context, 0x0d)?;
+        host.check_display_attribute(VT_EMPTY)?;
+        host.tip.shared.client.borrow_mut().take();
+        finish(server)
+    })
+}
+
+#[test]
+fn display_attributes_missing_atoms_still_allow_edit_and_commit() -> Result<()> {
+    for input in [0, 1] {
+        with_host(|host| {
+            host.tip.shared.attribute.set(input);
+            let server = serve(&[
+                Reply::Segments(0),
+                Reply::CommitDisplayed("今日は🌸晴れです"),
+            ])?;
+            press(&host.tip, &host.context, starter()?)?;
+            if input == 0 {
+                host.check_display_attribute(VT_EMPTY)?;
+            } else {
+                assert_eq!(host.display_ranges()?, [(2, 9, 1)]);
+            }
+            press(&host.tip, &host.context, 0x0d)?;
+            assert!(
+                host.store
+                    .text
+                    .borrow()
+                    .iter()
+                    .copied()
+                    .eq("AB今日は🌸晴れです".encode_utf16())
+            );
+            host.check_display_attribute(VT_EMPTY)?;
+            host.tip.shared.client.borrow_mut().take();
+            finish(server)
+        })?;
+    }
+    Ok(())
+}
+
+fn check_display_end(
+    steps: &'static [Reply],
+    expected: &str,
+    end: impl FnOnce(&Host) -> Result<()>,
+) -> Result<()> {
+    with_host(|host| {
+        // The test TIP skips activation, which normally supplies this atom.
+        host.tip.shared.attribute.set(1);
+        let server = serve(steps)?;
+        press(&host.tip, &host.context, starter()?)?;
+        assert_eq!(host.store.compositions.get(), 1);
+        host.check_display_attribute(VT_I4)?;
+        end(host)?;
+        assert_eq!(host.store.compositions.get(), 0);
+        assert_eq!(host.store.ends.get(), 1);
+        assert!(
+            host.store
+                .text
+                .borrow()
+                .iter()
+                .copied()
+                .eq(expected.encode_utf16())
+        );
+        host.check_display_attribute(VT_EMPTY)?;
+        host.tip.shared.client.borrow_mut().take();
+        finish(server)
+    })
+}
+
+#[test]
 fn edit_recovery_after_owner_termination() -> Result<()> {
     for focus_loss in [false, true] {
         with_host(|host| unsafe {
@@ -4029,42 +4868,105 @@ fn edit_recovery_after_owner_termination() -> Result<()> {
 #[test]
 fn edit_recovery_preserves_owner_changes_on_focus_loss() -> Result<()> {
     for changed in [false, true] {
-        with_host(|host| {
-            let server = serve(&[Reply::Converted])?;
-            press(&host.tip, &host.context, starter()?)?;
+        let (steps, expected): (&[Reply], _) = if changed {
+            (&[Reply::Converted], "AB漢C")
+        } else {
+            (&[Reply::Converted, Reply::CommitConverted], "AB漢字")
+        };
+        check_display_end(steps, expected, |host| {
             assert!(*host.store.text.borrow() == [65, 66, '漢' as u16, '字' as u16]);
             if changed {
-                *host
-                    .store
-                    .text
-                    .borrow_mut()
-                    .last_mut()
-                    .ok_or_else(failure)? = 67;
-                let sink = host.store.sink.borrow().clone().ok_or_else(failure)?;
-                unsafe {
-                    sink.OnTextChange(
-                        TEXT_STORE_TEXT_CHANGE_FLAGS(0),
-                        &TS_TEXTCHANGE {
-                            acpStart: 3,
-                            acpOldEnd: 4,
-                            acpNewEnd: 4,
-                        },
-                    )?;
-                }
-                assert_eq!(host.store.compositions.get(), 1);
+                replace_mark_tail(host)?;
+            }
+            let keys: ITfKeyEventSink = host.tip.to_interface();
+            unsafe { keys.OnSetFocus(false) }
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn focus_loss_finishes_the_reading_when_the_commit_cannot_be_obtained() -> Result<()> {
+    for steps in [
+        &[Reply::Converted, Reply::Stall][..],
+        &[Reply::Converted, Reply::Lose],
+        &[Reply::ConvertedWithoutAck],
+    ] {
+        FAIL_ACK.set(matches!(steps, [Reply::ConvertedWithoutAck]));
+        check_display_end(steps, "ABかんじ", |host| {
+            let keys: ITfKeyEventSink = host.tip.to_interface();
+            unsafe { keys.OnSetFocus(false)? };
+            assert_eq!(HELLOS.get(), 1);
+            assert_eq!(START_PROBES.get(), 0);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn focus_loss_skips_the_held_reading_if_the_field_becomes_protected() -> Result<()> {
+    FAIL_ACK.set(true);
+    check_display_end(&[Reply::ConvertedWithoutAck], "AB漢字", |host| {
+        let store = host.store.clone();
+        host.store.callback.set(Some((
+            DuringEdit::AfterReadLock,
+            Box::new(move || {
+                store.set_scope(IS_PASSWORD);
+                Ok(())
+            }),
+        )));
+        let keys: ITfKeyEventSink = host.tip.to_interface();
+        unsafe { keys.OnSetFocus(false) }
+    })
+}
+
+#[test]
+fn focus_loss_rechecks_privacy_and_skips_unconverted_suggestions() -> Result<()> {
+    for (steps, scope, expected) in [
+        (&[Reply::Converted][..], IS_PASSWORD, "AB漢字"),
+        (
+            &[Reply::Converted, Reply::PrivateCommit],
+            IS_PRIVATE,
+            "AB字",
+        ),
+        (&[Reply::Suggestion], IS_DEFAULT, "ABじ"),
+    ] {
+        check_display_end(steps, expected, |host| {
+            let reads = host.store.preceding_reads.get();
+            host.store.set_scope(scope);
+            let events: ITfThreadMgrEventSink = host.tip.to_interface();
+            unsafe { events.OnSetFocus(None, &host.context.GetDocumentMgr()?)? };
+            assert_eq!(host.store.preceding_reads.get(), reads);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn focus_loss_rejects_an_empty_reply_or_a_failed_write_without_retry() -> Result<()> {
+    for (reply, expected) in [(Reply::Decline, "ABかんじ"), (Reply::Commit, "AB漢字")] {
+        with_host(|host| {
+            let server = serve_edits(
+                if reply == Reply::Decline {
+                    &[Reply::Converted, Reply::Decline]
+                } else {
+                    &[Reply::Converted, Reply::Commit]
+                },
+                Some(2),
+            )?;
+            press(&host.tip, &host.context, starter()?)?;
+            if reply == Reply::Commit {
+                host.store.refusal.set(Some(Refusal::SetText));
             }
             let keys: ITfKeyEventSink = host.tip.to_interface();
             unsafe { keys.OnSetFocus(false)? };
-            let expected = if changed { "AB漢C" } else { "ABかんじ" };
-            assert!(
-                host.store
-                    .text
-                    .borrow()
-                    .iter()
-                    .copied()
-                    .eq(expected.encode_utf16())
+            assert_eq!(host.store.ends.get(), 1);
+            assert_eq!(
+                String::from_utf16_lossy(&host.store.text.borrow()),
+                expected
             );
-            assert_eq!(host.store.compositions.get(), 0);
             finish(server)
         })?;
     }
@@ -4117,12 +5019,12 @@ impl ITfContextOwnerCompositionSink_Impl for EmptyAttributeOwner_Impl {
 
 #[test]
 fn field_with_empty_context_owner_attributes_converts() -> Result<()> {
-    with_host(|host| unsafe {
+    with_host_window(|host, window| unsafe {
         let manager: ITfThreadMgr =
             CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
         let documents = manager.CreateDocumentMgr()?;
         let owner = ComObject::new(EmptyAttributeOwner {
-            window: GetFocus(),
+            window,
             asked_for_scope: Cell::new(false),
         });
         let sink: ITfContextOwnerCompositionSink = owner.to_interface();
@@ -4182,7 +5084,7 @@ fn with_cuas_edit(check: fn(HWND, &ComObject<Tip>, &ITfContext) -> Result<()>) -
             WINDOW_EX_STYLE::default(),
             windows::core::w!("EDIT"),
             None,
-            WS_POPUP | WS_VISIBLE,
+            WS_POPUP | WS_VISIBLE | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL) as u32),
             0,
             0,
             160,
@@ -4275,7 +5177,7 @@ fn ordinary_win32_edit_converts_through_cuas_on_a_hidden_desktop() -> Result<()>
         return Ok(());
     }
     // CUAS keeps process-wide desktop resources. Exercise the same EDIT for
-    // all three scenarios, clearing the committed text between them.
+    // all scenarios, clearing the committed text between them.
     hidden_desktop(|| {
         with_cuas_edit(|edit, tip, context| {
             check_connected_commit(tip, context)?;
@@ -4285,9 +5187,79 @@ fn ordinary_win32_edit_converts_through_cuas_on_a_hidden_desktop() -> Result<()>
                 dispatch_pending();
                 check_imm_termination(edit, tip, context, action)?;
             }
-            Ok(())
+            check_page_keys(edit, tip, context)
         })
     })
+}
+
+fn check_page_keys(edit: HWND, tip: &ComObject<Tip>, context: &ITfContext) -> Result<()> {
+    use windows::Win32::UI::Controls::{EM_GETSEL, EM_SCROLLCARET, EM_SETSEL};
+    let keys: ITfKeyEventSink = tip.to_interface();
+    let selection = || unsafe { SendMessageW(edit, EM_GETSEL, None, None).0 };
+    let page = |vk: usize| -> Result<bool> {
+        let key = KeySource::Hook.key(vk, true);
+        let taken = key.deliver(&keys, context, false)?;
+        unsafe {
+            if !taken {
+                SendMessageW(
+                    edit,
+                    WM_KEYDOWN,
+                    Some(WPARAM(vk)),
+                    Some(LPARAM(key.flags as isize)),
+                );
+            }
+            set_held(vk, false)?;
+            assert_eq!(
+                keys.OnKeyUp(
+                    context,
+                    WPARAM(vk),
+                    LPARAM((key.flags | 0xc000_0000) as isize)
+                )?
+                .as_bool(),
+                taken
+            );
+        }
+        dispatch_pending();
+        Ok(taken)
+    };
+    for (vk, offset, expected) in [
+        (0x21, 16, "1\r\n2\r\n3\r\n4\r\n5\r\n6字"),
+        (0x22, 1, "1字\r\n2\r\n3\r\n4\r\n5\r\n6"),
+    ] {
+        unsafe { SetWindowTextW(edit, windows::core::w!("1\r\n2\r\n3\r\n4\r\n5\r\n6"))? };
+        let position = || unsafe {
+            SendMessageW(
+                edit,
+                EM_SETSEL,
+                Some(WPARAM(offset)),
+                Some(LPARAM(offset as isize)),
+            );
+            SendMessageW(edit, EM_SCROLLCARET, None, None);
+            dispatch_pending();
+        };
+        position();
+        let before = selection();
+        assert!(!page(vk)?);
+        // Control for the original failure: the same PageUp sent to EDIT
+        // from the end of the sixth line moves its caret.
+        if vk == 0x21 {
+            assert_ne!(selection(), before);
+        }
+
+        position();
+        let server = serve(&[Reply::Compose, Reply::Compose, Reply::Commit])?;
+        press(tip, context, starter()?)?;
+        dispatch_pending();
+        let before = selection();
+        let taken = page(vk)?;
+        assert_eq!(selection(), before, "composition moved to another line");
+        assert!(taken);
+        press(tip, context, 0x0d)?;
+        wait_for_text(edit, expected);
+        tip.shared.client.borrow_mut().take();
+        finish(server)?;
+    }
+    Ok(())
 }
 
 fn check_imm_termination(
@@ -4691,7 +5663,7 @@ fn reentry_richedit_mode_switch_then_direct_input() -> Result<()> {
 
 #[test]
 fn recovery_between_test_and_down_delivers_one_key_and_one_document_edit() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let vk = starter()?;
         assert!(host.test(vk)?);
         let server = serve(&[Reply::Commit, Reply::PassBackspace])?;
@@ -4718,7 +5690,7 @@ fn recovery_between_test_and_down_delivers_one_key_and_one_document_edit() -> Re
 
 #[test]
 fn a_recovered_session_cannot_return_an_already_claimed_key_to_the_app() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let vk = starter()?;
         assert!(host.test(vk)?);
         let server = serve(&[Reply::Decline])?;
@@ -4736,7 +5708,7 @@ fn a_recovered_session_cannot_return_an_already_claimed_key_to_the_app() -> Resu
 
 #[test]
 fn a_successful_key_rearms_the_hint_after_repeated_lost_replies() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let vk = starter()?;
         for _ in 0..2 {
             let server = serve(&[Reply::Lose])?;
@@ -4789,7 +5761,7 @@ fn first_key_after_focus_connects_when_the_host_supplies_no_scope() -> Result<()
 
 #[test]
 fn disconnect_after_the_test_probe_still_consumes_the_starter() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let server = serve(&[])?;
         host.tip.shared.connect(false);
         ENDPOINT.with_borrow_mut(Option::take);
@@ -4886,13 +5858,90 @@ fn replacing_the_peer_on_down_keeps_the_tested_starter_claim() -> Result<()> {
 
 #[test]
 fn down_without_test_returns_the_new_peers_decline() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let server = serve(&[Reply::Decline])?;
         let vk = starter()?;
         assert!(!host.down(vk)?);
         host.check_up(vk, false)?;
         assert_eq!(host.store.end(), 2);
         assert_eq!(HINTS.get(), 0);
+        host.tip.shared.client.borrow_mut().take();
+        finish(server)
+    })
+}
+
+#[test]
+fn disconnected_idle_keys_do_not_open_a_pipe() -> Result<()> {
+    with_host(|host| {
+        for vk in [
+            VK_SHIFT, VK_CONTROL, VK_MENU, VK_LEFT, VK_BACK, VK_F7, VK_RETURN,
+        ] {
+            let vk = usize::from(vk.0);
+            assert!(!host.test(vk)?);
+            assert!(!host.down(vk)?);
+            host.check_up(vk, false)?;
+            assert!(!host.down(vk)?);
+            host.check_up(vk, false)?;
+        }
+        let letter = starter()?;
+        set_held(usize::from(VK_CONTROL.0), true)?;
+        for vk in [letter, SPACE, usize::from(VK_NUMPAD1.0)] {
+            assert!(!host.test(vk)?);
+            assert!(!host.down(vk)?);
+            host.check_up(vk, false)?;
+        }
+        assert_eq!(OPENS.get(), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn silent_peer_delays_only_the_first_key_and_recovers_on_the_next_starter() -> Result<()> {
+    with_hint_host(|host| {
+        let vk = starter()?;
+        let silent = listener()?;
+        let first = std::time::Instant::now();
+        assert!(host.test(vk)? && host.down(vk)?);
+        host.check_up(vk, true)?;
+        assert_eq!(HELLOS.get(), 1);
+        assert_eq!(HINTS.get(), 1);
+        let first = first.elapsed();
+        let following = std::time::Instant::now();
+        for other in [VK_SHIFT, VK_CONTROL, VK_LEFT, VK_BACK, VK_SPACE, VK_NUMPAD1] {
+            let other = usize::from(other.0);
+            assert!(!host.test(other)?);
+            assert!(!host.down(other)?);
+            host.check_up(other, false)?;
+        }
+        for _ in 0..4 {
+            assert!(host.test(vk)? && host.down(vk)?);
+            host.check_up(vk, true)?;
+            assert!(host.down(vk)?);
+            host.check_up(vk, true)?;
+        }
+        let following = following.elapsed();
+        eprintln!("silent peer: first={first:?}, following={following:?}");
+        assert!(following < Duration::from_millis(100));
+        assert_eq!(OPENS.get(), 1);
+        assert_eq!(HELLOS.get(), 1);
+        assert_eq!(HINTS.get(), 1);
+        assert_eq!(host.store.end(), 2);
+        drop(silent);
+
+        std::thread::sleep(Duration::from_secs(5));
+        let server = serve(&[Reply::PrivateCommit])?;
+        host.store.set_scope(IS_PASSWORD);
+        assert!(!host.test(vk)? && !host.down(vk)?);
+        host.check_up(vk, false)?;
+        host.store.set_scope(IS_PRIVATE);
+        assert!(!host.test(8)? && !host.down(8)?);
+        host.check_up(8, false)?;
+        assert_eq!(OPENS.get(), 1);
+        assert!(host.test(vk)? && host.down(vk)?);
+        host.check_up(vk, true)?;
+        assert_eq!(HELLOS.get(), 2);
+        assert_eq!(host.store.preceding_reads.get(), 0);
+        assert_eq!(host.store.end(), 3);
         host.tip.shared.client.borrow_mut().take();
         finish(server)
     })
@@ -4910,7 +5959,34 @@ fn key_timeout_does_not_start_a_second_handshake() -> Result<()> {
         assert!(host.down(vk)?);
         assert_eq!(HELLOS.get(), 1);
         host.check_up(vk, true)?;
-        finish(server)
+        assert!(host.test(vk)? && host.down(vk)?);
+        host.check_up(vk, true)?;
+        assert_eq!(OPENS.get(), 1);
+        finish(server)?;
+
+        // A fresh session must observe only the next key, at sequence one.
+        host.tip.shared.retry_after.set(Some(Instant::now()));
+        let fresh = serve(&[Reply::Commit])?;
+        assert!(host.down(vk)?);
+        host.check_up(vk, true)?;
+        assert_eq!(HELLOS.get(), 2);
+        assert_eq!(host.store.end(), 3);
+        host.tip.shared.client.borrow_mut().take();
+        finish(fresh)
+    })
+}
+
+#[test]
+fn held_backspace_can_restore_even_though_it_cannot_start_conversion() -> Result<()> {
+    with_host(|host| {
+        hold_reading(host, false)?;
+        let fresh = serve(&[Reply::Restore, Reply::Cancel])?;
+        press(&host.tip, &host.context, usize::from(VK_BACK.0))?;
+        assert_eq!(HELLOS.get(), 2);
+        assert_eq!(host.store.end(), 2);
+        assert_eq!(host.store.compositions.get(), 0);
+        host.tip.shared.client.borrow_mut().take();
+        finish(fresh)
     })
 }
 
@@ -4931,7 +6007,7 @@ fn timed_out_test_handshake_is_not_repeated_on_delivery() -> Result<()> {
 
 #[test]
 fn failed_hint_is_retried_until_displayed() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let vk = starter()?;
         host.store.no_layout.set(true);
         for expected in [0, 1, 1] {
@@ -4945,7 +6021,7 @@ fn failed_hint_is_retried_until_displayed() -> Result<()> {
 }
 
 fn check_interrupted_outage_hint(interrupt: impl FnOnce(&Host) -> Result<()>) -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let vk = starter()?;
         assert!(host.down(vk)?);
         host.check_up(vk, true)?;
@@ -4997,7 +6073,7 @@ fn mode_indicator_rearms_the_outage_hint() -> Result<()> {
 
 #[test]
 fn a_successful_key_keeps_the_mode_indicator_visible() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let vk = starter()?;
         assert!(host.down(vk)?);
         assert!(host.down(usize::from(VK_IME_ON.0))?);
@@ -5014,7 +6090,7 @@ fn a_successful_key_keeps_the_mode_indicator_visible() -> Result<()> {
 
 #[test]
 fn outage_hint_stays_visible_longer_than_the_mode_indicator() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let vk = starter()?;
         assert!(host.down(vk)?);
         assert_eq!(HINTS.get(), 1);
@@ -5033,7 +6109,7 @@ fn outage_hint_stays_visible_longer_than_the_mode_indicator() -> Result<()> {
 
 #[test]
 fn continued_outage_shows_another_hint_on_the_next_drop_after_ten_seconds() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let vk = starter()?;
         assert!(host.down(vk)? && host.down(vk)?);
         assert_eq!(HINTS.get(), 1);
@@ -5049,7 +6125,7 @@ fn continued_outage_shows_another_hint_on_the_next_drop_after_ten_seconds() -> R
 
 #[test]
 fn secure_mode_uses_the_connected_engine_and_passes_keys_on_loss() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         host.tip.shared.secure.set(true);
         let vk = starter()?;
         let server = serve(&[Reply::Commit, Reply::PassBackspace, Reply::Lose])?;
@@ -5071,7 +6147,7 @@ fn secure_mode_uses_the_connected_engine_and_passes_keys_on_loss() -> Result<()>
 
 #[test]
 fn uiless_host_consumes_an_offline_starter_without_a_tooltip() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         host.tip.shared.show_mode_hint.set(false);
         let vk = starter()?;
         assert!(host.test(vk)? && host.down(vk)?);
@@ -5084,7 +6160,7 @@ fn uiless_host_consumes_an_offline_starter_without_a_tooltip() -> Result<()> {
 
 #[test]
 fn host_can_show_a_caret_hint() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let _hint = mode_hint::Hint::at_selection(&host.context, host.tip.shared.tid.get(), true)?;
         assert_eq!(HINTS.get(), 1);
         Ok(())
@@ -5093,7 +6169,7 @@ fn host_can_show_a_caret_hint() -> Result<()> {
 
 #[test]
 fn hiragana_hint_reports_only_windows_keys_still_down() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let label = |japanese| -> Result<String> {
             let _hint =
                 mode_hint::Hint::at_selection(&host.context, host.tip.shared.tid.get(), japanese)?;
@@ -5122,7 +6198,7 @@ fn hiragana_hint_reports_only_windows_keys_still_down() -> Result<()> {
 }
 
 fn check_bypassed_field(configure: impl FnOnce(&Host) -> Result<()>) -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let server = serve(&[])?;
         assert!(host.tip.shared.connect(false) == Connection::Attached);
         configure(host)?;
@@ -5379,18 +6455,24 @@ fn application_paths_are_bounded_in_utf8_before_reading_context() {
 fn check_preceding_text(text: Vec<u16>, expected: Option<&str>) -> Result<()> {
     with_host(|host| {
         host.store.text.replace(text);
+        let reads = PRECEDING_REQUESTS.get();
         let end = host.store.end();
         host.store.selection.set((end, end));
         let server = serve(&[])?;
         let shared = &host.tip.shared;
         assert!(shared.connect(false) == Connection::Attached);
         assert!(
-            refresh_scope(shared, &host.context, FieldScope::Ordinary, true)
-                == FieldScope::Ordinary
+            refresh_scope(
+                shared,
+                &host.context,
+                FieldScope::Ordinary,
+                ScopeRead::Surrounding
+            ) == FieldScope::Ordinary
         );
         let observed = shared.observed.borrow();
         assert_eq!(observed.privacy, Privacy::Normal as i32);
         assert!(host.store.preceding_reads.get() > 0);
+        assert_eq!(PRECEDING_REQUESTS.get(), reads + 1);
         assert_eq!(observed.surrounding_available, expected.is_some());
         assert!(observed.preceding_text == expected.unwrap_or_default());
         shared.client.borrow_mut().take();
@@ -5465,7 +6547,7 @@ fn field_passed_in_test_stays_passed_if_it_becomes_writable() -> Result<()> {
 #[test]
 fn outage_uses_the_connected_starter_policy_in_writable_fields() -> Result<()> {
     for scope in [None, Some(IS_DEFAULT), Some(IS_PRIVATE)] {
-        with_host(|host| {
+        with_hint_host(|host| {
             if scope.is_none() {
                 host.store.supplies_scope.set(false);
             }
@@ -5688,7 +6770,7 @@ fn keypad_forms_reach_the_tsf_document_through_the_real_engine() -> Result<()> {
                 std::thread::sleep(Duration::from_millis(25));
             };
             host.tip.shared.client.replace(Some(
-                Client::connect(TestPipe::new(pipe)).map_err(|_| failure())?,
+                Client::connect(host.tip.shared.session_pipe(pipe)).map_err(|_| failure())?,
             ));
             host.store.set_scope(IS_PRIVATE);
             for (vk, c) in [(VK_NUMPAD1, '1'), (VK_ADD, '+'), (VK_NUMPAD2, '2')] {
@@ -5727,7 +6809,7 @@ fn keypad_forms_reach_the_tsf_document_through_the_real_engine() -> Result<()> {
 #[test]
 fn idle_space_is_the_applications_while_the_setting_is_halfwidth() -> Result<()> {
     for source in [KeySource::Wpf, KeySource::Hook] {
-        with_host(|host| {
+        with_hint_host(|host| {
             // One observation for each press. The peer accepts nothing else:
             // no key of the input method's own, and no second observation
             // for a Test that is repeated.
@@ -5755,7 +6837,7 @@ fn idle_space_is_the_applications_while_the_setting_is_halfwidth() -> Result<()>
 #[test]
 fn idle_space_is_one_fullwidth_edit_while_the_setting_says_so() -> Result<()> {
     for source in [KeySource::Wpf, KeySource::Hook] {
-        with_host(|host| {
+        with_hint_host(|host| {
             // One key and one acknowledged edit for each press.
             let server = serve_wide(&[Reply::Wide, Reply::Wide, Reply::Wide])?;
             let key = source.key(SPACE, false);
@@ -5791,7 +6873,7 @@ fn idle_space_is_one_fullwidth_edit_while_the_setting_says_so() -> Result<()> {
 #[test]
 fn idle_space_without_a_test_follows_the_same_setting() -> Result<()> {
     for wide in [false, true] {
-        with_host(|host| {
+        with_hint_host(|host| {
             // Without a Test, Down uses the same setting as Test.
             let server = if wide {
                 serve_wide(&[Reply::Wide])?
@@ -5861,7 +6943,7 @@ fn a_setting_made_fullwidth_meanwhile_takes_the_first_space_once() -> Result<()>
 
 #[test]
 fn a_setting_made_halfwidth_meanwhile_leaves_the_first_space_to_the_application() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let server = serve_wide(&[Reply::DeclineNarrowed, Reply::Pass])?;
         let key = KeySource::Wpf.key(SPACE, false);
         // Test claims the key by what this connection last heard. The engine
@@ -5908,7 +6990,7 @@ fn a_space_passed_at_test_stays_passed_when_the_setting_changes_before_down() ->
 
 #[test]
 fn a_claimed_idle_space_passes_in_a_field_that_became_protected_before_down() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let server = serve_wide(&[])?;
         assert!(host.test(SPACE)?);
         host.store.set_scope(IS_PASSWORD);
@@ -5925,7 +7007,7 @@ fn a_claimed_idle_space_passes_in_a_field_that_became_protected_before_down() ->
 
 #[test]
 fn a_claimed_idle_space_reaches_the_application_once_the_engine_is_away() -> Result<()> {
-    with_host(|host| {
+    with_hint_host(|host| {
         let server = serve_wide(&[])?;
         assert!(host.tip.shared.connect(false) == Connection::Attached);
         // The engine is gone right after Test found the connection open.
@@ -5951,6 +7033,7 @@ fn a_modified_idle_space_is_never_claimed_by_the_setting() -> Result<()> {
     with_host(|host| {
         // Each chord is observed once as the application's own.
         let server = serve_wide(&[Reply::Pass; 6])?;
+        assert!(host.tip.shared.connect(false) == Connection::Attached);
         for modifier in [VK_SHIFT, VK_LWIN, VK_RWIN] {
             let modifier = usize::from(modifier.0);
             set_held(modifier, true)?;
@@ -5970,7 +7053,7 @@ fn a_modified_idle_space_is_never_claimed_by_the_setting() -> Result<()> {
 #[test]
 fn reentry_idle_space_follows_the_setting() -> Result<()> {
     for wide in [false, true] {
-        with_host(|host| {
+        with_hint_host(|host| {
             let server = if wide {
                 serve_wide(&[Reply::Compose, Reply::Commit, Reply::Wide])?
             } else {

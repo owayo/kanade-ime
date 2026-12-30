@@ -9,6 +9,7 @@ pub(super) struct Records {
     offset: u32,
     loaded: bool,
     unreadable: bool,
+    dictionary_unreadable: bool,
     loading: bool,
     notice: Option<&'static str>,
 }
@@ -59,6 +60,8 @@ impl Settings {
                     Ok((value, stores)) => {
                         records.loaded = true;
                         records.unreadable = stores.learning == StoreState::Unreadable;
+                        records.dictionary_unreadable =
+                            stores.correction_dictionary == StoreState::Unreadable;
                         records.entries = value["records"].as_array().cloned().unwrap_or_default();
                         records.total = value["total"].as_u64().unwrap_or(0);
                         records.offset = value["offset"].as_u64().unwrap_or(0) as u32;
@@ -146,6 +149,11 @@ impl Settings {
                     .child(div().text_sm().child(summary))
                     .child(actions.child(refresh)),
             )
+            .when(records.dictionary_unreadable, |toolbar| {
+                toolbar.child(div().text_sm().text_color(rgb(DANGER)).child(
+                    "辞書（IPAdic）を開けないため、訂正の学習を停止しています。候補の選択は学習できます。",
+                ))
+            })
             .when_some(records.notice, |toolbar, notice| {
                 toolbar.child(div().text_sm().text_color(rgb(MUTED)).child(notice))
             })

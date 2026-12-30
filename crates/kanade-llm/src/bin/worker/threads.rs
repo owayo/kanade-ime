@@ -26,8 +26,8 @@ impl Backoff {
 
     /// A slow cold start can leave little time for the first decode.
     /// Avoid waiting for a second stall in that request.
-    pub(super) fn loaded(&mut self, started: Instant, now: Instant) -> Option<u8> {
-        if self.normal > 1 && now.duration_since(started) >= Duration::from_millis(125) {
+    pub(super) fn loaded(&mut self, setup: Duration, now: Instant) -> Option<u8> {
+        if self.normal > 1 && setup >= Duration::from_millis(125) {
             self.enter_serial(now)
         } else {
             None
@@ -153,9 +153,14 @@ mod tests {
         let start = Instant::now();
         let mut policy = Backoff::new(2);
         let slow = start + Duration::from_millis(125);
-        assert_eq!(policy.loaded(start, start), None);
-        assert_eq!(Backoff::new(1).loaded(start, slow), None);
-        assert_eq!(policy.loaded(start, slow), Some(1));
+        let setup = Duration::from_millis(50);
+        let ready = start + setup + Duration::from_millis(100);
+        assert_eq!(policy.loaded(setup, ready), None);
+        assert_eq!(policy.begin(ready), None);
+
+        let setup = slow.duration_since(start);
+        assert_eq!(Backoff::new(1).loaded(setup, slow), None);
+        assert_eq!(policy.loaded(setup, slow), Some(1));
         assert_eq!(policy.begin(slow), None);
         assert_eq!(policy.begin(slow + Duration::from_secs(3)), Some(2));
     }

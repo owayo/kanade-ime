@@ -17,12 +17,12 @@ pub mod writing;
 type Stream = ipc::unix::DeadlineStream;
 #[cfg(windows)]
 type Stream = ipc::windows::Pipe;
-/// Whether the engine could read its settings file and its learning store
-/// when it started. Both are unspecified for an engine from before this.
+/// State of the files the engine opened. Older engines omit unknown fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stores {
     pub settings: StoreState,
     pub learning: StoreState,
+    pub correction_dictionary: StoreState,
     /// A file the engine could not read, as the engine opened it, since this
     /// application may run with another data directory. Empty otherwise.
     pub settings_file: String,
@@ -34,6 +34,7 @@ impl Stores {
     pub const UNKNOWN: Self = Self {
         settings: StoreState::Unspecified,
         learning: StoreState::Unspecified,
+        correction_dictionary: StoreState::Unspecified,
         settings_file: String::new(),
         learning_file: String::new(),
         settings_fields: Vec::new(),
@@ -133,6 +134,7 @@ fn receive_management(
     let stores = Stores {
         settings: state(result.settings),
         learning: state(result.learning),
+        correction_dictionary: state(result.correction_dictionary),
         settings_file: result.settings_file,
         learning_file: result.learning_file,
         settings_fields: Vec::new(),
@@ -263,6 +265,36 @@ mod tests {
     use super::*;
     use kanade_mozc::{NumpadCharacterForm, PunctuationMethod, SpaceCharacterForm, SymbolMethod};
     use serde_json::json;
+
+    #[test]
+    fn record_pages_distinguish_dictionary_failures_from_older_engines() {
+        for (value, expected) in [
+            (0, StoreState::Unspecified),
+            (1, StoreState::Read),
+            (2, StoreState::Unreadable),
+            (99, StoreState::Unspecified),
+        ] {
+            let mut wire = Vec::new();
+            ipc::send(
+                &mut wire,
+                &Response {
+                    body: Some(response::Body::Management(Management {
+                        json: r#"{"records":[]}"#.into(),
+                        learning: StoreState::Read as i32,
+                        correction_dictionary: value,
+                        ..Default::default()
+                    })),
+                },
+            )
+            .unwrap();
+            let (page, stores) = receive_management(&mut &wire[..], Action::ListLearning)
+                .unwrap()
+                .unwrap();
+            assert_eq!(page, json!({"records":[]}));
+            assert_eq!(stores.learning, StoreState::Read);
+            assert_eq!(stores.correction_dictionary, expected);
+        }
+    }
 
     #[test]
     fn a_settings_document_must_include_every_field_the_engine_returned() {

@@ -273,7 +273,7 @@ mod tests {
         let mut manifest = serde_json::json!({
             "mozc_commit":lock["mozc"]["commit"].as_str(),
             "tag":lock["mozc"]["tag"].as_str(),
-            "sha256":crate::artifact_hash(&binary).unwrap(),
+            "sha256":crate::artifact_hash(std::fs::File::open(&binary).unwrap()).unwrap(),
             "worker_protocol":2,
         });
         let path = binary.with_file_name("manifest.json");

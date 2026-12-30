@@ -209,6 +209,8 @@ fn an_inference_worker_without_memory_is_recorded_and_waited_for_and_conversion_
     };
     // A crash record would hold the text it is given to score.
     assert!(!leaves_crash_records(served));
+    assert!(children(served, "conhost.exe").is_empty());
+    assert_eq!(windows_support::console_windows(&[served]), 0);
     terminate(served);
     // Conversions go on, one after the other. The first meets the worker
     // that is gone; a second after that the next one starts another, which

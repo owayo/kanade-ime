@@ -1,26 +1,10 @@
 //! Immutable, exact-match emoji readings. Network access and morphology belong
 //! only to the explicit data-generation task, never to a conversion request.
-use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::OnceLock};
+mod data;
+pub use data::{Data, Hit, LIMIT};
+use std::{cmp::Ordering, ops::Range};
 
-pub const LIMIT: usize = 32;
 pub const MAX_KEY_BYTES: usize = 256;
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Hit {
-    pub emoji: u16,
-    pub sources: u16,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct Data {
-    pub format: u8,
-    pub unicode: String,
-    pub entries: Vec<String>,
-    pub readings: BTreeMap<String, Vec<Hit>>,
-    pub sources: BTreeMap<String, String>,
-    pub dictionary_sha256: String,
-}
 
 /// Normalize lookup text only. Emoji output must never pass through this function.
 pub fn normalize(text: &str) -> String {
@@ -49,35 +33,96 @@ pub fn identity(text: &str) -> String {
         .collect()
 }
 
-pub struct Catalog(Data);
+pub struct Catalog {
+    text: &'static str,
+    entries: &'static [[u8; 4]],
+    keys: &'static [[u8; 4]],
+    hits: &'static [[u8; 2]],
+    ranges: &'static [[u8; 4]],
+}
+
+fn span(offsets: &[[u8; 4]], i: usize) -> Range<usize> {
+    u32::from_le_bytes(offsets[i]) as usize..u32::from_le_bytes(offsets[i + 1]) as usize
+}
 
 impl Catalog {
-    /// Call during engine initialization, outside synchronous key processing.
-    pub fn bundled() -> &'static Self {
-        static DATA: OnceLock<Catalog> = OnceLock::new();
-        DATA.get_or_init(|| {
-            Catalog(
-                serde_json::from_slice(include_bytes!("../data/catalog.json"))
-                    .expect("bundled emoji catalogue"),
-            )
-        })
+    /// The executable contains the complete index. No initialization is needed.
+    pub const fn bundled() -> &'static Self {
+        static INDEX: Catalog = Catalog {
+            text: include_str!(concat!(env!("OUT_DIR"), "/catalog.txt")),
+            entries: include_bytes!(concat!(env!("OUT_DIR"), "/entries.bin"))
+                .as_chunks()
+                .0,
+            keys: include_bytes!(concat!(env!("OUT_DIR"), "/keys.bin"))
+                .as_chunks()
+                .0,
+            hits: include_bytes!(concat!(env!("OUT_DIR"), "/hits.bin"))
+                .as_chunks()
+                .0,
+            ranges: include_bytes!(concat!(env!("OUT_DIR"), "/ranges.bin"))
+                .as_chunks()
+                .0,
+        };
+        &INDEX
+    }
+
+    fn entry(&self, i: usize) -> &str {
+        &self.text[span(self.entries, i)]
     }
 
     pub fn lookup(&self, text: &str) -> Vec<&str> {
-        self.0
-            .readings
-            .get(&normalize(text))
-            .into_iter()
-            .flatten()
-            .take(LIMIT)
-            .filter_map(|hit| self.0.entries.get(hit.emoji as usize).map(String::as_str))
-            .collect()
+        let key = normalize(text);
+        // Binary search needs both the start and end of each variable-length key.
+        let (mut start, mut end) = (0, self.keys.len() - 1);
+        while start < end {
+            let i = (start + end) / 2;
+            match self.text[span(self.keys, i)].cmp(&key) {
+                Ordering::Less => start = i + 1,
+                Ordering::Greater => end = i,
+                Ordering::Equal => {
+                    return self.hits[span(self.ranges, i)]
+                        .iter()
+                        .map(|&id| self.entry(usize::from(u16::from_le_bytes(id))))
+                        .collect();
+                }
+            }
+        }
+        Vec::new()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn source() -> Data {
+        serde_json::from_slice(include_bytes!("../data/catalog.json")).unwrap()
+    }
+
+    #[test]
+    fn bundled_index_matches_every_reading_in_source_order() {
+        const INDEX: &Catalog = Catalog::bundled();
+        let data = source();
+        for key in data.readings.keys() {
+            for input in [
+                key,
+                &key.to_ascii_uppercase(),
+                &format!(":{key}:"),
+                &key.replace(' ', "_"),
+                &format!("{key}!"),
+            ] {
+                let expected: Vec<_> = data
+                    .readings
+                    .get(&normalize(input))
+                    .into_iter()
+                    .flatten()
+                    .take(LIMIT)
+                    .filter_map(|hit| data.entries.get(hit.emoji as usize).map(String::as_str))
+                    .collect();
+                assert_eq!(INDEX.lookup(input), expected);
+            }
+        }
+    }
 
     #[test]
     fn keys_preserve_shortcodes_signs_and_kana_distinctions() {
@@ -109,10 +154,10 @@ mod tests {
         assert_ne!(identity("♥"), identity("❤️"));
         for value in ["1️⃣", "🏳️‍🌈", "🇯🇵", "👍🏽", "👨‍👩‍👧‍👦"]
         {
-            assert!(data.0.entries.iter().any(|e| e == value));
+            assert!((0..data.entries.len() - 1).any(|i| data.entry(i) == value));
         }
         assert!(data.lookup("存在しない絵文字の読み").is_empty());
-        assert!(data.0.readings.values().all(|hits| hits.len() <= LIMIT));
+        assert!((0..data.ranges.len() - 1).all(|i| span(data.ranges, i).len() <= LIMIT));
     }
 
     #[test]

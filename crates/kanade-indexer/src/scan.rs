@@ -17,6 +17,23 @@ struct IndexedGeneration {
     readings_digest: [u8; 32],
 }
 
+fn matching_generation(
+    folder: &Path,
+    number: u64,
+    approval: u64,
+    digest: [u8; 32],
+) -> Option<Generation> {
+    if number == 0 {
+        return None;
+    }
+    let stored: IndexedGeneration =
+        read_json(&folder.join(format!("generation-{number}.json"))).ok()?;
+    (stored.snapshot.generation == number
+        && stored.snapshot.approval == approval
+        && stored.readings_digest == digest)
+        .then_some(stored.snapshot)
+}
+
 fn readings_digest(project: &Project) -> Result<[u8; 32]> {
     // BTreeMap serializes the overrides in identifier order.
     Ok(Sha256::digest(serde_json::to_vec(&project.readings)?).into())
@@ -190,17 +207,10 @@ pub(crate) fn index_bound(
     data: &Path,
     project: &Project,
     binary: &Path,
-    control: &crate::workflow::Control,
+    control: Option<&crate::workflow::Control>,
     update: Update,
 ) -> Result<PublishedIndex> {
-    index_inner(
-        data,
-        &project.id,
-        binary,
-        update,
-        Some(project),
-        Some(control),
-    )
+    index_inner(data, &project.id, binary, update, Some(project), control)
 }
 fn index_inner(
     data: &Path,
@@ -239,14 +249,10 @@ fn index_inner(
     let folder = data.join(id);
     let previous = read_json::<u64>(&folder.join("current.json")).unwrap_or(0);
     let readings_digest = readings_digest(project)?;
-    let base = if previous == 0 || matches!(update, Update::Full) {
+    let base = if matches!(update, Update::Full) {
         None
     } else {
-        read_json::<IndexedGeneration>(&folder.join(format!("generation-{previous}.json")))
-            .ok()
-            .filter(|g| g.readings_digest == readings_digest)
-            .map(|g| g.snapshot)
-            .filter(|g| g.generation == previous && g.approval == project.approval)
+        matching_generation(&folder, previous, project.approval, readings_digest)
     };
     let monitored = matches!(update, Update::Monitored { .. });
     let changed = update.sources(&root, base.as_ref());
@@ -372,6 +378,12 @@ fn publish_controlled(
 ) -> Result<PublishedIndex> {
     let count = indexed.snapshot.files.values().map(Vec::len).sum();
     ensure!(count <= MAX_IDENTIFIERS, "too many identifiers");
+    // Recheck the stored generation after analysis, even for incremental scans.
+    // The per-project lock is held. Keep the read outside the shared registry lock.
+    let folder = data.join(&project.id);
+    let unchanged =
+        matching_generation(&folder, previous, project.approval, indexed.readings_digest)
+            .is_some_and(|stored| stored.files == indexed.snapshot.files);
     let _registry_lock = storage_lock(data, "registry")?;
     let approved = Registry::load(data)?;
     approved.ensure_exclusive_storage(data, &project.id)?;
@@ -379,15 +391,23 @@ fn publish_controlled(
         approved.projects.iter().any(|p| p == project) && identity.matches(&project.root),
         "project approval changed during analysis; generation not published"
     );
-    let folder = data.join(&project.id);
     if let Some(control) = control {
         control.publish()?;
     }
-    let number = previous.checked_add(1).context("generation exhausted")?;
-    indexed.snapshot.generation = number;
-    indexed.snapshot.approval = project.approval;
-    write_json(&folder.join(format!("generation-{number}.json")), &indexed)?;
-    write_json(&folder.join("current.json"), &number)?;
+    let number = if unchanged {
+        previous
+    } else {
+        let number = previous.checked_add(1).context("generation exhausted")?;
+        indexed.snapshot.generation = number;
+        indexed.snapshot.approval = project.approval;
+        write_json(&folder.join(format!("generation-{number}.json")), &indexed)?;
+        number
+    };
+    // Engine jobs reload explicitly. Standalone scans wake native watchers even
+    // on reuse, so a temporarily unavailable project can return to the catalogue.
+    if !unchanged || (cfg!(not(windows)) && control.is_none()) {
+        write_json(&folder.join("current.json"), &number)?;
+    }
     // Once the pointer is durable, cleanup cannot undo publication.
     Ok(PublishedIndex {
         terms: count,
@@ -491,6 +511,126 @@ fn pronounce(word: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workflow::{ApprovalRequest, Control, approve_project};
+
+    fn approved_sample(temp: &Path) -> (PathBuf, Registry) {
+        let data = temp.join("data");
+        let root = temp.join("source");
+        std::fs::create_dir(&root).unwrap();
+        approve_project(
+            &data,
+            ApprovalRequest {
+                revision: 0,
+                id: "sample".into(),
+                root,
+                apps: vec!["editor".into()],
+            },
+        )
+        .unwrap();
+        let registry = Registry::load(&data).unwrap();
+        (data, registry)
+    }
+
+    fn publish_sample(
+        data: &Path,
+        project: &Project,
+        previous: u64,
+        values: &[&str],
+        control: &Control,
+    ) -> Result<PublishedIndex> {
+        let terms = file_terms(values.iter().map(|&name| ("サンプル", name)));
+        let indexed = IndexedGeneration {
+            snapshot: Generation {
+                files: [("source.rs".into(), terms)].into(),
+                ..Default::default()
+            },
+            readings_digest: readings_digest(project)?,
+        };
+        let identity = RootIdentity::capture(&project.root)?;
+        publish_controlled(data, project, &identity, previous, indexed, Some(control))
+    }
+
+    #[test]
+    fn unchanged_scan_keeps_the_index_and_still_finalizes_cancellation_and_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let (data, registry) = approved_sample(temp.path());
+        let scan = |previous, names: &[&str], control: &Control| {
+            publish_sample(&data, &registry.projects[0], previous, names, control)
+        };
+        let first = scan(0, &["One", "Two"], &Control::new()).unwrap();
+        let second = scan(first.generation, &["One"], &Control::new()).unwrap();
+        assert_eq!(second.generation, 2);
+        let folder = data.join("sample");
+        let old = folder.join("generation-1.json");
+        let current = folder.join("generation-2.json");
+        // A valid generation need not use the writer's exact whitespace.
+        let mut bytes = std::fs::read(&current).unwrap();
+        bytes.push(b'\n');
+        std::fs::write(&current, &bytes).unwrap();
+        let pointer = folder.join("current.json");
+        std::fs::write(&pointer, b"2\n").unwrap();
+        let before = Catalog::load(&data).unwrap();
+        let cancelled = Control::new();
+        assert!(cancelled.cancel());
+        assert!(scan(2, &["One"], &cancelled).is_err());
+        assert!(old.exists());
+
+        let control = Control::new();
+        let same = scan(2, &["One"], &control).unwrap();
+        assert!(!control.cancel());
+        assert_eq!(same.generation, 2);
+        assert_eq!(same.terms, 1);
+        assert!(same.cleanup_complete);
+        assert!(!old.exists());
+        assert_eq!(std::fs::read(current).unwrap(), bytes);
+        assert!(!folder.join("generation-3.json").exists());
+        assert_eq!(std::fs::read(pointer).unwrap(), b"2\n");
+        catalog_tests::PARSES.set(0);
+        let (after, retry) = Catalog::refresh(&data, &before).unwrap();
+        assert!(!retry);
+        assert_eq!(catalog_tests::PARSES.get(), 0);
+        assert!(Arc::ptr_eq(
+            &before.projects[0].index,
+            &after.projects[0].index
+        ));
+        let added = scan(2, &["One", "Two"], &Control::new()).unwrap();
+        assert_eq!(added.generation, 3);
+    }
+
+    #[test]
+    fn unchanged_terms_require_matching_approval_readings_and_intact_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let (data, mut registry) = approved_sample(temp.path());
+        let scan = |project: &Project, previous| {
+            let result =
+                publish_sample(&data, project, previous, &["One"], &Control::new()).unwrap();
+            assert_eq!(result.generation, previous + 1);
+        };
+        scan(&registry.projects[0], 0);
+        registry.projects[0]
+            .readings
+            .insert("Unused".into(), "ヨミ".into());
+        registry.save(&data).unwrap();
+        scan(&registry.projects[0], 1);
+        registry.projects[0].approval += 1;
+        registry.save(&data).unwrap();
+        let project = &registry.projects[0];
+        scan(project, 2);
+        let folder = data.join("sample");
+        let mismatched = folder.join("generation-3.json");
+        let mut stored: IndexedGeneration = read_json(&mismatched).unwrap();
+        stored.snapshot.generation = 1;
+        write_json(&mismatched, &stored).unwrap();
+        scan(project, 3);
+        std::fs::write(folder.join("generation-4.json"), "{").unwrap();
+        scan(project, 4);
+        std::fs::remove_file(folder.join("generation-5.json")).unwrap();
+        scan(project, 5);
+        assert_eq!(
+            Catalog::load(&data).unwrap().lookup("editor", "サンプル"),
+            ["One"]
+        );
+    }
 
     #[test]
     fn monitored_edits_require_known_regular_files_in_the_observers_generation() {
@@ -589,7 +729,7 @@ mod tests {
                 &data,
                 &project,
                 &analyzer,
-                &crate::workflow::Control::new(),
+                Some(&crate::workflow::Control::new()),
                 update,
             )
             .unwrap()
@@ -621,6 +761,7 @@ mod tests {
             );
             base = measure(Update::Full, saved, names.len());
             assert!(incremental.files == base.files);
+            assert_eq!(incremental.generation, base.generation);
         }
     }
 

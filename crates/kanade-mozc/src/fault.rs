@@ -61,6 +61,17 @@ pub fn on_reply(
     worker.process.on_reply = Some(Box::new(hook));
 }
 
+pub(super) type SyncHook = Box<dyn FnOnce() + Send + Sync>;
+
+/// Runs on the transport thread after the next successful history sync,
+/// before delivering its reply. Only this worker's next sync is affected.
+pub fn before_next_sync_reply(
+    worker: &mut super::Mozc,
+    hook: impl FnOnce() + Send + Sync + 'static,
+) {
+    worker.process.before_sync_reply = Some(Box::new(hook));
+}
+
 static LIVE_WORKERS: AtomicU32 = AtomicU32::new(0);
 
 /// The delay planned for one live worker.

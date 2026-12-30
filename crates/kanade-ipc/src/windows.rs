@@ -1292,7 +1292,8 @@ mod tests {
                 ns(99)
             );
             if per_operation {
-                assert!(total - initial >= 14 * N as usize);
+                // Each of the three frames needs two writes and at least two reads.
+                assert!(total - initial >= 12 * N as usize);
             } else {
                 assert_eq!(initial, 2);
                 assert_eq!(total, initial);

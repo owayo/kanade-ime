@@ -283,6 +283,8 @@ try {
         if (-not (Test-Path -LiteralPath (Join-Path $application 'start-engine.ps1'))) {
             throw 'The setup launcher is not installed.'
         }
+        python .github/scripts/bundled_dictionary.py $application
+        if ($LASTEXITCODE -ne 0) { throw 'The installed dictionary or notices differ from the release lock' }
         python .github/scripts/bundled_model.py --verify-windows-install $application
         if ($LASTEXITCODE -ne 0) { throw 'The installed Tsumugi model does not match the release lock' }
         $engine = Start-Process (Join-Path $application kanade-engine.exe) -PassThru -NoNewWindow -RedirectStandardOutput artifacts/windows/engine-out.log -RedirectStandardError artifacts/windows/engine-error.log

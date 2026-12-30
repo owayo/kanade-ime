@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from bundled_dictionary import verify_dictionary
 from bundled_model import check_model_files, locked_model, verify_model
 
 
@@ -34,6 +35,7 @@ def verify_payload(payload: Path, container: Path, version: str) -> None:
     gguf = settings / "Contents/Resources/models" / model["file"]
     check_model_files(container, gguf)
     verify_model(gguf, model)
+    verify_dictionary(payload / "Contents/Resources")
     for manifest, binary in [
         ("manifest.json", "kanade-mozc-worker"),
         ("project-analyzer.json", "kanade-project-analyzer"),

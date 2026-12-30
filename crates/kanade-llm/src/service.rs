@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard, mpsc::Receiver},
     time::{Duration, Instant},
 };
 
@@ -32,16 +32,23 @@ pub enum Poll {
     Gone,
 }
 
-/// The engine-facing interface. Every method is non-blocking in practice: it
-/// takes a lock that is only ever held for a few memory operations.
+/// Only the background search may wait for scores. The input thread only
+/// takes a lock held for a few memory operations.
 pub trait Rerank: Send {
+    /// A normal input context is active. No text, ticket or scoring deadline.
+    /// Return true only when a qualified service also permits preparing the probe.
+    fn note_input(&self) -> bool {
+        false
+    }
     /// Queues a job. `None` when the service is inactive or the job is refused.
     fn submit(&self, job: Job) -> Option<u64>;
     /// A segment order used only if the frontend asks for the list.
-    /// A service may defer the work until the first take.
+    /// A service may defer the work until start_reserved or the first take.
     fn reserve(&self, job: Job) -> Option<u64> {
         self.submit(job)
     }
+    /// Start a fallback if there is space. Never consume a completed answer.
+    fn start_reserved(&self, _id: u64) {}
     fn submit_sentence(&self, job: Job) -> Option<u64> {
         self.submit(job)
     }
@@ -52,6 +59,15 @@ pub trait Rerank: Send {
         None
     }
     fn take(&self, id: u64) -> Poll;
+    /// Called only after take returned Pending. Implementations without
+    /// completion signals retry after a short, cancellable pause.
+    fn wait_for_score(&self, _id: u64, deadline: Instant, cancelled: &Receiver<()>) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let _ = cancelled.recv_timeout(remaining.min(Duration::from_millis(2)));
+    }
+    /// The ticket was dropped. Wake a service waiting on its own condition
+    /// variable so it can observe the disconnected cancellation channel.
+    fn wake_waiters(&self) {}
     /// Drops a queued job or discards the result of a running one.
     fn cancel(&self, id: u64);
     /// The model the settings switched on is not served until the user acts
@@ -265,10 +281,72 @@ enum Work {
     Score { job: Job, sentence: bool },
     Search(Lattice),
 }
-#[derive(Clone)]
 enum Outcome {
     Scores(Vec<Option<f32>>),
     Paths(Vec<Found>),
+}
+/// Reusable entries hold only numbers. Each hit uses the current request's text.
+enum Cached {
+    Scores(Vec<Option<f32>>),
+    Paths(Vec<CachedPath>),
+}
+struct CachedPath {
+    score: f32,
+    steps: Vec<u16>,
+    /// Byte positions in the final text, including dots in the spellings.
+    dots: Vec<usize>,
+}
+impl From<&Outcome> for Cached {
+    fn from(answer: &Outcome) -> Self {
+        match answer {
+            Outcome::Scores(scores) => Self::Scores(scores.clone()),
+            Outcome::Paths(paths) => Self::Paths(
+                paths
+                    .iter()
+                    .map(|path| CachedPath {
+                        score: path.score,
+                        steps: path.steps.clone(),
+                        dots: path.text.match_indices('・').map(|(at, _)| at).collect(),
+                    })
+                    .collect(),
+            ),
+        }
+    }
+}
+impl CachedPath {
+    fn restore(&self, lattice: &Lattice) -> Option<Found> {
+        let mut path = Found {
+            score: self.score,
+            steps: self.steps.clone(),
+            text: String::new(),
+        };
+        path.text = lattice.spellings(&path)?.concat();
+        // The worker may add a dot only before katakana. A dot already at
+        // this position therefore belongs to the spelling itself.
+        for &at in &self.dots {
+            if !path.text.get(at..)?.starts_with('・') {
+                path.text.insert(at, '・');
+            }
+        }
+        Some(path)
+    }
+}
+impl Cached {
+    fn restore(&self, work: &Work) -> Option<Outcome> {
+        match (self, work) {
+            (Self::Scores(scores), Work::Score { .. }) => Some(Outcome::Scores(scores.clone())),
+            (Self::Paths(paths), Work::Search(lattice)) => {
+                let restored = paths
+                    .iter()
+                    .map(|path| path.restore(lattice))
+                    .collect::<Option<Vec<_>>>()?;
+                lattice
+                    .answered_by(&restored)
+                    .then_some(Outcome::Paths(restored))
+            }
+            _ => None,
+        }
+    }
 }
 struct Queued {
     id: u64,
@@ -293,6 +371,7 @@ struct State {
     results: VecDeque<(u64, Outcome)>,
     next: u64,
     health: Health,
+    last_use: Instant,
     spawner: Option<Box<dyn Spawner>>,
     running: bool,
     stop: bool,
@@ -306,6 +385,11 @@ struct State {
     retry_at: Option<Instant>,
 }
 impl State {
+    fn pending(&self, id: u64) -> bool {
+        self.queue.iter().any(|queued| queued.id == id)
+            || (self.active == Some(id) && !self.discard_active)
+    }
+
     fn publish(&mut self, id: u64, found: Outcome) {
         self.results.push_back((id, found));
         while self.results.len() > MAX_RESULTS {
@@ -329,14 +413,26 @@ impl Shared {
     }
 }
 
+// Only clients own this handle. The scoring thread keeps Shared alive while
+// it runs, but must never count as a client waiting for its own shutdown.
+struct Clients {
+    shared: Arc<Shared>,
+}
+impl Drop for Clients {
+    fn drop(&mut self) {
+        self.shared.lock().stop = true;
+        self.shared.wake.notify_all();
+    }
+}
+
 #[derive(Clone)]
-pub struct Service(Arc<Shared>);
+pub struct Service(Arc<Clients>);
 impl Service {
     pub fn new(spawner: impl Spawner) -> Self {
         Self::with(spawner, Tuning::default())
     }
     pub fn with(spawner: impl Spawner, tuning: Tuning) -> Self {
-        Self(Arc::new(Shared {
+        let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 target: None,
                 runtime_changed: None,
@@ -348,6 +444,7 @@ impl Service {
                 results: VecDeque::new(),
                 next: 0,
                 health: Health::Inactive,
+                last_use: Instant::now(),
                 spawner: Some(Box::new(spawner)),
                 running: false,
                 stop: false,
@@ -357,7 +454,8 @@ impl Service {
             }),
             wake: Condvar::new(),
             tuning,
-        }))
+        });
+        Self(Arc::new(Clients { shared }))
     }
     /// Binds every start to the worker that qualified this model. The
     /// callback identifies the activation that found a changed runtime.
@@ -369,7 +467,7 @@ impl Service {
         worker_sha256: &str,
         runtime_changed: impl FnOnce(u64) + Send + 'static,
     ) {
-        let mut state = self.0.lock();
+        let mut state = self.0.shared.lock();
         reset(&mut state);
         state.target = Some(Target {
             path,
@@ -381,7 +479,7 @@ impl Service {
         // A model that is served does not wait for the user.
         state.setup_required = false;
         if !state.running && state.spawner.is_some() {
-            let shared = self.0.clone();
+            let shared = self.0.shared.clone();
             state.running = std::thread::Builder::new()
                 .name("kanade-llm".into())
                 .spawn(move || {
@@ -401,39 +499,44 @@ impl Service {
             }
         }
         drop(state);
-        self.0.wake.notify_all();
+        self.0.shared.wake.notify_all();
     }
     /// Stops the worker and forgets every job, result and cached answer.
     pub fn deactivate(&self) {
-        let mut state = self.0.lock();
+        let mut state = self.0.shared.lock();
         reset(&mut state);
         state.target = None;
         state.health = Health::Inactive;
         drop(state);
-        self.0.wake.notify_all();
+        self.0.shared.wake.notify_all();
     }
     pub fn health(&self) -> Health {
-        self.0.lock().health
+        self.0.shared.lock().health
     }
     pub fn active(&self) -> bool {
-        self.0.lock().target.is_some()
+        self.0.shared.lock().target.is_some()
     }
     /// ID of the registered model being served, if any.
     pub fn serving(&self) -> Option<&'static str> {
-        self.0.lock().target.as_ref().map(|target| target.model.id)
+        self.0
+            .shared
+            .lock()
+            .target
+            .as_ref()
+            .map(|target| target.model.id)
     }
     /// Number of scoring requests that reached a backend.
     pub fn scored(&self) -> u64 {
-        self.0.lock().scored
+        self.0.shared.lock().scored
     }
     /// Set by the manager, which knows why nothing is served. A service that
     /// stopped by itself needs no such word: see `Rerank::setup_required`.
     pub fn set_setup_required(&self, required: bool) {
-        self.0.lock().setup_required = required;
+        self.0.shared.lock().setup_required = required;
     }
     /// Changes whenever serving starts or stops.
     pub(crate) fn generation(&self) -> u64 {
-        self.0.lock().generation
+        self.0.shared.lock().generation
     }
 }
 fn reset(state: &mut State) {
@@ -446,6 +549,19 @@ fn reset(state: &mut State) {
     state.retry_at = None;
 }
 impl Service {
+    fn queue_reserved(&self, state: &mut State, id: u64) -> Option<Poll> {
+        let index = state.reserved.iter().position(|item| item.id == id)?;
+        let item = state.reserved.remove(index)?;
+        if item.submitted.elapsed() >= self.0.shared.tuning.result_ttl
+            || state.queue.len() >= limits::QUEUE
+        {
+            return Some(Poll::Gone);
+        }
+        state.queue.push_back(item);
+        self.0.shared.wake.notify_all();
+        Some(Poll::Pending)
+    }
+
     fn enqueue(&self, work: Work, reserve: bool) -> Option<u64> {
         let valid = match &work {
             Work::Score { job, sentence } => job.valid_for(*sentence),
@@ -457,7 +573,7 @@ impl Service {
         // The profile check runs outside the lock; the generation tells
         // whether the model changed meanwhile.
         let (model, generation) = {
-            let state = self.0.lock();
+            let state = self.0.shared.lock();
             match (&state.target, state.health) {
                 (Some(_), Health::Faulted(_)) | (None, _) => return None,
                 // No job is kept for a worker that will not be started
@@ -477,7 +593,7 @@ impl Service {
         if !admitted {
             return None;
         }
-        let mut state = self.0.lock();
+        let mut state = self.0.shared.lock();
         if state.generation != generation
             || state.target.is_none()
             || matches!(state.health, Health::Faulted(_))
@@ -502,11 +618,34 @@ impl Service {
             submitted: Instant::now(),
         });
         drop(state);
-        self.0.wake.notify_all();
+        self.0.shared.wake.notify_all();
         Some(id)
     }
 }
 impl Rerank for Service {
+    fn note_input(&self) -> bool {
+        // Preparation is optional. A busy service can pick up a later key or job.
+        let Ok(mut state) = self.0.shared.state.try_lock() else {
+            return false;
+        };
+        if state.target.is_none()
+            || state.setup_required
+            || state.waiting()
+            || !matches!(
+                state.health,
+                Health::Idle | Health::Starting | Health::Running
+            )
+        {
+            return false;
+        }
+        state.last_use = Instant::now();
+        if state.health == Health::Idle {
+            state.health = Health::Starting;
+            drop(state);
+            self.0.shared.wake.notify_one();
+        }
+        true
+    }
     fn reserve(&self, job: Job) -> Option<u64> {
         self.enqueue(
             Work::Score {
@@ -537,20 +676,42 @@ impl Rerank for Service {
     fn submit_search(&self, lattice: Lattice) -> Option<u64> {
         self.enqueue(Work::Search(lattice), false)
     }
+    fn start_reserved(&self, id: u64) {
+        let mut state = self.0.shared.lock();
+        // Leave a full queue and its reservation alone until the first poll.
+        if state.queue.len() < limits::QUEUE {
+            let _ = self.queue_reserved(&mut state, id);
+        }
+    }
+    fn wait_for_score(&self, id: u64, deadline: Instant, cancelled: &Receiver<()>) {
+        let shared = &self.0.shared;
+        let state = shared.lock();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        // Check the predicate under the same lock used to publish, discard
+        // and signal cancellation. An answer between take and wait is ready.
+        drop(
+            shared
+                .wake
+                .wait_timeout_while(state, remaining, |state| {
+                    state.pending(id)
+                        && matches!(
+                            cancelled.try_recv(),
+                            Err(std::sync::mpsc::TryRecvError::Empty)
+                        )
+                })
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+    }
+    fn wake_waiters(&self) {
+        // Disconnect happens outside the service. Synchronize with the
+        // predicate above so a disconnect cannot fall between check and wait.
+        let _state = self.0.shared.lock();
+        self.0.shared.wake.notify_all();
+    }
     fn take(&self, id: u64) -> Poll {
-        let mut state = self.0.lock();
-        if let Some(index) = state.reserved.iter().position(|item| item.id == id)
-            && let Some(item) = state.reserved.remove(index)
-        {
-            if item.submitted.elapsed() >= self.0.tuning.result_ttl
-                || state.queue.len() >= limits::QUEUE
-            {
-                return Poll::Gone;
-            }
-            state.queue.push_back(item);
-            drop(state);
-            self.0.wake.notify_all();
-            return Poll::Pending;
+        let mut state = self.0.shared.lock();
+        if let Some(status) = self.queue_reserved(&mut state, id) {
+            return status;
         }
         if let Some(index) = state.results.iter().position(|(done, _)| *done == id) {
             return match state.results.remove(index) {
@@ -559,25 +720,25 @@ impl Rerank for Service {
                 None => Poll::Gone,
             };
         }
-        if state.queue.iter().any(|queued| queued.id == id)
-            || (state.active == Some(id) && !state.discard_active)
-        {
+        if state.pending(id) {
             Poll::Pending
         } else {
             Poll::Gone
         }
     }
     fn cancel(&self, id: u64) {
-        let mut state = self.0.lock();
+        let mut state = self.0.shared.lock();
         state.queue.retain(|queued| queued.id != id);
         state.reserved.retain(|queued| queued.id != id);
         state.results.retain(|(done, _)| *done != id);
         if state.active == Some(id) {
             state.discard_active = true;
         }
+        drop(state);
+        self.0.shared.wake.notify_all();
     }
     fn setup_required(&self) -> bool {
-        let state = self.0.lock();
+        let state = self.0.shared.lock();
         // A service that stopped because its worker is not the registered
         // one refuses every job and is not started again from here. One that
         // waits after a failure starts a worker by itself: nothing is asked
@@ -585,7 +746,7 @@ impl Rerank for Service {
         state.setup_required || matches!(state.health, Health::Faulted(_))
     }
     fn paused(&self) -> bool {
-        self.0.lock().waiting()
+        self.0.shared.lock().waiting()
     }
 }
 
@@ -603,11 +764,7 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
     let mut generation = 0;
     // Failures in a row, with no request between them that a worker answered.
     let mut failures = 0u32;
-    // A worker that was released for being idle, or that failed, is started
-    // again by the next job and not before.
-    let mut on_demand = false;
-    let mut last_use = Instant::now();
-    let mut cache: VecDeque<([u8; 32], Outcome)> = VecDeque::new();
+    let mut cache: VecDeque<([u8; 32], Cached)> = VecDeque::new();
     // Identity of the model and profile the running backend was started for.
     let mut identity = [0u8; 32];
     loop {
@@ -626,13 +783,20 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                     && now.saturating_duration_since(item.submitted) >= tuning.result_ttl
                 {
                     state.queue.pop_front();
+                    shared.wake.notify_all();
                     continue;
                 }
                 let target = state.target.clone();
                 let wait = match (target, backend.is_some()) {
                     (None, _) => None,
                     (Some(_), false) if matches!(state.health, Health::Faulted(_)) => None,
-                    (Some(_), false) if on_demand && state.queue.is_empty() => None,
+                    // Only activation and input after idle can request a start
+                    // without a job. Backoff always requires a fresh job.
+                    (Some(_), false)
+                        if state.health != Health::Starting && state.queue.is_empty() =>
+                    {
+                        None
+                    }
                     (Some(target), false) => match state.retry_at {
                         Some(at) if now < at => Some(at - now),
                         _ => {
@@ -654,7 +818,7 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                             state.discard_active = false;
                             break Action::Score(queued);
                         }
-                        let idle = now.saturating_duration_since(last_use);
+                        let idle = now.saturating_duration_since(state.last_use);
                         if idle >= tuning.idle {
                             state.health = Health::Idle;
                             break Action::Sleep;
@@ -692,11 +856,9 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                 backend = None;
                 cache.clear();
                 failures = 0;
-                on_demand = false;
             }
             Action::Sleep => {
                 backend = None;
-                on_demand = true;
             }
             Action::Start(target, probe) => {
                 if let Some(queued) = probe {
@@ -707,11 +869,20 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                     let checked = match cached {
                         Some((_, found)) => spawner
                             .validate_idle(&target.path, target.model, &target.worker_sha256)
-                            .map(|valid| valid.then(|| found.clone())),
+                            .map(|valid| {
+                                if valid {
+                                    found.restore(&queued.work)
+                                } else {
+                                    None
+                                }
+                            }),
                         None => Ok(None),
                     };
                     let mut state = shared.lock();
                     state.active = None;
+                    // A cache hit, expiry or rejection can finish this job.
+                    // Waiters recheck the state once this lock is released.
+                    shared.wake.notify_all();
                     if state.stop || state.generation != generation {
                         continue;
                     }
@@ -738,7 +909,6 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                     state.queue.push_front(queued);
                     state.health = Health::Starting;
                 }
-                on_demand = false;
                 identity = served(target.model);
                 let began = Instant::now();
                 let started = spawner.start(&target.path, target.model, &target.worker_sha256);
@@ -748,6 +918,10 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                 }
                 let mut state = shared.lock();
                 let current = state.generation == generation;
+                if current && started.is_err() {
+                    // Both a rejected model and a failed start drop the queue.
+                    shared.wake.notify_all();
+                }
                 let outdated = match started {
                     Ok(started) if current => {
                         // Which attempt in a row this was, after failures.
@@ -758,7 +932,7 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                         // it scores. Only an answer ends a row of failures:
                         // one that loads and then fails its first request
                         // would otherwise be started again for every job.
-                        last_use = Instant::now();
+                        state.last_use = Instant::now();
                         backend = Some(started);
                         state.health = Health::Running;
                         state.retry_at = None;
@@ -774,7 +948,6 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                     }
                     Err(StartError::Failed) => {
                         failures += 1;
-                        on_demand = true;
                         if current {
                             postpone(&mut state, tuning.wait(failures));
                         }
@@ -789,10 +962,13 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
             Action::Score(queued) => {
                 let mut outcome = None;
                 // A request older than the display deadline is not worth scoring.
-                if queued.submitted.elapsed() <= tuning.result_ttl {
+                let fresh = queued.submitted.elapsed() <= tuning.result_ttl;
+                if fresh {
                     let key = digest(&identity, &queued.work);
-                    if let Some((_, known)) = cache.iter().find(|(cached, _)| *cached == key) {
-                        outcome = Some(known.clone());
+                    if let Some((_, known)) = cache.iter().find(|(cached, _)| *cached == key)
+                        && let Some(restored) = known.restore(&queued.work)
+                    {
+                        outcome = Some(restored);
                     } else if let Some(worker) = backend.as_mut() {
                         shared.lock().scored += 1;
                         let answer = match &queued.work {
@@ -809,7 +985,7 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                         match answer {
                             Ok(Some(found)) => {
                                 failures = 0;
-                                cache.push_back((key, found.clone()));
+                                cache.push_back((key, Cached::from(&found)));
                                 while cache.len() > limits::CACHE {
                                     cache.pop_front();
                                 }
@@ -827,14 +1003,13 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                                 backend = None;
                                 cache.clear();
                                 failures += 1;
-                                on_demand = true;
                             }
                         }
                     }
-                    last_use = Instant::now();
                 }
                 let mut state = shared.lock();
-                if state.generation == generation {
+                if state.generation == generation && fresh {
+                    state.last_use = Instant::now();
                     if let Some(found) = outcome
                         && state.active == Some(queued.id)
                         && !state.discard_active
@@ -846,6 +1021,8 @@ fn run(shared: Arc<Shared>, spawner: Box<dyn Spawner>) {
                     }
                 }
                 state.active = None;
+                drop(state);
+                shared.wake.notify_all();
             }
         }
     }
@@ -884,8 +1061,8 @@ fn served(model: &Model) -> [u8; 32] {
     digest.update(model.profile.digest());
     digest.finalize().into()
 }
-/// Cache key. A digest, so the cache never holds input text. It includes the
-/// served identity: a score is never reused for another model or profile.
+/// The key binds a cached answer to the exact request, model and profile
+/// without retaining the text of the request.
 fn digest(identity: &[u8; 32], work: &Work) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(identity);
@@ -992,6 +1169,7 @@ mod tests {
         stops: Arc<AtomicU32>,
         /// Start attempts that fail before one succeeds.
         failing_starts: u32,
+        start_gate: Option<Arc<ScoreGate>>,
         reject: bool,
         delay: Duration,
         gate: Option<Arc<ScoreGate>>,
@@ -1076,6 +1254,9 @@ mod tests {
             if let Some(worker) = &self.worker {
                 check_worker(worker, worker_sha256)?;
             }
+            if let Some(gate) = &self.start_gate {
+                gate.enter().map_err(|_| StartError::Failed)?;
+            }
             let attempt = self.starts.fetch_add(1, Ordering::SeqCst);
             self.models.lock().unwrap().push(model.id);
             if self.reject {
@@ -1108,13 +1289,14 @@ mod tests {
     }
     /// Lets the wait after a failure be over, as if its time had passed.
     fn end_wait(service: &Service) {
-        service.0.lock().retry_at = Some(Instant::now());
-        service.0.wake.notify_all();
+        service.0.shared.lock().retry_at = Some(Instant::now());
+        service.0.shared.wake.notify_all();
     }
     /// How long the service waits from now before it starts a worker again.
     fn waits(service: &Service) -> Duration {
         let at = service
             .0
+            .shared
             .lock()
             .retry_at
             .expect("the service does not wait");
@@ -1142,6 +1324,109 @@ mod tests {
         while !health(service.health()) {
             assert!(Instant::now() < deadline, "health {:?}", service.health());
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn signal(service: &Service) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !service.note_input() {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+    }
+
+    fn idle_now(service: &Service) {
+        service.0.shared.lock().last_use -= service.0.shared.tuning.idle;
+        service.0.shared.wake.notify_one();
+        until(service, |health| health == Health::Idle);
+    }
+
+    #[test]
+    fn typing_wakes_an_idle_worker_without_submitting_a_job_or_starting_its_deadline() {
+        let gate = Arc::new(ScoreGate::default());
+        let script = Script {
+            start_gate: Some(gate.clone()),
+            ..Default::default()
+        };
+        let service = Service::with(
+            script.clone(),
+            Tuning {
+                idle: Duration::from_secs(5),
+                ..Tuning::default()
+            },
+        );
+        gate.release(1);
+        service.activate("model".into(), tsumugi());
+        until(&service, |health| health == Health::Running);
+        idle_now(&service);
+
+        signal(&service);
+        gate.wait_entered(2);
+        // The restart outlasts an entire scoring budget, before the conversion.
+        for _ in 0..9 {
+            std::thread::sleep(Duration::from_millis(100));
+            signal(&service);
+        }
+        assert_eq!(service.scored(), 0);
+        assert_eq!(service.health(), Health::Starting);
+        gate.release(1);
+        let id = service.submit(job("a")).unwrap();
+        assert!(matches!(wait(&service, id), Poll::Ready(_)));
+        assert_eq!(script.starts.load(Ordering::SeqCst), 2);
+        assert_eq!(service.scored(), 1);
+
+        // Even typing without a conversion postpones the next idle stop.
+        service.0.shared.lock().last_use -= Duration::from_secs(1);
+        let before = Instant::now();
+        signal(&service);
+        assert!(service.0.shared.lock().last_use >= before);
+        idle_now(&service);
+        service.deactivate();
+        assert!(!service.note_input());
+    }
+
+    #[test]
+    fn input_alone_cannot_bypass_qualification_or_retry_a_failed_worker() {
+        let script = Script {
+            failing_starts: 1,
+            ..Default::default()
+        };
+        let service = Service::with(script.clone(), tuning());
+        assert!(!service.note_input());
+        service.set_setup_required(true);
+        assert!(!service.note_input());
+        assert_eq!(script.starts.load(Ordering::SeqCst), 0);
+        service.activate("model".into(), tsumugi());
+        until(&service, |health| health == Health::Backoff);
+        assert!(!service.note_input());
+        end_wait(&service);
+        assert!(!service.note_input());
+        assert_eq!(script.starts.load(Ordering::SeqCst), 1);
+        let id = service.submit(job("a")).unwrap();
+        assert!(matches!(wait(&service, id), Poll::Ready(_)));
+    }
+
+    #[test]
+    fn only_the_last_client_releases_the_scoring_thread() {
+        for deactivate in [false, true] {
+            let script = Script::default();
+            let starts = Arc::downgrade(&script.starts);
+            let service = Service::with(script, tuning());
+            let client = service.clone();
+            service.activate("model".into(), tsumugi());
+            until(&service, |h| h == Health::Running);
+            drop(service);
+            let id = client.submit(job("a")).unwrap();
+            assert!(matches!(wait(&client, id), Poll::Ready(_)));
+            if deactivate {
+                client.deactivate();
+            }
+            drop(client);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while starts.upgrade().is_some() {
+                assert!(Instant::now() < deadline, "spawner was not released");
+                std::thread::sleep(Duration::from_millis(2));
+            }
         }
     }
 
@@ -1192,6 +1477,106 @@ mod tests {
     }
 
     #[test]
+    fn waiting_for_a_score_ends_on_completion_cancellation_or_loss_of_the_worker() {
+        use std::sync::mpsc;
+        for action in [
+            "complete",
+            "cancel",
+            "disconnect",
+            "switch",
+            "disable",
+            "crash",
+            "failed start",
+            "rejected start",
+        ] {
+            let gate = Arc::new(ScoreGate::default());
+            let starting = matches!(action, "failed start" | "rejected start");
+            let script = Script {
+                start_gate: starting.then(|| gate.clone()),
+                gate: (!starting).then(|| gate.clone()),
+                failing_starts: u32::from(action == "failed start"),
+                reject: action == "rejected start",
+                crashes: Arc::new(AtomicU32::new(u32::from(action == "crash"))),
+                ..Default::default()
+            };
+            let service = Service::with(script, tuning());
+            service.activate("model".into(), tsumugi());
+            let id = service.submit_sentence(job("waiting")).unwrap();
+            gate.wait_entered(1);
+            let (ticket, cancelled) = mpsc::sync_channel(0);
+            let (entered, starting) = mpsc::sync_channel(0);
+            let (done, finished) = mpsc::sync_channel(1);
+            let waiter = service.clone();
+            let thread = std::thread::spawn(move || {
+                entered.send(()).unwrap();
+                waiter.wait_for_score(id, Instant::now() + tuning().result_ttl, &cancelled);
+                done.send(waiter.take(id)).unwrap();
+            });
+            let limit = Duration::from_secs(5);
+            starting.recv_timeout(limit).unwrap();
+            match action {
+                "complete" | "crash" | "failed start" | "rejected start" => gate.release(1),
+                "cancel" => service.cancel(id),
+                "disconnect" => {
+                    drop(ticket);
+                    service.wake_waiters();
+                }
+                "switch" => service.activate("other".into(), tsumugi()),
+                "disable" => service.deactivate(),
+                _ => unreachable!(),
+            }
+            let result = finished.recv_timeout(limit).expect(action);
+            match action {
+                "complete" => assert!(matches!(result, Poll::Ready(_))),
+                "disconnect" => assert_eq!(result, Poll::Pending),
+                _ => assert_eq!(result, Poll::Gone),
+            }
+            gate.release(1);
+            thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn early_segment_scoring_never_displaces_jobs_or_consumes_a_result() {
+        let gate = Arc::new(ScoreGate::default());
+        let service = Service::with(
+            Script {
+                gate: Some(gate.clone()),
+                ..Default::default()
+            },
+            tuning(),
+        );
+        service.activate("model".into(), tsumugi());
+        let active = service.submit(job("active")).unwrap();
+        gate.wait_entered(1);
+        let reserved = service.reserve(job("reserved")).unwrap();
+        let queued: Vec<_> = (0..limits::QUEUE)
+            .map(|n| service.submit(job(&n.to_string())).unwrap())
+            .collect();
+        service.start_reserved(reserved);
+        assert!(queued.iter().all(|&id| service.take(id) == Poll::Pending));
+        assert_eq!(service.0.shared.lock().reserved[0].id, reserved);
+        gate.release(1 + limits::QUEUE);
+        assert!(matches!(wait(&service, active), Poll::Ready(_)));
+        for id in queued {
+            assert!(matches!(wait(&service, id), Poll::Ready(_)));
+        }
+        assert_eq!(service.take(reserved), Poll::Pending);
+        gate.release(1);
+        assert!(matches!(wait(&service, reserved), Poll::Ready(_)));
+
+        let early = service.reserve(job("early")).unwrap();
+        service.start_reserved(early);
+        gate.wait_entered(3 + limits::QUEUE);
+        gate.release(1);
+        let (_ticket, cancelled) = std::sync::mpsc::sync_channel(0);
+        service.wait_for_score(early, Instant::now() + Duration::from_secs(5), &cancelled);
+        service.start_reserved(early);
+        assert!(matches!(service.take(early), Poll::Ready(_)));
+        assert_eq!(service.take(early), Poll::Gone);
+    }
+
+    #[test]
     fn cancelled_expired_and_superseded_reservations_do_no_work() {
         let service = Service::with(Script::default(), tuning());
         service.activate("model".into(), tsumugi());
@@ -1200,7 +1585,14 @@ mod tests {
         assert_eq!(service.take(cancelled), Poll::Gone);
 
         let expired = service.reserve(job("b")).unwrap();
-        service.0.lock().reserved.front_mut().unwrap().submitted -= tuning().result_ttl;
+        service
+            .0
+            .shared
+            .lock()
+            .reserved
+            .front_mut()
+            .unwrap()
+            .submitted -= tuning().result_ttl;
         assert_eq!(service.take(expired), Poll::Gone);
 
         let oldest = service.reserve(job("c")).unwrap();
@@ -1279,7 +1671,7 @@ mod tests {
         gate.wait_entered(1);
         // Keep the first score blocked while making the queued request stale.
         let expired = service.submit(job("b")).unwrap();
-        service.0.lock().queue.front_mut().unwrap().submitted =
+        service.0.shared.lock().queue.front_mut().unwrap().submitted =
             Instant::now() - Duration::from_secs(60);
         service.cancel(running);
         assert_eq!(service.take(running), Poll::Gone);
@@ -1574,7 +1966,7 @@ mod tests {
         let cancelled = service.submit(job("b")).unwrap();
         service.cancel(cancelled);
         let expired = service.submit(job("c")).unwrap();
-        service.0.lock().queue.front_mut().unwrap().submitted -= tuning().result_ttl;
+        service.0.shared.lock().queue.front_mut().unwrap().submitted -= tuning().result_ttl;
         let last = service.submit(job("a")).unwrap();
         gate.release(2);
         assert!(matches!(wait(&service, last), Poll::Ready(_)));
@@ -1833,6 +2225,87 @@ mod tests {
             digest(&served(tsumugi()), &Work::Search(lattice("a"))),
             digest(&served(tsumugi()), &Work::Search(moved))
         );
+    }
+    #[test]
+    fn cached_paths_rebuild_spans_and_middle_dots_from_the_current_request() {
+        use crate::{SPAN_STEP, Span};
+
+        let mut request = Lattice {
+            context: "トム".into(),
+            reading: "ジョンスミスガヒャクニンデタ".into(),
+            segments: vec![
+                vec!["ジョンスミスが".into(), "ジョン・スミスが".into()],
+                vec!["百".into()],
+                vec!["人".into()],
+                vec!["出た".into(), "でた".into()],
+            ],
+            spans: vec![Span {
+                first: 1,
+                end: 3,
+                text: "100人".into(),
+            }],
+        };
+        let paths = vec![
+            Found {
+                score: -5.0,
+                text: request.shown(),
+                steps: vec![0, 0, 0, 0],
+            },
+            Found {
+                score: -1.25,
+                text: "・ジョン・スミスが100人でた".into(),
+                steps: vec![0, SPAN_STEP, 1],
+            },
+            Found {
+                score: -2.5,
+                text: "ジョン・スミスが百人出た".into(),
+                steps: vec![1, 0, 0, 0],
+            },
+        ];
+        assert!(request.valid() && request.answered_by(&paths));
+        let cached = Cached::from(&Outcome::Paths(paths.clone()));
+        // Account for every field retained after the answer is taken.
+        let Cached::Paths(saved) = &cached else {
+            panic!("no cached paths");
+        };
+        let CachedPath { score, steps, dots } = &saved[1];
+        assert_eq!(*score, -1.25);
+        assert_eq!(steps, &[0, SPAN_STEP, 1]);
+        assert_eq!(dots, &[0, "・ジョン".len()]);
+        let restore = |request| {
+            let Outcome::Paths(restored) = cached.restore(&Work::Search(request)).unwrap() else {
+                panic!("no paths");
+            };
+            restored
+        };
+        assert_eq!(restore(request.clone()), paths);
+        // Bypass the digest check to verify where the text comes from.
+        request.segments[0][0] = "アダムスミスが".into();
+        request.spans[0].text = "百名".into();
+        let restored = restore(request);
+        assert_eq!(restored[0].text, "アダムスミスが百人出た");
+        assert_eq!(restored[1].text, "・アダム・スミスが百名でた");
+    }
+    #[test]
+    fn an_idle_search_hit_restores_paths_without_starting_a_worker() {
+        let script = Script::default();
+        let service = Service::with(
+            script.clone(),
+            Tuning {
+                idle: Duration::from_millis(30),
+                ..tuning()
+            },
+        );
+        service.activate("model".into(), tsumugi());
+        let first = service.submit_search(lattice("a")).unwrap();
+        let answer = wait(&service, first);
+        assert!(matches!(answer, Poll::Found(_)));
+        until(&service, |health| health == Health::Idle);
+        let again = service.submit_search(lattice("a")).unwrap();
+        assert_eq!(wait(&service, again), answer);
+        assert_eq!(service.scored(), 1);
+        assert_eq!(script.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(service.health(), Health::Idle);
     }
     #[test]
     fn a_search_is_answered_once_and_only_with_spellings_of_its_lattice() {
