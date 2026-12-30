@@ -44,11 +44,11 @@ pub const PAGE_SIZE: usize = 9;
 // limit; recovery must stay correct when an outer limit expires first.
 /// All worker calls made for one key, selection, restore or acknowledgement.
 pub const WORKER_KEY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(400);
-/// All worker calls in one engine turn, including a session open or close,
-/// settings, history sync and administration. Input has a shorter limit.
+/// Worker calls for session open or close, settings and administration.
+/// Input has a shorter limit. Only background history sync can take longer.
 pub const WORKER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
 /// A request the engine has not started by now is refused unprocessed. It may
-/// have queued behind one turn bounded by `WORKER_TIMEOUT`.
+/// still expire during background history sync or a worker replacement.
 pub const QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1100);
 /// How long a connection waits for the engine to answer its request.
 pub const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1750);
@@ -158,13 +158,16 @@ impl SpecialKey {
 }
 
 impl CandidatePage {
+    /// Include the final poll just beyond the 700 ms score lifetime.
+    pub const REFINEMENT_POLLS: u8 = 24;
+
     /// A live preview uses one delayed poll. Model scoring uses a bounded
     /// series of polls and can only start after explicit conversion.
     pub fn poll_interval_ms(&self) -> Option<u32> {
         if self.live_delay_ms != 0 {
             Some(self.live_delay_ms)
         } else {
-            self.refinement_pending.then_some(60)
+            self.refinement_pending.then_some(30)
         }
     }
 

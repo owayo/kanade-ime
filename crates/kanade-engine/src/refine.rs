@@ -202,7 +202,7 @@ impl<C: ConversionEngine> Engine<C> {
             None
         };
         self.refine_segment(session, reply, &context, pending.is_some());
-        let (Some(pending), Some(llm), Some(page)) =
+        let (Some(mut pending), Some(llm), Some(page)) =
             (pending, self.llm.as_deref(), &mut reply.candidates)
         else {
             return;
@@ -228,6 +228,7 @@ impl<C: ConversionEngine> Engine<C> {
                 }
             }
         }
+        pending.segment = session.refinement.as_ref().map(|refinement| refinement.job);
         session.sentence = Some(pending);
         page.refinement_pending = true;
     }

@@ -833,6 +833,8 @@ impl<C: ConversionEngine> Engine<C> {
                 && snapshot.consumed
                 && !snapshot.preedit.segments.is_empty()
                 && self.suggestions_enabled(session)
+                // Only Mozc knows how many characters a romaji key produced.
+                && suggestions::within_limit(&snapshot.preedit)
             {
                 mozc_choices(snapshot, self.input.suggestions.size.clamp(1, 9) as usize)
             } else {

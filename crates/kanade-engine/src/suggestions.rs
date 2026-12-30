@@ -1,6 +1,49 @@
 // SPDX-License-Identifier: MIT
 use super::*;
 
+const MAX_READING_CHARS: usize = 20;
+
+fn reading_chars(preedit: &Preedit) -> impl Iterator<Item = char> {
+    preedit.segments.iter().flat_map(|s| s.reading.chars())
+}
+
+pub(super) fn within_limit(preedit: &Preedit) -> bool {
+    reading_chars(preedit).nth(MAX_READING_CHARS).is_none()
+}
+
+pub(super) fn request_for_key(snapshot: &Snapshot, key: &Key) -> bool {
+    let mut chars = reading_chars(&snapshot.preedit);
+    if key.text.is_empty() {
+        let deleting = matches!(key.special(), SpecialKey::Backspace | SpecialKey::Delete);
+        return chars
+            .nth(MAX_READING_CHARS + usize::from(deleting))
+            .is_none();
+    }
+    // Continued typing has already submitted the conversion, so the new
+    // reading starts empty regardless of the length of the previous one.
+    if snapshot.converting || chars.nth(MAX_READING_CHARS - 1).is_none() {
+        return true;
+    }
+    // Pending romaji just before the caret may collapse into one kana, even
+    // in the middle of the reading. Use the same bound as Mozc::restore_reading.
+    let mut offset = 0;
+    let mut pending = 0;
+    for (i, ch) in reading_chars(&snapshot.preedit).enumerate() {
+        offset += ch.len_utf16() as u32;
+        if offset <= snapshot.preedit.cursor_utf16 {
+            pending = if ('ａ'..='ｚ').contains(&ch) {
+                pending + 1
+            } else {
+                0
+            };
+        }
+        if pending > 8 || i + 1 - pending >= MAX_READING_CHARS {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) enum Action {
     Highlight(usize),
     Dismiss,
