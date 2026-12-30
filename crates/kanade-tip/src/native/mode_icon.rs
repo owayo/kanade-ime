@@ -9,12 +9,7 @@
 use super::*;
 use windows::{
     Win32::{
-        Graphics::{
-            Direct2D::{Common::*, *},
-            DirectWrite::*,
-            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
-            Gdi::*,
-        },
+        Graphics::{DirectWrite::*, Gdi::*},
         System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
         UI::{
             Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
@@ -284,7 +279,7 @@ impl Palette {
     }
 }
 
-/// A square memory bitmap that GDI and Direct2D draw into.
+/// A square top-down bitmap for reading a glyph from a GDI device context.
 struct Canvas {
     dc: Dc,
     _bitmap: Object,
@@ -340,61 +335,35 @@ fn canvas_side(em: i32) -> i32 {
     em.max(4) * 3
 }
 
-/// Draws glyphs as the taskbar draws its own text: with DirectWrite, in the
-/// regular weight and with grey-scale smoothing. The regular weight has the
-/// thin strokes of the text beside the icon; a heavier one closes the
-/// counters of あ at this size. Starting Direct2D is the slow part of an
-/// icon, so one pen measures and draws it.
+/// Keeping DirectWrite on a memory DC avoids initializing Direct2D and
+/// Direct3D in every host that asks the language bar for an icon.
 struct Pen {
-    factory: ID2D1Factory,
     fonts: IDWriteFactory,
+    interop: IDWriteGdiInterop,
+    params: IDWriteRenderingParams,
 }
 
 impl Pen {
     fn new() -> Result<Self> {
         unsafe {
+            let fonts: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             Ok(Self {
-                factory: D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?,
-                fonts: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
+                interop: fonts.GetGdiInterop()?,
+                params: fonts.CreateRenderingParams()?,
+                fonts,
             })
         }
     }
 
-    /// How much of each pixel the glyph of `text` covers.
     fn draw(&self, text: &str, em: i32, ink: Ink) -> Result<Mask> {
         let side = canvas_side(em);
-        let canvas = Canvas::new(side)?;
-        let (paper, pen) = match ink {
-            Ink::Light => (0.0, 1.0),
-            Ink::Dark => (1.0, 0.0),
+        let x = em as f32;
+        let y = x / 2.0;
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let (paper, colour) = match ink {
+            Ink::Light => (BLACKNESS, COLORREF(0x00ff_ffff)),
+            Ink::Dark => (WHITENESS, COLORREF(0)),
         };
-        let grey = |level: f32| D2D1_COLOR_F {
-            r: level,
-            g: level,
-            b: level,
-            a: 1.0,
-        };
-        self.paint(&canvas, text, em, &grey(paper), &grey(pen))?;
-        let coverage: Vec<u8> = canvas
-            .levels()
-            .into_iter()
-            .map(|level| match ink {
-                Ink::Light => level,
-                Ink::Dark => 255 - level,
-            })
-            .collect();
-        Mask::crop(side as usize, &coverage).ok_or_else(failure)
-    }
-
-    fn paint(
-        &self,
-        canvas: &Canvas,
-        text: &str,
-        em: i32,
-        paper: &D2D1_COLOR_F,
-        pen: &D2D1_COLOR_F,
-    ) -> Result<()> {
-        let side = canvas.side;
         unsafe {
             let format = self.fonts.CreateTextFormat(
                 w!("Yu Gothic UI"),
@@ -406,50 +375,118 @@ impl Pen {
                 w!("ja-JP"),
             )?;
             format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            // Drawn in memory: no window and no graphics device of the host.
-            let target = self
-                .factory
-                .CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
-                    r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                    ..Default::default()
-                })?;
-            let area = RECT {
-                left: 0,
-                top: 0,
-                right: side,
-                bottom: side,
-            };
-            target.BindDC(canvas.dc.0, &area)?;
-            let brush = target.CreateSolidColorBrush(pen, None)?;
-            target.BeginDraw();
-            target.Clear(Some(paper));
-            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            let units: Vec<u16> = text.encode_utf16().collect();
-            target.DrawText(
-                &units,
-                &format,
-                &D2D_RECT_F {
-                    left: em as f32,
-                    top: em as f32 / 2.0,
-                    right: side as f32,
-                    bottom: side as f32,
-                },
-                &brush,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-            target.EndDraw(None, None)
+            let layout =
+                self.fonts
+                    .CreateTextLayout(&units, &format, side as f32 - x, side as f32 - y)?;
+            let target: IDWriteBitmapRenderTarget1 = self
+                .interop
+                .CreateBitmapRenderTarget(None, side as u32, side as u32)?
+                .cast()?;
+            // The icon is already sized in physical pixels.
+            target.SetPixelsPerDip(1.0)?;
+            target.SetTextAntialiasMode(DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE)?;
+            let dc = target.GetMemoryDC();
+            PatBlt(dc, 0, 0, side, side, paper).ok()?;
+            let renderer: IDWriteTextRenderer = GlyphRenderer {
+                target: target.clone(),
+                params: self.params.clone(),
+                colour,
+            }
+            .into();
+            layout.Draw(None, &renderer, x, y)?;
+            // Read into the same top-down DIB as the GDI fallback, without
+            // depending on the layout of DirectWrite's own bitmap.
+            let canvas = Canvas::new(side)?;
+            BitBlt(canvas.dc.0, 0, 0, side, side, Some(dc), 0, 0, SRCCOPY)?;
+            let mut coverage = canvas.levels();
+            if ink == Ink::Dark {
+                for level in &mut coverage {
+                    *level = 255 - *level;
+                }
+            }
+            Mask::crop(side as usize, &coverage).ok_or_else(failure)
         }
     }
 }
 
-/// Draws `text` with GDI, white on black. A host in which Direct2D cannot
+/// DirectWrite lays out the glyph (including font fallback) and calls back
+/// with the baseline and measuring mode for the bitmap target.
+#[implement(IDWriteTextRenderer)]
+struct GlyphRenderer {
+    target: IDWriteBitmapRenderTarget1,
+    params: IDWriteRenderingParams,
+    colour: COLORREF,
+}
+
+impl IDWritePixelSnapping_Impl for GlyphRenderer_Impl {
+    fn IsPixelSnappingDisabled(&self, _: *const c_void) -> Result<BOOL> {
+        Ok(false.into())
+    }
+
+    fn GetCurrentTransform(&self, _: *const c_void, transform: *mut DWRITE_MATRIX) -> Result<()> {
+        unsafe { self.target.GetCurrentTransform(transform) }
+    }
+
+    fn GetPixelsPerDip(&self, _: *const c_void) -> Result<f32> {
+        Ok(unsafe { self.target.GetPixelsPerDip() })
+    }
+}
+
+impl IDWriteTextRenderer_Impl for GlyphRenderer_Impl {
+    fn DrawGlyphRun(
+        &self,
+        _: *const c_void,
+        x: f32,
+        y: f32,
+        mode: DWRITE_MEASURING_MODE,
+        run: *const DWRITE_GLYPH_RUN,
+        _: *const DWRITE_GLYPH_RUN_DESCRIPTION,
+        _: Ref<IUnknown>,
+    ) -> Result<()> {
+        unsafe {
+            self.target
+                .DrawGlyphRun(x, y, mode, run, &self.params, self.colour, None)
+        }
+    }
+
+    // The mode glyph has no decorations or inline objects.
+    fn DrawUnderline(
+        &self,
+        _: *const c_void,
+        _: f32,
+        _: f32,
+        _: *const DWRITE_UNDERLINE,
+        _: Ref<IUnknown>,
+    ) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn DrawStrikethrough(
+        &self,
+        _: *const c_void,
+        _: f32,
+        _: f32,
+        _: *const DWRITE_STRIKETHROUGH,
+        _: Ref<IUnknown>,
+    ) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn DrawInlineObject(
+        &self,
+        _: *const c_void,
+        _: f32,
+        _: f32,
+        _: Ref<IDWriteInlineObject>,
+        _: BOOL,
+        _: BOOL,
+        _: Ref<IUnknown>,
+    ) -> Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+}
+
+/// Draws `text` with GDI, white on black. A host in which DirectWrite cannot
 /// draw still gets its icon, with harder edges.
 fn plain(text: &str, em: i32) -> Result<Mask> {
     let side = canvas_side(em);
@@ -507,8 +544,8 @@ fn em_for(pen: Option<&Pen>, size: i32, ink: Ink) -> Result<i32> {
 }
 
 /// The picture of one mode: a square of `size` pixels, each blue, green, red
-/// and straight alpha. Drawing it takes tens of milliseconds, making an icon
-/// of it does not, so the button keeps the pictures it has drawn.
+/// and straight alpha. The button keeps each picture so it can return a
+/// fresh icon without laying out and drawing the glyph again.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct Drawing {
     size: i32,
@@ -572,6 +609,147 @@ fn icon(size: i32, pixels: &[u8]) -> Result<HICON> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::{
+        Direct2D::{Common::*, *},
+        Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+    };
+
+    // Direct2D is used only as the reference for the comparison below.
+    struct ReferencePen {
+        factory: ID2D1Factory,
+        fonts: IDWriteFactory,
+    }
+
+    impl ReferencePen {
+        fn new() -> Result<Self> {
+            unsafe {
+                Ok(Self {
+                    factory: D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?,
+                    fonts: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
+                })
+            }
+        }
+
+        /// How much of each pixel the glyph of `text` covers.
+        fn draw(&self, text: &str, em: i32, ink: Ink) -> Result<Mask> {
+            let side = canvas_side(em);
+            let canvas = Canvas::new(side)?;
+            let (paper, pen) = match ink {
+                Ink::Light => (0.0, 1.0),
+                Ink::Dark => (1.0, 0.0),
+            };
+            let grey = |level: f32| D2D1_COLOR_F {
+                r: level,
+                g: level,
+                b: level,
+                a: 1.0,
+            };
+            self.paint(&canvas, text, em, &grey(paper), &grey(pen))?;
+            let coverage: Vec<u8> = canvas
+                .levels()
+                .into_iter()
+                .map(|level| match ink {
+                    Ink::Light => level,
+                    Ink::Dark => 255 - level,
+                })
+                .collect();
+            Mask::crop(side as usize, &coverage).ok_or_else(failure)
+        }
+
+        fn paint(
+            &self,
+            canvas: &Canvas,
+            text: &str,
+            em: i32,
+            paper: &D2D1_COLOR_F,
+            pen: &D2D1_COLOR_F,
+        ) -> Result<()> {
+            let side = canvas.side;
+            unsafe {
+                let format = self.fonts.CreateTextFormat(
+                    w!("Yu Gothic UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    em as f32,
+                    w!("ja-JP"),
+                )?;
+                format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                // Drawn in memory: no window and no graphics device of the host.
+                let target = self
+                    .factory
+                    .CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
+                        r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                        },
+                        dpiX: 96.0,
+                        dpiY: 96.0,
+                        ..Default::default()
+                    })?;
+                let area = RECT {
+                    left: 0,
+                    top: 0,
+                    right: side,
+                    bottom: side,
+                };
+                target.BindDC(canvas.dc.0, &area)?;
+                let brush = target.CreateSolidColorBrush(pen, None)?;
+                target.BeginDraw();
+                target.Clear(Some(paper));
+                target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                let units: Vec<u16> = text.encode_utf16().collect();
+                target.DrawText(
+                    &units,
+                    &format,
+                    &D2D_RECT_F {
+                        left: em as f32,
+                        top: em as f32 / 2.0,
+                        right: side as f32,
+                        bottom: side as f32,
+                    },
+                    &brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                target.EndDraw(None, None)
+            }
+        }
+    }
+
+    #[test]
+    fn mode_icon_alpha_matches_the_direct2d_reference() -> Result<()> {
+        // Render the original on this machine: fonts and smoothing can differ
+        // across Windows versions and displays.
+        let reference = ReferencePen::new()?;
+        for size in [16, 20, 24, 28, 32, 36, 40, 48, 56, 64] {
+            for palette in [Palette::ON_LIGHT, Palette::ON_DARK] {
+                let ink = palette.ink();
+                let probe = reference.draw("あ", size, ink)?;
+                let target = (size * 4 + 2) / 5;
+                let em = (size * target / probe.height as i32).clamp(6, size * 2);
+                for glyph in ["あ", "A"] {
+                    let mask = reference.draw(glyph, em, ink)?;
+                    let expected = compose(&mask, size as usize, palette);
+                    let actual = Drawing::new(glyph, size, palette)?;
+                    assert_eq!(actual.pixels.len(), expected.len());
+                    let difference = actual
+                        .pixels
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(expected.as_chunks::<4>().0)
+                        .map(|([_, _, _, a], [_, _, _, b])| a.abs_diff(*b))
+                        .max()
+                        .ok_or_else(failure)?;
+                    assert!(difference <= 2, "{glyph} {size} {ink:?}: {difference}");
+                }
+            }
+        }
+        Ok(())
+    }
 
     struct Icon(HICON);
     impl Drop for Icon {
@@ -689,7 +867,7 @@ mod tests {
             assert!((10..=16).contains(&kana.height), "{}", kana.height);
             assert_ne!(kana, letter);
         }
-        // Without Direct2D the glyph keeps its size and gets harder edges.
+        // Without DirectWrite the glyph keeps its size and gets harder edges.
         let smoothed = rasterize(Some(&pen), "あ", 14, Ink::Light)?;
         let fallback = rasterize(None, "あ", 14, Ink::Light)?;
         assert_eq!(smoothed, pen.draw("あ", 14, Ink::Light)?);
