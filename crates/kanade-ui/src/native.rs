@@ -634,6 +634,8 @@ impl Settings {
             return;
         }
         self.page = page;
+        #[cfg(windows)]
+        self.refresh_default_input(cx);
         if self.settings_loaded {
             self.status.clear();
         }
@@ -1119,7 +1121,7 @@ fn show_settings(cx: &mut App) {
                         );
                         if active {
                             #[cfg(windows)]
-                            this.update_default_input(false, cx);
+                            this.refresh_default_input(cx);
                             if this.page == SettingsPage::Conversion {
                                 this.monitor_models(cx);
                             }
@@ -1128,7 +1130,7 @@ fn show_settings(cx: &mut App) {
                     .detach();
                     let mut state = Settings::new(cx);
                     #[cfg(windows)]
-                    state.update_default_input(false, cx);
+                    state.refresh_default_input(cx);
                     window.focus(&state.navigation_focus, cx);
                     state.refresh(cx);
                     state.monitor_models(cx);
