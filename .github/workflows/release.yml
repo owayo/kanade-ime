@@ -3,9 +3,9 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: Installer distribution channel
+        description: Release channel (model-only syncs the latest stable Tsumugi without a new release)
         type: choice
-        options: [stable, preview]
+        options: [stable, preview, model-only]
         default: stable
       macos_package:
         description: Stable macOS installer (pkg is unnotarized, dmg requires Developer ID and notarization)
@@ -110,7 +110,7 @@ jobs:
           # A copy attached to an earlier release for builds is no longer needed.
           python3 .github/scripts/release-assets.py prune --tag "$TAG" --repo "$GITHUB_REPOSITORY"
   prepare-release:
-    if: inputs.channel != 'preview'
+    if: inputs.channel == 'stable'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -427,9 +427,63 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/release-assets.py prune --tag "$TAG" --repo "$GITHUB_REPOSITORY"
+  publish-tsumugi:
+    needs: [prepare-release, release]
+    if: >-
+      !cancelled() && github.repository == 'owayo/kanade-ime' && github.ref == 'refs/heads/main' &&
+      ((inputs.channel == 'stable' && needs.release.result == 'success' && !inputs.dry_run) ||
+       inputs.channel == 'model-only')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Stage only the verified model and its public documentation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_TAG: ${{ needs.prepare-release.outputs.tag }}
+          RESUME_TAG: ${{ inputs.resume_tag }}
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          set -euo pipefail
+          if [[ "$CHANNEL" == model-only && -n "$RESUME_TAG" ]]; then
+            echo '::error::model-only always uses the latest stable release. Leave resume_tag empty.'
+            exit 1
+          fi
+          if [[ "$CHANNEL" == stable ]]; then test -n "$EXPECTED_TAG"; fi
+          python3 .github/scripts/publish_tsumugi.py --expected-tag "$EXPECTED_TAG" --output hub-files
+      - name: Sync the release model to Hugging Face
+        if: ${{ !inputs.dry_run }}
+        uses: huggingface/hub-sync@0a256d5f9129c1073dcd6ed93daf1a501cf98462 # v0.4.0
+        with:
+          github_repo_id: ${{ github.repository }}
+          huggingface_repo_id: owayo/Tsumugi
+          repo_type: model
+          trusted_publishing: true
+          hf_version: '2.5.0'
+          subdirectory: hub-files
+          delete_removed: false
+          include: |
+            README.md
+            LICENSE
+            NOTICE.md
+            SHA256SUMS
+            tsumugi.gguf
+      - name: Verify the published files
+        if: ${{ !inputs.dry_run }}
+        run: |
+          for delay in 0 5 15 30; do
+            sleep "$delay"
+            if python3 .github/scripts/publish_tsumugi.py --output hub-files --check-hub; then exit 0; fi
+          done
+          exit 1
   release-summary:
     if: ${{ !cancelled() }}
-    needs: [prepare-release, build, test-pkg, release, preview]
+    needs: [prepare-release, build, test-pkg, release, preview, publish-tsumugi]
     runs-on: ubuntu-latest
     steps:
       - name: Summarize results
@@ -440,6 +494,7 @@ jobs:
           TEST_PKG: ${{ needs.test-pkg.result }}
           RELEASE: ${{ needs.release.result }}
           DRY_RUN: ${{ inputs.dry_run }}
+          HUB: ${{ needs.publish-tsumugi.result }}
           PREVIEW: ${{ needs.preview.result }}
         run: |
           {
@@ -451,5 +506,5 @@ jobs:
             echo "Release: $RELEASE"
             echo "Preview: $PREVIEW"
             echo 'Platforms: Windows x64; macOS Apple Silicon'
-            echo 'Distribution: GitHub Releases only'
+            echo "Tsumugi on [Hugging Face](https://huggingface.co/owayo/Tsumugi) — $HUB"
           } >> "$GITHUB_STEP_SUMMARY"
