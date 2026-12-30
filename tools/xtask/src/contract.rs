@@ -22,6 +22,7 @@ const ENGINE: &[&str] = &[
 const OTHER_ENGINE_TESTS: &[&str] = &[
     "candidate_navigation",
     "installed_windows_model",
+    "live_model",
     "llm_socket",
     "refine",
     "windows_inference",

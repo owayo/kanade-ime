@@ -116,6 +116,8 @@ Select Kanade in a text field, type `kurumaninorimasu`, press `Space` and confir
 
 Live conversion is off by default. Enable it under 入力・変換 → ライブ変換 to see a provisional conversion after three hiragana and a 300 ms pause. Continue typing to extend the reading, or press `Enter` to confirm. You can change both the minimum length and the delay.
 
+With both live conversion and local AI enabled, Tsumugi checks the provisional spelling before you press `Space`. For example, 車に載ります may change to 車に乗ります. `Enter` commits the spelling you see at that moment.
+
 You can choose a candidate while AI 評価中… is visible. AI 評価済み means scoring finished, even if the order stayed the same. If scoring fails or times out, the regular candidates remain available. If you see AI は設定が必要, open 入力・変換 to check what needs attention.
 
 When you choose and confirm a lower-ranked candidate, Kanade prioritizes it next time. Your latest choice comes first, followed by other choices in order of frequency. Accepting the first candidate with `Enter`, cancelling, or failing to commit an edit does not increase the count.

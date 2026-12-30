@@ -407,7 +407,8 @@ pub struct CandidateItem {
 /// Version 4 peers can display suggestions during composition. Until the user navigates,
 /// suggestion_selected is false and selected does not identify a highlighted item.
 /// Version 5: live_delay_ms schedules one preview poll after typing stops.
-/// A page without items carries only this timer and opens no candidate window.
+/// Version 9: the live edit may return an empty page with refinement_pending
+/// for a second marked-text edit. A page without items never opens a window.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CandidatePage {

@@ -113,6 +113,8 @@ The worker has a cleared environment and private pipes. On Unix its frame channe
 
 ## Candidate updates
 
+When live conversion and local AI are both on, protocol 9 peers can score a sentence before Space. The first live edit carries a pending page without candidate rows. Its acknowledgement starts the search. A changed spelling updates only the marked text. No segment job is reserved while the list is closed. Enter commits the visible spelling. Editing cancels any pending search and resumes from the original reading. [Live conversion decision](adr/0027-live-refinement.md)
+
 The additions to `proto/kanade.proto` are `CandidatePoll`, `CandidateUpdate` and `CandidatePage.refinement_pending`.
 
 1. A key reply sets `refinement_pending` when evaluation was queued or reserved for its page.

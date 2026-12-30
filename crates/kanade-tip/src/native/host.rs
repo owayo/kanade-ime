@@ -1534,6 +1534,8 @@ enum Reply {
     LiveTimer,
     ModelTimer,
     LivePreview,
+    LiveScoring,
+    LiveScored,
     ModelPreview,
     ModelPreviewWithoutAck,
     Select,
@@ -1692,7 +1694,10 @@ fn reply_to_policy(
             let Some(ipc::request::Body::Poll(poll)) = request.body else {
                 return Err(std::io::Error::other("expected candidate poll"));
             };
-            assert_eq!(poll.candidate_revision, 1);
+            assert_eq!(
+                poll.candidate_revision,
+                if step == Reply::LiveScored { 2 } else { 1 }
+            );
             ipc::send(
                 &mut pipe,
                 &ipc::Response {
@@ -1707,10 +1712,17 @@ fn reply_to_policy(
         }
         seq += 1;
         let model_preview = matches!(step, Reply::ModelPreview | Reply::ModelPreviewWithoutAck);
-        let preview = step == Reply::LivePreview || model_preview;
+        let live_preview = matches!(
+            step,
+            Reply::LivePreview | Reply::LiveScoring | Reply::LiveScored
+        );
+        let preview = live_preview || model_preview;
         let key = match request.body {
             Some(ipc::request::Body::Poll(poll)) if preview => {
-                assert_eq!(poll.candidate_revision, 1);
+                assert_eq!(
+                    poll.candidate_revision,
+                    if step == Reply::LiveScored { 2 } else { 1 }
+                );
                 let (Some(mut next), Some(event_seq)) = (poll.revision, poll.preview_event_seq)
                 else {
                     return Err(std::io::Error::other("missing preview identity"));
@@ -1829,6 +1841,7 @@ fn reply_to_policy(
             );
         }
         let composing = model_preview
+            || live_preview
             || matches!(
                 step,
                 Reply::Compose
@@ -1843,17 +1856,18 @@ fn reply_to_policy(
                     | Reply::Suggestion
                     | Reply::LiveTimer
                     | Reply::ModelTimer
-                    | Reply::LivePreview
             );
         let (reading, surface, width) = if step == Reply::LiveTimer {
             ("かんじ", "かんじ", 3)
+        } else if step == Reply::LiveScoring {
+            ("かんじ", "感じ", 2)
         } else if step == Reply::ModelTimer {
             ("じ", "時", 1)
         } else if model_preview {
             ("じ", "字", 1)
         } else if matches!(
             step,
-            Reply::Converted | Reply::ConvertedWithoutAck | Reply::LivePreview
+            Reply::Converted | Reply::ConvertedWithoutAck | Reply::LivePreview | Reply::LiveScored
         ) {
             ("かんじ", "漢字", 2)
         } else {
@@ -1919,6 +1933,12 @@ fn reply_to_policy(
                         Some(ipc::CandidatePage {
                             candidate_revision: 1,
                             live_delay_ms: 100,
+                            ..Default::default()
+                        })
+                    } else if step == Reply::LiveScoring {
+                        Some(ipc::CandidatePage {
+                            candidate_revision: 2,
+                            refinement_pending: true,
                             ..Default::default()
                         })
                     } else if model_preview
@@ -3801,10 +3821,15 @@ fn dispatch_live_timer(host: &Host) {
     // the store even for IsEmpty or GetText on the owned mark. Count Kanade's
     // context requests independently of how TSF satisfies a range query.
     let reads = PRECEDING_REQUESTS.get();
+    dispatch_timers_while(|| shared.page.borrow().live_delay_ms != 0);
+    assert_eq!(shared.page.borrow().live_delay_ms, 0);
+    assert_eq!(PRECEDING_REQUESTS.get(), reads);
+    assert!(!shared.observed.borrow().surrounding_available);
+}
+
+fn dispatch_timers_while(pending: impl Fn() -> bool) {
     let start = std::time::Instant::now();
-    while shared.page.borrow().live_delay_ms != 0
-        && start.elapsed() < std::time::Duration::from_secs(1)
-    {
+    while pending() && start.elapsed() < std::time::Duration::from_secs(1) {
         let mut message = MSG::default();
         if unsafe { PeekMessageW(&mut message, None, WM_TIMER, WM_TIMER, PM_REMOVE) }.as_bool() {
             unsafe { DispatchMessageW(&message) };
@@ -3812,9 +3837,6 @@ fn dispatch_live_timer(host: &Host) {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
-    assert_eq!(shared.page.borrow().live_delay_ms, 0);
-    assert_eq!(PRECEDING_REQUESTS.get(), reads);
-    assert!(!shared.observed.borrow().surrounding_available);
 }
 
 // Replace one UTF-16 unit without ending the composition.
@@ -4288,6 +4310,59 @@ fn live_timer_preserves_the_hosts_replacement() -> Result<()> {
         assert!(shared.client.borrow().is_none());
         finish(server)
     })
+}
+
+#[test]
+fn scoring_after_live_timer_updates_only_the_owned_mark_without_opening_a_list() -> Result<()> {
+    for private in [false, true] {
+        with_host(|host| unsafe {
+            let manager: ITfThreadMgr =
+                CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+            manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+            let shared = &host.tip.shared;
+            shared.manager.replace(Some(manager));
+            let server = serve(if private {
+                &[Reply::LiveTimer, Reply::LiveScoring]
+            } else {
+                &[
+                    Reply::LiveTimer,
+                    Reply::LiveScoring,
+                    Reply::LiveScored,
+                    Reply::CommitConverted,
+                ]
+            })?;
+            press(&host.tip, &host.context, starter()?)?;
+            let mark = shared.composition.borrow().clone().ok_or_else(failure)?;
+            dispatch_live_timer(host);
+            assert_eq!(
+                String::from_utf16_lossy(&host.store.text.borrow()),
+                "AB感じ"
+            );
+            assert!(shared.page.borrow().refinement_pending);
+            assert!(shared.ui_element.borrow().is_none());
+            if private {
+                host.store.set_scope(IS_PRIVATE);
+            }
+            let reads = PRECEDING_REQUESTS.get();
+            dispatch_timers_while(|| shared.page.borrow().refinement_pending);
+            assert!(!shared.page.borrow().refinement_pending);
+            assert_eq!(PRECEDING_REQUESTS.get(), reads);
+            assert!(shared.ui_element.borrow().is_none());
+            assert!(shared.composition.borrow().as_ref() == Some(&mark));
+            assert_eq!(host.store.ends.get(), 0);
+            assert_eq!(
+                String::from_utf16_lossy(&host.store.text.borrow()),
+                if private { "AB感じ" } else { "AB漢字" }
+            );
+            if !private {
+                press(&host.tip, &host.context, 0x0d)?;
+                assert_eq!(host.store.ends.get(), 1);
+            }
+            shared.client.borrow_mut().take();
+            finish(server)
+        })?;
+    }
+    Ok(())
 }
 
 #[test]

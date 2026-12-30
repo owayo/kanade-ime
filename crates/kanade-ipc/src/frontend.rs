@@ -550,7 +550,7 @@ impl<T: Transport> Client<T> {
                 && reply.revision.is_some_and(|r| {
                     Some(r.composition) == self.revision.composition.checked_add(1)
                 })
-                && valid_preview(&reply, current) =>
+                && valid_preview(&reply, current, self.version) =>
             {
                 self.event_seq = reply.event_seq;
                 if !document.is_some_and(|doc| self.accept(&reply, reply.event_seq, doc)) {
@@ -1000,17 +1000,31 @@ fn bounded_reply(reply: &KeyReply) -> bool {
     })
 }
 
-/// Live conversion retires suggestions and leaves the caret at the end.
-/// A model preview instead replaces an existing conversion page.
-fn valid_preview(reply: &KeyReply, current: &CandidatePage) -> bool {
-    if current.live_delay_ms == 0 {
+/// Both live edits retire suggestions and leave the caret at the end.
+fn valid_preview(reply: &KeyReply, current: &CandidatePage, version: u32) -> bool {
+    if current.live_delay_ms == 0 && !current.items.is_empty() {
         return reply.candidates.as_ref().is_some_and(|p| {
             !p.suggestion
                 && p.poll_interval_ms().is_none()
                 && p.candidate_revision > current.candidate_revision
         });
     }
-    reply.candidates.is_none()
+    // Only the first live edit can arm another timer. It has no rows or handles.
+    let valid_page = match &reply.candidates {
+        None => current.live_delay_ms != 0 || version >= LIVE_REFINEMENT_VERSION,
+        Some(next) => {
+            version >= LIVE_REFINEMENT_VERSION
+                && current.live_delay_ms != 0
+                && next.candidate_revision > current.candidate_revision
+                && next
+                    == &CandidatePage {
+                        candidate_revision: next.candidate_revision,
+                        refinement_pending: true,
+                        ..Default::default()
+                    }
+        }
+    };
+    valid_page
         && reply.consumed
         && reply.key_policy.is_some_and(|p| p.composing)
         && reply.preedit.as_ref().is_some_and(|p| {

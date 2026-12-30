@@ -26,7 +26,9 @@ pub mod unix;
 pub mod windows;
 
 /// The newest version supported by this peer.
-pub const CURRENT_VERSION: u32 = SELECT_PRIVACY_VERSION;
+pub const CURRENT_VERSION: u32 = LIVE_REFINEMENT_VERSION;
+/// A live preview can request a second, hidden round of sentence polling.
+pub const LIVE_REFINEMENT_VERSION: u32 = 9;
 pub const SELECT_PRIVACY_VERSION: u32 = 8;
 pub const CONVERSION_KEYS_VERSION: u32 = 7;
 pub const RESTORE_CURSOR_VERSION: u32 = 6;
@@ -164,8 +166,8 @@ impl CandidatePage {
     /// Include the final poll just beyond the 700 ms score lifetime.
     pub const REFINEMENT_POLLS: u8 = 24;
 
-    /// A live preview uses one delayed poll. Model scoring uses a bounded
-    /// series of polls and can only start after explicit conversion.
+    /// One delayed poll starts live conversion. The returned page can arm
+    /// bounded model polling even while the candidate list stays hidden.
     pub fn poll_interval_ms(&self) -> Option<u32> {
         if self.live_delay_ms != 0 {
             Some(self.live_delay_ms)

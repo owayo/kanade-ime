@@ -60,6 +60,9 @@ impl<C: ConversionEngine> Engine<C> {
                 || (input.special() == SpecialKey::Henkan && input.modifiers == 0));
         if open_live {
             session.live = live::State::Idle;
+            if session.snapshot.synthetic_preview {
+                return self.open_live_sentence(session, key.event_seq);
+            }
         } else if let Some((snapshot, automatic)) =
             self.preview_or_suggestion(session, input, same_context, passed)?
         {
@@ -132,7 +135,13 @@ impl<C: ConversionEngine> Engine<C> {
             && !snapshot.synthetic_preview
             && snapshot.commit.is_none();
         let mut reply = self.reply(session, key.event_seq, snapshot, session.automatic)?;
-        live::schedule(&self.settings, session, input, &mut reply);
+        live::schedule(
+            &self.settings,
+            session,
+            input,
+            context.surrounding_available,
+            &mut reply,
+        );
         if refinable {
             self.schedule_refinement(session, &mut reply, was_converting);
         }

@@ -322,8 +322,13 @@ impl ConversionEngine for Backend {
         self.calls.lock().unwrap().submits += 1;
         Ok(self.commit())
     }
-    fn reset(&mut self, _: SessionId) -> Result<()> {
-        self.clear();
+    fn reset(&mut self, id: SessionId) -> Result<()> {
+        // Resegmenting a search window must leave the editor's session intact.
+        if id == SessionId::scripted(2) {
+            self.probe.as_mut().unwrap().clear();
+        } else {
+            self.clear();
+        }
         Ok(())
     }
     fn undo_learning(&mut self, _: SessionId) -> Result<()> {
@@ -2448,6 +2453,200 @@ fn a_window_at_the_beginning_of_a_field_is_searched_from_its_first_segment() {
     let initial = f.convert("こうえんをきく");
     f.llm.want(&["講演を聞く", "効く"]);
     assert_eq!(previewed(&mut f, &initial).as_deref(), Some("公園を効く"));
+}
+
+fn live_fixture() -> Fixture {
+    let mut f = fixture(Config {
+        live_conversion: true,
+        live_delay_ms: 100,
+        punctuation_commit: true,
+        ..settings(true)
+    });
+    f.engine.set_preview(SEARCHED);
+    f.context.preceding_text.clear();
+    f.llm.find(&[(&[0, 1], SHOWN + 9.0, None)]);
+    f
+}
+
+fn wait_for_live(f: &mut Fixture) -> KeyReply {
+    let typed = f.text("くるまにのります");
+    f.ack(&typed);
+    assert_eq!(page(&typed).live_delay_ms, 100);
+    std::thread::sleep(std::time::Duration::from_millis(110));
+    accept_preview(f, &typed)
+}
+
+fn scored_live(f: &mut Fixture) -> KeyReply {
+    let live = wait_for_live(f);
+    assert_eq!(surface(live.preedit.as_ref().unwrap()), "車に載ります");
+    assert!(page(&live).refinement_pending);
+    assert!(page(&live).items.is_empty());
+    let scored = accept_preview(f, &live);
+    assert!(scored.candidates.is_none() && scored.commit.is_none());
+    assert_eq!(surface(scored.preedit.as_ref().unwrap()), "車に乗ります");
+    scored
+}
+
+#[test]
+fn live_sentence_commits_the_displayed_spelling_and_never_submits_the_original() {
+    for punctuation in [false, true] {
+        let mut f = live_fixture();
+        scored_live(&mut f);
+        let reply = if punctuation {
+            f.text(".")
+        } else {
+            f.special(SpecialKey::Enter)
+        };
+        let commit = reply.commit.as_ref().unwrap();
+        assert_eq!(
+            commit.value,
+            if punctuation {
+                "車に乗ります。"
+            } else {
+                "車に乗ります"
+            }
+        );
+        assert!(commit.synthetic && commit.transient);
+        assert_eq!(f.calls.lock().unwrap().submits, 0);
+        f.ack(&reply);
+    }
+}
+
+#[test]
+fn opening_live_sentence_preserves_the_preview_and_the_original_segments() {
+    for key in [SpecialKey::Space, SpecialKey::Henkan] {
+        let mut f = live_fixture();
+        scored_live(&mut f);
+        let opened = f.special(key);
+        f.ack(&opened);
+        assert_eq!(
+            page(&opened).refinement_outcome(),
+            RefinementOutcome::Evaluated
+        );
+        assert!(page(&opened).items[0].ai_recommended);
+        assert_eq!(page(&opened).selected, 0);
+        assert!(!page(&opened).refinement_pending);
+        assert_eq!(surface(opened.preedit.as_ref().unwrap()), "車に乗ります");
+        let other = f.special(SpecialKey::Down);
+        assert_eq!(surface(other.preedit.as_ref().unwrap()), "車に載ります");
+        f.ack(&other);
+        let back = f.special(SpecialKey::Up);
+        assert_eq!(surface(back.preedit.as_ref().unwrap()), "車に乗ります");
+        assert_eq!(f.llm.0.lock().unwrap().searches.len(), 1);
+    }
+}
+
+#[test]
+fn editing_live_sentence_restores_the_reading_and_does_not_commit() {
+    for append in [false, true] {
+        let mut f = live_fixture();
+        scored_live(&mut f);
+        let reply = if append {
+            f.text("ね")
+        } else {
+            f.special(SpecialKey::Escape)
+        };
+        assert!(reply.commit.is_none());
+        assert_eq!(
+            surface(reply.preedit.as_ref().unwrap()),
+            if append {
+                "くるまにのりますね"
+            } else {
+                "くるまにのります"
+            }
+        );
+    }
+}
+
+#[test]
+fn live_sentence_requires_context_access_consent_and_a_compatible_frontend() {
+    for case in 0..3 {
+        let mut f = live_fixture();
+        match case {
+            0 => f.context.surrounding_available = false,
+            1 => {
+                f.engine.configure(Config {
+                    live_conversion: true,
+                    live_delay_ms: 100,
+                    ..settings(false)
+                });
+            }
+            _ => {
+                let welcome = f
+                    .engine
+                    .open(&Hello {
+                        max_version: SELECT_PRIVACY_VERSION,
+                        ..Hello::for_input()
+                    })
+                    .unwrap();
+                f.connection = welcome.connection;
+                f.revision.connection = f.connection;
+            }
+        }
+        let preview = wait_for_live(&mut f);
+        assert!(preview.candidates.is_none());
+        assert_eq!(f.calls.lock().unwrap().searches, 0);
+    }
+}
+
+#[test]
+fn live_search_waits_for_ack_and_disabling_it_cancels_the_result() {
+    let mut f = live_fixture();
+    let typed = f.text("くるまにのります");
+    f.ack(&typed);
+    std::thread::sleep(std::time::Duration::from_millis(110));
+    let response::Body::Key(live) = preview_poll(&mut f, &typed) else {
+        panic!("missing live preview");
+    };
+    f.revision = live.revision.unwrap();
+    f.seq = live.event_seq;
+    assert!(matches!(
+        preview_poll(&mut f, &live),
+        response::Body::Candidates(CandidateUpdate { pending: true, .. })
+    ));
+    assert_eq!(f.calls.lock().unwrap().searches, 0);
+    f.ack(&live);
+    f.engine.configure(settings(true));
+    assert!(matches!(
+        preview_poll(&mut f, &live),
+        response::Body::Candidates(CandidateUpdate { pending: false, .. })
+    ));
+    assert_eq!(f.calls.lock().unwrap().searches, 0);
+    let reply = f.special(SpecialKey::Enter);
+    assert_eq!(reply.commit.unwrap().value, "車に載ります");
+}
+
+#[test]
+fn an_old_live_poll_cannot_replace_further_typing_or_a_commit() {
+    for enter in [false, true] {
+        let mut f = live_fixture();
+        let live = wait_for_live(&mut f);
+        let request = Request {
+            body: Some(request::Body::Poll(CandidatePoll {
+                revision: live.revision,
+                candidate_revision: page(&live).candidate_revision,
+                preview_event_seq: Some(f.seq + 1),
+            })),
+        };
+        let reply = if enter {
+            f.special(SpecialKey::Enter)
+        } else {
+            f.text("ね")
+        };
+        if enter {
+            assert_eq!(reply.commit.as_ref().unwrap().value, "車に載ります");
+        }
+        f.ack(&reply);
+        let stale = f.engine.handle(f.connection, request).unwrap().unwrap();
+        assert!(matches!(
+            stale.body,
+            Some(response::Body::Candidates(CandidateUpdate {
+                pending: false,
+                candidates: None,
+                ..
+            }))
+        ));
+    }
 }
 
 #[test]

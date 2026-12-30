@@ -7,7 +7,7 @@ use std::time::Duration;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum State {
     Idle,
-    Waiting(Instant),
+    Waiting { due: Instant, refine: bool },
     Showing,
 }
 
@@ -15,12 +15,12 @@ impl State {
     /// A timer delayed by a stalled host must not change the spelling long
     /// after the user has stopped typing. Discard it after one IPC deadline.
     pub(super) fn due(self, now: Instant) -> bool {
-        matches!(self, Self::Waiting(due)
+        matches!(self, Self::Waiting { due, .. }
             if now.checked_duration_since(due).is_some_and(|late| late <= KEY_TIMEOUT))
     }
 
     pub(super) fn cancel_timer(&mut self) {
-        if matches!(self, Self::Waiting(_)) {
+        if matches!(self, Self::Waiting { .. }) {
             *self = Self::Idle;
         }
     }
@@ -53,6 +53,7 @@ pub(super) fn schedule(
     config: &config::Config,
     session: &mut Session,
     key: &Key,
+    surrounding_available: bool,
     reply: &mut KeyReply,
 ) {
     if !config.live_conversion
@@ -72,8 +73,10 @@ pub(super) fn schedule(
         ..Default::default()
     });
     page.live_delay_ms = config.live_delay_ms;
-    session.live =
-        State::Waiting(Instant::now() + Duration::from_millis(config.live_delay_ms.into()));
+    session.live = State::Waiting {
+        due: Instant::now() + Duration::from_millis(config.live_delay_ms.into()),
+        refine: surrounding_available && config.llm && session.version >= LIVE_REFINEMENT_VERSION,
+    };
 }
 
 fn special(key: SpecialKey) -> Key {
@@ -91,6 +94,7 @@ impl<C: ConversionEngine> Engine<C> {
         session: &mut Session,
         seq: u64,
     ) -> Result<KeyReply, Code> {
+        let refine = matches!(session.live, State::Waiting { refine: true, .. });
         session.live = State::Idle;
         // Another session may have changed the worker's global privacy mode.
         self.backend
@@ -131,7 +135,25 @@ impl<C: ConversionEngine> Engine<C> {
         session.selected_choice = 0;
         session.suggestion_selected = false;
         session.live = State::Showing;
-        self.reply(session, seq, snapshot, true)
+        let mut reply = self.reply(session, seq, snapshot, true)?;
+        if refine {
+            self.schedule_refinement(session, &mut reply, false);
+        }
+        Ok(reply)
+    }
+
+    /// Build the rows only on explicit conversion, from the original Mozc
+    /// segments. Keep the already displayed sentence selected, without scoring twice.
+    pub(super) fn open_live_sentence(
+        &mut self,
+        session: &mut Session,
+        seq: u64,
+    ) -> Result<KeyReply, Code> {
+        let value = surface(&session.snapshot.preedit);
+        let base = session.preview_base.take().ok_or(Code::Unavailable)?;
+        self.refresh_choices(session, &base);
+        session.snapshot = base;
+        self.apply_sentence(session, seq, value, CandidateSource::Llm)
     }
 
     fn live_punctuation(&self, input: &Key, preedit: &Preedit) -> Option<char> {
@@ -183,10 +205,20 @@ impl<C: ConversionEngine> Engine<C> {
             input.special() == SpecialKey::Enter && matches!(input.modifiers, 0 | MOD_CONTROL);
         let mark = self.live_punctuation(input, &session.snapshot.preedit);
         if accept && (enter || mark.is_some()) {
-            let mut submitted = self
-                .backend
-                .submit(session.id)
-                .map_err(|_| Code::Unavailable)?;
+            // Mozc still holds the unmodified conversion. A scored sentence
+            // uses the same transient commit and reset as an explicit AI choice.
+            let mut submitted = if session.snapshot.synthetic_preview {
+                let choice = candidates::Choice::sentence(
+                    surface(&session.snapshot.preedit),
+                    reading(&session.snapshot.preedit),
+                    CandidateSource::Llm,
+                );
+                self.choose(session, &choice, true)?
+            } else {
+                self.backend
+                    .submit(session.id)
+                    .map_err(|_| Code::Unavailable)?
+            };
             if !submitted.consumed
                 || submitted
                     .commit
@@ -245,7 +277,10 @@ mod tests {
     #[test]
     fn early_late_and_cancelled_timers_cannot_convert() {
         let now = Instant::now();
-        let mut timer = State::Waiting(now + Duration::from_millis(300));
+        let mut timer = State::Waiting {
+            due: now + Duration::from_millis(300),
+            refine: false,
+        };
         assert!(!timer.due(now));
         assert!(timer.due(now + Duration::from_millis(300)));
         assert!(!timer.due(now + Duration::from_secs(3)));

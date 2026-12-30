@@ -493,7 +493,7 @@ impl Controller {
         let epoch = self.ivars().context_epoch.get();
         if page.items.is_empty() {
             self.hide();
-            if page.live_delay_ms != 0 && self.ivars().context_epoch.get() == epoch {
+            if page.poll_interval_ms().is_some() && self.ivars().context_epoch.get() == epoch {
                 self.track_page(page, sender);
             }
             return;

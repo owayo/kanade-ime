@@ -211,6 +211,12 @@ jobs:
       - name: Test the Windows engine process with the pinned worker
         if: runner.os == 'Windows'
         run: cargo test --locked -p kanade-engine --test windows_pipe --test windows_supervisor --test windows_sandbox -- --ignored --test-threads 1
+      - name: Check live conversion before Space with the bundled model
+        if: runner.os == 'Windows'
+        env:
+          KANADE_LLM_MODEL: ${{ github.workspace }}/artifacts/models/tsumugi.gguf
+          KANADE_LLM_WORKER: ${{ github.workspace }}/target/${{ matrix.target }}/release/kanade-llm-worker.exe
+        run: cargo test --locked -p kanade-engine --test live_model -- --ignored
       - name: Test that the inference worker leaves no crash record
         if: runner.os == 'Windows'
         env:

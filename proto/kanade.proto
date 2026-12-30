@@ -49,7 +49,8 @@ enum RefinementOutcome { REFINEMENT_OUTCOME_UNSPECIFIED = 0; REFINEMENT_OUTCOME_
 // Version 4 peers can display suggestions during composition. Until the user navigates,
 // suggestion_selected is false and selected does not identify a highlighted item.
 // Version 5: live_delay_ms schedules one preview poll after typing stops.
-// A page without items carries only this timer and opens no candidate window.
+// Version 9: the live edit may return an empty page with refinement_pending
+// for a second marked-text edit. A page without items never opens a window.
 message CandidatePage { uint64 candidate_revision = 1; uint32 total = 2; uint32 start = 3; uint32 selected = 4; repeated CandidateItem items = 5; string footer = 6; float font_size = 7; bool refinement_pending = 8; RefinementOutcome refinement_outcome = 9; bool suggestion = 10; bool suggestion_selected = 11; uint32 live_delay_ms = 12; }
 // `idle_space`: with nothing composed, an unmodified Space belongs to the input method, which types a fullwidth space for it. It describes the settings the worker holds. Unset, the application receives the key.
 enum KeypadPolicy { KEYPAD_POLICY_UNSUPPORTED = 0; KEYPAD_POLICY_PLATFORM_DEFAULT = 1; KEYPAD_POLICY_COMPOSE = 2; KEYPAD_POLICY_DIRECT = 3; }

@@ -88,6 +88,16 @@ mise exec -- cargo run -p kanade-eval -- contract
 
 `make worker` でもワーカーをビルドできます。`make contract` はワーカーをビルドし、上の検証に加えて各クレートの結合テストを実行します。`make project-contract` はプロジェクト辞書の索引と通知を検証します。
 
+### ライブ変換の AI 評価を確認する
+
+Mozc ワーカーをビルドした後、`KANADE_LLM_MODEL` に登録済みの GGUF、`KANADE_LLM_WORKER` に同じ版の推論ワーカーのパスを指定して実行します。
+
+```bash
+mise exec -- cargo test --locked -p kanade-engine --test live_model -- --ignored
+```
+
+一時プロファイルで「くるまにのります」「ざっしにのります」を入力し、Space を押さずに「車に乗ります」「雑誌に載ります」と表示されるかを確認します。Mozc の最初の表記が正しくても、採点の呼び出しがなかった場合や時間切れになった場合は失敗します。テストでは入力を確定しません。
+
 ### 変換精度の低下を検出する
 
 `make input-regression` は macOS の CI と同じく、[合成入力 152 件](../eval/input-regression.jsonl)を一時プロファイルの非公開モードで変換し、[基準](../eval/input-regression-baseline.json)と照合します。件数が異なるか、基準で正解だった行が第 1 候補または上位 9 件で外れると失敗します。別の行で正解が増えても、悪化した行の番号を指標ごとに表示します。上位 9 件の判定では、選択中の文節だけを各候補に置き換えます。

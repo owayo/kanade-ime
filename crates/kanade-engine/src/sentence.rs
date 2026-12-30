@@ -812,7 +812,8 @@ impl Pending {
         let parts = &preedit.segments;
         let whole = reading(&preedit);
         if session.manual
-            || session.choices.get(session.selected_choice)?.source != CandidateSource::Mozc
+            || (session.live != live::State::Showing
+                && session.choices.get(session.selected_choice)?.source != CandidateSource::Mozc)
             || !kanade_llm::eligible(
                 Privacy::Normal,
                 &whole.replace(is_clause_separator, ""),
@@ -1767,7 +1768,7 @@ impl<C: ConversionEngine> Engine<C> {
             .map(response::Body::Key)
     }
 
-    fn apply_sentence(
+    pub(super) fn apply_sentence(
         &mut self,
         session: &mut Session,
         seq: u64,
@@ -1778,12 +1779,16 @@ impl<C: ConversionEngine> Engine<C> {
         let choice =
             candidates::Choice::sentence(value, reading(&session.snapshot.preedit), source);
         let preview = self.choose(session, &choice, false)?;
+        session.automatic = true;
+        if session.live == live::State::Showing {
+            // Preserve the deferred ordering until the user actually opens the list.
+            return self.reply(session, seq, preview, true);
+        }
         if let Some(order) = &mut session.frozen {
             order.set_sentence(&session.snapshot, &choice);
         }
         choice.prepend_sentence(&session.snapshot, &mut session.choices);
         session.selected_choice = 0;
-        session.automatic = true;
         let mut reply = self.reply(session, seq, preview, true)?;
         if let Some(page) = &mut reply.candidates {
             page.refinement_outcome = if source == CandidateSource::Llm {

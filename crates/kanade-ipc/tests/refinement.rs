@@ -510,6 +510,54 @@ fn live_preview_closes_suggestions_without_an_expired_timer_reopening_them() {
 }
 
 #[test]
+fn a_second_live_edit_cannot_rearm_a_timer_or_show_rows() {
+    let timer = CandidatePage {
+        live_delay_ms: 300,
+        candidate_revision: 1,
+        ..Default::default()
+    };
+    let pending = CandidatePage {
+        candidate_revision: 2,
+        refinement_pending: true,
+        ..Default::default()
+    };
+    for candidates in [
+        None,
+        Some(pending.clone()),
+        Some(page(3)),
+        Some(timer.clone()),
+    ] {
+        let mut first = preview_reply("春");
+        first.candidates = Some(pending.clone());
+        let mut second = preview_reply("貼");
+        second.event_seq = 3;
+        second.state_revision = 3;
+        second.revision.as_mut().unwrap().composition = 3;
+        let valid = candidates.is_none();
+        second.candidates = candidates;
+        let (mut client, mut doc, calls) = prepared(
+            [first, second]
+                .into_iter()
+                .map(|reply| {
+                    Ok(Response {
+                        body: Some(response::Body::Key(reply)),
+                    })
+                })
+                .collect(),
+        );
+        assert_eq!(
+            client.poll_with_preview(&timer, &mut doc).unwrap(),
+            PreviewPoll::Applied
+        );
+        assert_eq!(doc.shown.as_ref(), Some(&pending));
+        let result = client.poll_with_preview(&pending, &mut doc);
+        assert_eq!(matches!(result, Ok(PreviewPoll::Applied)), valid);
+        assert_eq!(doc.edits, if valid { 3 } else { 2 });
+        assert_eq!(calls.borrow().notifications.len(), doc.edits);
+    }
+}
+
+#[test]
 fn live_poll_cannot_commit_change_the_reading_or_reopen_candidates() {
     let timer = CandidatePage {
         live_delay_ms: 300,

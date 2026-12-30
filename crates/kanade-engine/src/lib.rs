@@ -312,8 +312,9 @@ impl<C: ConversionEngine> Engine<C> {
         for session in self.sessions.values_mut() {
             // A displayed preview still needs to be unwound on the next edit.
             session.live.cancel_timer();
-            if !settings.calculated_dates
-                && session.sentence.as_ref().is_some_and(|p| !p.needs_model())
+            if (!settings.live_conversion && session.live == live::State::Showing)
+                || (!settings.calculated_dates
+                    && session.sentence.as_ref().is_some_and(|p| !p.needs_model()))
             {
                 refine::cancel(self.llm.as_deref(), session);
             }

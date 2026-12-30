@@ -196,6 +196,23 @@ impl<C: ConversionEngine> Engine<C> {
         }
         // Both jobs see the same checked suffix of the committed text.
         let context = kanade_llm::context_window(&session.preceding);
+        // Live conversion has only marked text. A hidden page schedules
+        // sentence polling after its ACK, never a segment list or a date shortcut.
+        if session.live == live::State::Showing {
+            if let Some(llm) = self.llm.as_deref()
+                && !llm.setup_required()
+                && !llm.paused()
+                && let Some(pending) = sentence::Pending::prepare(session, context, false)
+            {
+                session.sentence = Some(pending);
+                reply.candidates = Some(CandidatePage {
+                    candidate_revision: session.candidate_revision,
+                    refinement_pending: true,
+                    ..Default::default()
+                });
+            }
+            return;
+        }
         let pending = if !was_converting && self.llm.is_some() {
             sentence::Pending::prepare(session, context.clone(), self.settings.calculated_dates)
         } else {

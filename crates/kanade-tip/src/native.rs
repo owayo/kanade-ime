@@ -975,10 +975,10 @@ impl Shared {
     }
     fn show(self: &Rc<Self>, page: &ipc::CandidatePage) {
         if page.items.is_empty() {
-            // An empty page can arm a live preview with suggestions disabled.
+            // Empty pages can arm the live preview or poll its sentence score.
             // Do not present an empty candidate list to a UILess host.
             self.hide();
-            if page.live_delay_ms == 0 {
+            if page.poll_interval_ms().is_none() {
                 return;
             }
         }
