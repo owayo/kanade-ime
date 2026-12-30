@@ -10,12 +10,43 @@ enum Job {
     Undo(u64),
     Flush(SyncSender<io::Result<()>>),
 }
+enum Save<'a> {
+    Checkpoint,
+    Append(&'a Delta, usize),
+    Flush(usize),
+}
+
+// Management may change the block list or clear the entire store.
 fn publish(shared: &RwLock<Store>, store: &Store) {
     let next = store.clone();
-    if let Ok(mut current) = shared.write() {
-        let previous = std::mem::replace(&mut *current, next);
-        drop(current);
-        drop(previous);
+    let mut current = shared.write().unwrap_or_else(|e| e.into_inner());
+    let previous = std::mem::replace(&mut *current, next);
+    drop(current);
+    drop(previous);
+}
+
+fn publish_delta(shared: &RwLock<Store>, store: &Store, delta: Delta) {
+    let mut current = shared.write().unwrap_or_else(|e| e.into_inner());
+    current.next_id = delta.next_id;
+    for (id, record) in delta.records {
+        let key = match record {
+            Some(record) => {
+                let key = reading_key(&record.correction.reading);
+                current.records.insert(id, record);
+                key
+            }
+            None => {
+                let Some(old) = current.records.remove(&id) else {
+                    continue;
+                };
+                reading_key(&old.correction.reading)
+            }
+        };
+        if let Some(index) = store.index.get(&key) {
+            current.index.insert(key, index.clone());
+        } else {
+            current.index.remove(&key);
+        }
     }
 }
 #[derive(Clone)]
@@ -46,13 +77,27 @@ impl LearningService {
     }
     /// ユーザーの辞書を先に開き、使えないときだけ同梱版を試す。
     pub fn with_dictionary_fallback(
-        store: Store,
+        mut store: Store,
         path: PathBuf,
         dict: PathBuf,
         bundled: Option<PathBuf>,
     ) -> io::Result<Self> {
-        Self::start_worker(store, dict, bundled, move |store| {
-            store.save_with_len(&path)
+        let mut journal = store.journal.take().filter(|j| j.path == path);
+        let saved_len = journal.as_ref().map(|j| j.len);
+        Self::start_worker(store, dict, bundled, saved_len, move |store, mode| {
+            match mode {
+                Save::Checkpoint => {
+                    let next = Journal::checkpoint(store, &path)?;
+                    Ok(journal.insert(next).len)
+                }
+                Save::Append(delta, len) => {
+                    let writer = journal.as_mut().ok_or(io::ErrorKind::InvalidData)?;
+                    writer.append(store, delta, len)?;
+                    Ok(writer.len)
+                }
+                // Each preceding append or replacement has already been synced.
+                Save::Flush(len) => Ok(len),
+            }
         })
     }
     /// 学習スレッドが辞書を開いている間は `None`。
@@ -63,7 +108,8 @@ impl LearningService {
         store: Store,
         dict: PathBuf,
         bundled: Option<PathBuf>,
-        save: impl Fn(&Store) -> io::Result<usize> + Send + 'static,
+        mut saved_len: Option<usize>,
+        mut save: impl FnMut(&Store, Save<'_>) -> io::Result<usize> + Send + 'static,
     ) -> io::Result<Self> {
         let snapshot = Arc::new(RwLock::new(store.clone()));
         let shared = snapshot.clone();
@@ -82,28 +128,41 @@ impl LearningService {
                     record(Event::CorrectionDictionaryUnreadable);
                 }
                 let _ = available.set(analyzer.is_some());
-                // 保存が成功したときだけ長さを保持する。失敗したら、復元した
-                // 内容を終了時にも書き出せるようにする。
-                let mut saved_len = None;
                 let mut source_ids = BTreeMap::<u64, Vec<Change>>::new();
-                // The published snapshot is the last committed store. Only a
-                // failed write needs a copy of it for rollback.
-                let persist =
-                    |store: &mut Store, saved_len: &mut Option<usize>| -> io::Result<()> {
-                        let len = save(store).inspect_err(|_| {
-                            *saved_len = None;
+                while let Ok(job) = rx.recv() {
+                    let mut persist = |store: &mut Store,
+                                       changes: Option<&[Change]>,
+                                       saved_len: &mut Option<usize>|
+                     -> io::Result<()> {
+                        let delta = changes.map(|ids| Delta::new(store, ids));
+                        let result = match (&delta, *saved_len) {
+                            (Some(delta), Some(len)) => {
+                                let len = {
+                                    let previous = shared.read().unwrap_or_else(|e| e.into_inner());
+                                    delta.encoded_len(&previous, len)
+                                };
+                                len.and_then(|n| save(store, Save::Append(delta, n)))
+                            }
+                            _ => save(store, Save::Checkpoint),
+                        };
+                        // Only a failed save needs a full copy for rollback.
+                        // Force a snapshot on retry, including flush or shutdown.
+                        *saved_len = result.as_ref().ok().copied();
+                        result.inspect_err(|_| {
                             *store = shared.read().unwrap_or_else(|e| e.into_inner()).clone();
                         })?;
-                        *saved_len = Some(len);
-                        publish(&shared, store);
+                        if let Some(delta) = delta {
+                            publish_delta(&shared, store, delta);
+                        } else {
+                            publish(&shared, store);
+                        }
                         Ok(())
                     };
-                while let Ok(job) = rx.recv() {
                     match job {
                         Job::Manage(action, reply) => {
                             if let Err(error) = action
                                 .apply(&mut store)
-                                .and_then(|()| persist(&mut store, &mut saved_len))
+                                .and_then(|()| persist(&mut store, None, &mut saved_len))
                             {
                                 let _ = reply.send(Err(error));
                                 continue;
@@ -127,7 +186,9 @@ impl LearningService {
                             if ids.is_empty() && store.next_id == previous_id {
                                 continue;
                             }
-                            if persist(&mut store, &mut saved_len).is_ok() && !ids.is_empty() {
+                            if persist(&mut store, Some(&ids), &mut saved_len).is_ok()
+                                && !ids.is_empty()
+                            {
                                 source_ids.insert(source, ids);
                                 while source_ids.len() > 1024 {
                                     source_ids.pop_first();
@@ -154,7 +215,7 @@ impl LearningService {
                             for key in touched {
                                 store.refresh_after_removal(&key);
                             }
-                            if persist(&mut store, &mut saved_len).is_err() {
+                            if persist(&mut store, Some(&ids), &mut saved_len).is_err() {
                                 source_ids.insert(source, ids);
                                 continue;
                             }
@@ -170,14 +231,15 @@ impl LearningService {
                             }
                         }
                         Job::Flush(reply) => {
-                            let result = save(&store);
+                            let result =
+                                save(&store, saved_len.map_or(Save::Checkpoint, Save::Flush));
                             saved_len = result.as_ref().ok().copied();
                             let _ = reply.send(result.map(|_| ()));
                         }
                     }
                 }
                 if saved_len.is_none() {
-                    let _ = save(&store);
+                    let _ = save(&store, Save::Checkpoint);
                 }
             })?;
         Ok(Self {
@@ -333,14 +395,15 @@ mod tests {
     ) -> (LearningService, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
-        let service = LearningService::start_worker(store, PathBuf::new(), None, move |store| {
-            let call = count.fetch_add(1, Ordering::Relaxed) + 1;
-            if Some(call) == fail_on {
-                return Err(io::ErrorKind::StorageFull.into());
-            }
-            store.encode().map(|bytes| bytes.len())
-        })
-        .unwrap();
+        let service =
+            LearningService::start_worker(store, PathBuf::new(), None, None, move |store, _| {
+                let call = count.fetch_add(1, Ordering::Relaxed) + 1;
+                if Some(call) == fail_on {
+                    return Err(io::ErrorKind::StorageFull.into());
+                }
+                store.encode().map(|bytes| bytes.len())
+            })
+            .unwrap();
         (service, calls)
     }
 
@@ -558,6 +621,155 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         assert_eq!(learning.read(|s| s.next_id), Some(10));
         assert_eq!(learning.read(|s| s.records.len()), Some(0));
+    }
+
+    #[test]
+    fn synced_batches_survive_a_torn_tail_and_can_be_extended() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("learning.json");
+        let log = path.with_added_extension("journal");
+        Store::default().save(&path).unwrap();
+        let start =
+            || LearningService::start(path.clone(), temp.path().join("missing.hsd")).unwrap();
+        let learning = start();
+        for id in 1..=3 {
+            assert!(learning.learned(id, vec![], vec![term(), term()], id));
+        }
+        drop(learning);
+        let data = fs::read(&log).unwrap();
+        let mut file = File::options().append(true).open(&log).unwrap();
+        file.write_all(br#"{"next_id":8,"records":{"1":"#).unwrap();
+        drop(file);
+        let learning = start();
+        assert_eq!(learning.read(|s| s.records[&1].selection_count), Some(6));
+        assert!(learning.learned(4, vec![], vec![term()], 4));
+        drop(learning);
+        let saved = Store::load(&path).unwrap();
+        assert_eq!(saved.records[&1].selection_count, 7);
+        assert!(fs::read(&log).unwrap().starts_with(&data));
+        // A complete invalid line is not an interrupted write.
+        let mut file = File::options().append(true).open(&log).unwrap();
+        file.write_all(b"{}\n").unwrap();
+        assert!(Store::load(&path).is_err());
+    }
+
+    #[test]
+    fn stale_journals_cannot_restore_administratively_removed_words() {
+        for action in [
+            AdminAction::Delete(1),
+            AdminAction::Clear,
+            AdminAction::Block(term().reading),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("learning.json");
+            let log = path.with_added_extension("journal");
+            Store::default().save(&path).unwrap();
+            let learning =
+                LearningService::start(path.clone(), temp.path().join("missing.hsd")).unwrap();
+            assert!(learning.learned(1, vec![], vec![term()], 1));
+            learning.flush().unwrap();
+            let stale = fs::read(&log).unwrap();
+            learning.manage(action).unwrap();
+            drop(learning);
+            assert!(!log.exists());
+            // Simulate termination between replacing the snapshot and unlinking the old journal.
+            fs::write(&log, stale).unwrap();
+            let saved = Store::load(&path).unwrap();
+            assert!(saved.records.is_empty());
+            assert_eq!(saved.next_id, 1);
+        }
+    }
+
+    #[test]
+    fn an_older_writer_can_use_the_same_sequence_without_replaying_stale_choices() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("learning.json");
+        let log = path.with_added_extension("journal");
+        let mut old = Store::default();
+        old.record_selection(term(), 1).unwrap();
+        old.save(&path).unwrap();
+        let learning =
+            LearningService::start(path.clone(), temp.path().join("missing.hsd")).unwrap();
+        assert!(learning.learned(1, vec![], vec![term()], 2));
+        drop(learning);
+        assert!(log.exists());
+        // An older binary ignores the journal and does not change next_id on deletion.
+        let mut old: Store = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(old.undo(1));
+        fs::write(&path, old.encode().unwrap()).unwrap();
+        assert!(Store::load(&path).unwrap().records.is_empty());
+        let learning =
+            LearningService::start(path.clone(), temp.path().join("missing.hsd")).unwrap();
+        assert!(learning.learned(1, vec![], vec![term()], 3));
+        drop(learning);
+        let saved = Store::load(&path).unwrap();
+        assert_eq!(saved.records.len(), 1);
+        assert_eq!(saved.records[&2].selection_count, 1);
+    }
+
+    #[test]
+    fn a_compacted_snapshot_is_not_overwritten_by_the_previous_journal() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("learning.json");
+        let log = path.with_added_extension("journal");
+        let start =
+            || LearningService::start(path.clone(), temp.path().join("missing.hsd")).unwrap();
+        Store::default().save(&path).unwrap();
+        let learning = start();
+        assert!(learning.learned(1, vec![], vec![term()], 1));
+        drop(learning);
+
+        // A full valid log without forcing thousands of individual syncs.
+        let mut full = fs::read(&log).unwrap();
+        assert_eq!(full.pop(), Some(b'\n'));
+        full.resize(256 * 1024 - 1, b' ');
+        full.push(b'\n');
+        fs::write(&log, &full).unwrap();
+        let learning = start();
+        assert!(learning.learned(2, vec![], vec![term()], 2));
+        drop(learning);
+        assert!(!log.exists());
+        fs::write(&log, full).unwrap();
+        assert_eq!(Store::load(&path).unwrap().records[&1].selection_count, 2);
+    }
+
+    #[test]
+    fn a_failed_journal_undo_retains_the_receipt_until_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("learning.json");
+        let log = path.with_added_extension("journal");
+        Store::default().save(&path).unwrap();
+        let learning =
+            LearningService::start(path.clone(), temp.path().join("missing.hsd")).unwrap();
+        assert!(learning.learned(1, vec![], vec![term()], 1));
+        learning.flush().unwrap();
+        fs::remove_file(&log).unwrap();
+        fs::create_dir(&log).unwrap();
+        assert!(learning.undo(1));
+        learning.flush().unwrap();
+        assert_eq!(learning.read(|s| s.records.len()), Some(1));
+        fs::remove_dir(&log).unwrap();
+        assert!(learning.undo(1));
+        learning.flush().unwrap();
+        assert_eq!(learning.read(|s| s.records.len()), Some(0));
+        assert!(Store::load(&path).unwrap().records.is_empty());
+    }
+
+    #[test]
+    fn losing_the_snapshot_cannot_publish_an_orphaned_append() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("learning.json");
+        Store::default().save(&path).unwrap();
+        let learning =
+            LearningService::start(path.clone(), temp.path().join("missing.hsd")).unwrap();
+        assert!(learning.learned(1, vec![], vec![term()], 1));
+        learning.flush().unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(learning.learned(2, vec![], vec![term()], 2));
+        // Flush repairs the snapshot from the last published state.
+        learning.flush().unwrap();
+        assert_eq!(learning.read(|s| s.records[&1].selection_count), Some(1));
+        assert_eq!(Store::load(&path).unwrap().records[&1].selection_count, 1);
     }
 
     fn fixture(count: usize) -> (Store, Vec<Word>) {
