@@ -1,3 +1,5 @@
+mod keyboard;
+
 use super::*;
 use std::{
     os::windows::process::CommandExt,
@@ -158,10 +160,13 @@ impl Settings {
                     .child(
                         button(
                             "windows-keyboard-settings",
-                            "Windows の設定を開く",
-                            "Windows のキーボードの詳細設定を開く",
+                            "キーボードの詳細設定を開く",
+                            "Windows の「既定の入力方式の上書き」を表示する",
                         )
-                        .on_click(|_, _, cx| cx.open_url("ms-settings:keyboard-advanced")),
+                        .on_click(|_, _, cx| {
+                            cx.open_url("ms-settings:typing");
+                            keyboard::show_advanced_settings();
+                        }),
                     ),
             ),
         )
