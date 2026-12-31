@@ -29,3 +29,4 @@
 | 0025 | [公開前に学習環境と同梱モデルを照合する](0025-tsumugi-release-check.md) | 採用 |
 | 0026 | [正式版の試行と本番で同じ版更新を検証する](0026-release-version-check.md) | 採用 |
 | 0027 | [ライブ変換の仮表示を Tsumugi で見直す](0027-live-refinement.md) | 採用 |
+| 0028 | [奏の設定から Windows のキーボードの詳細設定を開く](0028-advanced-keyboard-settings.md) | 採用 |
