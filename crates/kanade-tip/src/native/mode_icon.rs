@@ -719,12 +719,15 @@ mod tests {
         }
     }
 
+    // A 16 px taskbar icon at 100% through 400%, in 25% increments.
+    const SIZES: [i32; 13] = [16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64];
+
     #[test]
     fn mode_icon_alpha_matches_the_direct2d_reference() -> Result<()> {
         // Render the original on this machine: fonts and smoothing can differ
         // across Windows versions and displays.
         let reference = ReferencePen::new()?;
-        for size in [16, 20, 24, 28, 32, 36, 40, 48, 56, 64] {
+        for size in SIZES {
             for palette in [Palette::ON_LIGHT, Palette::ON_DARK] {
                 let ink = palette.ink();
                 let probe = reference.draw("あ", size, ink)?;
@@ -931,7 +934,7 @@ mod tests {
     fn icons_show_each_mode_on_light_and_dark_taskbars() -> Result<()> {
         const DARK: u8 = 32;
         const LIGHT: u8 = 243;
-        for size in [16, 20, 24, 32, 48] {
+        for size in SIZES {
             let area = (size * size) as usize;
             let mut drawings = Vec::new();
             for glyph in ["あ", "A"] {
@@ -1000,38 +1003,78 @@ mod tests {
         assert!((16..=256).contains(&small_icon_size()));
     }
 
-    /// Writes every icon over both taskbar colours as a 24-bit bitmap, for a
-    /// person to look at: `KANADE_ICON_SHEET` names the file.
+    // Yellow on black and navy on white, each overriding the opposite taskbar theme.
+    fn contrast_themes() -> [(Palette, u8); 2] {
+        [
+            (Palette::choose(Some(0x0000_ffff), Some(true)), 0),
+            (Palette::choose(Some(0x0080_0000), Some(false)), 255),
+        ]
+    }
+
+    #[test]
+    fn contrast_icons_keep_the_system_text_colour_at_each_scale() -> Result<()> {
+        for size in SIZES {
+            for glyph in ["あ", "A"] {
+                for (palette, background) in contrast_themes() {
+                    let icon = Icon(Drawing::new(glyph, size, palette)?.icon()?);
+                    let pixels = drawn(&icon, size, background)?;
+                    // GDI blends the edges. Check the hue through the partially
+                    // covered pixels too, so monochrome or swapped channels fail.
+                    let mut visible = 0;
+                    for [red, green, blue] in pixels {
+                        assert_eq!(red, green);
+                        if background == 0 {
+                            assert_eq!(blue, 0);
+                        } else {
+                            assert!(blue >= red);
+                        }
+                        if red.abs_diff(background) >= 100 {
+                            assert!(blue.abs_diff(red) >= 45, "{glyph} {size}: {red} {blue}");
+                            visible += 1;
+                        }
+                    }
+                    assert!(visible >= size, "{glyph} {size}: {visible}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the two modes on dark, light and contrast backgrounds to
+    /// `KANADE_ICON_SHEET`. Each column is one scale, from 100% to 400%.
     #[test]
     #[ignore = "writes an image for visual review"]
     fn icon_sheet() -> Result<()> {
         let Some(path) = std::env::var_os("KANADE_ICON_SHEET") else {
             return Ok(());
         };
-        const SIZES: [i32; 5] = [16, 20, 24, 32, 48];
-        const CELL: usize = 56;
+        const CELL: usize = 72;
         let cells: Vec<(&str, Palette, u8)> = ["あ", "A"]
             .into_iter()
             .flat_map(|glyph| {
-                [
-                    (glyph, Palette::ON_DARK, 32),
-                    (glyph, Palette::ON_LIGHT, 243),
-                ]
+                [(Palette::ON_DARK, 32), (Palette::ON_LIGHT, 243)]
+                    .into_iter()
+                    .chain(contrast_themes())
+                    .map(move |(palette, background)| (glyph, palette, background))
             })
             .collect();
-        let (width, height) = (cells.len() * CELL, SIZES.len() * CELL);
+        let (width, height) = (SIZES.len() * CELL, cells.len() * CELL);
         let mut sheet = vec![0u8; width * height * 3];
-        for (row, size) in SIZES.into_iter().enumerate() {
-            for (column, (glyph, palette, background)) in cells.iter().enumerate() {
+        for (column, size) in SIZES.into_iter().enumerate() {
+            let inset = (CELL - size as usize) / 2;
+            for (row, (glyph, palette, background)) in cells.iter().enumerate() {
                 let icon = Icon(Drawing::new(glyph, size, *palette)?.icon()?);
                 let pixels = drawn(&icon, size, *background)?;
                 for y in 0..CELL {
                     for x in 0..CELL {
-                        let inside = x.checked_sub(4).zip(y.checked_sub(4)).and_then(|(x, y)| {
-                            (x < size as usize && y < size as usize)
-                                .then(|| pixels.get(y * size as usize + x))
-                                .flatten()
-                        });
+                        let inside =
+                            x.checked_sub(inset)
+                                .zip(y.checked_sub(inset))
+                                .and_then(|(x, y)| {
+                                    (x < size as usize && y < size as usize)
+                                        .then(|| pixels.get(y * size as usize + x))
+                                        .flatten()
+                                });
                         let [red, green, blue] = inside.copied().unwrap_or([*background; 3]);
                         // Bitmap rows run from the bottom, pixels as blue, green, red.
                         let offset =
