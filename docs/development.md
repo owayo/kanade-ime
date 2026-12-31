@@ -2,6 +2,8 @@
 
 [設計判断の記録](adr/README.md)
 
+Rust 版のローマ字入力とかな漢字変換は[移行計画と評価手順](rust-conversion.md)に沿って検証します。通常の IME は引き続き固定版の Mozc を使います。
+
 ## 開発環境
 
 Git と mise を用意します。Rust、Bazelisk、Python、Make、CMake、Ninja、プロジェクト解析器、depup の版は [mise.toml](../mise.toml) で固定しています。

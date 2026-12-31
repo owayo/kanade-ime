@@ -9,6 +9,7 @@ use std::{
 };
 
 mod candidates;
+mod comparison;
 mod romaji;
 
 fn key(c: char) -> Key {
@@ -188,6 +189,59 @@ fn evaluation_paths(args: &[String]) -> Result<(&Path, Option<&Path>)> {
     ))
 }
 
+struct Trial {
+    first: bool,
+    focused_nine: bool,
+    // A shared reading exists only for an ordinary conversion with no early commit.
+    reading: Option<String>,
+    space_time: std::time::Duration,
+}
+
+fn trial(mozc: &mut Mozc, case: &Case) -> Result<Trial> {
+    let id = mozc.create_session()?;
+    let mut committed = String::new();
+    for c in case.romaji.chars() {
+        let typed = mozc.key(id, &key(c), &case.preceding)?;
+        if let Some(commit) = &typed.commit {
+            committed.push_str(&commit.value);
+        }
+        if !typed.consumed {
+            committed.push(c);
+        }
+    }
+    let start = Instant::now();
+    let out = mozc.key(id, &special(SpecialKey::Space), &case.preceding)?;
+    let space_time = start.elapsed();
+    if let Some(commit) = &out.commit {
+        committed.push_str(&commit.value);
+    }
+    let value = format!("{committed}{}", kanade_ipc::surface(&out.preedit));
+    let first = case.accepted.contains(&value);
+    let focused_nine = first
+        || out.candidates.iter().take(9).any(|candidate| {
+            let mut value = committed.clone();
+            for (i, segment) in out.preedit.segments.iter().enumerate() {
+                value.push_str(if i == out.focused_segment {
+                    &candidate.value
+                } else {
+                    &segment.value
+                });
+            }
+            case.accepted.contains(&value)
+        });
+    mozc.reset(id)?;
+    mozc.delete_session(id)?;
+    // Space resolves a pending nasal and normalizes digits in the reading.
+    let reading = kanade_ipc::reading(&out.preedit);
+    let comparable = committed.is_empty() && out.converting && !reading.is_empty();
+    Ok(Trial {
+        first,
+        focused_nine,
+        reading: comparable.then_some(reading),
+        space_time,
+    })
+}
+
 fn evaluate(args: &[String]) -> Result<()> {
     let (path, baseline) = evaluation_paths(args)?;
     let baseline: Option<Baseline> = baseline
@@ -208,50 +262,20 @@ fn evaluate(args: &[String]) -> Result<()> {
         }
         let case: Case = serde_json::from_str(line)
             .map_err(|_| anyhow::anyhow!("invalid evaluation row {}", row + 1))?;
-        let id = mozc.create_session()?;
-        let mut committed = String::new();
-        for c in case.romaji.chars() {
-            let out = mozc.key(id, &key(c), &case.preceding)?;
-            if let Some(commit) = out.commit {
-                committed.push_str(&commit.value);
-            }
-            if !out.consumed {
-                committed.push(c);
-            }
-        }
-        let out = mozc.key(id, &special(SpecialKey::Space), &case.preceding)?;
-        if let Some(commit) = &out.commit {
-            committed.push_str(&commit.value);
-        }
-        let value = format!("{committed}{}", kanade_ipc::surface(&out.preedit));
-        let correct = case.accepted.contains(&value);
-        let in_top9 = correct
-            || out.candidates.iter().take(9).any(|candidate| {
-                let mut value = committed.clone();
-                for (i, segment) in out.preedit.segments.iter().enumerate() {
-                    value.push_str(if i == out.focused_segment {
-                        &candidate.value
-                    } else {
-                        &segment.value
-                    });
-                }
-                case.accepted.contains(&value)
-            });
+        let result = trial(&mut mozc, &case)?;
         let score = domains.entry(case.domain).or_default();
         score.cases += 1;
-        if correct {
+        if result.first {
             score.correct += 1;
         } else {
             // Identify fixture rows without logging the supplied input or output.
             score.missed_cases.push(row + 1);
         }
-        if in_top9 {
+        if result.focused_nine {
             score.top9_correct += 1;
         } else {
             score.not_in_top9_cases.push(row + 1);
         }
-        mozc.reset(id)?;
-        mozc.delete_session(id)?;
     }
     for score in domains.values_mut() {
         score.top1 = score.correct as f64 / score.cases as f64;
@@ -405,7 +429,10 @@ fn main() -> Result<()> {
     match args.get(1).map(String::as_str) {
         Some("contract") => contract(),
         Some("bench") => bench(),
+        Some("bench-core") if args.len() == 2 => comparison::bench(),
         Some("evaluate") => evaluate(&args[2..]),
+        Some("compare-core") => comparison::run(&args[2..]),
+        Some("convert-core") => comparison::convert_core(&args[2..]),
         Some("convert") => convert(args.get(2).context("romaji is required")?),
         Some("candidates") => candidates::run(
             candidates::Options::parse(&args[2..])?,
@@ -413,7 +440,7 @@ fn main() -> Result<()> {
             std::io::stdout().lock(),
         ),
         _ => anyhow::bail!(
-            "usage: kanade-eval <contract|bench|evaluate [dataset] [--baseline FILE]|convert ROMAJI|candidates [--limit N] [--max-reading N] [--deadline-ms N] [--suggest]>"
+            "usage: kanade-eval <contract|bench|bench-core|evaluate [dataset] [--baseline FILE]|compare-core [--rust-only | --tsumugi] [--challenge | --upstream] [--check]|convert-core [--kana] [--limit N]|convert ROMAJI|candidates [--limit N] [--max-reading N] [--deadline-ms N] [--suggest]>"
         ),
     }
 }

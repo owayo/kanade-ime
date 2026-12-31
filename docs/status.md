@@ -4,6 +4,8 @@ This file records measured results and remaining release gates. Compilation alon
 
 The actionable backlog is tracked in [TODO](todo.md). See the [input performance measurements](input-performance.md) for worker timings, native UI checks and outstanding measurements.
 
+The [Rust conversion experiment](rust-conversion.md) runs offline. The released input path still uses Mozc. The experiment covers romaji editing, dictionary loading, full-sentence search and optional local reranking. Its timings exclude the native input hosts.
+
 All 81 issues listed in the [v26.12.107 investigation](https://github.com/owayo/kanade-ime/issues/250) were closed by merged pull requests [#252](https://github.com/owayo/kanade-ime/pull/252) through [#265](https://github.com/owayo/kanade-ime/pull/265) and [#267](https://github.com/owayo/kanade-ime/pull/267). The native release checks below remain separate.
 
 Ordinary conversion, acknowledged candidate-selection and correction learning, synthetic candidates, native frontends, settings and project dictionaries are implemented. The sections below list the remaining optional features and native qualification work.

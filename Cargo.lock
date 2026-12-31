@@ -2676,6 +2676,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kanade-composer"
+version = "26.12.109"
+
+[[package]]
+name = "kanade-converter"
+version = "26.12.109"
+
+[[package]]
 name = "kanade-emoji"
 version = "26.12.109"
 dependencies = [
@@ -2690,6 +2698,8 @@ version = "26.12.109"
 dependencies = [
  "anyhow",
  "hasami",
+ "kanade-composer",
+ "kanade-converter",
  "kanade-emoji",
  "kanade-engine",
  "kanade-indexer",
@@ -2709,10 +2719,14 @@ name = "kanade-eval"
 version = "26.12.109"
 dependencies = [
  "anyhow",
+ "kanade-composer",
+ "kanade-converter",
  "kanade-ipc",
+ "kanade-llm",
  "kanade-mozc",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
 ]
 

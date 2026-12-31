@@ -112,6 +112,11 @@ jobs:
           mise exec -- python .github/scripts/check_msrv.py
           mise exec -- cargo check --locked --workspace
       - run: make ci
+      - name: Check Rust conversion on synthetic and upstream cases without a worker
+        run: |
+          mise exec -- cargo run --locked -p kanade-eval -- compare-core --rust-only --check
+          mise exec -- cargo run --locked -p kanade-eval -- compare-core --rust-only --challenge --check
+          mise exec -- cargo run --locked -p kanade-eval -- compare-core --rust-only --upstream --check
   build:
     needs: [windows-authoring, windows-bazel-paths, windows-registration]
     runs-on: ${{ matrix.os }}
