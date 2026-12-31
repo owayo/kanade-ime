@@ -27,7 +27,22 @@ With 32 CPU load threads and other builds running, 70 connection handshakes had 
 
 The Windows test client alternated between the previous and updated release builds with the bundled model and real workers. For 24 conversions, the mean time from acknowledgement to receiving the refined page fell from 85.6 ms to 59.6 ms. The client polled at the respective frontend intervals of 60 and 30 ms. The displayed text, selection and candidate order matched in all 24 comparisons. In a separate instrumented run, the search thread woke within 64 µs of score publication. With the test builds' idle period shortened to three seconds, six conversions after idle averaged 383.4 ms before the change and 91.4 ms after it. These measurements exclude native window painting.
 
-Do not infer sign-in disk behavior from the synthetic launches. Separating file open time from verification still needs repeated sign-ins. Contrast themes and scaling on a real taskbar, changing the default input method, and end-to-end inference latency on both desktop platforms need separate checks.
+### Windows sign-in and desktop checks (v26.12.109)
+
+The installed engine recorded two separate Windows 11 x64 sign-ins after reboots. Each sample pairs a new OS boot with the supervisor start and the first successful worker start. Two launches during installation or updates were excluded. All values below are milliseconds.
+
+| Sign-in | Worker startup | Verification | Opening the executable | Rest of verification |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 1,371 | 1,037 | 23 | 1,014 |
+| 2 | 2,025 | 1,357 | 20 | 1,337 |
+
+Opening accounted for 2.2% and 1.5% of verification. The remainder (`verify_ms - verify_open_ms`) includes manifest and lock checks, reading the executable and computing its digest. These two samples cannot isolate disk latency or explain the previous 26.1 s median across 24 sign-ins. The separate [controlled load test](https://github.com/owayo/kanade-ime/issues/278) with 64 concurrent readers reduced the median time to the first reply from 756 to 189 ms and from 1,283 to 411 ms using 1 MiB reads.
+
+On the installed light taskbar, switching from あ to A and back updated the glyph each time. A separate Windows test window displayed both icons at 13 sizes from 16 to 64 px (100–400% in 25% steps) on four backgrounds, including yellow text on black and navy text on white. All 104 images were legible. The expanded Direct2D comparison passed the two-level alpha tolerance for all 52 light and dark cases. To reproduce the sheet, set `KANADE_ICON_SHEET` to a writable BMP path and run `cargo test --locked -p kanade-tip --lib icon_sheet -- --ignored`. This check leaves the desktop theme and scale unchanged.
+
+Changing the Windows default to Microsoft IME and returning to Input and conversion exposed the button to restore Kanade. It restored the original override, confirmed by Windows and the settings UI. Sampling child processes detected one PowerShell launch on that explicit change and none when reactivating Input and conversion or Candidate display. A subsequent [settings build](adr/0028-advanced-keyboard-settings.md) opened the override selector in one click with Windows Settings closed and already running. Navigation left the override unchanged.
+
+End-to-end inference latency including native painting still needs measurements on both desktop platforms.
 
 ## Measured locally
 
