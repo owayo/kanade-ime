@@ -157,8 +157,10 @@ mod tests {
             self.shown.is_empty()
                 || mark_matches(
                     &self.shown,
+                    utf16_len(&self.shown) as usize,
                     Some(NSRange::new(10, utf16_len(&self.marked) as usize)),
                     |_| (!self.unreadable).then(|| self.marked.clone()),
+                    || unreachable!(),
                 )
         }
     }
@@ -313,12 +315,59 @@ mod tests {
             ));
             assert_eq!(view.marked, "かなで");
         }
-        assert!(mark_matches("𠮷", None, |_| unreachable!()));
-        assert!(mark_matches("𠮷", Some(NSRange::new(1, 2)), |_| Some(
-            "𠮷".into()
-        )));
-        for range in [NSRange::new(NSNotFound as usize, 0), NSRange::new(1, 1)] {
-            assert!(!mark_matches("𠮷", Some(range), |_| unreachable!()));
+        let unexpected = || unreachable!();
+        assert!(mark_matches("𠮷", 2, None, |_| unreachable!(), unexpected));
+        assert!(mark_matches(
+            "𠮷",
+            2,
+            Some(NSRange::new(1, 2)),
+            |_| Some("𠮷".into()),
+            unexpected
+        ));
+        for range in [
+            NSRange::new(NSNotFound as usize, 0),
+            NSRange::new(NSNotFound as usize, 2),
+            NSRange::new(usize::MAX, 2),
+            NSRange::new(1, 1),
+        ] {
+            assert!(!mark_matches(
+                "𠮷",
+                2,
+                Some(range),
+                |_| unreachable!(),
+                unexpected
+            ));
+        }
+    }
+
+    #[test]
+    fn empty_substring_needs_the_mark_and_its_exact_utf16_caret() {
+        let empty = |_| Some(String::new());
+        let first = Some(NSRange::new(0, 1));
+        assert!(mark_matches("s", 1, first, empty, || Some(NSRange::new(
+            1, 0
+        ))));
+        assert!(!mark_matches("s", 2, first, empty, || unreachable!()));
+
+        let mark = Some(NSRange::new(7, 3));
+        let caret = || Some(NSRange::new(9, 0));
+        assert!(mark_matches("𠮷野", 2, mark, empty, caret));
+        for selection in [
+            None,
+            Some(NSRange::new(NSNotFound as usize, 0)),
+            Some(NSRange::new(8, 0)),
+            Some(NSRange::new(9, 1)),
+        ] {
+            assert!(!mark_matches("𠮷野", 2, mark, empty, || selection));
+        }
+        for actual in ["𠮷", "𠮷田"] {
+            assert!(!mark_matches(
+                "𠮷野",
+                2,
+                mark,
+                |_| Some(actual.into()),
+                || unreachable!()
+            ));
         }
     }
 

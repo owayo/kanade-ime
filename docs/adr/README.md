@@ -39,3 +39,4 @@
 | 0035 | [入力開始から文書への反映までの制限を学習に適用する](0035-learning-scope.md) | 採用 |
 | 0036 | [既存の連語が候補にない場合だけ補助の連語を使う](0036-supplementary-phrases.md) | 採用 |
 | 0037 | [Apple Silicon で探索と全文採点の計算順をそろえる](0037-apple-silicon-scores.md) | 採用 |
+| 0038 | [macOS で未確定文字を読み戻せないときは範囲とカーソルを照合する](0038-marked-substring.md) | 採用 |

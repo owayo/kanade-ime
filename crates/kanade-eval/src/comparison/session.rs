@@ -234,6 +234,39 @@ fn measure_selection(client: &mut Client<impl Transport>) -> Result<serde_json::
     }))
 }
 
+fn continuous_composition(client: &mut Client<DeadlineStream>) -> Result<()> {
+    let mut field = Field::default();
+    for (ch, expected) in [
+        ('s', "s"),
+        ('a', "さ"),
+        ('i', "さい"),
+        ('k', "さいk"),
+        ('i', "さいき"),
+        ('d', "さいきd"),
+        ('o', "さいきど"),
+        ('u', "さいきどう"),
+    ] {
+        field.send(client, key(ch))?;
+        let reply = field.last()?;
+        let mark = reply.preedit.as_ref().context("missing composition")?;
+        ensure!(
+            reply.commit.is_none() && surface(mark) == expected,
+            "interrupted composition"
+        );
+    }
+    field.send(client, special(SpecialKey::Space))?;
+    let mark = field
+        .last()?
+        .preedit
+        .as_ref()
+        .context("missing conversion")?;
+    ensure!(surface(mark) == "再起動", "unexpected conversion");
+    field.send(client, special(SpecialKey::Enter))?;
+    let commit = field.last()?.commit.as_ref().context("missing commit")?;
+    ensure!(commit.value == "再起動", "conversion changed on commit");
+    Ok(())
+}
+
 fn edit_and_select(client: &mut Client<DeadlineStream>) -> Result<()> {
     let mut field = Field::default();
     for ch in "nihongo".chars() {
@@ -449,6 +482,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     if args.is_empty() {
         measure(&mut client, fixtures::CHALLENGE, false)?;
         measure(&mut client, fixtures::UPSTREAM, false)?;
+        continuous_composition(&mut client).context("continuous composition")?;
         edit_and_select(&mut client).context("editing and selection")?;
         let stream =
             std::os::unix::net::UnixStream::connect(temp.path().join("kanade-ime/engine.sock"))?;

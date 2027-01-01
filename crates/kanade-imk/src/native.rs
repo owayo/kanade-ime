@@ -617,16 +617,32 @@ struct NativeDocument<'a> {
 // there, but never replace a mark the host has removed or changed.
 fn mark_matches(
     expected: &str,
+    cursor: usize,
     range: Option<NSRange>,
     read: impl FnOnce(NSRange) -> Option<String>,
+    selection: impl FnOnce() -> Option<NSRange>,
 ) -> bool {
     let Some(range) = range else {
         return true;
     };
-    range.location != NSNotFound as usize
-        && range.length == ipc::utf16_len(expected) as usize
-        && range.location.checked_add(range.length).is_some()
-        && read(range).is_none_or(|actual| actual == expected)
+    if range.length == 0
+        || range.length != ipc::utf16_len(expected) as usize
+        || range
+            .location
+            .checked_add(range.length)
+            .is_none_or(|end| end >= NSNotFound as usize)
+    {
+        return false;
+    }
+    let Some(actual) = read(range) else {
+        return true;
+    };
+    // Chromium can expose the mark and caret before its substring cache
+    // includes any of the composition. Never ignore a nonempty mismatch.
+    if !actual.is_empty() {
+        return actual == expected;
+    }
+    cursor <= range.length && selection() == Some(NSRange::new(range.location + cursor, 0))
 }
 
 impl NativeDocument<'_> {
@@ -635,11 +651,11 @@ impl NativeDocument<'_> {
         if !active() {
             return false;
         }
-        let expected = {
+        let (expected, cursor) = {
             let Ok(preedit) = self.controller.ivars().preedit.try_borrow() else {
                 return false;
             };
-            ipc::surface(&preedit)
+            (ipc::surface(&preedit), preedit.cursor_utf16 as usize)
         };
         if expected.is_empty() {
             return true;
@@ -648,13 +664,24 @@ impl NativeDocument<'_> {
         // our own marked text. Each callback can transfer focus.
         let range = guarded(|| unsafe { Some(msg_send![self.sender, markedRange]) });
         active()
-            && mark_matches(&expected, range, |range| {
-                guarded(|| unsafe {
-                    let text: Option<Retained<NSAttributedString>> =
-                        msg_send![self.sender, attributedSubstringFromRange:range];
-                    Some(text?.string().to_string())
-                })
-            })
+            && mark_matches(
+                &expected,
+                cursor,
+                range,
+                |range| {
+                    guarded(|| unsafe {
+                        let text: Option<Retained<NSAttributedString>> =
+                            msg_send![self.sender, attributedSubstringFromRange:range];
+                        Some(text?.string().to_string())
+                    })
+                },
+                || {
+                    if !active() {
+                        return None;
+                    }
+                    guarded(|| unsafe { Some(msg_send![self.sender, selectedRange]) })
+                },
+            )
             && active()
     }
 }
