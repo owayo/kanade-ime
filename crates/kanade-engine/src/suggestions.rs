@@ -51,13 +51,26 @@ pub(super) enum Action {
 }
 
 pub(super) fn action(session: &Session, key: &Key) -> Option<Action> {
-    let count = session.choices.len();
-    if !session.snapshot.suggesting || count == 0 {
+    if !session.snapshot.suggesting {
         return None;
+    }
+    if let Some(highlighted) = session.withdrawn {
+        // The list is still on display. What is meant for it, such as Enter on
+        // a highlighted row, closes it and leaves the reading alone.
+        let listed = action_on(1, highlighted.then_some(0), key);
+        return listed.map(|_| Action::Dismiss);
     }
     let selected = session
         .suggestion_selected
         .then_some(session.selected_choice);
+    action_on(session.choices.len(), selected, key)
+}
+
+/// What a key does to a list of `count` rows.
+fn action_on(count: usize, selected: Option<usize>, key: &Key) -> Option<Action> {
+    if count == 0 {
+        return None;
+    }
     match (key.special(), key.modifiers) {
         (SpecialKey::Tab | SpecialKey::Down, 0) => {
             Some(Action::Highlight(selected.map_or(0, |i| (i + 1) % count)))
@@ -73,11 +86,10 @@ pub(super) fn action(session: &Session, key: &Key) -> Option<Action> {
 
 impl<C: ConversionEngine> Engine<C> {
     pub(super) fn suggestions_enabled(&self, session: &Session) -> bool {
-        let applied = self.input.suggestions;
         session.version >= SUGGESTION_VERSION
             && session.privacy == Privacy::Normal
             && session.origin.may_learn(&session.app, &self.settings)
-            && (applied.history || applied.dictionary)
+            && self.input.suggestions.dictionary
     }
 
     pub(super) fn apply_suggestion(
@@ -85,7 +97,7 @@ impl<C: ConversionEngine> Engine<C> {
         session: &mut Session,
         action: Action,
     ) -> Result<Snapshot, Code> {
-        if !self.suggestions_enabled(session) {
+        if !matches!(action, Action::Dismiss) && !self.suggestions_enabled(session) {
             return Err(Code::Stale);
         }
         match action {

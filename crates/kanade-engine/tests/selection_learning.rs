@@ -1531,12 +1531,13 @@ fn composing_suggestions_respect_versions_privacy_source_changes_and_separate_si
         }),
         kanade_engine::InputChange::Applied
     );
-    let stale = editor.selection_request(handle, true);
-    assert_eq!(
-        editor.engine.handle(editor.id, stale),
-        Err(failure::Code::Stale)
-    );
+    let click = editor.selection_request(handle, true);
+    editor.seq += 1;
+    let closed = editor.response(click);
+    assert!(closed.consumed && closed.commit.is_none() && closed.candidates.is_none());
+    editor.acknowledge(true);
     editor.key("", SpecialKey::Enter);
+    assert!(editor.last.commit.is_some());
     editor.type_reading();
     assert!(editor.last.candidates.is_none());
     editor.key("", SpecialKey::Space);
@@ -1578,11 +1579,16 @@ fn password_and_excluded_contexts_invalidate_a_visible_suggestion_handle() {
                 ..Default::default()
             });
         }
-        let stale = editor.selection_request(handle, true);
-        assert_eq!(
-            editor.engine.handle(editor.id, stale),
-            Err(failure::Code::Stale)
-        );
+        let click = editor.selection_request(handle, true);
+        if password {
+            assert_eq!(
+                editor.engine.handle(editor.id, click),
+                Err(failure::Code::Stale)
+            );
+        } else {
+            let closed = editor.response(click);
+            assert!(closed.commit.is_none() && closed.candidates.is_none());
+        }
         learning.flush_with_timeout(PATIENT).unwrap();
         assert_eq!(learning.read(|s| s.records().count()), Some(0));
     }

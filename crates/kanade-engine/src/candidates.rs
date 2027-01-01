@@ -355,46 +355,6 @@ fn insert_emoji(
     choices.splice(position..position, extra.flatten());
 }
 
-fn navigation_slot(session: &mut Session, key: &Key, emoji: bool) -> Option<usize> {
-    let up = matches!(key.special(), SpecialKey::Up | SpecialKey::PageUp)
-        || (key.special() == SpecialKey::Henkan && key.modifiers == MOD_SHIFT);
-    // 上移動では選択行の手前、下移動では直後を起点にする。設定変更で
-    // 選択行や移動先の絵文字が消えても、同じ方向の次の候補に進む。
-    let mut boundary = if key.special().is_page_key() {
-        // Mozc と同じく、先頭と末尾で循環し、移動先の先頭行を選ぶ。
-        // 短い最終ページでも設定変更前に表示したページ幅を使う。
-        let size = session.displayed_page_size;
-        let pages = session.choices.len().div_ceil(size);
-        let current = session.selected_choice / size;
-        let page = if up {
-            (current + pages - 1) % pages
-        } else {
-            (current + 1) % pages
-        };
-        page * size + usize::from(up)
-    } else {
-        session.selected_choice + usize::from(!up)
-    };
-    if !emoji
-        && session
-            .choices
-            .iter()
-            .any(|c| c.source == CandidateSource::Emoji)
-    {
-        let keep = |c: &Choice| c.source != CandidateSource::Emoji;
-        boundary = session
-            .choices
-            .iter()
-            .take(boundary)
-            .filter(|c| keep(c))
-            .count();
-        session.choices.retain(keep);
-        session.frozen = None;
-    }
-    let count = session.choices.len();
-    (count != 0).then(|| (boundary + count - usize::from(up)) % count)
-}
-
 // Only the focused spelling (and therefore the cursor) may have moved.
 // FocusCandidate equality includes order, annotations, the reading and both
 // transliteration and history-deletion flags, including off-page duplicates.
@@ -530,6 +490,100 @@ fn apply_preferences(choices: &mut [Choice], preferences: &[String]) -> Option<S
 }
 
 impl<C: ConversionEngine> Engine<C> {
+    /// Whether a candidate on display is still one to choose. The setting that
+    /// it depends on can have been switched off since the list was built, and
+    /// the approval of its project can have been taken back.
+    fn offered(&self, app: &str, choice: &Choice) -> bool {
+        match choice.source {
+            CandidateSource::Emoji => self.settings.emoji_dictionary,
+            CandidateSource::Date => self.settings.calculated_dates,
+            CandidateSource::Project => {
+                self.settings.project_dictionary
+                    && self
+                        .projects
+                        .lookup(app, &choice.reading)
+                        .contains(&choice.value)
+            }
+            _ => true,
+        }
+    }
+
+    /// The text shows a candidate that is not one to choose any more.
+    pub(super) fn displays_withdrawn(&self, session: &Session) -> bool {
+        let selected = session.choices.get(session.selected_choice);
+        session.snapshot.synthetic_preview
+            && selected.is_some_and(|choice| !self.offered(&session.app, choice))
+    }
+
+    /// Takes all such rows out of the list and leaves the others in their
+    /// order. Returns how many of the first `slot` rows stay. The numbers on
+    /// display are those of the list as it was, so a caller finds out before
+    /// this which row a key or a click meant.
+    pub(super) fn withdraw(&self, session: &mut Session, slot: usize) -> usize {
+        let Session {
+            app,
+            choices,
+            frozen,
+            selected_choice,
+            ..
+        } = session;
+        let offered = |choice: &Choice| self.offered(app, choice);
+        if choices.iter().all(offered) {
+            return slot;
+        }
+        let stay = |slot| choices.iter().take(slot).filter(|c| offered(c)).count();
+        let (slot, selected) = (stay(slot), stay(*selected_choice));
+        *selected_choice = selected;
+        if let Some(frozen) = frozen {
+            frozen.forget(choices.iter().filter(|c| !offered(c)));
+        }
+        choices.retain(offered);
+        slot
+    }
+
+    /// The answer to a key or a click that met such a candidate, or no row at
+    /// all. Nothing is committed, and the list goes on without such rows. What
+    /// is displayed stays, if it can still be chosen. Otherwise the conversion
+    /// is back that it covered.
+    fn refuse_choice(&self, session: &mut Session) -> Snapshot {
+        let stays = session
+            .choices
+            .get(session.selected_choice)
+            .is_some_and(|choice| self.offered(&session.app, choice));
+        self.withdraw(session, 0);
+        if !stays && let Some(base) = session.preview_base.take() {
+            session.snapshot = base;
+        }
+        let mut snapshot = session.take_displayed_snapshot();
+        snapshot.consumed = true;
+        snapshot
+    }
+
+    fn navigation_slot(&self, session: &mut Session, key: &Key) -> Option<usize> {
+        let up = matches!(key.special(), SpecialKey::Up | SpecialKey::PageUp)
+            || (key.special() == SpecialKey::Henkan && key.modifiers == MOD_SHIFT);
+        // 上移動では選択行の手前、下移動では直後を起点にする。設定変更や承認の
+        // 解除で選択行や移動先の候補が消えても、同じ方向の次の候補に進む。
+        let boundary = if key.special().is_page_key() {
+            // Mozc と同じく、先頭と末尾で循環し、移動先の先頭行を選ぶ。
+            // 短い最終ページでも設定変更前に表示したページ幅を使う。
+            let size = session.displayed_page_size;
+            let pages = session.choices.len().div_ceil(size);
+            let current = session.selected_choice / size;
+            let page = if up {
+                (current + pages - 1) % pages
+            } else {
+                (current + 1) % pages
+            };
+            page * size + usize::from(up)
+        } else {
+            session.selected_choice + usize::from(!up)
+        };
+        let boundary = self.withdraw(session, boundary);
+        let count = session.choices.len();
+        (count != 0).then(|| (boundary + count - usize::from(up)) % count)
+    }
+
     fn choice_sources(&self, vocabulary: Vec<String>, date: Option<dates::Date>) -> ChoiceSources {
         ChoiceSources {
             vocabulary,
@@ -953,16 +1007,7 @@ impl<C: ConversionEngine> Engine<C> {
         choice: &Choice,
         submit: bool,
     ) -> Result<Snapshot, Code> {
-        if choice.source == CandidateSource::Emoji && !self.settings.emoji_dictionary {
-            return Err(Code::Stale);
-        }
-        if choice.source == CandidateSource::Project
-            && (!self.settings.project_dictionary
-                || !self
-                    .projects
-                    .lookup(&session.app, &choice.reading)
-                    .contains(&choice.value))
-        {
+        if !self.offered(&session.app, choice) {
             return Err(Code::Stale);
         }
         if choice.source == CandidateSource::Mozc {
@@ -984,9 +1029,6 @@ impl<C: ConversionEngine> Engine<C> {
                 | CandidateSource::English
                 | CandidateSource::Numeral
         );
-        if choice.source == CandidateSource::Date && !self.settings.calculated_dates {
-            return Err(Code::Stale);
-        }
         // 候補一覧は session.choices から描く。元の Mozc 候補は復帰用に一組だけ残す。
         let (preedit, focused_segment) = if choice.whole_reading {
             if reading(&base.preedit) != choice.reading {
@@ -1063,6 +1105,10 @@ impl<C: ConversionEngine> Engine<C> {
         submit: bool,
     ) -> Result<Snapshot, Code> {
         let choice = session.choices.get(slot).cloned().ok_or(Code::Stale)?;
+        if !self.offered(&session.app, &choice) {
+            return Ok(self.refuse_choice(session));
+        }
+        let slot = self.withdraw(session, slot);
         // 数字とクリックで確定するのは、選んだ候補が変換範囲全体を覆うときだけ。
         // 全文候補の仮表示で文節が一つにまとまっていても元の文節数で判定する。
         let base = session.preview_base.as_ref().unwrap_or(&session.snapshot);
@@ -1106,9 +1152,7 @@ impl<C: ConversionEngine> Engine<C> {
             (page.start as usize + digit - 1, true)
         } else if digit.is_some_and(|n| n <= reserved) {
             // 最終ページの空き番号や、件数を増やしてもまだ表示していない番号。
-            let mut unchanged = session.snapshot.clone();
-            unchanged.consumed = true;
-            return Ok(Some(unchanged));
+            return Ok(Some(self.refuse_choice(session)));
         } else {
             match SpecialKey::try_from(key.special).map_err(|_| Code::Invalid)? {
                 SpecialKey::Enter => return self.submit_choice(session).map(Some),
@@ -1118,8 +1162,7 @@ impl<C: ConversionEngine> Engine<C> {
                 | SpecialKey::Henkan
                 | SpecialKey::PageDown
                 | SpecialKey::PageUp => {
-                    let Some(slot) = navigation_slot(session, key, self.settings.emoji_dictionary)
-                    else {
+                    let Some(slot) = self.navigation_slot(session, key) else {
                         return Ok(None);
                     };
                     (slot, false)
@@ -1133,6 +1176,7 @@ impl<C: ConversionEngine> Engine<C> {
     }
 
     // Enter は表示中の候補を確定するだけで、新たな選択として学習しない。
+    // 使えなくなった候補は確定せず、元の変換に戻す。
     fn submit_choice(&mut self, session: &mut Session) -> Result<Snapshot, Code> {
         let choice = session
             .choices
@@ -1147,6 +1191,9 @@ impl<C: ConversionEngine> Engine<C> {
                 .submit_selected(session.id, &session.snapshot, &choice.value)
                 .map_err(|_| Code::Unavailable);
         }
+        if !self.offered(&session.app, choice) {
+            return Ok(self.refuse_choice(session));
+        }
         let choice = choice.clone();
         self.choose(session, &choice, true)
     }
@@ -1156,6 +1203,9 @@ impl<C: ConversionEngine> Engine<C> {
         session: &mut Session,
         key: &Key,
     ) -> Result<Snapshot, Code> {
+        if self.displays_withdrawn(session) {
+            return self.continue_reading(session, key);
+        }
         // Mozc は次の読みを始めるとき、直前の文脈に確定表記が含まれないと
         // 学習の取り消しに必要な履歴を捨てる。文書への反映は一度だけ行う。
         let submitted = if session.snapshot.synthetic_preview {
@@ -1202,6 +1252,26 @@ impl<C: ConversionEngine> Engine<C> {
         next.commit = Some(append_commit(committed, next.commit.take()));
         Ok(next)
     }
+    /// The same where the text shows a candidate that is not one to choose any
+    /// more. The user did not choose what is under it, and does not see it, so
+    /// nothing is committed. What is typed goes on with the reading instead.
+    fn continue_reading(&mut self, session: &mut Session, key: &Key) -> Result<Snapshot, Code> {
+        session.snapshot = self.cancel_conversion(session, |_| true)?;
+        session.preview_base = None;
+        if self.input.numpad == kanade_session::NumpadCharacterForm::DirectInput
+            && frontend::is_keypad_character(key)
+        {
+            // テンキーの直接入力は、前の文字の確定を伴う。ここで確定するものは
+            // ないので、本体側のキーで打った文字と同じように読みへ足す。
+            let typed = Key {
+                keypad: 0,
+                ..key.clone()
+            };
+            return self.dispatch_key(session, &typed, &session.preceding);
+        }
+        self.dispatch_key(session, key, &session.preceding)
+    }
+
     pub(super) fn delete_selected_history(
         &mut self,
         session: &mut Session,

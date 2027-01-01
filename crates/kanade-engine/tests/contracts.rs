@@ -164,6 +164,7 @@ fn synthetic_candidates_keep_click_and_digit_selection_consistent() {
         (true, true, false),
         (false, true, false),
         (false, false, true),
+        (false, true, true),
     ] {
         let (temp, mut e, id, mut revision) = engine();
         let data = temp.path().join("projects");
@@ -313,7 +314,31 @@ fn synthetic_candidates_keep_click_and_digit_selection_consistent() {
         };
         if revoked {
             e.set_projects(Arc::new(Catalog::default()));
-            assert_eq!(e.handle(id, request), Err(failure::Code::Stale));
+            // It was on display. None of it reaches the document, and the
+            // conversion, or the reading under it, goes on without it.
+            let kept = reply(e.handle(id, request.clone()).unwrap());
+            assert_eq!(kept, reply(e.handle(id, request).unwrap()));
+            assert!(kept.consumed && kept.commit.is_none());
+            let preedit = kept.preedit.as_ref().unwrap();
+            assert!(!surface(preedit).contains("奏IME"));
+            assert_eq!(
+                reading(preedit),
+                if implicit {
+                    "かなであ"
+                } else {
+                    "かなで"
+                }
+            );
+            let listed = kept.candidates.iter().flat_map(|page| &page.items);
+            let project = CandidateSource::Project as i32;
+            assert!(listed.into_iter().all(|item| item.source != project));
+            e.handle(id, ack(&kept, true)).unwrap();
+            let mut enter = input(kept.revision.unwrap(), seq + 1, "");
+            if let Some(request::Body::Key(key)) = enter.body.as_mut() {
+                key.key.as_mut().unwrap().special = SpecialKey::Enter as i32;
+            }
+            let committed = reply(e.handle(id, enter).unwrap()).commit.unwrap();
+            assert_eq!(committed.value, surface(preedit));
             continue;
         }
         let committed = reply(e.handle(id, request.clone()).unwrap());
@@ -1455,20 +1480,24 @@ fn calculated_dates_replace_all_segments_and_keep_the_displayed_date_across_midn
             ..Default::default()
         });
         editor.seq += 1;
-        assert_eq!(
-            editor.engine.handle(
-                id,
-                Request {
-                    body: Some(request::Body::Select(SelectRequest {
-                        revision: Some(editor.revision),
-                        event_seq: editor.seq,
-                        handle: candidate.handle,
-                        submit: true,
-                        privacy: Privacy::Normal as i32,
-                    }))
-                }
-            ),
-            Err(failure::Code::Stale)
+        let displayed = editor.last.preedit.clone();
+        let refused = Request {
+            body: Some(request::Body::Select(SelectRequest {
+                revision: Some(editor.revision),
+                event_seq: editor.seq,
+                handle: candidate.handle,
+                submit: true,
+                privacy: Privacy::Normal as i32,
+            })),
+        };
+        let kept = reply(editor.engine.handle(id, refused).unwrap());
+        assert!(kept.consumed && kept.commit.is_none());
+        assert_eq!(kept.preedit, displayed);
+        let listed = &kept.candidates.as_ref().unwrap().items;
+        assert!(
+            listed
+                .iter()
+                .all(|c| c.source != CandidateSource::Date as i32)
         );
     }
 }
@@ -1975,7 +2004,14 @@ fn emoji_preview_can_move_segments_continue_and_reject_disabled_handles() {
             })),
         },
     );
-    assert_eq!(response, Err(failure::Code::Stale));
+    let kept = reply(response.unwrap());
+    assert!(kept.consumed && kept.commit.is_none());
+    let listed = &kept.candidates.as_ref().unwrap().items;
+    assert!(
+        listed
+            .iter()
+            .all(|c| c.source != CandidateSource::Emoji as i32)
+    );
     assert!(editor.document.is_empty());
 }
 

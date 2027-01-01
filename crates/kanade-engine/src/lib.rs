@@ -162,6 +162,9 @@ struct Session {
     selected_choice: usize,
     /// The composing user explicitly highlighted a suggestion with a key or click.
     suggestion_selected: bool,
+    /// The suggestions on display were withdrawn since the last reply. Tells
+    /// whether one of them was highlighted: the next event can be about it.
+    withdrawn: Option<bool>,
     preceding: String,
     automatic: bool,
     /// The user picked a candidate in this conversion; its order is final.
@@ -308,12 +311,13 @@ impl<C: ConversionEngine> Engine<C> {
             {
                 refine::cancel(self.llm.as_deref(), session);
             }
+            // A list on display holds its own copies of the words. How many a
+            // new one may have does not change it.
             if session.snapshot.suggesting
-                && (settings.input().suggestions != self.input.suggestions
-                    || !session.origin.may_learn(&session.app, &settings))
+                && !(settings.use_dictionary_suggest
+                    && session.origin.may_learn(&session.app, &settings))
             {
-                session.choices.clear();
-                session.suggestion_selected = false;
+                session.withdraw_suggestions();
             }
             if !settings.use_history_suggest
                 && let Some(visible) = &mut session.visible
@@ -471,6 +475,7 @@ impl<C: ConversionEngine> Engine<C> {
                 app: String::new(),
                 selected_choice: 0,
                 suggestion_selected: false,
+                withdrawn: None,
                 preceding: String::new(),
                 automatic: false,
                 manual: false,
@@ -684,8 +689,7 @@ impl<C: ConversionEngine> Engine<C> {
             session.visible = None;
             session.literal_spelling = None;
             if session.snapshot.suggesting {
-                session.choices.clear();
-                session.suggestion_selected = false;
+                session.withdraw_suggestions();
             }
         }
         session.privacy = privacy;
@@ -746,7 +750,9 @@ impl<C: ConversionEngine> Engine<C> {
             return Err(Code::Stale);
         }
         let slot = handle.slot as usize;
-        if slot >= session.choices.len() {
+        // The list that was clicked is on display and cannot be chosen from.
+        let withdrawn = session.snapshot.suggesting && session.withdrawn.is_some();
+        if slot >= session.choices.len() && !withdrawn {
             return Err(Code::Stale);
         }
         session.live.cancel_timer();
@@ -755,7 +761,9 @@ impl<C: ConversionEngine> Engine<C> {
         self.backend
             .set_privacy(session.privacy)
             .map_err(|_| Code::Unavailable)?;
-        let snapshot = if session.snapshot.suggesting {
+        let snapshot = if withdrawn {
+            self.apply_suggestion(session, suggestions::Action::Dismiss)?
+        } else if session.snapshot.suggesting {
             let action = if select.submit {
                 suggestions::Action::Submit(slot)
             } else {
@@ -992,6 +1000,7 @@ impl<C: ConversionEngine> Engine<C> {
             .candidate_revision
             .checked_add(1)
             .ok_or(Code::Unavailable)?;
+        session.withdrawn = None;
         let composing = !snapshot.preedit.segments.is_empty();
         if !composing {
             session.literal_spelling = None;
@@ -1117,6 +1126,15 @@ impl<C> Engine<C> {
 }
 
 impl Session {
+    /// The suggestions cannot be chosen from any more. The application shows
+    /// them until the next reply.
+    fn withdraw_suggestions(&mut self) {
+        if !self.choices.is_empty() {
+            self.choices.clear();
+            self.withdrawn = Some(std::mem::take(&mut self.suggestion_selected));
+        }
+    }
+
     fn last_seq(&self) -> u64 {
         self.last_event
             .as_ref()

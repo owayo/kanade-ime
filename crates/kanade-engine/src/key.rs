@@ -85,6 +85,7 @@ impl<C: ConversionEngine> Engine<C> {
         }
 
         let was_converting = session.snapshot.converting && !open_live;
+        let withdrawn = self.displays_withdrawn(session);
         let history_delete = frontend::is_history_delete(input);
         let overlay = if history_delete {
             Some(self.delete_selected_history(session, key.passed_through)?)
@@ -115,7 +116,8 @@ impl<C: ConversionEngine> Engine<C> {
             None => self.send_key(session, input, was_composing, same_context)?,
         };
         // edit_live 判定後に読みで判定し直すと、仮表示の末尾が数字だったことを失う。
-        if !history_delete && !live_preview {
+        // 使えなくなった候補を取り下げたときは、句読点でも何も確定しない。
+        if !history_delete && !live_preview && !withdrawn {
             self.commit_punctuation(session.id, input, &mut snapshot)?;
         }
 
@@ -196,9 +198,12 @@ impl<C: ConversionEngine> Engine<C> {
         // a suggestion list or a single page has nowhere to move.
         if input.special().is_conversion_key() {
             let composing = !session.snapshot.preedit.segments.is_empty();
+            // 使えなくなった候補を表示しているときは、1ページだけでも移る。
             let can_page = session.displayed_page_size != 0
-                && session.choices.len() > session.displayed_page_size;
+                && (session.choices.len() > session.displayed_page_size
+                    || self.displays_withdrawn(session));
             if !composing || (input.special().is_page_key() && !can_page) {
+                self.withdraw(session, 0);
                 let mut snapshot = session.take_displayed_snapshot();
                 snapshot.consumed = composing;
                 return Ok(Some((snapshot, session.automatic)));

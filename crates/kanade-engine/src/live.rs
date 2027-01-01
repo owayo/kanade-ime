@@ -156,6 +156,29 @@ impl<C: ConversionEngine> Engine<C> {
         self.apply_sentence(session, seq, value, CandidateSource::Llm)
     }
 
+    /// Takes back the conversion and returns the reading under it, unless it
+    /// is not `valid`. Cancelling inside Mozc preserves the romaji composer,
+    /// including F9/F10 spelling.
+    pub(super) fn cancel_conversion(
+        &mut self,
+        session: &Session,
+        valid: impl FnOnce(&Snapshot) -> bool,
+    ) -> Result<Snapshot, Code> {
+        let mut base = self
+            .backend
+            .key_with_suggestions(session.id, &special(SpecialKey::Escape), "", false)
+            .map_err(|_| Code::Unavailable)?;
+        if !base.consumed || base.commit.is_some() || base.converting || !valid(&base) {
+            if base.undo_backend_commit {
+                let _ = self.backend.undo_learning(session.id);
+            }
+            return Err(Code::Unavailable);
+        }
+        base.suggesting = false;
+        base.candidates.clear();
+        Ok(base)
+    }
+
     fn live_punctuation(&self, input: &Key, preedit: &Preedit) -> Option<char> {
         let marks = self.punctuation_marks(input)?;
         if input.modifiers & !MOD_SHIFT != 0 {
@@ -239,28 +262,14 @@ impl<C: ConversionEngine> Engine<C> {
             }
             return Ok(Some((submitted, true)));
         }
-        // Cancel conversion inside Mozc before dispatching the physical key.
-        // This preserves the romaji composer, including F9/F10 spelling, and
+        // Cancel the conversion before dispatching the physical key. This
         // prevents digits or subsequent typing from submitting a hidden row.
-        let mut base = self
-            .backend
-            .key_with_suggestions(session.id, &special(SpecialKey::Escape), "", false)
-            .map_err(|_| Code::Unavailable)?;
         let original = reading(&session.snapshot.preedit);
-        if !base.consumed
-            || base.commit.is_some()
-            || base.converting
-            || reading(&base.preedit) != original
-            || surface(&base.preedit) != original
-            || base.preedit.cursor_utf16 != utf16_len(&original)
-        {
-            if base.undo_backend_commit {
-                let _ = self.backend.undo_learning(session.id);
-            }
-            return Err(Code::Unavailable);
-        }
-        base.suggesting = false;
-        base.candidates.clear();
+        let mut base = self.cancel_conversion(session, |base| {
+            reading(&base.preedit) == original
+                && surface(&base.preedit) == original
+                && base.preedit.cursor_utf16 == utf16_len(&original)
+        })?;
         if passed || paging || *input == special(SpecialKey::Escape) {
             base.consumed = !passed;
             return Ok(Some((base, false)));

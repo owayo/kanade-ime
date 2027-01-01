@@ -74,6 +74,17 @@ impl Frozen {
             choice: choice.clone(),
         }));
     }
+    /// 一覧から外した行を除く。残りの順序は変えない。
+    pub(super) fn forget<'a>(&mut self, rows: impl Iterator<Item = &'a candidates::Choice>) {
+        for row in rows {
+            let sentence = self.sentence();
+            if sentence.is_some_and(|s| s.source == row.source && s.value == row.value) {
+                self.sentence = None;
+            } else {
+                self.values.retain(|value| *value != row.value);
+            }
+        }
+    }
     pub(super) fn sentence(&self) -> Option<&candidates::Choice> {
         self.sentence.as_ref().map(|s| &s.choice)
     }
