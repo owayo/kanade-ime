@@ -49,6 +49,21 @@ impl<C: ConversionEngine> Engine<C> {
         self.observe_input(session, input, context.surrounding_available)?;
 
         let was_composing = !session.snapshot.preedit.segments.is_empty();
+        // Shift + Enter commits like Enter. The backend would commit what it
+        // holds itself, and the text can show another candidate.
+        let unshifted;
+        let input = if was_composing
+            && input.special() == SpecialKey::Enter
+            && input.modifiers == MOD_SHIFT
+        {
+            unshifted = Key {
+                modifiers: 0,
+                ..input.clone()
+            };
+            &unshifted
+        } else {
+            input
+        };
         // Resolve stale keypad ownership from the worker's applied settings.
         let passed = key.passed_through
             || (frontend::is_keypad(input)

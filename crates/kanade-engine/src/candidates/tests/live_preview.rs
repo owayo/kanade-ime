@@ -547,9 +547,10 @@ fn live_space_uses_the_original_date_across_midnight() {
 }
 
 #[test]
-fn live_ctrl_enter_and_punctuation_submit_the_displayed_spelling_once() {
+fn live_enter_with_a_modifier_and_punctuation_submit_the_displayed_spelling_once() {
     for (text, special, modifiers, suffix) in [
         ("", SpecialKey::Enter, MOD_CONTROL, ""),
+        ("", SpecialKey::Enter, MOD_SHIFT, ""),
         (".", SpecialKey::None, 0, "。"),
         (",", SpecialKey::None, 0, "、"),
         ("?", SpecialKey::None, MOD_SHIFT, "？"),
