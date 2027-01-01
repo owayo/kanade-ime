@@ -1,0 +1,11 @@
+# Unified patch context prefixes include intentional spaces on empty lines.
+*.patch whitespace=-blank-at-eol
+crates/**/src/generated/* linguist-generated=true
+crates/kanade-engine/data/english-spellings.tsv text eol=lf
+crates/kanade-emoji/data/catalog.json text eol=lf
+eval/upstream/*.tsv text eol=lf
+data/*.gz binary
+data/*.sha256 text eol=lf
+data/*.tsv text eol=lf
+data/*.idx binary
+data/*.txt text eol=lf

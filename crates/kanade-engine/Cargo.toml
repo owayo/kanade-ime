@@ -1,0 +1,43 @@
+[package]
+name = "kanade-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+# テスト用のバイナリもあるため、cargo run ではエンジンを起動する。
+default-run = "kanade-engine"
+
+[features]
+# エンジンの障害とフォルダーの応答遅延を再現する。下の開発用依存で
+# テスト時だけ有効にし、配布用ビルドには含めない。
+fault-injection = ["kanade-indexer/fault-injection"]
+
+# テスト時に別プロセスでフロントエンドの役割を担う。
+[[bin]]
+name = "kanade-stand-in"
+path = "tests/windows_support/stand_in.rs"
+required-features = ["fault-injection"]
+
+[dependencies]
+anyhow.workspace = true
+hasami.workspace = true
+kanade-ipc.workspace = true
+kanade-composer = { path = "../kanade-composer" }
+kanade-converter = { path = "../kanade-converter" }
+kanade-session.workspace = true
+kanade-learn.workspace = true
+kanade-emoji = { path = "../kanade-emoji" }
+kanade-indexer = { path = "../kanade-indexer" }
+kanade-llm = { path = "../kanade-llm" }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+libc.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+kanade-engine = { workspace = true, features = ["fault-injection"] }
+
+[lints]
+workspace = true

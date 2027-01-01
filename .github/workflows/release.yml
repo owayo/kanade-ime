@@ -1,0 +1,545 @@
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Release channel (model-only syncs the latest stable Tsumugi without a new release)
+        type: choice
+        options: [stable, preview, model-only]
+        default: stable
+      macos_package:
+        description: Stable macOS installer (pkg is unnotarized, dmg requires Developer ID and notarization)
+        type: choice
+        options: [pkg, dmg]
+        default: pkg
+      resume_tag:
+        description: Existing unpublished stable tag to rebuild (leave empty for a new release)
+        type: string
+        default: ""
+      dry_run:
+        description: Check the release without publishing
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: release
+  cancel-in-progress: false
+env:
+  CARGO_TERM_COLOR: always
+  MISE_LOCKED: "1"
+  BINARY_NAME: kanade-ime
+jobs:
+  preview:
+    if: inputs.channel == 'preview'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - name: Reject stable recovery on the preview channel
+        if: inputs.resume_tag != ''
+        run: |
+          echo "::error::resume_tag requires channel=stable"
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the latest verified Tsumugi before selecting CI artifacts
+        env:
+          TSUMUGI_CHECK: ${{ vars.TSUMUGI_CHECK }}
+        run: python3 .github/scripts/check_tsumugi.py
+      - name: Find the successful CI run for this revision
+        id: ci
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"
+          run_id=$(gh run list --workflow ci.yml --branch "$DEFAULT_BRANCH" --commit "$GITHUB_SHA" --event push --status success --json databaseId,headSha --jq '.[0] | select(.headSha == env.GITHUB_SHA) | .databaseId')
+          if ! [[ "$run_id" =~ ^[0-9]+$ ]]; then
+            echo "::error::CI must pass on this exact default-branch commit"
+            exit 1
+          fi
+          echo "run=$run_id" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.ci.outputs.run }}
+          name: kanade-ime-aarch64-apple-darwin.pkg
+          path: release
+          skip-decompress: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.ci.outputs.run }}
+          name: kanade-ime-x86_64-pc-windows-msvc.exe
+          path: release
+          skip-decompress: true
+      # The release carries the model beside the installers that bundle it.
+      # Later builds find it there by its SHA-256.
+      - name: Add the bundled model to the release files
+        run: python3 .github/scripts/bundled_model.py release
+      - name: Check the installers and identify the bundled model
+        id: assets
+        env:
+          CI_RUN: ${{ steps.ci.outputs.run }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          tag="v$version-preview.$GITHUB_RUN_NUMBER"
+          python3 .github/scripts/release-assets.py checksums release --preview --tag "$tag"
+          (cd release && sha256sum --check "SHA256SUMS-${tag#v}.txt")
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          # The text tells people who update what the bundled model needs from them.
+          python3 .github/scripts/release_notes.py preview \
+            --version "$version" --tag "$tag" --repo "$GITHUB_REPOSITORY" \
+            --ci "https://github.com/$GITHUB_REPOSITORY/actions/runs/$CI_RUN" \
+            --output preview-notes.md
+          cat preview-notes.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish and verify the preview
+        if: ${{ !inputs.dry_run }}
+        env:
+          TAG: ${{ steps.assets.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
+            test "$(gh release view "$TAG" --json isPrerelease,isDraft --jq '.isPrerelease and (.isDraft | not)')" = true
+          else
+            gh release create "$TAG" release/* --target "$GITHUB_SHA" --title "$TAG" --notes-file preview-notes.md --prerelease --latest=false
+          fi
+          python3 .github/scripts/release-assets.py verify release --preview --tag "$TAG" --repo "$GITHUB_REPOSITORY"
+          # A copy attached to an earlier release for builds is no longer needed.
+          python3 .github/scripts/release-assets.py prune --tag "$TAG" --repo "$GITHUB_REPOSITORY"
+  prepare-release:
+    if: inputs.channel == 'stable'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      MISE_DISABLE_TOOLS: cargo:owayo/astro-sight
+    outputs:
+      version: ${{ steps.resume.outputs.version || steps.bump.outputs.version }}
+      tag: ${{ steps.resume.outputs.tag || steps.bump.outputs.tag }}
+      revision: ${{ steps.resume.outputs.revision || steps.push.outputs.revision }}
+      tag_object: ${{ steps.resume.outputs.tag_object }}
+      sign_windows: ${{ steps.credentials.outputs.sign_windows }}
+    steps:
+      - name: Check publication prerequisites
+        id: credentials
+        if: ${{ !inputs.dry_run }}
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          MACOS_PACKAGE: ${{ inputs.macos_package }}
+          HAS_MAC_CERT: ${{ secrets.MACOS_CERT_P12 != '' }}
+          HAS_MAC_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD != '' }}
+          HAS_MAC_IDENTITY: ${{ vars.MACOS_SIGN_IDENTITY != '' }}
+          HAS_NOTARY_KEY: ${{ secrets.NOTARY_KEY_P8 != '' }}
+          HAS_NOTARY_ID: ${{ vars.NOTARY_KEY_ID != '' }}
+          HAS_NOTARY_ISSUER: ${{ vars.NOTARY_ISSUER != '' }}
+          HAS_WIN_CERT: ${{ secrets.WINDOWS_CERT_PFX != '' }}
+          HAS_WIN_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD != '' }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"
+          case "$MACOS_PACKAGE" in
+            dmg)
+              for name in HAS_MAC_CERT HAS_MAC_PASSWORD HAS_MAC_IDENTITY HAS_NOTARY_KEY HAS_NOTARY_ID HAS_NOTARY_ISSUER; do
+                if [ "${!name}" != true ]; then
+                  echo "::error::Missing notarized DMG prerequisite: $name"
+                  exit 1
+                fi
+              done ;;
+            pkg) ;;
+            *) exit 1 ;;
+          esac
+          if [ "$HAS_WIN_CERT" != "$HAS_WIN_PASSWORD" ] || { [ "$MACOS_PACKAGE" = dmg ] && [ "$HAS_WIN_CERT" != true ]; }; then
+            echo "::error::Windows signing requires both WINDOWS_CERT_PFX and WINDOWS_CERT_PASSWORD"
+            exit 1
+          fi
+          echo "sign_windows=$HAS_WIN_CERT" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ inputs.resume_tag != '' && '0' || '1' }}
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          minimum_release_age: 14d
+          cache: false
+          install_args: rust python
+      - name: Verify the existing tag, its parent CI and release state
+        id: resume
+        if: inputs.resume_tag != ''
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          RESUME_TAG: ${{ inputs.resume_tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/resume_release.py
+      - name: Check the latest verified Tsumugi before creating or resuming a tag
+        env:
+          TSUMUGI_CHECK: ${{ vars.TSUMUGI_CHECK }}
+          RESUME_REVISION: ${{ steps.resume.outputs.revision }}
+        run: python3 .github/scripts/check_tsumugi.py
+      - name: Require CI for this commit
+        if: ${{ !inputs.dry_run && inputs.resume_tag == '' }}
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch "$DEFAULT_BRANCH" --event push --commit "$GITHUB_SHA" --status success --json conclusion --jq 'length > 0' | python3 -c 'import sys; assert sys.stdin.read().strip() == "true", "CI must pass for this commit"'
+      - name: Compute the next version
+        id: bump
+        if: inputs.resume_tag == ''
+        run: |
+          set -euo pipefail
+          cargo test --locked -p xtask version::tests
+          VERSION=$(cargo xtask bump-version --dry-run)
+          python3 -c 'import sys; a,b,c = map(int,sys.argv[1].split(".")); assert a <= 255 and b <= 255 and c <= 65535' "$VERSION"
+          TAG="v$VERSION"
+          EXISTING=$(git ls-remote --tags origin "refs/tags/$TAG")
+          test -z "$EXISTING"
+          git diff --exit-code -- Cargo.toml Cargo.lock packaging/macos/Info.plist packaging/macos/Settings.plist
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Next version: $VERSION (JST yy.m.counter)"
+      - name: Apply and verify the new version, including on dry runs
+        if: inputs.resume_tag == ''
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          set -euo pipefail
+          updated=$(cargo xtask bump-version)
+          test "$updated" = "$VERSION"
+          cargo xtask version
+          cargo metadata --locked --no-deps --format-version 1 |
+            python3 .github/scripts/check_release_version.py "$VERSION"
+      - name: Commit the checked version and push atomically
+        id: push
+        if: ${{ !inputs.dry_run && inputs.resume_tag == '' }}
+        env:
+          TAG: ${{ steps.bump.outputs.tag }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add Cargo.toml Cargo.lock packaging/macos/Info.plist packaging/macos/Settings.plist
+          git commit -m "chore(release): ${TAG}"
+          git tag -a "${TAG}" -m "${TAG}"
+          git push --atomic origin "HEAD:refs/heads/$DEFAULT_BRANCH" "refs/tags/$TAG"
+          revision=$(git rev-parse --verify HEAD)
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+  build:
+    needs: prepare-release
+    if: ${{ !inputs.dry_run }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 105 || 90 }}
+    outputs:
+      assets: ${{ strategy.job-total }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset_name: kanade-ime-aarch64-apple-darwin.${{ inputs.macos_package }}
+          # Use the same clang-cl / MSVC STL combination tested by installer CI.
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            asset_name: kanade-ime-x86_64-pc-windows-msvc.exe
+    steps:
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare-release.outputs.revision }}
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          minimum_release_age: 14d
+          cache: false
+      - name: Fetch the bundled model
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/scripts/bundled_model.py --fetch
+      - name: Import macOS signing credentials
+        if: runner.os == 'macOS' && inputs.macos_package == 'dmg'
+        shell: bash
+        env:
+          CERTIFICATE: ${{ secrets.MACOS_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, os, pathlib
+          folder = pathlib.Path(os.environ['RUNNER_TEMP'])
+          (folder / 'signing.p12').write_bytes(base64.b64decode(os.environ['CERTIFICATE'], validate=True))
+          (folder / 'notary.p8').write_text(os.environ['NOTARY_KEY'])
+          (folder / 'signing.p12').chmod(0o600)
+          (folder / 'notary.p8').chmod(0o600)
+          PY
+          password=$(openssl rand -hex 24)
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/signing.p12" -k "$keychain" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+      - name: Package and notarize macOS
+        if: runner.os == 'macOS' && inputs.macos_package == 'dmg'
+        shell: bash
+        env:
+          CODESIGN_IDENTITY: ${{ vars.MACOS_SIGN_IDENTITY }}
+          KANADE_NOTARIZE: "1"
+          NOTARY_KEY_FILE: ${{ runner.temp }}/notary.p8
+          NOTARY_KEY_ID: ${{ vars.NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ vars.NOTARY_ISSUER }}
+        run: bash .github/scripts/package-macos.sh
+      - name: Build the unnotarized current-user PKG
+        if: runner.os == 'macOS' && inputs.macos_package == 'pkg'
+        run: bash .github/scripts/test-macos-package.sh --pkg-only
+      - name: Import Windows signing credentials
+        if: runner.os == 'Windows' && needs.prepare-release.outputs.sign_windows == 'true'
+        shell: pwsh
+        env:
+          CERTIFICATE: ${{ secrets.WINDOWS_CERT_PFX }}
+          CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $path = Join-Path $env:RUNNER_TEMP signing.pfx
+          [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($env:CERTIFICATE))
+          $password = ConvertTo-SecureString $env:CERT_PASSWORD -AsPlainText -Force
+          $certificate = Import-PfxCertificate -FilePath $path -CertStoreLocation Cert:\CurrentUser\My -Password $password
+          "WINDOWS_CERT_THUMBPRINT=$($certificate.Thumbprint)" >> $env:GITHUB_ENV
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          SIGN_WINDOWS: ${{ needs.prepare-release.outputs.sign_windows }}
+        run: ./.github/scripts/package-windows.ps1 -Unsigned:($env:SIGN_WINDOWS -eq 'false')
+      - name: Verify Windows installation and rollback
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./.github/scripts/test-windows-installer.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: artifacts/release/${{ matrix.asset_name }}
+          archive: false
+          if-no-files-found: error
+      - name: Remove macOS signing credentials
+        if: ${{ always() && runner.os == 'macOS' && inputs.macos_package == 'dmg' }}
+        shell: bash
+        run: |
+          security delete-keychain "$RUNNER_TEMP/release.keychain-db" || true
+          rm -f "$RUNNER_TEMP/signing.p12" "$RUNNER_TEMP/notary.p8"
+      - name: Remove Windows signing credentials
+        if: ${{ always() && runner.os == 'Windows' && needs.prepare-release.outputs.sign_windows == 'true' }}
+        shell: pwsh
+        run: |
+          if ($env:WINDOWS_CERT_THUMBPRINT) {
+            Remove-Item "Cert:\CurrentUser\My\$env:WINDOWS_CERT_THUMBPRINT" -DeleteKey -Force
+          }
+          Remove-Item (Join-Path $env:RUNNER_TEMP signing.pfx) -Force -ErrorAction SilentlyContinue
+  test-pkg:
+    needs: [prepare-release, build]
+    if: inputs.macos_package == 'pkg'
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/test-macos-pkg.yml
+    with:
+      revision: ${{ needs.prepare-release.outputs.revision }}
+  release:
+    name: Publish to GitHub Releases
+    needs: [prepare-release, build, test-pkg]
+    if: >-
+      !cancelled() && needs.prepare-release.result == 'success' && needs.build.result == 'success' &&
+      (inputs.macos_package == 'dmg' || needs.test-pkg.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      MISE_DISABLE_TOOLS: rust,cargo:owayo/astro-sight
+      MACOS_PACKAGE: ${{ inputs.macos_package }}
+      TAG: ${{ needs.prepare-release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare-release.outputs.revision }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: kanade-ime-*
+          path: release
+          merge-multiple: true
+          skip-decompress: true
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          minimum_release_age: 14d
+          cache: false
+          install_args: python
+      # The release carries the model beside the installers that bundle it.
+      - name: Add the bundled model to the release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/bundled_model.py release
+      - name: Validate the release files and write SHA256SUMS
+        env:
+          EXPECTED: ${{ needs.build.outputs.assets }}
+        run: python3 .github/scripts/release-assets.py checksums release --tag "$TAG" --expected "$EXPECTED" --macos-package "$MACOS_PACKAGE"
+      - name: Check the checksum manifest with the system hasher
+        run: cd release && sha256sum --check "SHA256SUMS-${TAG#v}.txt"
+      # The text tells people who update what the bundled model needs from them.
+      - name: Write the release text
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGN_WINDOWS: ${{ needs.prepare-release.outputs.sign_windows }}
+        run: |
+          set -euo pipefail
+          flags=(--macos-package "$MACOS_PACKAGE")
+          if [ "$SIGN_WINDOWS" = false ]; then flags+=(--unsigned-windows); fi
+          python3 .github/scripts/release_notes.py stable "${flags[@]}" \
+            --tag "$TAG" --repo "$GITHUB_REPOSITORY" --output release-notes.md
+          cat release-notes.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish the resumed release only if the verified tag is unchanged
+        if: inputs.resume_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_OBJECT: ${{ needs.prepare-release.outputs.tag_object }}
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -e --arg tag "$TAG" 'length > 0 and all(.[][]; .tag_name != $tag)'
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha)
+          test -n "$TAG_OBJECT"
+          test "$current" = "$TAG_OBJECT"
+          gh release create "$TAG" release/* --verify-tag --title "$TAG" \
+            --generate-notes --notes-file release-notes.md --latest
+      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        if: inputs.resume_tag == ''
+        with:
+          tag_name: ${{ needs.prepare-release.outputs.tag }}
+          name: ${{ needs.prepare-release.outputs.tag }}
+          generate_release_notes: true
+          make_latest: "true"
+          fail_on_unmatched_files: true
+          overwrite_files: false
+          files: release/*
+          body_path: release-notes.md
+      - name: Verify published assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/release-assets.py verify release --tag "$TAG" --repo "$GITHUB_REPOSITORY" --macos-package "$MACOS_PACKAGE"
+      # A copy attached to an earlier release for builds is no longer needed.
+      - name: Remove copies of the model from earlier releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/release-assets.py prune --tag "$TAG" --repo "$GITHUB_REPOSITORY"
+  check-tsumugi:
+    name: Check Hugging Face files without publishing
+    if: ${{ inputs.dry_run && inputs.channel == 'model-only' && github.repository == 'owayo/kanade-ime' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify the latest stable model and its public documentation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESUME_TAG: ${{ inputs.resume_tag }}
+        run: |
+          test -z "$RESUME_TAG" || { echo "::error::Leave resume_tag empty for model-only"; exit 1; }
+          python3 .github/scripts/publish_tsumugi.py --output hub-files
+  publish-tsumugi:
+    name: Publish Tsumugi to Hugging Face
+    needs: [prepare-release, release]
+    if: >-
+      ${{ !cancelled() && !inputs.dry_run && github.repository == 'owayo/kanade-ime' &&
+      github.ref == 'refs/heads/main' && ((inputs.channel == 'stable' && needs.release.result == 'success') ||
+      inputs.channel == 'model-only') }}
+    environment:
+      name: Hugging Face
+      url: https://huggingface.co/owayo/Tsumugi
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Stage only the verified model and its public documentation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_TAG: ${{ needs.prepare-release.outputs.tag }}
+          RESUME_TAG: ${{ inputs.resume_tag }}
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          set -euo pipefail
+          if [[ "$CHANNEL" == model-only && -n "$RESUME_TAG" ]]; then
+            echo '::error::model-only always uses the latest stable release. Leave resume_tag empty.'
+            exit 1
+          fi
+          if [[ "$CHANNEL" == stable ]]; then test -n "$EXPECTED_TAG"; fi
+          python3 .github/scripts/publish_tsumugi.py --expected-tag "$EXPECTED_TAG" --output hub-files
+      - name: Sync the release model to Hugging Face
+        uses: huggingface/hub-sync@0a256d5f9129c1073dcd6ed93daf1a501cf98462 # v0.4.0
+        with:
+          github_repo_id: ${{ github.repository }}
+          huggingface_repo_id: owayo/Tsumugi
+          repo_type: model
+          trusted_publishing: true
+          hf_version: '2.5.0'
+          subdirectory: hub-files
+          delete_removed: false
+          include: |
+            README.md
+            LICENSE
+            NOTICE.md
+            SHA256SUMS
+            tsumugi.gguf
+      - name: Verify the published files
+        run: |
+          for delay in 0 5 15 30; do
+            sleep "$delay"
+            if python3 .github/scripts/publish_tsumugi.py --output hub-files --check-hub; then exit 0; fi
+          done
+          exit 1
+  release-summary:
+    if: ${{ !cancelled() }}
+    needs: [prepare-release, build, test-pkg, release, preview, check-tsumugi, publish-tsumugi]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Summarize results
+        env:
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+          PREPARE: ${{ needs.prepare-release.result }}
+          BUILD: ${{ needs.build.result }}
+          TEST_PKG: ${{ needs.test-pkg.result }}
+          RELEASE: ${{ needs.release.result }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          HUB_CHECK: ${{ needs.check-tsumugi.result }}
+          HUB: ${{ needs.publish-tsumugi.result }}
+          PREVIEW: ${{ needs.preview.result }}
+        run: |
+          {
+            echo "## Release $TAG"
+            echo "Dry run: $DRY_RUN"
+            echo "Prepare: $PREPARE"
+            echo "Build: $BUILD"
+            echo "PKG install: $TEST_PKG"
+            echo "GitHub Releases: $RELEASE"
+            echo "Hugging Face dry run: $HUB_CHECK"
+            echo "Preview: $PREVIEW"
+            echo 'Platforms: Windows x64; macOS Apple Silicon'
+            echo "[Hugging Face](https://huggingface.co/owayo/Tsumugi): $HUB"
+          } >> "$GITHUB_STEP_SUMMARY"

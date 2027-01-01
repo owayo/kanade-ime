@@ -1,0 +1,60 @@
+[package]
+name = "kanade-ui"
+version.workspace = true
+edition.workspace = true
+license = "MIT AND Apache-2.0"
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+kanade-ipc.workspace = true
+serde.workspace = true
+toml.workspace = true
+kanade-engine.workspace = true
+kanade-llm = { path = "../kanade-llm" }
+kanade-session.workspace = true
+kanade-indexer = { path = "../kanade-indexer" }
+serde_json.workspace = true
+noslop.workspace = true
+
+[features]
+default = []
+native = ["dep:gpui", "dep:gpui_platform", "dep:image", "dep:kanade-winres", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:raw-window-handle", "dep:unicode-segmentation", "dep:windows"]
+# 設定画面をウインドウなしで試すテスト用。開発用の依存に書くと、画面を使わないテストでも
+# GPUI をビルドし、配布物の告知にもテスト用の依存が載る。
+window-tests = ["native", "gpui/test-support"]
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.16", optional = true }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["runtime_shaders", "font-kit"], optional = true }
+image = { version = "0.25.10", default-features = false, features = ["png"], optional = true }
+unicode-segmentation = { version = "=1.14.0", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6.5", optional = true }
+objc2-app-kit = { version = "0.3.2", features = ["NSApplication", "NSEvent", "NSGraphics", "NSResponder", "NSScreen", "NSView", "NSWindow"], optional = true }
+objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSBundle", "NSDictionary", "NSGeometry", "NSString", "NSValue"], optional = true }
+raw-window-handle = { version = "0.6.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_WindowsAndMessaging",
+], optional = true }
+
+[build-dependencies]
+kanade-winres = { path = "../kanade-winres", optional = true }
+image = { version = "0.25.10", default-features = false, features = ["png"], optional = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
+
+[lints]
+workspace = true
