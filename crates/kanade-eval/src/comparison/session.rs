@@ -445,10 +445,10 @@ fn recovery(
 mod load;
 
 pub(crate) fn run(args: &[String]) -> Result<()> {
-    if let [flag, seconds] = args
+    if let [flag, options @ ..] = args
         && flag == "--soak"
     {
-        return load::soak(seconds);
+        return load::soak(options);
     }
     if let [flag, clients, length] = args
         && flag == "--bench-load"
@@ -458,7 +458,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let selection = args == ["--bench-selection"];
     ensure!(
         args.is_empty() || args == ["--bench"] || selection,
-        "usage: core-session [--bench | --bench-selection | --bench-load 1|8|32 short|long | --soak SECONDS]"
+        "usage: core-session [--bench | --bench-selection | --bench-load 1|8|32 short|long | --soak SECONDS [1|8|32]]"
     );
     let temp = tempfile::Builder::new()
         .prefix("kanade-")

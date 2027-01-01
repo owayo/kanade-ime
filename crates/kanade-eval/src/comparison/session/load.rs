@@ -107,9 +107,14 @@ fn start_clients(clients: usize) -> Result<Pool> {
     Ok((temp, engine, connected))
 }
 
-pub(super) fn run(connections: &str, length: &str) -> Result<()> {
+fn client_count(connections: &str) -> Result<usize> {
     let clients: usize = connections.parse()?;
     ensure!(matches!(clients, 1 | 8 | 32), "expected 1, 8 or 32 clients");
+    Ok(clients)
+}
+
+pub(super) fn run(connections: &str, length: &str) -> Result<()> {
+    let clients = client_count(connections)?;
     let cases = cases(length)?;
     let (_temp, _engine, connected) = start_clients(clients)?;
     let mut all = Samples::default();
@@ -163,32 +168,45 @@ pub(super) fn run(connections: &str, length: &str) -> Result<()> {
     Ok(())
 }
 
-// Long-running check on the release engine, with a separate profile and no
-// persistent learning. Bound the total lifetime and avoid a busy loop.
-pub(super) fn soak(seconds: &str) -> Result<()> {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    const CLIENTS: usize = 8;
+fn soak_options(args: &[String]) -> Result<(Duration, usize)> {
+    let (seconds, clients) = match args {
+        [seconds] => (seconds, 8),
+        [seconds, clients] => (seconds, client_count(clients)?),
+        _ => anyhow::bail!("expected --soak SECONDS [1|8|32]"),
+    };
     let seconds: u64 = seconds.parse()?;
     ensure!(
         (1..=86_400).contains(&seconds),
         "expected 1 to 86400 seconds"
     );
-    let (_temp, mut engine, clients) = start_clients(CLIENTS)?;
+    Ok((Duration::from_secs(seconds), clients))
+}
+
+// Long-running check on the release engine, with a separate profile and no
+// persistent learning. Bound the total lifetime and avoid a busy loop.
+pub(super) fn soak(args: &[String]) -> Result<()> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let (target, count) = soak_options(args)?;
+    let (_temp, mut engine, clients) = start_clients(count)?;
+    let pid = engine.0.id();
     let short = cases("short")?;
     let long = cases("long")?;
     let short = short.as_slice();
     let long = long.as_slice();
     let started = Instant::now();
-    let target = Duration::from_secs(seconds);
     let failure = &AtomicBool::new(false);
-    let completed = &AtomicUsize::new(0);
+    let completed = (0..count).map(|_| AtomicUsize::new(0)).collect::<Vec<_>>();
     let report = |state: &str| {
+        let rounds: Vec<_> = completed
+            .iter()
+            .map(|n| n.load(Ordering::Relaxed))
+            .collect();
         println!(
             "{}",
             serde_json::json!({
-                "state":state, "clients":CLIENTS, "engine_pid":engine.0.id(),
-                "checked_rounds":completed.load(Ordering::Relaxed),
-                "elapsed_s":started.elapsed().as_secs(), "target_s":seconds
+                "state":state, "clients":count, "engine_pid":pid,
+                "checked_rounds":rounds.iter().sum::<usize>(), "rounds_per_client":rounds,
+                "elapsed_s":started.elapsed().as_secs(), "target_s":target.as_secs()
             })
         );
     };
@@ -197,6 +215,7 @@ pub(super) fn soak(seconds: &str) -> Result<()> {
         let mut threads = Vec::new();
         for (id, mut client) in clients.into_iter().enumerate() {
             let report = &report;
+            let rounds = &completed[id];
             threads.push(scope.spawn(move || -> Result<()> {
                 struct Stop<'a>(&'a AtomicBool);
                 impl Drop for Stop<'_> {
@@ -217,7 +236,7 @@ pub(super) fn soak(seconds: &str) -> Result<()> {
                     }
                     field.send(&mut client, special(SpecialKey::Space))?;
                     field.choose(&mut client, 1 + (i / WORDS.len()) % 2)?;
-                    completed.fetch_add(1, Ordering::Relaxed);
+                    rounds.fetch_add(1, Ordering::Relaxed);
                     i += 1;
                     if id == 0 && started.elapsed() >= next {
                         report("checking");
@@ -243,19 +262,34 @@ pub(super) fn soak(seconds: &str) -> Result<()> {
     })?;
     ensure!(started.elapsed() >= target, "early stop");
     ensure!(engine.0.try_wait()?.is_none(), "engine exited");
-    println!(
-        "{}",
-        serde_json::json!({
-            "state":"passed", "clients":CLIENTS, "checked_rounds":completed.load(Ordering::Relaxed),
-            "elapsed_s":started.elapsed().as_secs(), "target_s":seconds
-        })
+    ensure!(
+        completed.iter().all(|n| n.load(Ordering::Relaxed) > 0),
+        "not all clients completed a round"
     );
+    report("passed");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soak_defaults_to_eight_and_checks_bounds_before_starting_an_engine() {
+        let options =
+            |args: &[&str]| soak_options(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(options(&["1"]).unwrap(), (Duration::from_secs(1), 8));
+        for clients in [1, 8, 32] {
+            assert_eq!(
+                options(&["86400", &clients.to_string()]).unwrap(),
+                (Duration::from_secs(86400), clients)
+            );
+        }
+        for args in ["", "0", "86401", "bad", "1 0", "1 2", "1 33", "1 8 32"] {
+            assert!(options(&args.split_whitespace().collect::<Vec<_>>()).is_err());
+        }
+    }
+
     #[test]
     fn groups_are_disjoint_and_balanced_at_all_loads() {
         let short = cases("short").unwrap();
