@@ -248,9 +248,9 @@ jobs:
           cargo test --locked -p kanade-indexer --lib --test indexing --test management -- --include-ignored --skip benchmark_ --test-threads 1
       - name: Test the input DLL through TSF and the real engine
         if: runner.os == 'Windows'
-        run: |
+        run: >-
           cargo build --locked -p kanade-engine
-          cargo test --locked -p kanade-tip --lib through_the_real_engine -- --ignored --test-threads 1
+          && cargo test --locked -p kanade-tip --lib through_the_real_engine -- --ignored --test-threads 1
       - name: Test Windows installation and rollback
         if: runner.os == 'Windows'
         shell: pwsh
