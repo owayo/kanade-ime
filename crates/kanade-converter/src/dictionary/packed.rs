@@ -168,6 +168,7 @@ impl Dictionary {
             text: owned.into_boxed_str(),
             keys: keys.into_boxed_slice(),
             entries: entries.into_boxed_slice(),
+            predictions: Default::default(),
         })
     }
 }

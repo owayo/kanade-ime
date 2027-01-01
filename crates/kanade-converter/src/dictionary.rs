@@ -6,6 +6,7 @@
 use std::fmt;
 
 mod packed;
+mod prediction;
 
 /// Label of the rows that map a misspelt reading to the intended word.
 const SPELLING_CORRECTION: &str = "SPELLING_CORRECTION";
@@ -88,6 +89,7 @@ pub struct Dictionary {
     /// Sorted by reading, so that the root comes first.
     keys: Box<[Key]>,
     entries: Box<[Entry]>,
+    predictions: std::sync::OnceLock<Vec<prediction::Block>>,
 }
 
 impl Dictionary {
@@ -148,6 +150,7 @@ impl Dictionary {
             text: text.into_boxed_str(),
             keys: keys.into_boxed_slice(),
             entries: entries.into_boxed_slice(),
+            predictions: Default::default(),
         })
     }
 
@@ -174,24 +177,32 @@ impl Dictionary {
             at = key.parent as usize;
         }
         for key in found.into_iter().rev() {
-            let reading = key.reading(text);
-            let mut start = key.text as usize + reading.len();
-            let first = key.words as usize;
-            for entry in &self.entries[first..first + usize::from(key.count)] {
-                let end = start + usize::from(entry.len);
-                let word = Word {
-                    reading,
-                    surface: &text[start..end],
-                    left: entry.left,
-                    right: entry.right,
-                    cost: entry.cost,
-                };
+            for word in self.words_for(key) {
                 if !visit(word) {
                     return;
                 }
-                start = end;
             }
         }
+    }
+
+    fn words_for<'a>(&'a self, key: &Key) -> impl Iterator<Item = Word<'a>> + use<'a> {
+        let reading = key.reading(&self.text);
+        let mut start = key.text as usize + reading.len();
+        let first = key.words as usize;
+        self.entries[first..first + usize::from(key.count)]
+            .iter()
+            .map(move |entry| {
+                let end = start + usize::from(entry.len);
+                let surface = &self.text[start..end];
+                start = end;
+                Word {
+                    reading,
+                    surface,
+                    left: entry.left,
+                    right: entry.right,
+                    cost: entry.cost,
+                }
+            })
     }
 
     /// The cost of placing a word with the ID `left` after one with the ID
@@ -264,6 +275,19 @@ mod tests {
 
     fn dictionary(shards: &[&str]) -> Dictionary {
         Dictionary::parse(MATRIX, shards).unwrap()
+    }
+
+    #[test]
+    fn predict_only_longer_readings_in_cost_order_without_duplicate_surfaces() {
+        let dict = dictionary(&[
+            "か\t0\t0\t0\t蚊\nかい\t0\t0\t5\t貝\nかい\t0\t0\t4\t貝\nかき\t0\t0\t2\t柿\nき\t0\t0\t0\t木\n",
+        ]);
+        assert!(dict.completions("", 9).is_empty());
+        assert!(dict.completions("か", 0).is_empty());
+        let choices = dict.completions("か", 3);
+        assert_eq!(choices.len(), 2);
+        assert!(choices[0].surface == "柿" && choices[1].surface == "貝");
+        assert!(dict.completions("かい", 9).is_empty());
     }
 
     fn prefixes<'a>(dictionary: &'a Dictionary, input: &str) -> Vec<Row<'a>> {

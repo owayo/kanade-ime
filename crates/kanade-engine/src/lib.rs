@@ -22,6 +22,7 @@ mod english;
 mod key;
 mod live;
 mod refine;
+pub mod rust_backend;
 mod sentence;
 #[cfg(any(unix, windows))]
 pub mod server;
@@ -57,15 +58,43 @@ pub enum InputChange {
 }
 
 type Code = failure::Code;
-impl Engine<kanade_mozc::Mozc> {
+
+/// Lifecycle operations performed by the server outside of key handling.
+/// Backends without a Mozc profile cannot take its management operations.
+pub trait ManagedBackend: ConversionEngine {
+    fn mozc_worker(&mut self) -> Option<&mut kanade_mozc::Mozc>;
+    fn restart_backend(
+        &mut self,
+        input: kanade_mozc::InputSettings,
+    ) -> Result<kanade_mozc::OwnWork, kanade_mozc::StartError>;
+}
+
+impl ManagedBackend for kanade_mozc::Mozc {
+    fn mozc_worker(&mut self) -> Option<&mut kanade_mozc::Mozc> {
+        Some(self)
+    }
+    fn restart_backend(
+        &mut self,
+        input: kanade_mozc::InputSettings,
+    ) -> Result<kanade_mozc::OwnWork, kanade_mozc::StartError> {
+        self.restart_with(input)?;
+        Ok(self.own_work())
+    }
+}
+
+impl<C: ManagedBackend> Engine<C> {
     pub fn clear_mozc_learning(&mut self, kind: kanade_mozc::LearningKind) -> Result<(), Code> {
         if self.composing() {
             return Err(Code::Sequence);
         }
         self.with_worker_deadline(Instant::now() + WORKER_TIMEOUT, |engine| {
-            engine.backend.clear_learning(kind)
-        })
-        .map_err(|_| Code::Unavailable)?;
+            engine
+                .backend
+                .mozc_worker()
+                .ok_or(Code::Unavailable)?
+                .clear_learning(kind)
+                .map_err(|_| Code::Unavailable)
+        })?;
         for session in self.sessions.values_mut() {
             // Do not reinsert a synthetic commit from before the clear operation.
             session.visible = None;
@@ -84,9 +113,9 @@ impl Engine<kanade_mozc::Mozc> {
         self.sessions.clear();
         self.unsent_deletes.clear();
         let input = self.settings.input();
-        self.backend.restart_with(input)?;
+        let own = self.backend.restart_backend(input)?;
         self.applied_input(input);
-        Ok(self.backend.own_work())
+        Ok(own)
     }
 }
 struct Pending {

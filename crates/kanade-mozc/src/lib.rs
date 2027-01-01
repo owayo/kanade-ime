@@ -150,8 +150,13 @@ impl From<Fault> for StartError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SessionId(u64);
 impl SessionId {
-    /// Identifier for a scripted backend in engine tests. Real identifiers
-    /// always come from the worker.
+    /// Local session IDs are scoped to the backend that created them.
+    /// A Mozc session must still use the ID returned by its worker.
+    pub const fn in_process(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// Identifier for a scripted backend in engine tests.
     pub const fn scripted(raw: u64) -> Self {
         Self(raw)
     }

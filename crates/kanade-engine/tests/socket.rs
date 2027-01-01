@@ -916,3 +916,75 @@ fn shortcuts_and_a_rejected_edit_elsewhere_do_not_restart_the_worker() {
     let events = fixture.events();
     assert!(!events.iter().any(|event| troubled(event)), "{events:?}");
 }
+
+/// No external worker, application, or downloaded dictionary is needed.
+#[cfg(debug_assertions)]
+#[test]
+fn rust_process_restores_the_last_acknowledged_cursor_without_replaying_a_key() {
+    let dir = tempfile::Builder::new()
+        .prefix("kanade-core-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let dictionary = dir.path().join("dictionary.knd");
+    let data = dir.path().join("data");
+    let socket = dir.path().join("kanade-ime/engine.sock");
+    let start = || {
+        let mut process = Server(
+            Command::new(env!("CARGO_BIN_EXE_kanade-engine"))
+                .env("TMPDIR", dir.path())
+                .env("KANADE_DATA_DIR", &data)
+                .env("KANADE_MOZC_WORKER", dir.path().join("absent"))
+                .env("KANADE_RUST_DICTIONARY", &dictionary)
+                .env("KANADE_ALLOW_UNSIGNED", "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Ok(socket) = std::os::unix::net::UnixStream::connect(&socket) {
+                break (process, DeadlineStream::new(socket, KEY_TIMEOUT).unwrap());
+            }
+            assert!(process.0.try_wait().unwrap().is_none() && Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let dict = kanade_converter::Dictionary::parse("1\n0\n", &["あい\t0\t0\t2\t愛\n"]).unwrap();
+    std::fs::write(&dictionary, dict.image().unwrap()).unwrap();
+    let (mut first, transport) = start();
+    let mut field = Editor::default();
+    let mut client = Client::connect(transport).unwrap();
+    let letter = |text: &str| Key {
+        text: text.into(),
+        ..Default::default()
+    };
+    let command = |special: SpecialKey| Key {
+        special: special as i32,
+        ..Default::default()
+    };
+    for k in [
+        letter("a"),
+        letter("i"),
+        command(SpecialKey::Space),
+        command(SpecialKey::Enter),
+    ] {
+        assert!(client.key(k, context(), false, &mut field));
+    }
+    assert!(field.committed == "愛");
+    for k in [letter("a"), letter("u"), command(SpecialKey::Left)] {
+        assert!(client.key(k, context(), false, &mut field));
+    }
+    first.0.kill().unwrap();
+    first.0.wait().unwrap();
+    assert!(client.key(letter("o"), context(), false, &mut field));
+    assert!(client.is_held() && field.preedit == "あう" && field.committed == "愛");
+    let (_second, transport) = start();
+    client.reattach(transport).unwrap();
+    assert!(client.key(letter("i"), context(), false, &mut field));
+    assert!(field.preedit == "あいう" && !client.is_held());
+    assert!(client.key(command(SpecialKey::Enter), context(), false, &mut field));
+    assert!(field.committed == "愛あいう" && field.preedit.is_empty());
+    assert!(!data.join("mozc").exists());
+}

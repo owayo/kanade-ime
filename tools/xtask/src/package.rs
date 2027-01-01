@@ -1,5 +1,5 @@
 use super::*;
-pub fn macos(root: &Path, debug: bool) -> Result<()> {
+pub fn macos(root: &Path, debug: bool, rust_core: bool) -> Result<()> {
     version::check(root)?;
     emoji::verify(root)?;
     ensure!(cfg!(target_os = "macos"), "macOS packaging requires a Mac");
@@ -42,15 +42,22 @@ pub fn macos(root: &Path, debug: bool) -> Result<()> {
     if !debug {
         build.arg("--release");
     }
+    if rust_core {
+        build.args(["-p", "kanade-eval"]);
+    }
     run(&mut build)?;
     let legacy = root.join("artifacts/macos");
-    let output = root.join("artifacts/macos.noindex");
-    if legacy.is_dir() && !output.exists() {
+    let output = root.join(if rust_core {
+        "artifacts/rust-core.noindex"
+    } else {
+        "artifacts/macos.noindex"
+    });
+    if !rust_core && legacy.is_dir() && !output.exists() {
         #[cfg(target_os = "macos")]
         install::unregister_build_copy(&legacy.join("Kanade.app"))?;
         fs::rename(&legacy, &output)?;
     }
-    let staging = root.join("artifacts/macos.noindex/Staging.app");
+    let staging = output.join("Staging.app");
     if staging.is_dir() {
         fs::remove_dir_all(&staging)?;
     }
@@ -74,6 +81,15 @@ pub fn macos(root: &Path, debug: bool) -> Result<()> {
     }
     analyzer::package(root, &bin.join("kanade-project-analyzer"), &resources)?;
     dictionary::package(root, &resources)?;
+    if rust_core {
+        let evaluator = bin.join("kanade-eval");
+        fs::copy(source.join("kanade-eval"), &evaluator)?;
+        fs::create_dir_all(resources.join("dict"))?;
+        run(Command::new(&evaluator)
+            .current_dir(root)
+            .arg("build-core-dictionary")
+            .arg(resources.join("dict/rust-core.knd")))?;
+    }
     let settings = bundle.join("Helpers/Settings.app");
     fs::create_dir_all(settings.join("Contents/MacOS"))?;
     fs::copy(
@@ -150,13 +166,17 @@ pub fn macos(root: &Path, debug: bool) -> Result<()> {
         fs::copy(root.join("artifacts/mozc").join(name), resources.join(name))?;
     }
     if let Ok(identity) = std::env::var("CODESIGN_IDENTITY") {
-        for name in [
+        let mut executables = vec![
             "kanade-engine",
             "kanade-indexer",
             "kanade-mozc-worker",
             "kanade-llm-worker",
             "kanade-project-analyzer",
-        ] {
+        ];
+        if rust_core {
+            executables.push("kanade-eval");
+        }
+        for name in executables {
             run(Command::new("codesign")
                 .args(["--force", "--options", "runtime", "--sign", &identity])
                 .arg(bin.join(name)))?;
@@ -179,8 +199,8 @@ pub fn macos(root: &Path, debug: bool) -> Result<()> {
             .args(["--verify", "--deep", "--strict"])
             .arg(bundle.parent().context("bundle")?))?;
     }
-    let target = root.join("artifacts/macos.noindex/Kanade.app");
-    let previous = root.join("artifacts/macos.noindex/.Kanade.previous");
+    let target = output.join("Kanade.app");
+    let previous = output.join(".Kanade.previous");
     if previous.is_dir() {
         fs::remove_dir_all(&previous)?;
     }
@@ -191,7 +211,7 @@ pub fn macos(root: &Path, debug: bool) -> Result<()> {
     if previous.is_dir() {
         fs::remove_dir_all(&previous)?;
     }
-    println!("bundle prepared: artifacts/macos.noindex/Kanade.app");
+    println!("bundle prepared: {}", target.strip_prefix(root)?.display());
     Ok(())
 }
 

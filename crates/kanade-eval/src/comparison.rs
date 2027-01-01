@@ -2,6 +2,8 @@
 mod convert;
 mod fixtures;
 mod rerank;
+#[cfg(unix)]
+pub(crate) mod session;
 
 use super::{Case, fresh, trial};
 use anyhow::{Result, ensure};
@@ -26,6 +28,27 @@ fn dictionary() -> Result<Dictionary> {
         .collect::<std::io::Result<Vec<_>>>()?;
     let sources: Vec<_> = shards.iter().map(String::as_str).collect();
     Ok(Dictionary::parse(&matrix, &sources)?)
+}
+
+/// Build a local, self-contained dictionary. Publish only a complete file,
+/// and never replace a previous working dictionary or any other user file.
+pub(super) fn build_dictionary(path: &Path) -> Result<()> {
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let bytes = dictionary()?.image()?;
+    let entries = Dictionary::from_image(&bytes)?.len();
+    let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
+    temporary.write_all(&bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist_noclobber(path).map_err(|err| err.error)?;
+    println!(
+        "{}",
+        serde_json::json!({"entries":entries, "bytes":bytes.len()})
+    );
+    Ok(())
 }
 
 #[derive(Default, Serialize)]

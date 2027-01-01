@@ -1,4 +1,4 @@
-use crate::{Engine, InputChange, Origin, config};
+use crate::{Engine, InputChange, ManagedBackend, Origin, config, rust_backend::RustBackend};
 mod admin;
 mod dictionary;
 #[cfg(unix)]
@@ -300,7 +300,7 @@ impl Connections {
     }
 }
 fn recover(
-    engine: &mut Engine<Mozc>,
+    engine: &mut Engine<impl ManagedBackend>,
     connections: &Mutex<Connections>,
     last_sync: &mut Instant,
 ) -> anyhow::Result<()> {
@@ -320,7 +320,7 @@ fn recover(
 /// never within a key. A worker that did not take them may type either way,
 /// so it is replaced before it is given input.
 fn settle(
-    engine: &mut Engine<Mozc>,
+    engine: &mut Engine<impl ManagedBackend>,
     connections: &Mutex<Connections>,
     until: Instant,
     last_sync: &mut Instant,
@@ -522,6 +522,47 @@ fn start_worker(
 }
 
 pub fn serve(path: &Path, worker: &Path, data: &Path) -> anyhow::Result<()> {
+    // Select exactly once, before admitting any peer. Never replay input
+    // through a different backend after an error or a restart.
+    let explicit = std::env::var_os("KANADE_RUST_DICTIONARY");
+    let dictionary = explicit.as_ref().map(PathBuf::from).or_else(|| {
+        // Compare both backends in the same signed application, or return
+        // to the bundled worker before any input has been accepted.
+        if std::env::var_os("KANADE_USE_MOZC").is_some_and(|value| value == "1") {
+            return None;
+        }
+        bundled_dictionary()
+            .map(|file| file.with_file_name("rust-core.knd"))
+            .filter(|file| file.is_file())
+    });
+    if let Some(dictionary) = dictionary {
+        match RustBackend::load(&dictionary) {
+            Ok(mut backend) => {
+                return serve_backend(path, data, |input| {
+                    kanade_mozc::ConversionEngine::set_input(&mut backend, input)?;
+                    record(Event::RustCoreStarted);
+                    Ok(backend)
+                });
+            }
+            Err(error) if explicit.is_some() => {
+                record(Event::RustDictionaryRejected);
+                return Err(error.into());
+            }
+            // A damaged local preview must not leave an installed IME
+            // unusable. Only startup, before the first session, may fall back.
+            Err(_) => record(Event::RustDictionaryRejected),
+        }
+    }
+    serve_backend(path, data, |input| {
+        Ok(start_worker(worker, &data.join("mozc"), input)?)
+    })
+}
+
+fn serve_backend<B: ManagedBackend>(
+    path: &Path,
+    data: &Path,
+    start: impl FnOnce(kanade_mozc::InputSettings) -> anyhow::Result<B>,
+) -> anyhow::Result<()> {
     #[cfg(unix)]
     let _lock = {
         let parent = path
@@ -577,31 +618,35 @@ pub fn serve(path: &Path, worker: &Path, data: &Path) -> anyhow::Result<()> {
     let settings = load_settings(data);
     let in_force = settings.clone().unwrap_or_else(config::Config::unreadable);
     let project_changes = kanade_indexer::watch::catalog_changes(&data.join("kanade/projects"));
-    let profile = data.join("mozc");
     let (backend, learning, projects) = start_with_data(
         || open_learning(data),
         in_force
             .project_dictionary
             .then_some(|| load_projects(data)),
-        || start_worker(worker, &profile, in_force.input()),
+        || start(in_force.input()),
     );
     let learning = learning?;
-    let backend = backend?;
+    let mut backend = backend?;
+    let has_worker = backend.mozc_worker().is_some();
     // Model records are read and the worker is started on background threads.
     let llm = kanade_llm::Manager::open(
         data.join("kanade/llm"),
         kanade_llm::default_worker(),
         in_force.llm,
     );
-    let administration = Arc::new(admin::Administration::new(
+    let mut administration = admin::Administration::new(
         data.to_owned(),
         settings,
         learning.clone(),
         projects.clone(),
         llm.clone(),
-    ));
+    );
+    administration.has_mozc = has_worker;
+    let administration = Arc::new(administration);
     let mut engine = Engine::new(backend, learning);
-    engine.keep_search_profiles_in(search_profiles(data));
+    if has_worker {
+        engine.keep_search_profiles_in(search_profiles(data));
+    }
     #[cfg(windows)]
     {
         engine.space_event =
@@ -779,7 +824,7 @@ pub fn serve(path: &Path, worker: &Path, data: &Path) -> anyhow::Result<()> {
 }
 /// One item of work on the thread that owns the engine.
 fn turn(
-    engine: &mut Engine<Mozc>,
+    engine: &mut Engine<impl ManagedBackend>,
     work: Result<Work, mpsc::RecvTimeoutError>,
     last_sync: &mut Instant,
     connections: &Mutex<Connections>,
@@ -826,7 +871,10 @@ fn turn(
             }
         }
         Ok(Work::WorkerRunning(reply)) => {
-            let running = engine.backend.running().ok();
+            let running = engine
+                .backend
+                .mozc_worker()
+                .map_or(Some(true), |worker| worker.running().ok());
             let _ = reply.send(running);
             if running == Some(false) {
                 recover(engine, connections, last_sync)?;
@@ -883,7 +931,11 @@ fn turn(
             );
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            if matches!(engine.backend.running(), Ok(false)) {
+            if engine
+                .backend
+                .mozc_worker()
+                .is_some_and(|worker| matches!(worker.running(), Ok(false)))
+            {
                 recover(engine, connections, last_sync)?;
             } else if sync_due(
                 last_sync,
@@ -894,7 +946,11 @@ fn turn(
                 // This turn has no caller waiting for a reply. Open and Request
                 // keep their queue deadlines while the worker writes history.
                 // Saved settings and session cleanup still run in order afterwards.
-                if engine.backend.sync_idle_history().is_err() {
+                if engine
+                    .backend
+                    .mozc_worker()
+                    .is_some_and(|worker| worker.sync_idle_history().is_err())
+                {
                     record(Event::SyncFailed);
                     recover(engine, connections, last_sync)?;
                 }

@@ -73,6 +73,8 @@ pub enum Event {
     /// The engine's first worker became ready. Carries how long that took
     /// and how much of it the engine took itself.
     WorkerStarted,
+    RustCoreStarted,
+    RustDictionaryRejected,
     WorkerRestarted,
     WorkerRestartFailed,
     /// The conversion worker was found to have ended by itself. Carries its
@@ -185,6 +187,8 @@ impl Event {
             Self::ProbeCallFailed => "probe-call-failed",
             Self::ProbeTransportLost => "probe-transport-lost",
             Self::WorkerStarted => "worker-started",
+            Self::RustCoreStarted => "rust-core-started",
+            Self::RustDictionaryRejected => "rust-dictionary-rejected",
             Self::WorkerRestarted => "worker-restarted",
             Self::WorkerRestartFailed => "worker-restart-failed",
             Self::WorkerExited => "worker-exited",

@@ -7,6 +7,7 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 pub(super) struct Administration {
+    pub(super) has_mozc: bool,
     data: PathBuf,
     settings: Mutex<Settings>,
     /// `None` when the learning store could not be read at start.
@@ -114,6 +115,7 @@ impl Administration {
             .is_some_and(|config| config.project_dictionary);
         Self {
             data,
+            has_mozc: true,
             settings: Mutex::new(Settings {
                 unreadable: settings.is_none(),
                 config: settings.unwrap_or_else(config::Config::unreadable),
@@ -168,6 +170,21 @@ impl Administration {
         let mut settings_state = None;
         use manage::Action;
         let action = Action::try_from(request.action).map_err(|_| io::ErrorKind::InvalidInput)?;
+        // The Rust preview never opens or modifies the worker's user profile.
+        if !self.has_mozc
+            && matches!(
+                action,
+                Action::ListMozcDictionary
+                    | Action::EditMozcDictionary
+                    | Action::PromoteLearning
+                    | Action::ClearMozcConversion
+                    | Action::ClearMozcPrediction
+                    | Action::CancelDictionaryJob
+                    | Action::DictionaryJobStatus
+            )
+        {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
         let value = match action {
             Action::ProjectMonitorStatus => {
                 let _ = self.projects(tx);

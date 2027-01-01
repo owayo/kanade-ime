@@ -430,6 +430,11 @@ fn main() -> Result<()> {
         Some("contract") => contract(),
         Some("bench") => bench(),
         Some("bench-core") if args.len() == 2 => comparison::bench(),
+        #[cfg(unix)]
+        Some("core-session") => comparison::session::run(&args[2..]),
+        Some("build-core-dictionary") if args.len() == 3 => {
+            comparison::build_dictionary(Path::new(&args[2]))
+        }
         Some("evaluate") => evaluate(&args[2..]),
         Some("compare-core") => comparison::run(&args[2..]),
         Some("convert-core") => comparison::convert_core(&args[2..]),
@@ -440,7 +445,7 @@ fn main() -> Result<()> {
             std::io::stdout().lock(),
         ),
         _ => anyhow::bail!(
-            "usage: kanade-eval <contract|bench|bench-core|evaluate [dataset] [--baseline FILE]|compare-core [--rust-only | --tsumugi] [--challenge | --upstream] [--check]|convert-core [--kana] [--limit N]|convert ROMAJI|candidates [--limit N] [--max-reading N] [--deadline-ms N] [--suggest]>"
+            "usage: kanade-eval <contract|bench|bench-core|build-core-dictionary FILE|evaluate [dataset] [--baseline FILE]|compare-core [--rust-only | --tsumugi] [--challenge | --upstream] [--check]|convert-core [--kana] [--limit N]|convert ROMAJI|candidates [--limit N] [--max-reading N] [--deadline-ms N] [--suggest]>"
         ),
     }
 }

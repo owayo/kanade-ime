@@ -170,7 +170,20 @@ pub(super) enum Command {
 }
 impl Command {
     /// Returns true only when the transport failed and requires conservative recovery.
-    pub(super) fn execute(self, engine: &mut Engine<Mozc>) -> bool {
+    pub(super) fn execute(self, engine: &mut Engine<impl ManagedBackend>) -> bool {
+        let Some(worker) = engine.backend.mozc_worker() else {
+            match self {
+                Self::Publish {
+                    prepared, reply, ..
+                } => {
+                    let _ = reply.send((prepared, Admission::SaveFailed));
+                }
+                Self::Reload { reply, .. } | Self::Status(reply) => {
+                    let _ = reply.send(Err(()));
+                }
+            }
+            return false;
+        };
         match self {
             Self::Publish {
                 mut prepared,
@@ -190,7 +203,7 @@ impl Command {
                     Admission::Busy
                 } else {
                     // Do not replace a file still being read by an earlier loader.
-                    match engine.backend.dictionary_reload_status() {
+                    match worker.dictionary_reload_status() {
                         Ok(status)
                             if matches!(status.state, ReloadState::Loading | ReloadState::Busy) =>
                         {
@@ -214,8 +227,7 @@ impl Command {
                             } else if prepared.publish().is_err() {
                                 Admission::SaveFailed
                             } else {
-                                let result =
-                                    engine.backend.reload_dictionary(generation).map_err(|_| ());
+                                let result = worker.reload_dictionary(generation).map_err(|_| ());
                                 failed = result.is_err();
                                 Admission::Published(result)
                             }
@@ -226,13 +238,13 @@ impl Command {
                 failed
             }
             Self::Reload { generation, reply } => {
-                let result = engine.backend.reload_dictionary(generation).map_err(|_| ());
+                let result = worker.reload_dictionary(generation).map_err(|_| ());
                 let failed = result.is_err();
                 let _ = reply.send(result);
                 failed
             }
             Self::Status(reply) => {
-                let result = engine.backend.dictionary_reload_status().map_err(|_| ());
+                let result = worker.dictionary_reload_status().map_err(|_| ());
                 let failed = result.is_err();
                 let _ = reply.send(result);
                 failed

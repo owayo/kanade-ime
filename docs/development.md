@@ -2,7 +2,7 @@
 
 [設計判断の記録](adr/README.md)
 
-Rust 版のローマ字入力とかな漢字変換は[移行計画と評価手順](rust-conversion.md)に沿って検証します。通常の IME は引き続き固定版の Mozc を使います。
+macOS では `make rust-core-check` で [Rust 版の入力と変換](rust-conversion.md)を検証できます。署名には通常版と同じ開発用証明書が必要です。検証中は現在の入力ソースと個人用の設定を変更しません。配布版は固定版の Mozc を使います。
 
 ## 開発環境
 

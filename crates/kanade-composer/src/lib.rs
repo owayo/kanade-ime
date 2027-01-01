@@ -1,4 +1,4 @@
-//! In-memory romaji composition for offline conversion trials.
+//! In-memory romaji composition shared by the Rust backend and evaluator.
 #![forbid(unsafe_code)]
 
 mod romaji;

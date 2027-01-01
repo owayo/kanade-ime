@@ -23,6 +23,8 @@ required-features = ["fault-injection"]
 anyhow.workspace = true
 hasami.workspace = true
 kanade-ipc.workspace = true
+kanade-composer = { path = "../kanade-composer" }
+kanade-converter = { path = "../kanade-converter" }
 kanade-mozc.workspace = true
 kanade-learn.workspace = true
 kanade-emoji = { path = "../kanade-emoji" }
@@ -35,8 +37,6 @@ libc.workspace = true
 tempfile.workspace = true
 
 [dev-dependencies]
-kanade-composer = { path = "../kanade-composer" }
-kanade-converter = { path = "../kanade-converter" }
 kanade-engine = { workspace = true, features = ["fault-injection"] }
 
 [lints]

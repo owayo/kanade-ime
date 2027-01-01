@@ -1,8 +1,9 @@
-//! Deterministic kana-to-surface conversion for offline evaluation.
+//! Deterministic kana-to-surface conversion for the Rust backend and evaluator.
 //! Building the immutable dictionary is separate from searching a reading.
 #![forbid(unsafe_code)]
 
 mod dictionary;
+mod image;
 mod search;
 
 pub use dictionary::{Dictionary, DictionaryError, Word};

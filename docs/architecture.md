@@ -1,6 +1,6 @@
 # Architecture
 
-The [Rust conversion experiment](rust-conversion.md) is isolated from the installed input path. As specified in [ADR 0029](adr/0029-rust-conversion.md), only the offline evaluator and engine tests use the new composer and converter. The engine retains ownership of revisions, retries and document acknowledgements.
+The [Rust conversion preview](rust-conversion.md) uses the composer and converter from [ADR 0029](adr/0029-rust-conversion.md) in a separate local macOS bundle. Under [ADR 0030](adr/0030-rust-engine-preview.md) the server selects one backend before admitting any connection. The engine retains ownership of revisions, retries and document acknowledgements. The following description of the Mozc worker applies to the standard release.
 
 Release installers target Windows x64 and Apple Silicon macOS. Windows uses a WiX Burn EXE containing the MSI. When Windows signing credentials are configured, packaging signs the native bootstrapper, MSI and whole EXE separately. The Windows MSI stages both x64 and x86 TSF implementations, keeps management and engine executables adjacent, and schedules registration and rollback in the installer transaction. Its CI rehearsal uses a disposable runner and a temporary engine profile. Registration cleanup attempts all categories, the language profile and COM keys before returning an error. ARM64 forwarding remains outside the release matrix.
 

@@ -95,6 +95,16 @@ bundle: require-signing release ## リリース版をアプリにまとめる
 	$(MAKE) worker
 	$(XTASK) bundle-macos
 
+.PHONY: rust-core-bundle rust-core-check rust-core-install
+rust-core-bundle: require-signing worker ## Rust 変換器を使うローカル検証版を別の場所に作る
+	$(XTASK) bundle-macos --rust-core
+
+rust-core-check: rust-core-bundle ## 署名済みの Rust 版で変換から確定までを検証する
+	artifacts/rust-core.noindex/Kanade.app/Contents/MacOS/kanade-eval core-session
+
+rust-core-install: rust-core-check ## 検証版を通常版と同じ入力ソースとして導入する
+	KANADE_INSTALL_DIR="$(INSTALL_DIR)" $(XTASK) install-macos --bundle "$(CURDIR)/artifacts/rust-core.noindex/Kanade.app" $(if $(filter 1,$(ENABLE_INPUT_SOURCE)),--enable,)
+
 release: prepare ## リリース版をビルドする
 	$(RUN) cargo build --release $(CARGO_FLAGS) --workspace --features kanade-ui/native,kanade-llm/llama
 

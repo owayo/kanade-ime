@@ -580,7 +580,11 @@ fn task() -> Result<()> {
                     .context("candidate Mozc checkout required")?,
             ),
         ),
-        Some("bundle-macos") => package::macos(&root, std::env::args().any(|a| a == "--debug")),
+        Some("bundle-macos") => package::macos(
+            &root,
+            std::env::args().any(|a| a == "--debug"),
+            std::env::args().any(|a| a == "--rust-core"),
+        ),
         Some("stage-windows") => windows_package::stage(&root),
         Some("generate") => generate(&root, &root),
         Some("lock") => lock(&root),
