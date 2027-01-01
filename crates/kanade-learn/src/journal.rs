@@ -350,7 +350,8 @@ impl Journal {
     /// for it, nothing was written, and the snapshot has to take it up.
     pub fn append(&mut self, delta: &Delta, len: usize) -> io::Result<bool> {
         // A journal without the snapshot it belongs to cannot be recovered.
-        if fs::metadata(&self.path)?.modified()? != self.base.modified {
+        let snapshot = fs::metadata(&self.path)?;
+        if !snapshot.is_file() || snapshot.modified()? != self.base.modified {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let mut line = vec![];
@@ -417,6 +418,25 @@ impl Journal {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn a_directory_with_the_snapshots_timestamp_cannot_back_an_append() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("learning.json");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("kept"), b"").unwrap();
+        // Model a replacement within the same filesystem clock tick.
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let store = Store::default();
+        let bytes = store.encode().unwrap();
+        let mut journal = Journal::new(&path, &bytes, modified);
+        let delta = Delta::new(&store, []);
+        assert_eq!(
+            journal.append(&delta, bytes.len()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(!path.with_added_extension("journal").exists());
+    }
 
     #[test]
     fn a_step_held_up_for_a_moment_is_tried_again_and_any_other_failure_is_not() {
