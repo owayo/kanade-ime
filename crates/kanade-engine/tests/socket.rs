@@ -9,6 +9,34 @@ use std::{
     time::{Duration, Instant},
 };
 struct Server(Child);
+impl Server {
+    // bind creates the path before listen can accept clients. Wait only on
+    // initial startup, before any request exists. Later disconnects must fail.
+    fn first_connection(&mut self, path: &std::path::Path) -> std::os::unix::net::UnixStream {
+        use std::io::ErrorKind;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match std::os::unix::net::UnixStream::connect(path) {
+                Ok(stream) => return stream,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::NotFound | ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    assert!(
+                        self.0.try_wait().unwrap().is_none(),
+                        "engine exited before listening"
+                    );
+                    assert!(Instant::now() < deadline, "engine did not start listening");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("unexpected startup error: {err}"),
+            }
+        }
+    }
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -58,13 +86,7 @@ fn socket_conversion_and_engine_loss_preserve_the_last_applied_reading() {
             .unwrap(),
     );
     let socket = temp.path().join("kanade-ime/engine.sock");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !socket.exists() {
-        assert!(Instant::now() < deadline);
-        assert!(server.0.try_wait().unwrap().is_none());
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    let stream = server.first_connection(&socket);
     let mut client = Client::connect(DeadlineStream::new(stream, KEY_TIMEOUT).unwrap()).unwrap();
     let mut editor = Editor::default();
     // An idle Space belongs to the application. The engine must not commit
@@ -169,14 +191,12 @@ fn repeated_source_changes_commit_once_and_allow_fresh_composition() {
             .unwrap(),
     );
     let socket = temp.path().join("kanade-ime/engine.sock");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !socket.exists() {
-        assert!(Instant::now() < deadline);
-        assert!(server.0.try_wait().unwrap().is_none());
-        std::thread::sleep(Duration::from_millis(10));
-    }
     for cycle in 0..24 {
-        let stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        let stream = if cycle == 0 {
+            server.first_connection(&socket)
+        } else {
+            std::os::unix::net::UnixStream::connect(&socket).unwrap()
+        };
         let mut client =
             Client::connect(DeadlineStream::new(stream, Duration::from_secs(2)).unwrap()).unwrap();
         let mut editor = Editor::default();
@@ -282,11 +302,6 @@ fn project_generations_reload_without_management_requests_and_revocation_fails_c
             .unwrap(),
     );
     let socket = temp.path().join("kanade-ime/engine.sock");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !socket.exists() {
-        assert!(Instant::now() < deadline && server.0.try_wait().unwrap().is_none());
-        std::thread::sleep(Duration::from_millis(10));
-    }
     struct Candidates(Vec<String>);
     impl Document for Candidates {
         fn apply(&mut self, reply: &KeyReply) -> bool {
@@ -317,8 +332,11 @@ fn project_generations_reload_without_management_requests_and_revocation_fails_c
             send(&mut self.0, request)
         }
     }
-    let values = || {
-        let stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    let mut first = Some(server.first_connection(&socket));
+    let mut values = || {
+        let stream = first
+            .take()
+            .unwrap_or_else(|| std::os::unix::net::UnixStream::connect(&socket).unwrap());
         let mut client = Client::connect(FunctionalTransport(
             DeadlineStream::new(stream, Duration::from_secs(2)).unwrap(),
         ))
@@ -351,7 +369,7 @@ fn project_generations_reload_without_management_requests_and_revocation_fails_c
         ));
         document.0
     };
-    let await_values = |expected: &[&str]| {
+    let mut await_values = |expected: &[&str]| {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if values().iter().map(String::as_str).collect::<Vec<_>>() == expected {
@@ -669,4 +687,48 @@ fn rust_process_restores_the_last_acknowledged_cursor_without_replaying_a_key() 
     assert!(field.preedit == "あいう" && !client.is_held());
     assert!(client.key(command(SpecialKey::Enter), context(), false, &mut field));
     assert!(field.committed == "愛あいう" && field.preedit.is_empty());
+}
+
+/// A single engine accepts up to 32 connections. Give each a distinct reading
+/// on each round and alternate editing, converting, cancelling and committing.
+/// All clients must keep their own state and acknowledge exactly one commit.
+#[test]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn simultaneous_connections_keep_edits_and_commits_separate() {
+    for count in [1usize, 8, 32] {
+        let mut fixture = Fixture::start();
+        let clients: Vec<_> = (0..count).map(|_| fixture.client()).collect();
+        let barrier = std::sync::Barrier::new(count);
+        // At least 10,000 key events per concurrency level, across clients.
+        let rounds = 10_000usize.div_ceil(8 * count);
+        std::thread::scope(|scope| {
+            for (id, mut client) in clients.into_iter().enumerate() {
+                let ready = &barrier;
+                scope.spawn(move || {
+                    let mut editor = Editor::default();
+                    let vowel = ["a", "i", "u", "e", "o"];
+                    let kana = ["あ", "い", "う", "え", "お"];
+                    ready.wait();
+                    for round in 0..rounds {
+                        let n = (id + round) % 125;
+                        let index = [n / 25, n / 5 % 5, n % 5];
+                        let expected = index.map(|i| kana[i]).concat();
+                        typing(&mut client, &mut editor, &index.map(|i| vowel[i]).concat());
+                        assert!(editor.preedit == expected);
+                        assert!(press(&mut client, &mut editor, SpecialKey::Backspace));
+                        typing(&mut client, &mut editor, vowel[index[2]]);
+                        assert!(press(&mut client, &mut editor, SpecialKey::Space));
+                        assert!(press(&mut client, &mut editor, SpecialKey::Escape));
+                        assert!(editor.preedit == expected && editor.committed.is_empty());
+                        assert!(press(&mut client, &mut editor, SpecialKey::Enter));
+                        assert!(editor.committed == expected && editor.preedit.is_empty());
+                        assert!(client.is_connected() && !client.is_held());
+                        editor.committed.clear();
+                    }
+                });
+            }
+        });
+        assert!(fixture.engine_is_running());
+        assert!(!fixture.events().iter().any(|event| troubled(event)));
+    }
 }

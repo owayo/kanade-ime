@@ -101,6 +101,7 @@ jobs:
           mise exec -- cargo run --locked -p kanade-eval -- compare-core --check
           mise exec -- cargo run --locked -p kanade-eval -- compare-core --challenge --check
           mise exec -- cargo run --locked -p kanade-eval -- compare-core --upstream --check
+          mise exec -- python -m unittest discover -s eval -p 'test_*.py'
           mise exec -- python eval/paired.py target/debug/kanade-eval --check
   build:
     needs: [windows-authoring, windows-registration]

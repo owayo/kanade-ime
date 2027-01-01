@@ -41,10 +41,14 @@ def upstream(selection):
         yield reading, targets
 
 
-def independent():
-    for line in (ROOT / "independent-kana.jsonl").read_text(encoding="utf-8").splitlines():
+def examples(filename):
+    groups = []
+    dataset = []
+    for line in (ROOT / filename).read_text(encoding="utf-8").splitlines():
         case = json.loads(line)
-        yield case["reading"], [re.escape(t) for t in case["accepted"]]
+        groups.append(case["domain"])
+        dataset.append((case["reading"], [re.escape(t) for t in case["accepted"]]))
+    return dataset, groups
 
 
 def matches(answers, value):
@@ -108,7 +112,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("evaluator", type=Path)
     parser.add_argument("--reference", type=Path, help="Verify the recorded counts with the original executable")
-    parser.add_argument("--check", action="store_true", help="Require improvement on both collections")
+    parser.add_argument("--check", action="store_true", help="Require improvement on all collections")
     args = parser.parse_args()
     # Cargo normally supplies this to the executable. Use the same release dictionary in CI.
     os.environ["KANADE_WORKSPACE_ROOT"] = str(ROOT.parent)
@@ -117,36 +121,35 @@ def main():
         [args.evaluator, "compare-core", "--upstream"], encoding="utf-8"
     ))["selection"]
     baseline = json.loads(BASELINE.read_text(encoding="utf-8"))
-    thresholds = {"upstream": (259, 332), "independent": (116, 130)}
-    groups = {
-        "upstream": [group[0][0] for group in selection["source_lines"]],
-        "independent": [
-            json.loads(line)["domain"]
-            for line in (ROOT / "independent-kana.jsonl").read_text(encoding="utf-8").splitlines()
-        ],
+    thresholds = {"upstream": (261, 332), "independent": (119, 130), "held_out": (97, 119)}
+    datasets = {
+        "upstream": (list(upstream(selection)), [group[0][0] for group in selection["source_lines"]]),
+        "independent": examples("independent-kana.jsonl"),
+        "held_out": examples("held-out-kana.jsonl"),
     }
+    groups = datasets["independent"][1]
     # This split was made after measuring the initial aggregate, before
     # inspecting individual examples. Keep six of each domain for validation.
     development = set()
     for start in range(0, 132, 12):
-        if len(set(groups["independent"][start:start + 12])) != 1:
+        if len(set(groups[start:start + 12])) != 1:
             raise ValueError("Unexpected domain order")
         development.update(random.Random(start + 304).sample(range(start, start + 12), 6))
     regressions = []
-    for name, dataset in (("upstream", list(upstream(selection))), ("independent", list(independent()))):
+    for name, (dataset, domains) in datasets.items():
         digest = hashlib.sha256(json.dumps(dataset, ensure_ascii=False).encode()).hexdigest()
         if baseline[name]["sha256"] != digest:
             raise ValueError(f"Changed {name} dataset")
         old = baseline[name]["first"]
         if old != sorted(set(old)) or not all(0 <= i < len(dataset) for i in old):
             raise ValueError("Invalid reference indices")
-        if len(groups[name]) != len(dataset):
+        if len(domains) != len(dataset):
             raise ValueError("Unpaired groups")
         if args.reference and reference(args.reference, dataset) != old:
             raise ValueError(f"Reference output changed for {name}")
         rows = run(args.evaluator, ["convert-core", "--kana", "--limit", "9"],
                    "".join(key + "\n" for key, _ in dataset))
-        score = measure(dataset, rows, set(old), groups[name],
+        score = measure(dataset, rows, set(old), domains,
                         development if name == "independent" else None)
         print(json.dumps({name: score}))
         minimum, nine = thresholds[name]

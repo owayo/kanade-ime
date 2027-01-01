@@ -4,7 +4,9 @@
 
 ## Rust 変換コア
 
-- [ ] [#302](https://github.com/owayo/kanade-ime/issues/302) [移行計画](rust-conversion.md)に沿って、辞書、変換、予測、学習、配布を順に独立させる。既定化前に両 OS で入力の正確さ、遅延、障害時の復旧と旧版への復帰を検証する。
+通常版を Rust に切り替えた。[移行計画と測定結果](rust-conversion.md)に、旧版と同じ入力での候補の正答数と macOS の応答時間を記録した。
+
+- [ ] [#302](https://github.com/owayo/kanade-ime/issues/302) 両 OS の実アプリで入力の正確さ、応答時間、障害時の復旧と旧版への復帰を確認する。確認用の例で旧版が正解したのに Rust が外した入力も追跡する。
 
 ## 安定性と実機検証
 

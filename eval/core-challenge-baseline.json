@@ -2,7 +2,6 @@
   "cases": 40,
   "fixture_sha256": "22eda446e5203ffc01d06a3d497a70529aee53ea4d65d6770869dba0dc1b1044",
   "missed_first": [
-    10,
     11,
     12,
     14,
