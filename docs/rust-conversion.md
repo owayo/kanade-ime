@@ -290,6 +290,27 @@ Apple M2 上で各アプリの複製に同じ計測用クライアントを入�
 
 変更後の p99 は 18 組のうち 14 組で変更前を、12 組で旧 Mozc 版を下回った。旧 Mozc 版との差は中央値で 0.25 µs と小さい。マウス操作や候補画面の描画にかかる時間は含まない。
 
+同じ条件の測定は `core-session --bench-selection` で再現できる。今の版は、アプリを作ってそのまま実行する。
+
+```sh
+make bundle
+artifacts/macos.noindex/Kanade.app/Contents/MacOS/kanade-eval core-session --bench-selection
+```
+
+結果は JSON で 2 行出る。1 行目は接続までの時間（ms）、2 行目の `select_ns` は 1 万回の件数と p50、p95、p99（ns）。入力と候補の文字列は出力しない。確定した表記が選んだ候補と違うか、接続が切れると、何回目の選択かを示して失敗する。
+
+旧版と比べるときは、旧版のアプリを複製し、計測用クライアントだけを今の版に差し替える。エンジンと同じ証明書で署名しないと、エンジンが接続を拒否する。
+
+```sh
+mise exec -- cargo build --release --locked -p kanade-eval
+tool="$COPIED_APP/Contents/MacOS/kanade-eval"
+cp target/release/kanade-eval "$tool"
+codesign --force --options runtime --sign "$CODESIGN_IDENTITY" "$tool"
+"$tool" core-session --bench-selection
+```
+
+`c7b8bac` で `make rust-core-bundle` を使って作った検証版は、既定では Rust の変換器を使う。Mozc で測るには、最後の行の先頭に `KANADE_USE_MOZC=1` を付ける。版を比べるときは 1 つずつ起動し、順番を入れ替えて繰り返す。ほかのビルドが動いている間の値は比較に使わない。
+
 ### 即確定の変更後に打鍵から確定までを再測定
 
 各版の署名済みアプリで `paired_latency.py` を再実行した。各版の通常打鍵 1,494,900 回、Space と Enter 各 150,480 回を 15 組に分け、交互に起動した。以下は各組の分位点の中央値（µs）。どの操作でも 15 組すべてで Rust 版の p99 が小さかった。

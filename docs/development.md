@@ -110,7 +110,7 @@ mise exec -- cargo run -p kanade-eval -- contract
 | `bench` | キー入力と変換の処理時間を、エンジンとの通信を含めずに測る |
 | `candidates` | [各文節の候補を JSON Lines で返す](usage.md#学習評価用の変換候補) |
 | `convert-core`、`compare-core`、`bench-core` | [変換コアだけを使って変換・採点・測定する](rust-conversion.md) |
-| `core-session` | 隣にあるエンジンを起動し、通信を含めて入力から確定までを確かめる（macOS のみ。署名済みのアプリでは `make bundle-check` で実行） |
+| `core-session` | 隣にあるエンジンを起動し、通信を含めて入力から確定までを確かめる（macOS のみ。署名済みのアプリでは `make bundle-check` で実行）。`--bench` を付けると打鍵・変換・確定の時間を、`--bench-selection` を付けると[候補を選んで確定するまでの時間](rust-conversion.md#候補を選んで確定するまでの時間)を測る |
 
 ### ライブ変換の AI 評価を確認する
 

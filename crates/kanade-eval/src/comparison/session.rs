@@ -5,7 +5,7 @@ use crate::{key, special};
 use anyhow::{Context as _, Result, ensure};
 use kanade_ipc::{
     Context, KEY_TIMEOUT, Key, KeyReply, Privacy, SpecialKey,
-    frontend::{Client, Document},
+    frontend::{Client, Document, Transport},
     surface,
     unix::DeadlineStream,
 };
@@ -13,6 +13,14 @@ use std::{
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
+
+/// Short words with several spellings, always typed in this order.
+const WORDS: [&str; 10] = [
+    "hashi", "kami", "ame", "hana", "ishi", "yama", "sora", "mizu", "mori", "kawa",
+];
+/// The first selections warm the engine up. Their times are not reported.
+const WARMUP: usize = 100;
+const SELECTIONS: usize = 10_000;
 
 struct EngineProcess(Child);
 impl Drop for EngineProcess {
@@ -40,7 +48,7 @@ impl Document for Field {
 
 impl Field {
     #[track_caller]
-    fn send(&mut self, client: &mut Client<DeadlineStream>, key: Key) -> Result<Duration> {
+    fn send(&mut self, client: &mut Client<impl Transport>, key: Key) -> Result<Duration> {
         self.reply = None;
         let context = Context {
             privacy: if self.normal {
@@ -60,6 +68,41 @@ impl Field {
             std::panic::Location::caller().line(),
             client.is_held(),
             client.is_connected()
+        );
+        Ok(elapsed)
+    }
+    /// Commits a candidate of the page on display, counted from zero, with the
+    /// handle that page gave it. The time runs from the request until the ACK
+    /// of the document edit has been sent.
+    fn choose(&mut self, client: &mut Client<impl Transport>, index: usize) -> Result<Duration> {
+        let page = self.last()?.candidates.as_ref().context("missing page")?;
+        ensure!(
+            !page.suggestion && page.start == 0,
+            "expected the first page of a conversion"
+        );
+        let item = page.items.get(index).context("missing candidate")?;
+        let handle = item.handle.context("missing handle")?;
+        let expected = item.value.clone();
+        self.reply = None;
+        let start = Instant::now();
+        let used = client.select(handle, Privacy::Private, self);
+        let elapsed = start.elapsed();
+        // A choice is used up as well when its engine is lost.
+        ensure!(
+            used && client.is_connected() && !client.is_held(),
+            "selection lost the connection"
+        );
+        let submitted = self.last()?;
+        ensure!(
+            submitted
+                .commit
+                .as_ref()
+                .is_some_and(|c| c.value == expected)
+                && submitted
+                    .preedit
+                    .as_ref()
+                    .is_none_or(|p| p.segments.is_empty()),
+            "selected candidate did not commit"
         );
         Ok(elapsed)
     }
@@ -162,6 +205,33 @@ fn measure(client: &mut Client<DeadlineStream>, dataset: &str, bench: bool) -> R
         Baseline::read(baseline_path(dataset))?.check(&actual)?;
     }
     Ok(())
+}
+
+/// Chooses the second candidate for ten words, then the third for the next ten.
+/// Versions may rank the spellings differently, so each commit is compared with
+/// the page it was chosen from.
+fn measure_selection(client: &mut Client<impl Transport>) -> Result<serde_json::Value> {
+    let mut field = Field::default();
+    let mut select = Vec::with_capacity(SELECTIONS);
+    for i in 0..WARMUP + SELECTIONS {
+        let row = || format!("selection {}", i + 1);
+        for ch in WORDS[i % WORDS.len()].chars() {
+            field.send(client, key(ch)).with_context(row)?;
+        }
+        field
+            .send(client, special(SpecialKey::Space))
+            .with_context(row)?;
+        let index = 1 + i / WORDS.len() % 2;
+        let elapsed = field.choose(client, index).with_context(row)?;
+        if i >= WARMUP {
+            select.push(elapsed);
+        }
+    }
+    // The engine answers another key only if it accepted the last ACK.
+    field.send(client, key('a')).context("after the last ACK")?;
+    Ok(serde_json::json!({
+        "selections":select.len(), "select_ns":percentiles(&mut select)
+    }))
 }
 
 fn edit_and_select(client: &mut Client<DeadlineStream>) -> Result<()> {
@@ -340,9 +410,10 @@ fn recovery(
 }
 
 pub(crate) fn run(args: &[String]) -> Result<()> {
+    let selection = args == ["--bench-selection"];
     ensure!(
-        args.is_empty() || args == ["--bench"],
-        "usage: core-session [--bench]"
+        args.is_empty() || args == ["--bench"] || selection,
+        "usage: core-session [--bench | --bench-selection]"
     );
     let temp = tempfile::Builder::new()
         .prefix("kanade-")
@@ -350,9 +421,17 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let start = Instant::now();
     let (process, stream) = start_engine(&temp)?;
     let mut client = Client::connect(stream)?;
+    let connected_ms = start.elapsed().as_millis();
+    if selection {
+        // The engine beside this client may be of another version, and does
+        // not say what converts in it.
+        println!("{}", serde_json::json!({"connected_ms":connected_ms}));
+        println!("{}", measure_selection(&mut client)?);
+        return Ok(());
+    }
     println!(
         "{}",
-        serde_json::json!({"connected_ms":start.elapsed().as_millis(), "backend":"rust"})
+        serde_json::json!({"connected_ms":connected_ms, "backend":"rust"})
     );
     measure(&mut client, fixtures::BASE, !args.is_empty())?;
     if args.is_empty() {
@@ -368,4 +447,148 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         println!(r#"{{"editing":"passed","prediction":"passed","recovery":"passed"}}"#);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kanade_converter::Dictionary;
+    use kanade_engine::{Engine, rust_backend::RustBackend};
+    use kanade_ipc::{Failure, Request, Response, request, response};
+    use std::{cell::RefCell, io};
+
+    const READINGS: [&str; 10] = [
+        "はし", "かみ", "あめ", "はな", "いし", "やま", "そら", "みず", "もり", "かわ",
+    ];
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fault {
+        /// The reply commits the first spelling in place of the chosen one.
+        OtherCommit,
+        /// The edit is applied, but its ACK cannot be sent.
+        BrokenAck,
+        /// The ACK is sent, but the engine never receives it.
+        LostAck,
+    }
+
+    /// The engine itself, in this process, with three made-up spellings of
+    /// each word. `fault` strikes the selection of that number.
+    struct Local<'a> {
+        engine: Engine<RustBackend>,
+        connection: u64,
+        commits: &'a RefCell<Vec<String>>,
+        fault: Option<(usize, Fault)>,
+    }
+
+    impl Local<'_> {
+        fn fails(&self, fault: Fault) -> bool {
+            self.fault == Some((self.commits.borrow().len(), fault))
+        }
+    }
+
+    impl Transport for Local<'_> {
+        fn exchange(&mut self, request: &Request) -> io::Result<Response> {
+            let body = match &request.body {
+                Some(request::Body::Hello(hello)) => {
+                    let welcome = self.engine.open(hello).unwrap();
+                    self.connection = welcome.connection;
+                    response::Body::Welcome(welcome)
+                }
+                _ => match self.engine.handle(self.connection, request.clone()) {
+                    Ok(reply) => reply.unwrap().body.unwrap(),
+                    Err(code) => response::Body::Failure(Failure { code: code as i32 }),
+                },
+            };
+            let response::Body::Key(mut reply) = body else {
+                return Ok(Response { body: Some(body) });
+            };
+            if let Some(commit) = &mut reply.commit {
+                self.commits.borrow_mut().push(commit.value.clone());
+                if self.fails(Fault::OtherCommit) {
+                    commit.value = commit.value.replace(['乙', '丙'], "甲");
+                }
+            }
+            Ok(Response {
+                body: Some(response::Body::Key(reply)),
+            })
+        }
+        fn notify(&mut self, request: &Request) -> io::Result<()> {
+            if self.fails(Fault::BrokenAck) {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            if !self.fails(Fault::LostAck) {
+                self.engine
+                    .handle(self.connection, request.clone())
+                    .unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    fn select(fault: Option<(usize, Fault)>) -> (Result<serde_json::Value>, Vec<String>) {
+        let words: String = READINGS
+            .iter()
+            .flat_map(|r| {
+                ["甲", "乙", "丙"]
+                    .iter()
+                    .zip([10, 20, 30])
+                    .map(move |m| (r, m))
+            })
+            .map(|(r, (mark, cost))| format!("{r}\t1\t1\t{cost}\t{r}{mark}\n"))
+            .collect();
+        let dictionary = Dictionary::parse("2\n0\n0\n0\n0\n", &[&words]).unwrap();
+        let commits = RefCell::default();
+        let mut client = Client::connect(Local {
+            engine: Engine::new(RustBackend::new(dictionary), None),
+            connection: 0,
+            commits: &commits,
+            fault,
+        })
+        .unwrap();
+        let report = measure_selection(&mut client);
+        drop(client);
+        (report, commits.into_inner())
+    }
+
+    #[test]
+    fn second_and_third_choices_alternate_every_ten_words() {
+        let (report, commits) = select(None);
+        let report = report.unwrap();
+        assert_eq!(report["selections"], 10_000);
+        let times = &report["select_ns"];
+        assert_eq!(times["count"], 10_000);
+        let [p50, p95, p99] = ["p50", "p95", "p99"].map(|p| times[p].as_u64().unwrap());
+        assert!(0 < p50 && p50 <= p95 && p95 <= p99);
+        // The first hundred are made, in the same order, and not counted.
+        assert_eq!(commits.len(), 10_100);
+        for (i, commit) in commits.iter().enumerate() {
+            let mark = ["乙", "丙"][i / 10 % 2];
+            assert!(*commit == format!("{}{mark}", READINGS[i % 10]));
+        }
+    }
+
+    #[test]
+    fn a_wrong_commit_or_a_lost_connection_fails_without_naming_the_input() {
+        for (number, fault, expected) in [
+            (1, Fault::OtherCommit, "selected candidate did not commit"),
+            (12, Fault::BrokenAck, "selection lost the connection"),
+            (25, Fault::LostAck, "missing edit"),
+            (10_100, Fault::LostAck, "missing edit"),
+        ] {
+            let (report, commits) = select(Some((number, fault)));
+            let error = format!("{:#}", report.unwrap_err());
+            assert_eq!(commits.len(), number);
+            assert!(error.contains(expected), "{error}");
+            assert!(error.is_ascii() && !WORDS.iter().any(|word| error.contains(word)));
+        }
+    }
+
+    #[test]
+    fn measurements_are_not_combined() {
+        let args = ["--bench", "--bench-selection"].map(String::from);
+        for args in [&args[..], &["--selection".into()]] {
+            let error = run(args).unwrap_err().to_string();
+            assert!(error.starts_with("usage: core-session"), "{error}");
+        }
+    }
 }
