@@ -218,41 +218,62 @@ impl Unread {
 const BUSY_FILES: Duration = Duration::from_secs(3);
 /// Reads a file again while another program has it open, until `until`. A
 /// program that holds it for a moment, as a scan or a backup does, says
-/// nothing about its contents. Any other failure is returned at once.
-fn once_free<T>(until: Instant, mut read: impl FnMut() -> Result<T, Unread>) -> Result<T, Unread> {
+/// nothing about its contents. `read` is told why the attempt before it
+/// failed: that file was there. If it is gone by now, somebody is replacing
+/// it, and it is waited for as well. Any other failure is returned at once.
+fn once_free<T>(
+    until: Instant,
+    mut read: impl FnMut(Option<Unread>) -> Result<T, Unread>,
+) -> Result<T, Unread> {
     let mut pause = Duration::from_millis(50);
+    let mut before = None;
     loop {
-        let result = read();
-        let busy = matches!(&result, Err(unread) if unread.reason == Reason::InUse);
+        let result = read(before);
+        let passing = matches!(&result, Err(unread) if unread.reason == Reason::InUse
+            || (before.is_some() && unread.reason == Reason::NotFound));
         let left = until.saturating_duration_since(Instant::now());
-        if !busy || left.is_zero() {
+        if !passing || left.is_zero() {
             return result;
         }
+        before = result.err();
         std::thread::sleep(pause.min(left));
         pause *= 2;
     }
 }
+/// The saved settings. A first start has none, and the defaults. That a file
+/// which could not be opened `before` is gone does not make this a first
+/// start: whoever replaces it may not have finished, and the defaults would
+/// switch on what it may say is off. Whoever removes contents that cannot be
+/// used asks for the defaults.
+fn read_settings(file: &Path, before: Option<Unread>) -> Result<config::Config, Unread> {
+    let unread = |error| Unread::of(StoredFile::Settings, &error);
+    match config::Config::read(file).map_err(unread)? {
+        None if before.is_some_and(Unread::may_pass) => Err(unread(io::ErrorKind::NotFound.into())),
+        settings => Ok(settings.unwrap_or_default()),
+    }
+}
+/// The learning store of that file, by the same rule: a new store would be
+/// written over the one that is on its way back.
+fn read_learning(file: &Path, before: Option<Unread>) -> Result<Store, Unread> {
+    match before {
+        None => Store::open(file).map(Option::unwrap_or_default),
+        Some(unread) => Store::open_again(file, unread.file),
+    }
+    .map_err(|failure| Unread::of(failure.file, &failure.error))
+}
 /// An unreadable file is left untouched and keeps optional features off.
 fn load_settings(data: &Path, until: Instant) -> Result<config::Config, Unread> {
     let file = settings_file(data);
-    once_free(until, || {
-        config::Config::load(&file).map_err(|error| Unread::of(StoredFile::Settings, &error))
-    })
-    .inspect_err(|unread| unread.record())
+    once_free(until, |before| read_settings(&file, before)).inspect_err(|unread| unread.record())
 }
 /// An unreadable store disables correction learning without stopping conversion.
 fn open_learning(data: &Path, until: Instant) -> anyhow::Result<Result<LearningService, Unread>> {
     let file = learning_file(data);
-    let store = once_free(until, || {
-        Store::open(&file).map_err(|failure| Unread::of(failure.file, &failure.error))
-    });
+    let store = once_free(until, |before| read_learning(&file, before));
     Ok(match store {
         // A store that was read is not reported as unreadable when only its
         // thread cannot start.
-        Ok(store) => Ok(fatal(
-            Event::FatalThread,
-            start_learning(data, store.unwrap_or_default()),
-        )?),
+        Ok(store) => Ok(fatal(Event::FatalThread, start_learning(data, store))?),
         Err(unread) => {
             unread.record();
             Err(unread)
@@ -1533,7 +1554,7 @@ mod tests {
         };
         let mut attempts = 0;
         // It is let go before the third attempt.
-        let read = once_free(Instant::now() + BUSY_FILES, || {
+        let read = once_free(Instant::now() + BUSY_FILES, |_| {
             attempts += 1;
             if attempts < 3 {
                 return Err(unread(Reason::InUse));
@@ -1541,6 +1562,20 @@ mod tests {
             Ok(attempts)
         });
         assert_eq!(read, Ok(3));
+        // Each attempt knows how the one before it ended. A file that was
+        // there and is gone is waited for like one in use.
+        let mut told = vec![];
+        let read = once_free(Instant::now() + BUSY_FILES, |before| {
+            told.push(before);
+            match told.len() {
+                1 => Err(unread(Reason::InUse)),
+                2 => Err(unread(Reason::NotFound)),
+                _ => Ok(()),
+            }
+        });
+        assert_eq!(read, Ok(()));
+        let ended = [Reason::InUse, Reason::NotFound].map(|reason| Some(unread(reason)));
+        assert_eq!(told, [None, ended[0], ended[1]]);
         for reason in Reason::ALL {
             // The span is over, or waiting would not help.
             let left = if reason == Reason::InUse {
@@ -1549,7 +1584,7 @@ mod tests {
                 BUSY_FILES
             };
             let mut attempts = 0;
-            let read = once_free(Instant::now() + left, || {
+            let read = once_free(Instant::now() + left, |_| {
                 attempts += 1;
                 Err::<(), _>(unread(reason))
             });
@@ -1559,11 +1594,42 @@ mod tests {
         let started = Instant::now();
         let span = Duration::from_millis(400);
         for _ in 0..2 {
-            let read = once_free(started + span, || Err::<(), _>(unread(Reason::InUse)));
+            let read = once_free(started + span, |_| Err::<(), _>(unread(Reason::InUse)));
             assert_eq!(read, Err(unread(Reason::InUse)));
             assert!(started.elapsed() >= span);
         }
         assert!(started.elapsed() < BUSY_FILES);
+    }
+    #[test]
+    fn only_a_file_that_was_never_there_makes_a_first_start() {
+        use StoredFile::{Learning, LearningJournal, Settings};
+        let data = tempfile::tempdir().unwrap();
+        let settings = settings_file(data.path());
+        let learning = learning_file(data.path());
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        assert!(read_settings(&settings, None).unwrap().learning);
+        let records = |before| read_learning(&learning, before).map(|s| s.records().count());
+        assert_eq!(records(None), Ok(0));
+        let after = |file, reason| Some(Unread { file, reason });
+        for reason in [Reason::InUse, Reason::PermissionDenied, Reason::NotFound] {
+            let read = read_settings(&settings, after(Settings, reason));
+            assert_eq!(read.err(), after(Settings, Reason::NotFound));
+            let gone = after(Learning, Reason::NotFound);
+            assert_eq!(records(after(Learning, reason)).err(), gone);
+        }
+        // Whoever removes contents that cannot be used asks for the defaults.
+        let broken = after(Settings, Reason::InvalidContents);
+        assert!(read_settings(&settings, broken).unwrap().learning);
+        // The store is back, and the changes since it was last written are not.
+        std::fs::write(&learning, legacy_learning_store().to_string()).unwrap();
+        assert_eq!(records(after(Learning, Reason::InUse)), Ok(1));
+        let busy = after(LearningJournal, Reason::InUse);
+        assert_eq!(
+            records(busy).err(),
+            after(LearningJournal, Reason::NotFound)
+        );
+        std::fs::write(learning.with_added_extension("journal"), "").unwrap();
+        assert_eq!(records(busy), Ok(1));
     }
     /// Another program reads these files without sharing them, as a scan or a
     /// backup does, and lets them go soon after the engine started.
@@ -1593,6 +1659,43 @@ mod tests {
         let records = read.unwrap().read(|store| store.records().count());
         assert_eq!(records, Some(1));
         release.join().unwrap();
+    }
+    /// Another program replaces these files while the engine starts: it has one
+    /// open, takes it away and puts it back.
+    #[cfg(windows)]
+    #[test]
+    fn files_that_are_replaced_during_the_start_are_waited_for() {
+        use std::{fs::File, os::windows::fs::OpenOptionsExt};
+        const FILE_SHARE_DELETE: u32 = 4;
+        let data = tempfile::tempdir().unwrap();
+        let settings = settings_file(data.path());
+        let learning = learning_file(data.path());
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "font_size = 24.0\nlearning = false\n").unwrap();
+        std::fs::write(&learning, legacy_learning_store().to_string()).unwrap();
+        let replace = |file: &Path| {
+            let mut options = File::options();
+            options.read(true).share_mode(FILE_SHARE_DELETE);
+            let held = options.open(file).unwrap();
+            let (file, aside) = (file.to_owned(), file.with_added_extension("aside"));
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                std::fs::rename(&file, &aside).unwrap();
+                drop(held);
+                std::thread::sleep(Duration::from_millis(300));
+                std::fs::rename(&aside, &file).unwrap();
+            })
+        };
+        let replacing = replace(&settings);
+        let read = load_settings(data.path(), Instant::now() + BUSY_FILES);
+        replacing.join().unwrap();
+        // The defaults learn.
+        assert_eq!(read.map(|s| (s.font_size, s.learning)), Ok((24.0, false)));
+        let replacing = replace(&learning);
+        let read = open_learning(data.path(), Instant::now() + BUSY_FILES).unwrap();
+        replacing.join().unwrap();
+        let records = read.unwrap().read(|store| store.records().count());
+        assert_eq!(records, Some(1));
     }
     /// An administration over a data directory of which the engine could not
     /// read everything, and what it hands to the engine.
@@ -1700,6 +1803,7 @@ mod tests {
         }
         assert!(admin.read_again(&rereading.tx));
         unavailable(&rereading.ask(ListLearning));
+        unavailable(&rereading.ask(GetSettings));
         assert!(!rereading.file("learning.json").exists());
         // They are back.
         std::fs::write(rereading.file("settings.toml"), SETTINGS).unwrap();
@@ -1747,7 +1851,11 @@ mod tests {
         // The file that is at fault is named, and not the one beside it.
         let journal = rereading.file("learning.json.journal");
         assert_eq!(PathBuf::from(reply.learning_file), journal);
-        std::fs::remove_dir(journal).unwrap();
+        // Without them the next ones would take their place.
+        std::fs::remove_dir(&journal).unwrap();
+        let reply = rereading.ask(ListLearning);
+        assert_eq!(reply.learning_problem(), StoreProblem::Unavailable);
+        std::fs::write(&journal, "").unwrap();
         std::thread::scope(|scope| {
             for _ in 0..8 {
                 scope.spawn(|| {

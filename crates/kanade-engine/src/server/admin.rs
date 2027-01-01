@@ -84,13 +84,6 @@ impl Unread {
         }
     }
 }
-/// What was read of a file that was there when the engine started. That none
-/// is there now does not make this a first start: whoever replaces the file
-/// may not have finished. The defaults would switch on what the settings may
-/// say is off, and a new learning store would be written over the old one.
-fn present<T>(read: Option<T>) -> io::Result<T> {
-    read.ok_or_else(|| io::ErrorKind::NotFound.into())
-}
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum SettingsRequest {
@@ -335,7 +328,7 @@ impl Administration {
                 // retried by the next request; until then they are still
                 // reported unreadable.
                 if current.unreadable.is_some() {
-                    self.take_up(&mut current, config::Config::load(&self.settings_file()), tx);
+                    self.take_up(&mut current, tx);
                 }
                 settings_state = Some(current.unreadable);
                 serde_json::Value::Object(query.unwrap_or_default().select(&current.config)?)
@@ -661,8 +654,7 @@ impl Administration {
         if let Ok(mut current) = self.settings.lock()
             && current.unreadable.is_some_and(Unread::may_pass)
         {
-            let read = config::Config::read(&self.settings_file());
-            self.take_up(&mut current, read.and_then(present), tx);
+            self.take_up(&mut current, tx);
         }
         self.read_learning_again(tx);
         self.read_words_again(tx, false);
@@ -677,7 +669,7 @@ impl Administration {
         };
         if !self.words.get() && recorded.is_none() {
             let until = Instant::now() + BUSY_FILES;
-            let read = once_free(until, || dictionary::read_again(&self.data));
+            let read = once_free(until, |_| dictionary::read_again(&self.data));
             self.use_words(read, &mut recorded, tx);
         }
     }
@@ -708,23 +700,18 @@ impl Administration {
             }
         }
     }
-    /// Puts settings into force that could be read after all, or keeps why
-    /// they still cannot.
-    fn take_up(
-        &self,
-        current: &mut Settings,
-        read: io::Result<config::Config>,
-        tx: &SyncSender<Work>,
-    ) {
-        match read {
+    /// Reads settings again that could not be read, and puts them into force
+    /// or keeps why they still cannot be.
+    fn take_up(&self, current: &mut Settings, tx: &SyncSender<Work>) {
+        match read_settings(&self.settings_file(), current.unreadable) {
             Ok(settings) => {
                 if self.adopt(current, settings, tx).is_ok() {
                     record(Event::SettingsRecovered);
                 }
             }
-            Err(error) => {
+            Err(found) => {
                 if let Some(unread) = &mut current.unreadable {
-                    unread.change(Unread::of(StoredFile::Settings, &error));
+                    unread.change(found);
                 }
             }
         }
@@ -742,11 +729,7 @@ impl Administration {
         if self.learning.get().is_some() || !unread.may_pass() {
             return;
         }
-        let read = match Store::open(&self.learning_file()) {
-            Ok(store) => present(store).map_err(|error| Unread::of(StoredFile::Learning, &error)),
-            Err(failure) => Err(Unread::of(failure.file, &failure.error)),
-        };
-        match read {
+        match read_learning(&self.learning_file(), Some(*unread)) {
             Ok(store) => {
                 // A thread that cannot be started now is tried again as well.
                 if let Ok(learning) = start_learning(&self.data, store)

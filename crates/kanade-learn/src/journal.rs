@@ -252,11 +252,12 @@ impl Journal {
         path: &Path,
         bytes: &[u8],
         modified: SystemTime,
+        expected: bool,
     ) -> io::Result<()> {
         let mut journal = Self::new(path, bytes, modified);
         let data = match contents(&path.with_added_extension("journal")) {
             Ok(data) => data,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !expected => vec![],
             Err(e) => return Err(e),
         };
         if data.len() > MAX_JOURNAL_BYTES {

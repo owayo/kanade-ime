@@ -443,13 +443,27 @@ impl Store {
     /// `load` と同じものを読み、読めないときは全件と追記のどちらだったかも返す。
     /// `None` は、まだ記録のファイルがないことを表す。
     pub fn open(path: &Path) -> Result<Option<Self>, LoadError> {
+        Self::read_files(path, false)
+    }
+    /// `open` を、前に `seen` を読めなかった後にやり直す。そのファイルは在ったので、消えて
+    /// いても、もともと無かったとはみなさない。置き換えの途中かもしれず、無いものとして
+    /// 始めると、戻ってきたファイルに次の保存で上書きする。
+    pub fn open_again(path: &Path, seen: StoredFile) -> Result<Self, LoadError> {
+        let journal = seen == StoredFile::LearningJournal;
+        Self::read_files(path, journal)?.ok_or_else(|| LoadError {
+            file: StoredFile::Learning,
+            error: io::ErrorKind::NotFound.into(),
+        })
+    }
+    /// `journal` は、追記のファイルが在ると分かっていること。
+    fn read_files(path: &Path, journal: bool) -> Result<Option<Self>, LoadError> {
         let failed = |file| move |error| LoadError { file, error };
         let Some((mut store, data, modified)) =
             Self::read_snapshot(path).map_err(failed(StoredFile::Learning))?
         else {
             return Ok(None);
         };
-        Journal::recover(&mut store, path, &data, modified)
+        Journal::recover(&mut store, path, &data, modified, journal)
             .map_err(failed(StoredFile::LearningJournal))?;
         store.rebuild_index();
         Ok(Some(store))
@@ -898,7 +912,19 @@ mod tests {
             failure.file
         };
         assert_eq!(at_fault(&journal), StoredFile::LearningJournal);
+        // Once either was there, it is missed.
+        let missed = |seen| {
+            let failure = Store::open_again(&path, seen).err().unwrap();
+            assert_eq!(failure.error.kind(), io::ErrorKind::NotFound);
+            failure.file
+        };
+        let read = Store::open_again(&path, StoredFile::Learning).unwrap();
+        assert_eq!(read.records().count(), 1);
+        let both = StoredFile::LearningJournal;
+        assert_eq!(missed(both), StoredFile::LearningJournal);
         assert_eq!(at_fault(&path), StoredFile::Learning);
+        assert_eq!(missed(StoredFile::Learning), StoredFile::Learning);
+        assert_eq!(missed(both), StoredFile::Learning);
         std::fs::write(&path, "{").unwrap();
         let failure = Store::open(&path).err().unwrap();
         assert_eq!(failure.file, StoredFile::Learning);
