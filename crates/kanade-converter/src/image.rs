@@ -58,15 +58,17 @@ fn read_image(reader: impl Read) -> io::Result<Vec<u8>> {
 }
 
 fn load_distribution(path: &Path) -> io::Result<Dictionary> {
-    let file = regular(path)?;
+    let mut file = regular(path)?;
     let size = file.metadata()?.len();
-    if size > Dictionary::MAX_IMAGE_BYTES as u64 {
+    if size == 0 || size > Dictionary::MAX_IMAGE_BYTES as u64 {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    // Read one extra byte to reject growth without reallocation.
-    let mut bytes = Vec::with_capacity(size as usize + 1);
-    file.take(size + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 != size {
+    // An anonymous mapping releases the scratch pages on drop, even when the
+    // allocator would cache a dictionary-sized free block. Do not map the file:
+    // validation and decoding must see the same bytes even during an update.
+    let mut bytes = memmap2::MmapMut::map_anon(size as usize)?;
+    file.read_exact(&mut bytes)?;
+    if file.read(&mut [0])? != 0 {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Dictionary::open_indexed(&bytes)

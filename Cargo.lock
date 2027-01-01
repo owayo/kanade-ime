@@ -2685,6 +2685,7 @@ version = "26.12.109"
 dependencies = [
  "aho-corasick",
  "flate2",
+ "memmap2",
  "sha2 0.11.3",
 ]
 
