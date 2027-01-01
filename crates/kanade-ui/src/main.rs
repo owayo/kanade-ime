@@ -124,7 +124,8 @@ fn main() -> Result<()> {
     }
 }
 
-const LEARNING_USAGE: &str = "learning [list [OFFSET]|delete ID|clear|clear-mozc-conversion|clear-mozc-prediction|block READING|blocked [OFFSET]|unblock READING]";
+const LEARNING_USAGE: &str =
+    "learning [list [OFFSET]|delete ID|clear|block READING|blocked [OFFSET]|unblock READING]";
 
 enum LearningCommand<'a> {
     List(Action, u32),
@@ -154,8 +155,6 @@ fn parse_learning<'a>(args: &[&'a str]) -> Result<LearningCommand<'a>> {
                 .map_err(|_| anyhow!("a nonzero record ID is required"))?,
         ),
         ["clear"] => LearningCommand::Clear(Action::ClearLearning),
-        ["clear-mozc-conversion"] => LearningCommand::Clear(Action::ClearMozcConversion),
-        ["clear-mozc-prediction"] => LearningCommand::Clear(Action::ClearMozcPrediction),
         [command @ ("block" | "unblock"), reading] => {
             kanade_engine::server::block_reading_key(reading)
                 .map_err(|_| anyhow!("a kana reading of at most 256 bytes is required"))?;
@@ -216,16 +215,13 @@ fn project_reload_requires_confirmation_and_explains_how_to_retry() {
 
 #[test]
 fn learning_clears_require_the_exact_command() {
-    for (name, action) in [
-        ("clear", Action::ClearLearning),
-        ("clear-mozc-conversion", Action::ClearMozcConversion),
-        ("clear-mozc-prediction", Action::ClearMozcPrediction),
-    ] {
-        assert_eq!(learning_request(&[name]).unwrap().action(), action);
-        for extra in ["--help", "extra"] {
-            let error = learning_request(&[name, extra]).unwrap_err();
-            assert!(error.to_string().contains("usage: kanade-ui learning"));
-        }
+    assert_eq!(
+        learning_request(&["clear"]).unwrap().action(),
+        Action::ClearLearning
+    );
+    for extra in ["--help", "extra"] {
+        let error = learning_request(&["clear", extra]).unwrap_err();
+        assert!(error.to_string().contains("usage: kanade-ui learning"));
     }
 }
 

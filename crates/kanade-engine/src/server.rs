@@ -1,4 +1,4 @@
-use crate::{Engine, InputChange, ManagedBackend, Origin, config, rust_backend::RustBackend};
+use crate::{Engine, InputChange, Origin, config, rust_backend::RustBackend};
 mod admin;
 mod dictionary;
 #[cfg(unix)]
@@ -11,7 +11,7 @@ use kanade_ipc::{
     *,
 };
 pub use kanade_learn::block_reading_key;
-use kanade_mozc::{Mozc, OwnWork, StartError};
+use kanade_session::ConversionEngine;
 #[cfg(unix)]
 use std::fs;
 use std::fs::File;
@@ -64,11 +64,6 @@ pub mod fault {
 enum Work {
     Date(Option<crate::dates::Calendar>),
     Dictionary(Box<dictionary::Command>),
-    ClearMozcLearning(
-        kanade_mozc::LearningKind,
-        Instant,
-        SyncSender<Result<(), failure::Code>>,
-    ),
     Projects(Arc<kanade_indexer::Catalog>, SyncSender<()>),
     /// Saved settings, answered with how far the input settings among them
     /// have reached the worker.
@@ -121,20 +116,6 @@ fn bundled_dictionary() -> Option<PathBuf> {
     let resources = exe.parent()?;
     Some(resources.join("dict/ipadic.hsd"))
 }
-/// Where the sentence search keeps its disposable profile: a directory of
-/// the data directory, which one engine uses at a time. An engine is ended
-/// from outside, at sign-out or by an update, and then removes nothing, so
-/// what an earlier engine left there is removed when the next one starts.
-/// In the system's directory for temporary files every such engine left a
-/// profile for good.
-fn search_profiles(data: &Path) -> PathBuf {
-    let directory = data.join("mozc-search");
-    // Left where it is if it cannot be removed: a profile in it is only
-    // ever used by the worker that created it.
-    let _ = std::fs::remove_dir_all(&directory);
-    directory
-}
-/// An unreadable file is left untouched and keeps optional features off.
 fn load_settings(data: &Path) -> Option<config::Config> {
     config::Config::load(&settings_file(data))
         .inspect_err(|_| record(Event::SettingsUnreadable))
@@ -197,45 +178,6 @@ fn start_with_data<B, L: Send, P: Send + Default>(
             .unwrap_or_default();
         (backend, learning, projects)
     })
-}
-/// Replaces a failed worker. One failed attempt does not end the engine: a
-/// fresh process can answer its first calls slowly, and exiting leaves every
-/// frontend without conversion until the service manager starts it again.
-/// Every attempt is reported with its number, how long it took and how much
-/// of that the engine took itself; a failed one also with the step at which
-/// the new worker did not become ready.
-fn restart(
-    mut attempt: impl FnMut() -> Result<OwnWork, StartError>,
-    pause: Duration,
-    mut report: impl FnMut(Event, Detail),
-) -> Result<(), StartError> {
-    const ATTEMPTS: u32 = 3;
-    let mut round = 1;
-    loop {
-        let started = Instant::now();
-        let failure = match attempt() {
-            Ok(own) => {
-                let detail = Detail::start(None, started.elapsed(), Some(round));
-                let detail = detail.with_own_work(own.verify, own.verify_open, own.spawn);
-                report(Event::WorkerRestarted, detail);
-                return Ok(());
-            }
-            Err(failure) => failure,
-        };
-        let stopped_at = Some((failure.stage, failure.outcome));
-        let detail = Detail::start(stopped_at, started.elapsed(), Some(round)).with_own_work(
-            failure.own.verify,
-            failure.own.verify_open,
-            failure.own.spawn,
-        );
-        if round == ATTEMPTS {
-            report(Event::FatalWorkerRestart, detail);
-            return Err(failure);
-        }
-        report(Event::WorkerRestartFailed, detail);
-        std::thread::sleep(pause * round);
-        round += 1;
-    }
 }
 /// Keep the usual interval even when there was no input to flush. Otherwise
 /// the first composition after a long idle period would immediately reach
@@ -300,7 +242,7 @@ impl Connections {
     }
 }
 fn recover(
-    engine: &mut Engine<impl ManagedBackend>,
+    engine: &mut Engine<RustBackend>,
     connections: &Mutex<Connections>,
     last_sync: &mut Instant,
 ) -> anyhow::Result<()> {
@@ -308,9 +250,7 @@ fn recover(
         .lock()
         .map_err(|_| io::Error::from(io::ErrorKind::Other))?
         .retire(engine.next_epoch);
-    let pause = Duration::from_millis(200);
-    restart(|| engine.recover_worker(), pause, record_with)?;
-    // The new worker synced its own history during startup.
+    engine.recover_worker();
     *last_sync = Instant::now();
     Ok(())
 }
@@ -320,7 +260,7 @@ fn recover(
 /// never within a key. A worker that did not take them may type either way,
 /// so it is replaced before it is given input.
 fn settle(
-    engine: &mut Engine<impl ManagedBackend>,
+    engine: &mut Engine<RustBackend>,
     connections: &Mutex<Connections>,
     until: Instant,
     last_sync: &mut Instant,
@@ -492,76 +432,14 @@ fn contain(
     }
 }
 
-fn start_worker(
-    worker: &Path,
-    profile: &Path,
-    input: kanade_mozc::InputSettings,
-) -> Result<Mozc, StartError> {
-    let started = Instant::now();
-    // The saved input settings are part of the configuration that makes the
-    // worker ready, within the budget of its start. It never serves with the
-    // defaults first, and nothing is written a second time for them.
-    let backend = Mozc::start_with(worker, profile, input).inspect_err(|failure| {
-        let stopped_at = Some((failure.stage, failure.outcome));
-        let detail = Detail::start(stopped_at, started.elapsed(), None).with_own_work(
-            failure.own.verify,
-            failure.own.verify_open,
-            failure.own.spawn,
-        );
-        record_with(Event::FatalWorkerStart, detail);
-    })?;
-    // How long the first worker took is recorded as for a replacement. At
-    // sign-in it is most of the time before the engine serves anybody.
-    let own = backend.own_work();
-    let detail = Detail::start(None, started.elapsed(), None);
-    record_with(
-        Event::WorkerStarted,
-        detail.with_own_work(own.verify, own.verify_open, own.spawn),
-    );
-    Ok(backend)
+pub fn serve(path: &Path, data: &Path) -> anyhow::Result<()> {
+    serve_backend(path, data, RustBackend::open_default)
 }
 
-pub fn serve(path: &Path, worker: &Path, data: &Path) -> anyhow::Result<()> {
-    // Select exactly once, before admitting any peer. Never replay input
-    // through a different backend after an error or a restart.
-    let explicit = std::env::var_os("KANADE_RUST_DICTIONARY");
-    let dictionary = explicit.as_ref().map(PathBuf::from).or_else(|| {
-        // Compare both backends in the same signed application, or return
-        // to the bundled worker before any input has been accepted.
-        if std::env::var_os("KANADE_USE_MOZC").is_some_and(|value| value == "1") {
-            return None;
-        }
-        bundled_dictionary()
-            .map(|file| file.with_file_name("rust-core.knd"))
-            .filter(|file| file.is_file())
-    });
-    if let Some(dictionary) = dictionary {
-        match RustBackend::load(&dictionary) {
-            Ok(mut backend) => {
-                return serve_backend(path, data, |input| {
-                    kanade_mozc::ConversionEngine::set_input(&mut backend, input)?;
-                    record(Event::RustCoreStarted);
-                    Ok(backend)
-                });
-            }
-            Err(error) if explicit.is_some() => {
-                record(Event::RustDictionaryRejected);
-                return Err(error.into());
-            }
-            // A damaged local preview must not leave an installed IME
-            // unusable. Only startup, before the first session, may fall back.
-            Err(_) => record(Event::RustDictionaryRejected),
-        }
-    }
-    serve_backend(path, data, |input| {
-        Ok(start_worker(worker, &data.join("mozc"), input)?)
-    })
-}
-
-fn serve_backend<B: ManagedBackend>(
+fn serve_backend(
     path: &Path,
     data: &Path,
-    start: impl FnOnce(kanade_mozc::InputSettings) -> anyhow::Result<B>,
+    start: impl FnOnce() -> io::Result<RustBackend>,
 ) -> anyhow::Result<()> {
     #[cfg(unix)]
     let _lock = {
@@ -623,30 +501,30 @@ fn serve_backend<B: ManagedBackend>(
         in_force
             .project_dictionary
             .then_some(|| load_projects(data)),
-        || start(in_force.input()),
+        start,
     );
     let learning = learning?;
-    let mut backend = backend?;
-    let has_worker = backend.mozc_worker().is_some();
+    let mut backend = backend.inspect_err(|_| record(Event::RustDictionaryRejected))?;
+    backend.set_input(in_force.input())?;
+    // Keep existing profiles in place. A damaged personal dictionary must not disable input.
+    backend.personal = kanade_session::dictionary::PersonalDictionary::open(&data.join("mozc"))
+        .unwrap_or_default();
+    record(Event::RustCoreStarted);
     // Model records are read and the worker is started on background threads.
     let llm = kanade_llm::Manager::open(
         data.join("kanade/llm"),
         kanade_llm::default_worker(),
         in_force.llm,
     );
-    let mut administration = admin::Administration::new(
+    let administration = admin::Administration::new(
         data.to_owned(),
         settings,
         learning.clone(),
         projects.clone(),
         llm.clone(),
     );
-    administration.has_mozc = has_worker;
     let administration = Arc::new(administration);
     let mut engine = Engine::new(backend, learning);
-    if has_worker {
-        engine.keep_search_profiles_in(search_profiles(data));
-    }
     #[cfg(windows)]
     {
         engine.space_event =
@@ -824,7 +702,7 @@ fn serve_backend<B: ManagedBackend>(
 }
 /// One item of work on the thread that owns the engine.
 fn turn(
-    engine: &mut Engine<impl ManagedBackend>,
+    engine: &mut Engine<RustBackend>,
     work: Result<Work, mpsc::RecvTimeoutError>,
     last_sync: &mut Instant,
     connections: &Mutex<Connections>,
@@ -836,26 +714,7 @@ fn turn(
     let input = engine.input;
     match work {
         Ok(Work::Date(date)) => engine.set_calendar(date),
-        Ok(Work::Dictionary(command)) => {
-            if engine.with_worker_deadline(until, |engine| command.execute(engine)) {
-                recover(engine, connections, last_sync)?;
-            }
-        }
-        Ok(Work::ClearMozcLearning(kind, deadline, reply)) => {
-            if Instant::now() > deadline {
-                let _ = reply.send(Err(failure::Code::Unavailable));
-                return Ok(Flow::Continue);
-            }
-            let result = engine.clear_mozc_learning(kind);
-            if result.is_ok() {
-                *last_sync = Instant::now();
-            }
-            let failed = result == Err(failure::Code::Unavailable) && !engine.worker_healthy();
-            let _ = reply.send(result);
-            if failed {
-                recover(engine, connections, last_sync)?;
-            }
-        }
+        Ok(Work::Dictionary(command)) => command.execute(engine),
         Ok(Work::Projects(projects, ack)) => {
             engine.set_projects(projects);
             let _ = ack.send(());
@@ -871,14 +730,7 @@ fn turn(
             }
         }
         Ok(Work::WorkerRunning(reply)) => {
-            let running = engine
-                .backend
-                .mozc_worker()
-                .map_or(Some(true), |worker| worker.running().ok());
-            let _ = reply.send(running);
-            if running == Some(false) {
-                recover(engine, connections, last_sync)?;
-            }
+            let _ = reply.send(Some(engine.worker_healthy()));
         }
         Ok(Work::Open(hello, origin, deadline, reply)) => {
             if Instant::now() > deadline {
@@ -931,11 +783,7 @@ fn turn(
             );
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            if engine
-                .backend
-                .mozc_worker()
-                .is_some_and(|worker| matches!(worker.running(), Ok(false)))
-            {
+            if !engine.worker_healthy() {
                 recover(engine, connections, last_sync)?;
             } else if sync_due(
                 last_sync,
@@ -943,16 +791,8 @@ fn turn(
                 engine.composing(),
                 Instant::now(),
             ) {
-                // This turn has no caller waiting for a reply. Open and Request
-                // keep their queue deadlines while the worker writes history.
-                // Saved settings and session cleanup still run in order afterwards.
-                if engine
-                    .backend
-                    .mozc_worker()
-                    .is_some_and(|worker| worker.sync_idle_history().is_err())
-                {
+                if engine.sync().is_err() {
                     record(Event::SyncFailed);
-                    recover(engine, connections, last_sync)?;
                 }
                 *last_sync = Instant::now();
             }
@@ -1166,27 +1006,29 @@ fn serve_management(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kanade_ipc::diagnostics::{Outcome, Step};
     #[test]
-    fn unreadable_settings_do_not_bypass_worker_verification() {
+    fn unreadable_settings_do_not_bypass_dictionary_verification() {
         let data = tempfile::tempdir().unwrap();
         let settings = settings_file(data.path());
         std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
         let broken = "learning = ";
         std::fs::write(&settings, broken).unwrap();
         let endpoint = data.path().join("run/engine.sock");
-        let missing = data.path().join("missing-worker");
-        let error = serve(&endpoint, &missing, data.path()).unwrap_err();
-        let failure = error.downcast_ref::<StartError>().unwrap();
-        assert_eq!(failure.stage, Step::VerifyArtifact);
+        let missing = data.path().join("missing.knd");
+        let error =
+            serve_backend(&endpoint, data.path(), || RustBackend::load(&missing)).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
         assert!(!endpoint.exists());
         assert_eq!(std::fs::read_to_string(settings).unwrap(), broken);
     }
     #[test]
-    #[ignore = "requires the locked Mozc worker"]
     fn an_abandoned_handshake_releases_its_session() {
-        let profile = tempfile::tempdir().unwrap();
-        let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
+        let worker = RustBackend::new(
+            kanade_converter::Dictionary::parse("1\n0\n", &["あ\t0\t0\t1\t亜\n"]).unwrap(),
+        );
         let mut engine = Engine::new(worker, None);
         let first_epoch = engine.next_epoch;
         let hello = Hello {
@@ -1210,32 +1052,28 @@ mod tests {
         assert_eq!(engine.next_epoch, first_epoch + 1);
     }
     #[test]
-    #[ignore = "requires the locked Mozc worker"]
-    fn an_unsent_delete_releases_its_slot_on_the_next_open() {
-        let profile = tempfile::tempdir().unwrap();
-        let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
+    fn expired_close_releases_the_local_session_immediately() {
+        let worker = RustBackend::new(
+            kanade_converter::Dictionary::parse("1\n0\n", &["あ\t0\t0\t1\t亜\n"]).unwrap(),
+        );
         let mut engine = Engine::new(worker, None);
         let hello = Hello::for_input();
         let kept = engine.open(&hello).unwrap();
         let closed = engine.open(&hello).unwrap();
-        let (tx, rx) = mpsc::channel();
-        kanade_mozc::fault::on_reply(&mut engine.backend, move |step, _| tx.send(step).unwrap());
-        // The turn ran out of time before the delete could be sent.
+        // Local cleanup never waits for another turn, even with an expired deadline.
         engine.close_by(closed.connection, Instant::now());
-        assert!(rx.try_recv().is_err());
+        assert!(engine.unsent_deletes.is_empty());
+        assert!(!engine.sessions.contains_key(&closed.connection));
         assert!(engine.worker_healthy());
         engine.open(&hello).unwrap();
-        assert_eq!(
-            rx.try_iter().collect::<Vec<_>>(),
-            [Step::DeleteSession, Step::CreateSession]
-        );
+        assert!(engine.unsent_deletes.is_empty());
         assert!(engine.sessions.contains_key(&kept.connection));
     }
     #[test]
-    #[ignore = "requires the locked Mozc worker"]
     fn a_handshake_that_waited_too_long_opens_no_session() {
-        let profile = tempfile::tempdir().unwrap();
-        let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
+        let worker = RustBackend::new(
+            kanade_converter::Dictionary::parse("1\n0\n", &["あ\t0\t0\t1\t亜\n"]).unwrap(),
+        );
         let mut engine = Engine::new(worker, None);
         let first_epoch = engine.next_epoch;
         let hello = Hello {
@@ -1276,36 +1114,6 @@ mod tests {
         assert!(engine.sessions.contains_key(&welcome.connection));
     }
     #[test]
-    #[ignore = "requires the locked Mozc worker"]
-    fn a_stopped_worker_recovers_before_the_next_input() {
-        let profile = tempfile::tempdir().unwrap();
-        let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
-        let mut engine = Engine::new(worker, None);
-        let mut last_sync = Instant::now();
-        for menu_open in [true, false] {
-            engine.backend.terminate().unwrap();
-            let (tx, rx) = mpsc::sync_channel(1);
-            let work = if menu_open {
-                Ok(Work::WorkerRunning(tx))
-            } else {
-                Err(mpsc::RecvTimeoutError::Timeout)
-            };
-            turn(&mut engine, work, &mut last_sync, &Mutex::default()).unwrap();
-            if menu_open {
-                assert_eq!(rx.recv().unwrap(), Some(false));
-            }
-            assert!(engine.backend.running().unwrap());
-            let welcome = engine
-                .open(&Hello {
-                    min_version: CURRENT_VERSION,
-                    max_version: CURRENT_VERSION,
-                    ..Default::default()
-                })
-                .unwrap();
-            engine.close(welcome.connection);
-        }
-    }
-    #[test]
     fn history_sync_waits_for_an_open_composition_but_not_for_ever() {
         let start = Instant::now();
         let at = |seconds| start + Duration::from_secs(seconds);
@@ -1327,22 +1135,6 @@ mod tests {
         assert!(sync_due(&mut last, at(601), false, at(635)));
     }
     #[test]
-    fn what_an_ended_engine_left_of_its_sentence_search_is_removed_at_the_next_start() {
-        let data = tempfile::tempdir().unwrap();
-        // The profile of an engine that was ended from outside.
-        let left = data.path().join("mozc-search/.tmpAbCdEf");
-        std::fs::create_dir_all(&left).unwrap();
-        std::fs::write(left.join("segment.db"), [0; 64]).unwrap();
-        // Something else in the data directory.
-        std::fs::write(data.path().join("engine.lock"), "").unwrap();
-        let directory = search_profiles(data.path());
-        assert_eq!(directory, data.path().join("mozc-search"));
-        assert!(!directory.exists());
-        assert!(data.path().join("engine.lock").exists());
-        // Nothing to remove is not an error.
-        assert_eq!(search_profiles(data.path()), directory);
-    }
-    #[test]
     fn startup_loads_both_stores_during_worker_start_and_skips_disabled_projects() {
         for enabled in [false, true] {
             let (entered, wait) = mpsc::channel();
@@ -1361,10 +1153,10 @@ mod tests {
                         started += wait.recv_timeout(Duration::from_secs(5)).unwrap();
                     }
                     assert_eq!(started, if enabled { 3 } else { 1 });
-                    Err::<(), _>(Step::VerifyArtifact)
+                    Err::<(), _>(io::ErrorKind::InvalidData)
                 },
             );
-            assert_eq!(backend, Err(Step::VerifyArtifact));
+            assert_eq!(backend, Err(io::ErrorKind::InvalidData));
             assert_eq!(learning, 42);
             assert_eq!(projects, if enabled { 91 } else { 0 });
             assert!(wait.try_recv().is_err());
@@ -2083,7 +1875,7 @@ mod tests {
     }
     #[test]
     fn a_choice_changed_back_to_its_default_is_saved_as_the_default() {
-        use kanade_mozc::PunctuationMethod::{CommaPeriod, ToutenKuten};
+        use kanade_session::PunctuationMethod::{CommaPeriod, ToutenKuten};
         let named = |keys: &[String], key: &str| keys.iter().any(|saved| saved == key);
         let managed = Managed::new(&[InputChange::Applied; 3]);
         let chosen = serde_json::json!({
@@ -2138,7 +1930,7 @@ mod tests {
     }
     /// One frontend of an engine that is driven turn by turn.
     struct Driven {
-        engine: Engine<Mozc>,
+        engine: Engine<RustBackend>,
         last_sync: Instant,
         connection: u64,
         revision: Revision,
@@ -2146,7 +1938,7 @@ mod tests {
         idle_space: bool,
     }
     impl Driven {
-        fn start(engine: Engine<Mozc>) -> Self {
+        fn start(engine: Engine<RustBackend>) -> Self {
             let mut driven = Self {
                 engine,
                 last_sync: Instant::now(),
@@ -2162,19 +1954,6 @@ mod tests {
             turn(
                 &mut self.engine,
                 Ok(work),
-                &mut self.last_sync,
-                &Mutex::default(),
-            )
-            .unwrap();
-        }
-        fn idle(&mut self, seconds: u64) {
-            // Age both timestamps, preserving the order of the input and sync.
-            let interval = Duration::from_secs(seconds);
-            self.engine.last_activity -= interval;
-            self.last_sync -= interval;
-            turn(
-                &mut self.engine,
-                Err(mpsc::RecvTimeoutError::Timeout),
                 &mut self.last_sync,
                 &Mutex::default(),
             )
@@ -2268,329 +2047,11 @@ mod tests {
         reply.commit.as_ref().map(|commit| commit.value.as_str())
     }
     #[test]
-    #[ignore = "requires the locked Mozc worker"]
-    fn idle_history_sync_runs_once_after_input() {
-        let profile = tempfile::tempdir().unwrap();
-        let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
-        let mut driven = Driven::start(Engine::new(worker, None));
-        let (tx, rx) = mpsc::channel();
-        kanade_mozc::fault::on_reply(&mut driven.engine.backend, move |step, limit| {
-            if step == Step::Sync {
-                tx.send(limit).unwrap();
-            }
-        });
-
-        driven.idle(30);
-        assert_eq!(rx.try_iter().count(), 0);
-
-        driven.typed("a");
-        driven.idle(30);
-        assert_eq!(rx.try_iter().count(), 0);
-        driven.special(SpecialKey::Enter);
-        driven.idle(5);
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Duration::from_secs(10)]);
-
-        driven.idle(30);
-        assert_eq!(rx.try_iter().count(), 0);
-        driven.typed("b");
-        driven.special(SpecialKey::Enter);
-        // Saving unchanged settings did not sync this input.
-        assert_eq!(
-            driven.configure(config::Config::default()),
-            InputChange::Applied
-        );
-        driven.idle(30);
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Duration::from_secs(10)]);
-
-        // Applying deferred input settings already synchronized the history.
-        driven.typed("a");
-        let settings = config::Config {
-            punctuation_method: kanade_mozc::PunctuationMethod::CommaPeriod,
-            ..Default::default()
-        };
-        assert_eq!(driven.configure(settings), InputChange::Deferred);
-        driven.special(SpecialKey::Enter);
-        driven.idle(30);
-        assert_eq!(rx.try_iter().count(), 0);
-
-        // An explicit clear flushes immediately and needs no idle repeat.
-        driven.typed("a");
-        driven.special(SpecialKey::Enter);
-        let (reply, cleared) = mpsc::sync_channel(1);
-        driven.turn(Work::ClearMozcLearning(
-            kanade_mozc::LearningKind::Conversion,
-            Instant::now() + QUEUE_TIMEOUT,
-            reply,
-        ));
-        assert_eq!(cleared.try_recv().unwrap(), Ok(()));
-        assert!(rx.try_recv().unwrap() <= WORKER_TIMEOUT);
-        assert!(rx.try_recv().is_err());
-        driven.idle(30);
-        assert_eq!(rx.try_iter().count(), 0);
-
-        turn(
-            &mut driven.engine,
-            Err(mpsc::RecvTimeoutError::Disconnected),
-            &mut driven.last_sync,
-            &Mutex::default(),
-        )
-        .unwrap();
-        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [WORKER_TIMEOUT]);
-    }
-    #[test]
-    #[ignore = "requires the locked Mozc worker"]
-    fn slow_idle_sync_preserves_sessions_and_refuses_only_expired_requests() {
-        let profile = tempfile::tempdir().unwrap();
-        let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
-        let mut driven = Driven::start(Engine::new(worker, None));
-        let key = |driven: &mut Driven| Request {
-            body: Some(driven.next_key(Key {
-                text: "a".into(),
-                ..Default::default()
-            })),
-        };
-        let first = driven.connection;
-        let expired_key = key(&mut driven);
-        driven.connect();
-        driven.typed("a");
-        driven.special(SpecialKey::Enter);
-        let second = driven.connection;
-        let timely_key = key(&mut driven);
-        let (queue, waiting) = mpsc::channel();
-        let (expired, refused) = mpsc::sync_channel(1);
-        let (timely, answered) = mpsc::sync_channel(1);
-        let settings = config::Config {
-            punctuation_method: kanade_mozc::PunctuationMethod::CommaPeriod,
-            ..Default::default()
-        };
-        let wanted = settings.input();
-        let (ack, confirmation) = mpsc::sync_channel(1);
-        drop(confirmation);
-        // Both peers queue while the transport holds the same real sync reply.
-        kanade_mozc::fault::before_next_sync_reply(&mut driven.engine.backend, move || {
-            queue
-                .send(Work::Request(
-                    first,
-                    expired_key,
-                    Instant::now() + QUEUE_TIMEOUT,
-                    expired,
-                ))
-                .unwrap();
-            std::thread::sleep(Duration::from_millis(800));
-            queue
-                .send(Work::Request(
-                    second,
-                    timely_key,
-                    Instant::now() + QUEUE_TIMEOUT,
-                    timely,
-                ))
-                .unwrap();
-            queue.send(Work::Configure(settings, None, ack)).unwrap();
-            std::thread::sleep(Duration::from_millis(500));
-        });
-        let before = kanade_mozc::fault::worker_calls();
-        driven.idle(30);
-        assert!(driven.engine.sessions.contains_key(&first));
-        assert!(driven.engine.sessions.contains_key(&second));
-        driven.turn(waiting.try_recv().unwrap());
-        assert_eq!(refused.try_recv().unwrap(), Err(failure::Code::Unavailable));
-        // Only the sync reached the worker.
-        assert_eq!(kanade_mozc::fault::worker_calls(), before + 1);
-        driven.turn(waiting.try_recv().unwrap());
-        let response = answered.try_recv().unwrap().unwrap().unwrap();
-        let Some(response::Body::Key(reply)) = response.body else {
-            panic!("expected a key reply");
-        };
-        assert_eq!(displayed(&reply), "あ");
-        driven.revision = reply.revision.unwrap();
-        // A saved change still takes effect after this composition, even if
-        // the app that saved it stopped waiting for confirmation.
-        driven.turn(waiting.try_recv().unwrap());
-        assert_ne!(driven.engine.input, wanted);
-        driven.acknowledge(&reply);
-        driven.turn(Work::Close(first));
-        assert!(!driven.engine.sessions.contains_key(&first));
-        assert_eq!(inserted(&driven.special(SpecialKey::Enter)), Some("あ"));
-        assert_eq!(driven.engine.input, wanted);
-    }
-
-    #[test]
-    #[ignore = "requires the locked Mozc worker and waits for an idle sync timeout"]
-    fn a_stalled_idle_sync_releases_a_waiting_peer_then_replaces_the_worker() {
-        let data = tempfile::tempdir().unwrap();
-        let worker =
-            Mozc::start(&kanade_mozc::default_worker(), &data.path().join("mozc")).unwrap();
-        let mut driven = Driven::start(Engine::new(worker, None));
-        driven.typed("a");
-        driven.special(SpecialKey::Enter);
-        let llm = kanade_llm::Manager::open(
-            data.path().join("kanade/llm"),
-            data.path().join("no-worker"),
-            false,
-        );
-        let admin = Arc::new(admin::Administration::new(
-            data.path().to_owned(),
-            None,
-            None,
-            Arc::default(),
-            llm,
-        ));
-        #[cfg(unix)]
-        let (server, mut client) = NativeStream::pair().unwrap();
-        #[cfg(windows)]
-        let (server, mut client) = {
-            use ipc::windows::{Listener, Program, instance_endpoint};
-            let name = instance_endpoint(&format!("idle-sync-{}", std::process::id())).unwrap();
-            let mut listener = Listener::bind_to(&name).unwrap();
-            let program = Program::Win32(std::env::current_exe().unwrap());
-            let client = NativeStream::connect_to(&name, &program).unwrap();
-            (listener.accept().unwrap(), client)
-        };
-        // The key fills the queue. Enqueuing Close must not hold the peer open.
-        let (tx, work) = mpsc::sync_channel(1);
-        let welcome = driven.engine.open(&Hello::for_input()).unwrap();
-        let connection = std::thread::spawn(move || {
-            serve_session(server, welcome, &tx, &admin, &Mutex::default())
-        });
-        let guard = Duration::from_secs(5);
-        #[cfg(unix)]
-        client.set_read_timeout(Some(guard)).unwrap();
-        #[cfg(windows)]
-        client.begin(guard);
-        let welcome: Response = ipc::receive(&mut client).unwrap();
-        let Some(response::Body::Welcome(welcome)) = welcome.body else {
-            panic!("expected a welcome");
-        };
-        let (notify, syncing) = mpsc::channel();
-        kanade_mozc::fault::before_next_sync_reply(&mut driven.engine.backend, move || {
-            notify.send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(10_300));
-        });
-        let peer = std::thread::spawn(move || {
-            syncing.recv_timeout(guard).unwrap();
-            #[cfg(windows)]
-            client.begin(guard);
-            let started = Instant::now();
-            ipc::send(
-                &mut client,
-                &Request {
-                    body: Some(request::Body::Key(KeyRequest {
-                        revision: Some(Revision {
-                            connection: welcome.connection,
-                            context: 1,
-                            composition: 0,
-                        }),
-                        event_seq: 1,
-                        key: Some(Key {
-                            text: "a".into(),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    })),
-                },
-            )
-            .unwrap();
-            assert!(ipc::receive::<Response, _>(&mut client).is_err());
-            started.elapsed()
-        });
-        driven.idle(30);
-        let waited = peer.join().unwrap();
-        assert!(waited < KEY_TIMEOUT, "peer waited {waited:?}");
-        assert!(driven.engine.sessions.is_empty());
-        assert!(driven.engine.backend.running().unwrap());
-        let before = kanade_mozc::fault::worker_calls();
-        driven.turn(work.recv_timeout(guard).unwrap());
-        driven.turn(work.recv_timeout(guard).unwrap());
-        assert_eq!(
-            connection.join().unwrap().unwrap_err().kind(),
-            io::ErrorKind::TimedOut
-        );
-        assert_eq!(kanade_mozc::fault::worker_calls(), before);
-        driven.connect();
-        assert_eq!(displayed(&driven.typed("a")), "あ");
-    }
-
-    #[test]
-    #[ignore = "requires the locked Mozc worker"]
-    fn a_connection_queued_during_a_slow_close_gets_its_own_worker_budget() {
-        use kanade_mozc::{ConversionEngine, LearningKind, PunctuationMethod};
-        let profile = tempfile::tempdir().unwrap();
-        let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
-        let mut driven = Driven::start(Engine::new(worker, None));
-        driven.typed("a");
-        let commit = driven.send(Key {
-            special: SpecialKey::Enter as i32,
-            ..Default::default()
-        });
-        assert!(commit.commit.is_some());
-        let settings = config::Config {
-            punctuation_method: PunctuationMethod::CommaPeriod,
-            ..Default::default()
-        };
-        assert_eq!(driven.configure(settings), InputChange::Deferred);
-
-        // Leave the worker in a mode the next open must change. While the
-        // unacknowledged commit is being reverted, another peer queues.
-        driven.engine.backend.set_privacy(Privacy::Normal).unwrap();
-        let (queue, waiting) = mpsc::sync_channel(1);
-        let (reply, welcome) = mpsc::sync_channel(1);
-        let (calls, observed) = mpsc::channel();
-        let delay = Duration::from_millis(200);
-        kanade_mozc::fault::on_reply(&mut driven.engine.backend, move |step, limit| {
-            calls.send((step, limit)).unwrap();
-            if step == Step::Revert {
-                queue
-                    .try_send(Work::Open(
-                        Hello::for_input(),
-                        Origin::default(),
-                        Instant::now() + QUEUE_TIMEOUT,
-                        reply.clone(),
-                    ))
-                    .unwrap();
-            }
-            if matches!(step, Step::Revert | Step::SetRequest | Step::ClearHistory) {
-                std::thread::sleep(delay);
-            }
-        });
-        driven.turn(Work::Close(driven.connection));
-        // Deleting the session and applying the deferred settings must
-        // both charge the time the caller spent waiting for the revert.
-        let check = |steps: &[Step]| {
-            let calls = observed.try_iter().collect::<Vec<_>>();
-            assert_eq!(calls.iter().map(|c| c.0).collect::<Vec<_>>(), steps);
-            let first = calls[0].1;
-            assert!(first > WORKER_TIMEOUT - delay && first <= WORKER_TIMEOUT);
-            assert!(calls[1..].iter().all(|c| c.1 <= first - delay));
-        };
-        check(&[
-            Step::Revert,
-            Step::DeleteSession,
-            Step::GetConfig,
-            Step::SyncBeforeConfig,
-            Step::SetConfig,
-            Step::SyncAfterConfig,
-        ]);
-        driven.turn(waiting.try_recv().unwrap());
-        let next = welcome.try_recv().unwrap().unwrap();
-        assert_ne!(next.connection, driven.connection);
-        check(&[Step::SetRequest, Step::CreateSession]);
-
-        let (reply, cleared) = mpsc::sync_channel(1);
-        driven.turn(Work::ClearMozcLearning(
-            LearningKind::Conversion,
-            Instant::now() + QUEUE_TIMEOUT,
-            reply,
-        ));
-        assert_eq!(cleared.try_recv().unwrap(), Ok(()));
-        check(&[Step::ClearHistory, Step::Sync]);
-    }
-
-    #[test]
-    #[ignore = "requires the locked Mozc worker"]
     fn saved_input_settings_reach_the_worker_between_compositions_and_survive_its_replacement() {
-        use kanade_mozc::{PunctuationMethod, SpaceCharacterForm, SymbolMethod};
-        let profile = tempfile::tempdir().unwrap();
-        let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
+        use kanade_session::{PunctuationMethod, SpaceCharacterForm, SymbolMethod};
+        let worker = RustBackend::new(
+            kanade_converter::Dictionary::parse("1\n0\n", &["あ\t0\t0\t1\t亜\n"]).unwrap(),
+        );
         let mut driven = Driven::start(Engine::new(worker, None));
         // By default an idle Space is the application's: the worker declines
         // it even from a frontend that sends it as its own.
@@ -2649,15 +2110,7 @@ mod tests {
         // including a change that was still waiting.
         driven.typed("a");
         assert_eq!(driven.configure(chosen.clone()), InputChange::Deferred);
-        driven.engine.backend.terminate().unwrap();
-        turn(
-            &mut driven.engine,
-            Err(mpsc::RecvTimeoutError::Timeout),
-            &mut driven.last_sync,
-            &Mutex::default(),
-        )
-        .unwrap();
-        assert!(driven.engine.backend.running().unwrap());
+        driven.engine.recover_worker();
         assert_eq!(driven.engine.input, chosen.input());
         assert_eq!(driven.engine.settle_input(), InputChange::Applied);
         driven.connect();
@@ -2741,110 +2194,6 @@ mod tests {
         );
         #[cfg(windows)]
         assert!(!client.peer_open());
-    }
-    /// What the attempts in these tests took of the engine's own time.
-    const OWN: OwnWork = OwnWork {
-        verify: Duration::from_millis(37_347),
-        verify_open: Duration::from_millis(10_012),
-        spawn: Duration::from_millis(12),
-    };
-    /// A new worker that did not become ready, stopped at `stage`.
-    fn stopped_at(stage: Step, outcome: Outcome) -> StartError {
-        StartError {
-            stage,
-            outcome,
-            error: kanade_mozc::Error::Timeout,
-            own: OWN,
-        }
-    }
-    #[test]
-    fn one_failed_worker_replacement_does_not_end_the_engine() {
-        let mut calls = 0;
-        let mut reports = vec![];
-        restart(
-            || {
-                calls += 1;
-                match calls {
-                    1 => Err(stopped_at(Step::SyncAfterConfig, Outcome::TimedOut)),
-                    2 => Err(stopped_at(Step::Spawn, Outcome::Io)),
-                    _ => Ok(OWN),
-                }
-            },
-            Duration::ZERO,
-            |event, detail| reports.push((event, detail)),
-        )
-        .unwrap();
-        assert_eq!(calls, 3);
-        // Each attempt is reported with its number, and a failed one with the
-        // step at which the new worker stopped.
-        let [(first, slow), (second, unstartable), (third, replaced)] = reports[..] else {
-            panic!("{reports:?}");
-        };
-        assert_eq!(
-            [first, second, third],
-            [
-                Event::WorkerRestartFailed,
-                Event::WorkerRestartFailed,
-                Event::WorkerRestarted
-            ]
-        );
-        let sync = Some((Step::SyncAfterConfig, Outcome::TimedOut));
-        assert!(matches!(slow, Detail::Start { failure, attempt: Some(1), .. } if failure == sync));
-        let spawn = Some((Step::Spawn, Outcome::Io));
-        assert!(
-            matches!(unstartable, Detail::Start { failure, attempt: Some(2), .. } if failure == spawn)
-        );
-        assert!(matches!(
-            replaced,
-            Detail::Start {
-                failure: None,
-                attempt: Some(3),
-                ..
-            }
-        ));
-        // Every one of them says what the engine itself took of the time.
-        for detail in [slow, unstartable, replaced] {
-            assert!(
-                matches!(detail, Detail::Start { own_ms, .. } if own_ms == Some((37_347, 10_012, 12))),
-                "{detail:?}"
-            );
-        }
-    }
-    #[test]
-    fn a_worker_that_never_returns_still_ends_the_engine() {
-        let mut calls = 0;
-        let mut reports = vec![];
-        let result = restart(
-            || {
-                calls += 1;
-                Err(stopped_at(Step::Version, Outcome::TimedOut))
-            },
-            Duration::ZERO,
-            |event, detail| reports.push((event, detail)),
-        );
-        // The engine exits with the failure of the last attempt, and the
-        // record of its exit says where that attempt stopped.
-        let failure = result.unwrap_err();
-        assert_eq!(
-            (failure.stage, failure.outcome),
-            (Step::Version, Outcome::TimedOut)
-        );
-        assert_eq!(calls, 3);
-        let version = Some((Step::Version, Outcome::TimedOut));
-        for (round, (event, detail)) in (1..).zip(&reports) {
-            let expected = if round == 3 {
-                Event::FatalWorkerRestart
-            } else {
-                Event::WorkerRestartFailed
-            };
-            assert_eq!(*event, expected);
-            assert!(
-                matches!(detail, Detail::Start { failure, attempt: Some(attempt), .. }
-                    if *failure == version && *attempt == round),
-                "{detail:?}"
-            );
-        }
-        assert_eq!(reports.len(), 3);
     }
     #[test]
     fn a_panic_ends_its_turn_and_the_waiting_connection_learns_at_once() {

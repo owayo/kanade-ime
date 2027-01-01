@@ -1,7 +1,8 @@
-"""Create stable MSI file components and refresh hashes after Authenticode signing."""
+"""Create stable MSI file components and refresh the analyzer hash after signing."""
 
 import hashlib
 import json
+import os
 import tomllib
 import uuid
 import xml.etree.ElementTree as ET
@@ -20,15 +21,14 @@ major, minor, build = map(int, version.split("."))
 if major > 255 or minor > 255 or build > 65535:
     raise ValueError("version exceeds MSI ProductVersion limits")
 
-for metadata, binary in [
-    ("manifest.json", "kanade-mozc-worker.exe"),
-    ("project-analyzer.json", "kanade-project-analyzer.exe"),
-]:
-    path = payload / metadata
-    data = json.loads(path.read_text())
-    with (payload / binary).open("rb") as stream:
-        data["sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
-    path.write_text(json.dumps(data, indent=2) + "\n")
+for retired in ("kanade-mozc-worker.exe", "manifest.json"):
+    if os.path.lexists(payload / retired):
+        raise ValueError(f"retired conversion worker in the MSI payload: {retired}")
+path = payload / "project-analyzer.json"
+data = json.loads(path.read_text())
+with (payload / "kanade-project-analyzer.exe").open("rb") as stream:
+    data["sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+path.write_text(json.dumps(data, indent=2) + "\n")
 
 root = ET.Element(f"{{{NS}}}Wix")
 fragment = ET.SubElement(root, f"{{{NS}}}Fragment")

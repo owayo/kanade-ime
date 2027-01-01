@@ -1,6 +1,6 @@
 //! Exercise the packaged engine with the native frontend's transport and ACKs.
-//! Use a private profile and an unavailable worker to rule out silent fallback.
-use super::{Baseline, fixtures, percentiles};
+//! Its socket and its data directory are made for this run and removed after it.
+use super::{Baseline, baseline_path, fixtures, percentiles};
 use crate::{key, special};
 use anyhow::{Context as _, Result, ensure};
 use kanade_ipc::{
@@ -117,8 +117,8 @@ fn measure(client: &mut Client<DeadlineStream>, dataset: &str, bench: bool) -> R
             } else {
                 actual.missed_first.insert(i + 1);
             }
-            // A worker candidate can replace just one clause. Compare the
-            // surface the user would get after selecting it, not a fragment.
+            // A candidate can replace just one clause. Compare the surface
+            // the user would get after selecting it, not a fragment.
             if page.items.iter().take(9).any(|c| {
                 let value: String = preedit
                     .segments
@@ -159,14 +159,7 @@ fn measure(client: &mut Client<DeadlineStream>, dataset: &str, bench: bool) -> R
         })
     );
     if !bench {
-        let path = match dataset {
-            fixtures::BASE => "eval/core-baseline.json",
-            fixtures::CHALLENGE => "eval/core-challenge-baseline.json",
-            fixtures::UPSTREAM => "eval/core-upstream-baseline.json",
-            _ => anyhow::bail!("unknown session fixture"),
-        };
-        let expected: Baseline = serde_json::from_slice(&std::fs::read(path)?)?;
-        expected.check(&actual)?;
+        Baseline::read(baseline_path(dataset))?.check(&actual)?;
     }
     Ok(())
 }
@@ -260,20 +253,15 @@ fn prediction(client: &mut Client<DeadlineStream>) -> Result<()> {
     Ok(())
 }
 
-fn start_engine(temp: &tempfile::TempDir, mozc: bool) -> Result<(EngineProcess, DeadlineStream)> {
+fn start_engine(temp: &tempfile::TempDir) -> Result<(EngineProcess, DeadlineStream)> {
     let engine = std::env::current_exe()?.with_file_name("kanade-engine");
-    let worker = if mozc {
-        engine.with_file_name("kanade-mozc-worker")
-    } else {
-        temp.path().join("missing-worker")
-    };
     let start = Instant::now();
     let mut process = EngineProcess(
         Command::new(engine)
             .env("TMPDIR", temp.path())
             .env("KANADE_DATA_DIR", temp.path().join("data"))
-            .env("KANADE_MOZC_WORKER", worker)
-            .env("KANADE_USE_MOZC", if mozc { "1" } else { "0" })
+            // Neither an unsigned peer nor another dictionary may stand in
+            // for the packaged ones.
             .env_remove("KANADE_ALLOW_UNSIGNED")
             .env_remove("KANADE_RUST_DICTIONARY")
             .stdin(Stdio::null())
@@ -327,7 +315,7 @@ fn recovery(
         client.is_held() && field.reply.is_none(),
         "edit on disconnect"
     );
-    let (_replacement, stream) = start_engine(temp, false)?;
+    let (_replacement, stream) = start_engine(temp)?;
     client.reattach(stream)?;
     field.send(client, key('i'))?;
     let restored = field
@@ -353,19 +341,18 @@ fn recovery(
 
 pub(crate) fn run(args: &[String]) -> Result<()> {
     ensure!(
-        args.is_empty() || args == ["--bench"] || args == ["--bench", "--mozc"],
-        "usage: core-session [--bench [--mozc]]"
+        args.is_empty() || args == ["--bench"],
+        "usage: core-session [--bench]"
     );
     let temp = tempfile::Builder::new()
         .prefix("kanade-")
         .tempdir_in("/tmp")?;
-    let mozc = args.iter().any(|arg| arg == "--mozc");
     let start = Instant::now();
-    let (process, stream) = start_engine(&temp, mozc)?;
+    let (process, stream) = start_engine(&temp)?;
     let mut client = Client::connect(stream)?;
     println!(
         "{}",
-        serde_json::json!({"connected_ms":start.elapsed().as_millis(), "backend":if mozc {"mozc"} else {"rust"}})
+        serde_json::json!({"connected_ms":start.elapsed().as_millis(), "backend":"rust"})
     );
     measure(&mut client, fixtures::BASE, !args.is_empty())?;
     if args.is_empty() {

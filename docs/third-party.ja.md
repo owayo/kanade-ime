@@ -6,7 +6,7 @@ Kanade 独自のソースコードは [MIT ライセンス](../LICENSE)です。
 
 | 用途 | 主なソフトウェアとデータ | 告知の確認先 |
 |---|---|---|
-| かな漢字変換 | Mozc | [固定した版とコミット](../locks/mozc.lock.toml)、Mozc の LICENSE とクレジット |
+| かな漢字変換の辞書 | Mozc 3.35.6354 の辞書データ 00〜09、連接表、単漢字の読み | [ライセンス](../data/LICENSE.mozc)、[辞書の告知](../data/NOTICE.dictionary.txt) |
 | 分かち書きと文章の確認 | hasami、noslop、IPAdic | ライブラリの告知、[辞書の固定情報](../locks/dictionary.lock.toml)と辞書付属の告知 |
 | 読みから英字への変換 | SudachiDict | 配布物の `SudachiDict-LEGAL.txt` と Apache License 2.0 |
 | 絵文字の読み | emojibase-data、emoji-ja、emojilib、Unicode、CLDR | [データごとの告知](../crates/kanade-emoji/data/notices) |
@@ -27,6 +27,6 @@ Kanade 独自のソースコードは [MIT ライセンス](../LICENSE)です。
 | 法令 | e-Gov 法令検索 |
 | 合成例 | 学習用に生成した文、人名や敬称などを文型に当てはめた例文 |
 
-hasami と辞書で読みを付け、Mozc の辞書から比較する表記を取り出しています。Tsumugi 26.12.101 では同音語の合成例を追加して一部の文字の埋め込みを調整しました。
+hasami と辞書で読みを付け、比較する表記には Mozc の辞書から取り出したものを使いました。Tsumugi 26.12.101 では同音語の合成例を追加して一部の文字の埋め込みを調整しました。
 
 [出典ごとの条件と対象データ](third-party.md#tsumugi-training-data)には、使ったデータの版や件数、評価用に除外した範囲を記載しています。[Tatoeba の投稿者一覧](third-party.md#tatoeba-contributors)も原文に掲載しています。

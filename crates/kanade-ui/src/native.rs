@@ -5,11 +5,11 @@ use gpui::{
     prelude::*, px, rgb, size,
 };
 use kanade_engine::config::Config;
+use kanade_ipc::StoreState;
 #[cfg(target_os = "macos")]
 use kanade_ipc::settings_log::{
     Component as LogComponent, Event as LogEvent, record as settings_log,
 };
-use kanade_ipc::{Manage, StoreState, manage::Action};
 mod control;
 mod dictionary_panel;
 mod icon;
@@ -73,7 +73,6 @@ struct Settings {
     loading: bool,
     records: records_panel::Records,
     status: String,
-    pending_clear: Option<Action>,
     dictionary: dictionary_panel::DictionaryPanel,
 }
 impl Settings {
@@ -98,7 +97,6 @@ impl Settings {
             loading: false,
             records: Default::default(),
             status: String::new(),
-            pending_clear: None,
             dictionary: Default::default(),
         }
     }
@@ -202,24 +200,6 @@ impl Settings {
                 self.status = notice.into();
             }
         }
-    }
-    fn clear_mozc(&mut self) {
-        let Some(action) = self.pending_clear.take() else {
-            return;
-        };
-        self.status = match crate::manage(Manage {
-            action: action as i32,
-            ..Default::default()
-        }) {
-            Ok(value) if value["cleared"] == true => {
-                "Mozc の学習を消去しました。Kanade の訂正記録は保持しています。"
-            }
-            Ok(value) if value["reason"] == "composition_in_progress" => {
-                "未確定入力を終えてから、もう一度消去してください。"
-            }
-            _ => "消去を確認できませんでした。エンジンの接続を確認してください。",
-        }
-        .into();
     }
 }
 const PAGE: u32 = 0xf6f7fa;
@@ -554,76 +534,6 @@ impl Settings {
                     ),
             )
     }
-    fn mozc_section(&self, cx: &mut Context<Self>) -> gpui::Div {
-        section("Mozc の学習")
-            .child(
-                div().flex().gap_2().children(
-                    [
-                        (
-                            "clear-conversion",
-                            "Mozc の変換学習を消去…",
-                            Action::ClearMozcConversion,
-                        ),
-                        (
-                            "clear-prediction",
-                            "Mozc の予測学習を消去…",
-                            Action::ClearMozcPrediction,
-                        ),
-                    ]
-                    .into_iter()
-                    .map(|(id, label, action)| {
-                        button(id, label, label).on_click(cx.listener(move |this, _, _, cx| {
-                            this.pending_clear = Some(action);
-                            this.status.clear();
-                            cx.notify();
-                        }))
-                    }),
-                ),
-            )
-            .children(self.pending_clear.map(|action| {
-                let scope = if action == Action::ClearMozcConversion {
-                    "変換"
-                } else {
-                    "予測"
-                };
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_3()
-                    .rounded_md()
-                    .bg(rgb(0xffecee))
-                    .child(format!(
-                        "Mozc の{scope}学習を消去します。この操作は取り消せません。"
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                button(
-                                    "confirm-clear",
-                                    "消去する",
-                                    "選択した Mozc の学習を消去する",
-                                )
-                                .text_color(rgb(DANGER))
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.clear_mozc();
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                button("cancel-clear", "キャンセル", "学習の消去をキャンセルする")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.pending_clear = None;
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-            }))
-    }
 }
 impl Settings {
     fn select_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
@@ -639,7 +549,6 @@ impl Settings {
         if self.settings_loaded {
             self.status.clear();
         }
-        self.pending_clear = None;
         self.model_remove_confirm = false;
         self.scroll.set_offset(gpui::point(px(0.), px(0.)));
         match page {
@@ -758,7 +667,7 @@ impl Settings {
     /// choices of punctuation and symbols are named by the characters
     /// themselves.
     fn characters_section(&self, cx: &mut Context<Self>) -> gpui::Div {
-        use kanade_mozc::{
+        use kanade_session::{
             NumpadCharacterForm, PunctuationMethod, SpaceCharacterForm, SymbolMethod,
         };
         fn typed<const N: usize>(marks: [char; N]) -> gpui::SharedString {
@@ -851,45 +760,47 @@ impl Settings {
     }
 
     fn suggestions_section(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let history = self.stores.supports_setting("use_history_suggest");
         let dictionary = self.stores.supports_setting("use_dictionary_suggest");
         let size = self.stores.supports_setting("suggestions_size");
-        if !(history || dictionary || size) {
+        if !(dictionary || size) {
             return None;
         }
-        Some(section("入力中のサジェスト").child(
-            card()
-                .when(history, |card| card.child(self.toggle(
-                    "history-suggest",
-                    "入力履歴から候補を表示",
-                    "オフにすると、Mozc は予測履歴の登録と候補への表示を止めます。オンに戻すと、以前の履歴も候補に使います。",
-                    self.config.use_history_suggest,
-                    |c| c.use_history_suggest = !c.use_history_suggest,
-                    cx,
-                )))
-                .when(history && dictionary, |card| card.child(separator()))
-                .when(dictionary, |card| card.child(self.toggle(
+        Some(
+            section("入力中のサジェスト").child(
+                card()
+                    .when(dictionary, |card| {
+                        card.child(self.toggle(
                     "dictionary-suggest",
-                    "システム辞書から候補を表示",
-                    "読みを入力している間、Mozc の辞書から候補を表示します。",
+                    "辞書から候補を表示",
+                    "読みを入力している間、システム辞書とユーザー辞書から候補を表示します。",
                     self.config.use_dictionary_suggest,
                     |c| c.use_dictionary_suggest = !c.use_dictionary_suggest,
                     cx,
-                )))
-                .when(size && (history || dictionary), |card| card.child(separator()))
-                .when(size, |card| card.child(self.stepper(
-                    "サジェストの候補数",
-                    "変換前に表示する候補の上限を 1〜9 件から選べます。",
-                    self.config.suggestions_size.to_string(),
-                    ("fewer-suggestions", "サジェストの候補数を減らす", |c| {
-                        c.suggestions_size = c.suggestions_size.saturating_sub(1).max(1)
+                ))
+                    })
+                    .when(size && dictionary, |card| card.child(separator()))
+                    .when(size, |card| {
+                        card.child(self.stepper(
+                            "サジェストの候補数",
+                            "変換前に表示する候補の上限を 1〜9 件から選べます。",
+                            self.config.suggestions_size.to_string(),
+                            (
+                                "fewer-suggestions",
+                                "サジェストの候補数を減らす",
+                                |c| {
+                                    c.suggestions_size = c.suggestions_size.saturating_sub(1).max(1)
+                                },
+                            ),
+                            (
+                                "more-suggestions",
+                                "サジェストの候補数を増やす",
+                                |c| c.suggestions_size = (c.suggestions_size + 1).min(9),
+                            ),
+                            cx,
+                        ))
                     }),
-                    ("more-suggestions", "サジェストの候補数を増やす", |c| {
-                        c.suggestions_size = (c.suggestions_size + 1).min(9)
-                    }),
-                    cx,
-                ))),
-        ))
+            ),
+        )
     }
 
     fn appearance_page(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -939,7 +850,6 @@ impl Settings {
                 cx,
             )))
             .child(self.learning_section(cx))
-            .child(self.mozc_section(cx))
     }
 }
 impl Render for Settings {

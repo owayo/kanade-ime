@@ -263,7 +263,9 @@ pub mod native;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kanade_mozc::{NumpadCharacterForm, PunctuationMethod, SpaceCharacterForm, SymbolMethod};
+    use kanade_session::{
+        NumpadCharacterForm, PunctuationMethod, SpaceCharacterForm, SymbolMethod,
+    };
     use serde_json::json;
 
     #[test]

@@ -10,7 +10,7 @@
 )]
 use kanade_ipc::*;
 use kanade_learn::{Detector, Evidence, service::LearningService};
-use kanade_mozc::{ConversionEngine, SessionId, Snapshot};
+use kanade_session::{ConversionEngine, SessionId, Snapshot};
 use std::{
     collections::{HashMap, VecDeque},
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -59,67 +59,21 @@ pub enum InputChange {
 
 type Code = failure::Code;
 
-/// Lifecycle operations performed by the server outside of key handling.
-/// Backends without a Mozc profile cannot take its management operations.
-pub trait ManagedBackend: ConversionEngine {
-    fn mozc_worker(&mut self) -> Option<&mut kanade_mozc::Mozc>;
-    fn restart_backend(
-        &mut self,
-        input: kanade_mozc::InputSettings,
-    ) -> Result<kanade_mozc::OwnWork, kanade_mozc::StartError>;
-}
-
-impl ManagedBackend for kanade_mozc::Mozc {
-    fn mozc_worker(&mut self) -> Option<&mut kanade_mozc::Mozc> {
-        Some(self)
-    }
-    fn restart_backend(
-        &mut self,
-        input: kanade_mozc::InputSettings,
-    ) -> Result<kanade_mozc::OwnWork, kanade_mozc::StartError> {
-        self.restart_with(input)?;
-        Ok(self.own_work())
-    }
-}
-
-impl<C: ManagedBackend> Engine<C> {
-    pub fn clear_mozc_learning(&mut self, kind: kanade_mozc::LearningKind) -> Result<(), Code> {
-        if self.composing() {
-            return Err(Code::Sequence);
-        }
-        self.with_worker_deadline(Instant::now() + WORKER_TIMEOUT, |engine| {
-            engine
-                .backend
-                .mozc_worker()
-                .ok_or(Code::Unavailable)?
-                .clear_learning(kind)
-                .map_err(|_| Code::Unavailable)
-        })?;
-        for session in self.sessions.values_mut() {
-            // Do not reinsert a synthetic commit from before the clear operation.
-            session.visible = None;
-            session.detector = Detector::default();
-        }
-        Ok(())
-    }
-    /// Drops every session and replaces the worker. A failure names the step
-    /// at which the new worker did not become ready. The replacement starts
-    /// with the input settings saved by now: no session is left to wait for.
-    /// Returns what the start took of the engine's own time.
-    pub fn recover_worker(&mut self) -> Result<kanade_mozc::OwnWork, kanade_mozc::StartError> {
+impl Engine<rust_backend::RustBackend> {
+    /// Clear all session-specific state after a failed turn without replaying a key.
+    pub fn recover_worker(&mut self) {
         for session in self.sessions.values_mut() {
             refine::cancel(self.llm.as_deref(), session);
         }
         self.sessions.clear();
         self.unsent_deletes.clear();
         let input = self.settings.input();
-        let own = self.backend.restart_backend(input)?;
+        self.backend.restart_backend(input);
         self.applied_input(input);
-        Ok(own)
     }
 }
 struct Pending {
-    undo_mozc_commit: bool,
+    undo_backend_commit: bool,
     focused_segment: usize,
     seq: u64,
     revision: Revision,
@@ -259,7 +213,7 @@ pub struct Engine<C> {
     /// How the worker types a space, punctuation and symbols now. It differs
     /// from `settings` while a change waits for input to end. Frontends are
     /// told of this one, and what counts as punctuation follows it.
-    input: kanade_mozc::InputSettings,
+    input: kanade_session::InputSettings,
     #[cfg(windows)]
     space_event: Option<kanade_ipc::windows::SpacePublisher>,
     backend: C,
@@ -308,6 +262,8 @@ impl<C: ConversionEngine> Engine<C> {
         self.update_probe_listener();
     }
     fn update_probe_listener(&mut self) {
+        self.backend
+            .use_sentence_search(self.settings.llm && self.llm.is_some());
         if let Some(probe) = &mut self.probe {
             if self.settings.llm && self.llm.is_some() {
                 probe.listen();
@@ -315,16 +271,6 @@ impl<C: ConversionEngine> Engine<C> {
                 probe.stop();
             }
         }
-    }
-    /// Keeps the disposable profile of the sentence search under `directory`
-    /// instead of the system's directory for temporary files. The profile is
-    /// removed with its worker, but not by an engine that is ended from
-    /// outside. Whoever names the directory removes what is left in it.
-    pub fn keep_search_profiles_in(&mut self, directory: std::path::PathBuf) {
-        if let Some(probe) = &mut self.probe {
-            probe.keep_profiles_in(directory);
-        }
-        self.update_probe_listener();
     }
     pub fn set_date(&mut self, date: Option<dates::Date>) {
         self.date = date.map(dates::Calendar::fixed);
@@ -402,7 +348,7 @@ impl<C: ConversionEngine> Engine<C> {
             Err(_) => InputChange::Failed,
         }
     }
-    fn applied_input(&mut self, input: kanade_mozc::InputSettings) {
+    fn applied_input(&mut self, input: kanade_session::InputSettings) {
         #[cfg(windows)]
         if self.input.fullwidth_idle_space() != input.fullwidth_idle_space()
             && let Some(event) = &self.space_event
@@ -413,7 +359,7 @@ impl<C: ConversionEngine> Engine<C> {
     }
     /// What a frontend may decide without asking, for a session in this state.
     fn key_policy(&self, composing: bool, can_undo_learning: bool) -> KeyPolicySummary {
-        use kanade_mozc::NumpadCharacterForm as Form;
+        use kanade_session::NumpadCharacterForm as Form;
         KeyPolicySummary {
             composing,
             enabled: true,
@@ -427,7 +373,7 @@ impl<C: ConversionEngine> Engine<C> {
         }
     }
     fn configured_keypad(&self, input: &Key) -> bool {
-        self.input.numpad != kanade_mozc::NumpadCharacterForm::PlatformDefault
+        self.input.numpad != kanade_session::NumpadCharacterForm::PlatformDefault
             && frontend::is_keypad_character(input)
     }
     pub fn new(backend: C, learning: Option<LearningService>) -> Self {
@@ -445,7 +391,9 @@ impl<C: ConversionEngine> Engine<C> {
             input: backend.input(),
             #[cfg(windows)]
             space_event: None,
-            probe: backend.probe_binary().map(sentence::probe::Worker::new),
+            probe: backend
+                .search_dictionary()
+                .map(sentence::probe::Worker::new),
             backend,
             sessions: HashMap::new(),
             unsent_deletes: VecDeque::new(),
@@ -553,11 +501,11 @@ impl<C: ConversionEngine> Engine<C> {
             });
         }
     }
-    fn discard_session(&mut self, id: SessionId) -> kanade_mozc::Result<()> {
+    fn discard_session(&mut self, id: SessionId) -> kanade_session::Result<()> {
         // A timeout after sending stops the worker and ends all its
         // sessions. Only an unsent delete can still be needed.
         let result = self.backend.delete_session(id);
-        if matches!(result, Err(kanade_mozc::Error::Timeout)) && self.backend.healthy() {
+        if matches!(result, Err(kanade_session::Error::Timeout)) && self.backend.healthy() {
             self.unsent_deletes.push_back(id);
         }
         result
@@ -568,7 +516,7 @@ impl<C: ConversionEngine> Engine<C> {
         if session
             .pending
             .as_ref()
-            .is_some_and(|pending| pending.undo_mozc_commit)
+            .is_some_and(|pending| pending.undo_backend_commit)
         {
             self.backend
                 .undo_learning(session.id)
@@ -841,7 +789,7 @@ impl<C: ConversionEngine> Engine<C> {
         {
             Ok(snapshot) => snapshot,
             // The session is empty again; only this request failed.
-            Err(kanade_mozc::Error::Unrestorable) => return Err(Code::Invalid),
+            Err(kanade_session::Error::Unrestorable) => return Err(Code::Invalid),
             Err(_) => return Err(Code::Unavailable),
         };
         if snapshot.commit.is_some()
@@ -1034,7 +982,7 @@ impl<C: ConversionEngine> Engine<C> {
             key_policy: Some(self.key_policy(composing, snapshot.commit.is_some())),
         };
         session.pending = Some(Pending {
-            undo_mozc_commit: snapshot.undo_mozc_commit,
+            undo_backend_commit: snapshot.undo_backend_commit,
             focused_segment: session.snapshot.focused_segment,
             seq,
             revision: session.revision,
@@ -1058,7 +1006,7 @@ impl<C: ConversionEngine> Engine<C> {
         }
         session.snapshot = Snapshot {
             commit: None,
-            undo_mozc_commit: false,
+            undo_backend_commit: false,
             ..snapshot
         };
         Ok(reply)

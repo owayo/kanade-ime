@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 //! Exercise the production session without Bazel, a local profile or any external dictionary.
 use kanade_converter::Dictionary;
-use kanade_engine::{ManagedBackend, rust_backend::RustBackend};
+use kanade_engine::rust_backend::RustBackend;
 use kanade_ipc::{
     Key, KeypadFallback, MOD_CONTROL, MOD_SHIFT, Privacy, SpecialKey, reading, surface,
 };
-use kanade_mozc::{
+use kanade_session::{
     ConversionEngine, Error, InputSettings, NumpadCharacterForm, SessionId, Snapshot,
 };
 use std::time::Instant;
@@ -43,7 +43,7 @@ fn type_keys(b: &mut RustBackend, id: SessionId, keys: &str) {
 }
 
 #[test]
-fn switching_fields_timeouts_and_restarts_do_not_repeat_an_edit() {
+fn switching_fields_and_timeouts_do_not_repeat_an_edit() {
     let (mut b, id) = open();
     let other = b.create_session().unwrap();
     type_keys(&mut b, id, "nihon");
@@ -61,8 +61,9 @@ fn switching_fields_timeouts_and_restarts_do_not_repeat_an_edit() {
     let next = send(&mut b, id, text("k"));
     assert!(next.commit.is_some_and(|c| c.value == "日本"));
     assert!(send(&mut b, id, text("a")).preedit.segments[0].value == "か");
-    b.restart_backend(InputSettings::default()).unwrap();
-    assert!(b.submit(id).is_err() && b.submit(other).is_err());
+    // A deleted session takes no further input; a new one gets another ID.
+    b.delete_session(id).unwrap();
+    assert!(b.submit(id).is_err() && b.key(id, &text("a"), "").is_err());
     assert!(b.create_session().unwrap() != id);
 }
 

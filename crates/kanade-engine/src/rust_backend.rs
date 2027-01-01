@@ -11,20 +11,16 @@ use kanade_converter::{Dictionary, convert};
 use kanade_ipc::{
     Commit, Key, MOD_SHIFT, Preedit, Privacy, Segment, SpecialKey, Word, frontend, utf16_len,
 };
-use kanade_mozc::{
+use kanade_session::{
     ConversionEngine, Error, FocusCandidate, InputSettings, NumpadCharacterForm, Result, SessionId,
     Snapshot,
 };
-use std::{
-    collections::HashMap,
-    fs::File,
-    io::{self, Read},
-    path::Path,
-    time::Instant,
-};
+use std::{collections::HashMap, io, path::Path, sync::Arc, time::Instant};
 
 pub struct RustBackend {
-    dictionary: Dictionary,
+    dictionary: Arc<Dictionary>,
+    sentence_search: bool,
+    pub(crate) personal: kanade_session::dictionary::PersonalDictionary,
     sessions: HashMap<SessionId, Session>,
     next: u64,
     input: InputSettings,
@@ -34,9 +30,15 @@ pub struct RustBackend {
 
 impl RustBackend {
     pub fn new(dictionary: Dictionary) -> Self {
+        Self::shared(Arc::new(dictionary))
+    }
+
+    pub(crate) fn shared(dictionary: Arc<Dictionary>) -> Self {
         dictionary.prepare_predictions();
         Self {
             dictionary,
+            sentence_search: false,
+            personal: Default::default(),
             sessions: HashMap::new(),
             next: 1,
             input: InputSettings::default(),
@@ -45,18 +47,22 @@ impl RustBackend {
         }
     }
 
-    /// Only startup reads a dictionary. Bound both the file and actual read
-    /// in case the size changes while it is being read.
     pub fn load(path: &Path) -> io::Result<Self> {
-        let meta = path.symlink_metadata()?;
-        let max = Dictionary::MAX_IMAGE_BYTES as u64;
-        if !meta.is_file() || meta.len() > max {
-            return Err(io::ErrorKind::InvalidData.into());
+        Dictionary::open(path).map(Self::new)
+    }
+
+    pub fn open_default() -> io::Result<Self> {
+        // All sessions of one process share the verified distribution. Explicit
+        // development dictionaries must be checked on every requested open.
+        if std::env::var_os("KANADE_RUST_DICTIONARY").is_some() {
+            return Dictionary::open_default().map(Self::new);
         }
-        let mut bytes = Vec::new();
-        File::open(path)?.take(max + 1).read_to_end(&mut bytes)?;
-        let dictionary = Dictionary::from_image(&bytes).map_err(|_| io::ErrorKind::InvalidData)?;
-        Ok(Self::new(dictionary))
+        static SYSTEM: std::sync::OnceLock<Arc<Dictionary>> = std::sync::OnceLock::new();
+        if let Some(dict) = SYSTEM.get() {
+            return Ok(Self::shared(dict.clone()));
+        }
+        let dict = Dictionary::open_default()?;
+        Ok(Self::shared(SYSTEM.get_or_init(|| Arc::new(dict)).clone()))
     }
 
     fn check(&self) -> Result<()> {
@@ -75,24 +81,23 @@ impl RustBackend {
     }
 }
 
-impl crate::ManagedBackend for RustBackend {
-    fn mozc_worker(&mut self) -> Option<&mut kanade_mozc::Mozc> {
-        None
-    }
-
-    fn restart_backend(
-        &mut self,
-        input: InputSettings,
-    ) -> std::result::Result<kanade_mozc::OwnWork, kanade_mozc::StartError> {
+impl RustBackend {
+    pub(crate) fn restart_backend(&mut self, input: InputSettings) {
         self.sessions.clear();
         self.input = input;
         self.deadline = None;
         self.privacy = Privacy::Unknown;
-        Ok(kanade_mozc::OwnWork::default())
     }
 }
 
 impl ConversionEngine for RustBackend {
+    fn use_sentence_search(&mut self, enabled: bool) {
+        self.sentence_search = enabled;
+    }
+    fn search_dictionary(&self) -> Option<Arc<Dictionary>> {
+        Some(self.dictionary.clone())
+    }
+
     fn create_session(&mut self) -> Result<SessionId> {
         let id = SessionId::in_process(self.next);
         self.next = self.next.checked_add(1).ok_or(Error::Protocol)?;
@@ -137,7 +142,17 @@ impl ConversionEngine for RustBackend {
         self.check()?;
         let session = self.sessions.get_mut(&id).ok_or(Error::Protocol)?;
         session.suggestions.clear();
-        let mut out = session.handle(key, &self.dictionary, self.input)?;
+        let personal = (self.privacy == Privacy::Normal).then_some(&self.personal);
+        let starting = session.conversion.is_none();
+        let mut out = session.handle(key, &self.dictionary, self.input, personal)?;
+        if self.sentence_search
+            && starting
+            && matches!(key.special(), SpecialKey::Space | SpecialKey::Henkan)
+            && let Some(clauses) = &mut session.conversion
+        {
+            clauses.begin_sentence(&self.dictionary);
+            out = clauses.snapshot();
+        }
         if suggest
             && self.privacy == Privacy::Normal
             && self.input.suggestions.dictionary
@@ -146,7 +161,12 @@ impl ConversionEngine for RustBackend {
             && out.commit.is_none()
             && !session.editor.is_empty()
         {
-            session.suggest(&self.dictionary, self.input.suggestions.size, &mut out);
+            session.suggest(
+                &self.dictionary,
+                self.input.suggestions.size,
+                &mut out,
+                &self.personal,
+            );
         }
         Ok(out)
     }
@@ -226,6 +246,7 @@ impl ConversionEngine for RustBackend {
 struct Session {
     editor: Editor,
     conversion: Option<Clauses>,
+    last_form: Option<(u8, u8)>,
     suggestions: Vec<FocusCandidate>,
 }
 
@@ -300,7 +321,13 @@ impl Session {
         word_commit(reading, value)
     }
 
-    fn suggest(&mut self, dict: &Dictionary, size: u32, out: &mut Snapshot) {
+    fn suggest(
+        &mut self,
+        dict: &Dictionary,
+        size: u32,
+        out: &mut Snapshot,
+        personal: &kanade_session::dictionary::PersonalDictionary,
+    ) {
         let reading = self.editor.reading();
         if !(2..=20).contains(&reading.chars().count())
             || !reading.chars().all(|c| matches!(c, 'ぁ'..='ゖ' | 'ー'))
@@ -320,6 +347,7 @@ impl Session {
         let mut add = |key: &str, value: &str| {
             if self.suggestions.len() < limit
                 && value != reading
+                && !personal.blocked(key, value)
                 && !self.suggestions.iter().any(|c| c.value == value)
             {
                 self.suggestions.push(FocusCandidate {
@@ -331,6 +359,9 @@ impl Session {
                 });
             }
         };
+        for word in personal.values(&reading, true) {
+            add(&reading, word);
+        }
         add(&reading, &exact.candidates[0].surface);
         for word in words {
             add(word.reading, word.surface);
@@ -344,7 +375,14 @@ impl Session {
 }
 
 impl Session {
-    fn handle(&mut self, key: &Key, dict: &Dictionary, input: InputSettings) -> Result<Snapshot> {
+    fn handle(
+        &mut self,
+        key: &Key,
+        dict: &Dictionary,
+        input: InputSettings,
+        personal: Option<&kanade_session::dictionary::PersonalDictionary>,
+    ) -> Result<Snapshot> {
+        let previous = self.last_form.take();
         let shift = key.modifiers == MOD_SHIFT;
         let active = !self.editor.is_empty();
         if frontend::is_conversion_control(key)
@@ -354,7 +392,7 @@ impl Session {
                 return Ok(Snapshot::default());
             }
             if self.conversion.is_none() {
-                self.conversion = Clauses::new(dict, &self.editor.reading());
+                self.conversion = Clauses::with_personal(dict, &self.editor.reading(), personal);
             }
             if let Some(clauses) = &mut self.conversion {
                 let reading = clauses.focused_reading();
@@ -363,7 +401,33 @@ impl Session {
                 } else {
                     reading.to_owned()
                 };
-                let value = script::form(&key.text, reading, &raw);
+                let command = if key.special() == SpecialKey::Muhenkan {
+                    b'm'
+                } else {
+                    key.text.bytes().next().ok_or(Error::Protocol)?
+                };
+                let cycle = previous
+                    .filter(|(c, _)| *c == command)
+                    .map_or(0, |(_, n)| (n + 1) % 3);
+                self.last_form = Some((command, cycle));
+                let value = match command {
+                    b'm' => script::form(["u", "i", "o"][usize::from(cycle)], reading, &raw),
+                    b't' | b'p' => {
+                        let adjusted = match cycle {
+                            1 => raw.to_ascii_uppercase(),
+                            2 => {
+                                let mut text = raw.to_ascii_lowercase();
+                                if let Some(first) = text.get_mut(..1) {
+                                    first.make_ascii_uppercase();
+                                }
+                                text
+                            }
+                            _ => raw,
+                        };
+                        script::form(&key.text, reading, &adjusted)
+                    }
+                    _ => script::form(&key.text, reading, &raw),
+                };
                 clauses.transliterate(value);
             }
             return Ok(self.snapshot(true));
@@ -427,7 +491,7 @@ impl Session {
                 }
             }
             SpecialKey::Space | SpecialKey::Henkan | SpecialKey::Down | SpecialKey::Tab => {
-                self.conversion = Clauses::new(dict, &self.editor.reading());
+                self.conversion = Clauses::with_personal(dict, &self.editor.reading(), personal);
             }
             _ => return Ok(self.snapshot(false)),
         }
@@ -441,6 +505,20 @@ impl Session {
             || key.text.chars().any(char::is_control)
         {
             return Ok(self.snapshot(false));
+        }
+        if key.modifiers == MOD_SHIFT
+            && key.text.len() == 1
+            && key.text.as_bytes()[0].is_ascii_uppercase()
+        {
+            if self.conversion.is_some() {
+                return Ok(Snapshot {
+                    commit: Some(self.take_commit()),
+                    ..Default::default()
+                });
+            }
+            if self.editor.is_empty() {
+                return Ok(Snapshot::default());
+            }
         }
         let keypad = frontend::is_keypad_character(key);
         if keypad && input.numpad == DirectInput {
@@ -476,5 +554,61 @@ impl Session {
             commit: Some(commit),
             ..self.snapshot(true)
         })
+    }
+}
+
+#[cfg(test)]
+mod personal_tests {
+    use super::*;
+    use kanade_session::dictionary::{self, Edit, NewEntry, PersonalDictionary};
+
+    #[test]
+    fn only_a_published_registration_reaches_normal_sessions() {
+        let home = tempfile::tempdir().unwrap();
+        let profile = home.path();
+        let registered = "KanadeFixture";
+        let revision = dictionary::read(profile, 0).unwrap().revision;
+        let mut update = dictionary::prepare(
+            profile,
+            Edit::Upsert {
+                revision,
+                dictionary_index: None,
+                entry_index: None,
+                entry: NewEntry {
+                    reading: "カナデ".into(),
+                    value: registered.into(),
+                    pos: "noun".into(),
+                    comment: String::new(),
+                },
+            },
+        )
+        .unwrap();
+        let mut backend =
+            RustBackend::new(Dictionary::parse("1\n0\n", &["かなで\t0\t0\t1\t奏\n"]).unwrap());
+        let id = backend.create_session().unwrap();
+        let convert = |backend: &mut RustBackend, privacy| {
+            backend.set_privacy(privacy).unwrap();
+            backend.restore(id, "かなで").unwrap();
+            let out = backend
+                .key(
+                    id,
+                    &Key {
+                        special: SpecialKey::Space as i32,
+                        ..Default::default()
+                    },
+                    "",
+                )
+                .unwrap();
+            backend.reset(id).unwrap();
+            out.candidates[0].value.clone()
+        };
+        assert_eq!(convert(&mut backend, Privacy::Normal), "奏");
+        update.publish().unwrap();
+        update.exchange(&mut backend.personal);
+        assert_eq!(convert(&mut backend, Privacy::Normal), registered);
+        assert_eq!(convert(&mut backend, Privacy::Private), "奏");
+        assert_eq!(convert(&mut backend, Privacy::Unknown), "奏");
+        backend.personal = PersonalDictionary::open(profile).unwrap();
+        assert_eq!(convert(&mut backend, Privacy::Normal), registered);
     }
 }

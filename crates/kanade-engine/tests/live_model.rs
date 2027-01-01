@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MIT
-//! Real workers, a private Mozc profile and a document that never confirms input.
-use kanade_engine::{Engine, config::Config};
+//! A real inference worker, the pinned dictionary and a document that never confirms input.
+use kanade_engine::{Engine, config::Config, rust_backend::RustBackend};
 use kanade_ipc::{frontend::*, *};
 use kanade_learn::service::LearningService;
 use kanade_llm::{Service, profile::CATALOG, qualify, service::ProcessSpawner, store};
-use kanade_mozc::Mozc;
 use std::{io, path::PathBuf, thread::sleep, time::Duration};
 
 struct Local {
-    engine: Engine<Mozc>,
+    engine: Engine<RustBackend>,
     id: u64,
 }
 
@@ -58,7 +57,7 @@ impl Document for Editor {
 }
 
 #[test]
-#[ignore = "needs the pinned Mozc worker, KANADE_LLM_MODEL and KANADE_LLM_WORKER"]
+#[ignore = "needs the pinned dictionary, KANADE_LLM_MODEL and KANADE_LLM_WORKER"]
 fn live_conversion_uses_the_model_before_space() {
     let worker = PathBuf::from(std::env::var_os("KANADE_LLM_WORKER").unwrap());
     let path = PathBuf::from(std::env::var_os("KANADE_LLM_MODEL").unwrap());
@@ -84,8 +83,8 @@ fn live_conversion_uses_the_model_before_space() {
             temp.path().join("absent.hsd"),
         )
         .unwrap();
-        let mozc = Mozc::start(&kanade_mozc::default_worker(), &temp.path().join("mozc")).unwrap();
-        let mut engine = Engine::new(mozc, Some(learning));
+        let backend = RustBackend::open_default().unwrap();
+        let mut engine = Engine::new(backend, Some(learning));
         engine.configure(Config {
             learning: true,
             llm: true,

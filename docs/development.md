@@ -2,19 +2,19 @@
 
 [設計判断の記録](adr/README.md)
 
-macOS では `make rust-core-check` で [Rust 版の入力と変換](rust-conversion.md)を検証できます。署名には通常版と同じ開発用証明書が必要です。検証中は現在の入力ソースと個人用の設定を変更しません。配布版は固定版の Mozc を使います。
+かな漢字変換は、ワークスペースの Rust クレートがエンジンの中で処理します。[変換の仕組みと評価方法](rust-conversion.md)
 
 ## 開発環境
 
-Git と mise を用意します。Rust、Bazelisk、Python、Make、CMake、Ninja、プロジェクト解析器、depup の版は [mise.toml](../mise.toml) で固定しています。
+Git と mise を用意します。Rust、Python、Make、CMake、Ninja、プロジェクト解析器、depup の版は [mise.toml](../mise.toml) で固定しています。
 
 ツールを更新したら `mise lock --check` で [mise.lock](../mise.lock) を検証します。ロックの対象は Linux x64、macOS の Apple Silicon と Intel、Windows x64 です。[対象を選んだ理由](adr/0006-mise-lock-platforms.md)
 
 - macOS では Xcode が必要です。
-- Windows では Visual Studio の C++ ビルドツールと ATL、Windows SDK、LLVM を用意します。推論ワーカーの llama.cpp は Visual Studio の版にかかわらず clang-cl でビルドします。[ビルド方法と測定結果](llm.md#building-the-worker-on-windows)
+- Windows では Visual Studio の C++ ビルドツール、Windows SDK、LLVM を用意します。推論ワーカーの llama.cpp は Visual Studio の版にかかわらず clang-cl でビルドします。[ビルド方法と測定結果](llm.md#building-the-worker-on-windows)
 
 ```bash
-git clone --recurse-submodules https://github.com/owayo/kanade-ime.git
+git clone https://github.com/owayo/kanade-ime.git
 cd kanade-ime
 ```
 
@@ -61,15 +61,25 @@ make ci      # CI と同じ検査 (書き換えない)
 
 ## ビルドとテスト
 
-入力と候補表示は macOS の InputMethodKit と Windows の TSF で処理します。変換には別プロセスで動く無改造の Mozc、設定画面には GPUI を使います。
+入力と候補表示は macOS の InputMethodKit と Windows の TSF で処理し、設定画面には GPUI を使います。かな漢字変換は、エンジン（`kanade-engine`）の `RustBackend` が次のクレートを直接呼び出して処理します。変換用の別プロセスはありません。
 
-`mise exec -- cargo xtask check` は整形、Clippy、ワークスペースのテストと生成物の整合性を確認します。通常の Cargo ビルドでは Bazel は起動しません。
+| クレート | 役割 |
+|---|---|
+| `kanade-composer` | ローマ字の入力と読みの編集 |
+| `kanade-converter` | 変換用の辞書の読み込みと候補の探索 |
+| `kanade-session` | エンジンと変換で共有する型と設定、ユーザー辞書の保存形式 |
+
+変換用の辞書は、圧縮した `data/kanade.knd.gz` をリポジトリに入れています。`cargo xtask prepare` が SHA-256 を照合し、`artifacts/dict/kanade.knd` に展開します。辞書を使う `make` のターゲットは、先にこの手順を実行します。
+
+エンジンを Cargo から起動すると、展開した辞書を使います。展開していなければ、圧縮した辞書を読み込みます。別の辞書を試すときは `KANADE_RUST_DICTIONARY` にファイルのパスを指定します。この指定では固定した SHA-256 とは照合せず、ファイルの破損と形式だけを検査します。macOS のアプリと、実行ファイルの隣に `dict/kanade.knd` がある配布物では、指定しても同梱の辞書を使います。[辞書の出典と再生成の手順](../data/README.md)
+
+`mise exec -- cargo xtask check` は整形、Clippy、ワークスペースのテストと生成物の整合性を確認します。
 
 `cargo xtask verify` と `cargo xtask check` は、Windows x64 と macOS arm64 の配布用機能を有効にした依存を `cargo tree` で調べます。[検出対象](../tools/xtask/src/privacy.rs)の通信ライブラリが入ると失敗します。HTTP の型とインターフェースだけを提供する依存は使えます。依存の追加時には、一覧にない通信手段や OS の API の利用も確認してください。
 
 `make lint` は TCP・UDP のソケット型を検出します。入力を扱うクレートでは、テストを除いて標準出力・標準エラー出力への印字マクロと `dbg!` も禁止しています。診断は入力を含まない定義済みの出来事で記録します。インストーラーの検査結果などの例外には、対象を絞って理由を書きます。
 
-通常の CI では、Windows と macOS で設定画面と推論ワーカーの単体テストも実行します。推論モデルは不要です。macOS では固定版の Mozc ワーカーと辞書を用意し、訂正学習が編集の成功後にだけ残ることも確認します。対象のテストが 0 件なら検査は失敗します。
+通常の CI では、Linux のジョブの最初に `.github/scripts/check_rust_only.py` を実行します。以前の変換エンジンのソース、Bazel の定義、Git のサブモジュールのどれかが戻っていると失敗します。Windows と macOS では、設定画面と推論ワーカーの単体テストも実行します。推論モデルは不要です。macOS では変換用の辞書と訂正学習用の辞書を用意し、訂正学習が編集の成功後にだけ残ることも確認します。対象のテストが 0 件なら検査は失敗します。
 
 `main` 宛てのプルリクエストで、ルートの README と `docs/` だけを変更した場合は通常の CI を省きます。ただし、配布物に使う `docs/distribution.md`、`docs/third-party.md`、`docs/tsumugi-license.md` のどれかが変われば実行します。`main` への push では文書だけの変更でも実行します。[正式版とプレビュー版の公開](distribution.md#インストーラーの公開)には、公開元のコミットで push 時の CI が成功している必要があります。
 
@@ -81,36 +91,48 @@ make ci      # CI と同じ検査 (書き換えない)
 
 Windows x64 で訂正学習、推論、設定画面の順に各 1 回測りました。初回はビルドも含み、後のテストはコンパイル済みの依存を再利用します。設定画面には Windows のアイコンの検査を含めています。各 CI ジョブでの所要時間はログの `took` で確認できます。
 
-実際の Mozc ワーカーで変換・確定・復旧を試すには、次のコマンドを実行します。
+配布するものと同じ辞書で変換・確定・復旧を試すには、次のコマンドを実行します。
 
 ```bash
-mise exec -- cargo xtask build-worker
+mise exec -- cargo xtask prepare
 mise exec -- cargo run -p kanade-eval -- contract
 ```
 
-`make worker` でもワーカーをビルドできます。`make contract` はワーカーをビルドし、上の検証に加えて各クレートの結合テストを実行します。`make project-contract` はプロジェクト辞書の索引と通知を検証します。
+`make contract` は上の検証に加えて、辞書を使う評価ツールとエンジンの結合テストを実行します。`make project-contract` はプロジェクト辞書の索引と通知を検証します。
+
+`kanade-eval` には次のコマンドがあります。どれも `mise exec -- cargo run --locked -p kanade-eval --` に続けて指定します。
+
+| コマンド | 内容 |
+|---|---|
+| `contract` | ローマ字の入力、候補の選択と確定、文節、読みの復元、学習しない欄とパスワード欄の扱いを確かめる |
+| `convert ROMAJI` | ローマ字を変換し、第一候補と上位 9 件を JSON で表示する |
+| `evaluate [FILE] [--baseline FILE]` | 評価例を変換し、第一候補と上位 9 件の正解を数える |
+| `bench` | キー入力と変換の処理時間を、エンジンとの通信を含めずに測る |
+| `candidates` | [各文節の候補を JSON Lines で返す](usage.md#学習評価用の変換候補) |
+| `convert-core`、`compare-core`、`bench-core` | [変換コアだけを使って変換・採点・測定する](rust-conversion.md) |
+| `core-session` | 隣にあるエンジンを起動し、通信を含めて入力から確定までを確かめる（macOS のみ。署名済みのアプリでは `make bundle-check` で実行） |
 
 ### ライブ変換の AI 評価を確認する
 
-Mozc ワーカーをビルドした後、`KANADE_LLM_MODEL` に登録済みの GGUF、`KANADE_LLM_WORKER` に同じ版の推論ワーカーのパスを指定して実行します。
+`make prepare` で辞書を用意した後、`KANADE_LLM_MODEL` に登録済みの GGUF、`KANADE_LLM_WORKER` に同じ版の推論ワーカーのパスを指定して実行します。
 
 ```bash
 mise exec -- cargo test --locked -p kanade-engine --test live_model -- --ignored
 ```
 
-一時プロファイルで「くるまにのります」「ざっしにのります」を入力し、Space を押さずに「車に乗ります」「雑誌に載ります」と表示されるかを確認します。Mozc の最初の表記が正しくても、採点の呼び出しがなかった場合や時間切れになった場合は失敗します。テストでは入力を確定しません。
+一時プロファイルで「くるまにのります」「ざっしにのります」を入力し、Space を押さずに「車に乗ります」「雑誌に載ります」と表示されるかを確認します。最初の仮表示が正しくても、採点の呼び出しがなかった場合や時間切れになった場合は失敗します。テストでは入力を確定しません。
 
 ### 変換精度の低下を検出する
 
-`make input-regression` は macOS の CI と同じく、[合成入力 152 件](../eval/input-regression.jsonl)を一時プロファイルの非公開モードで変換し、[基準](../eval/input-regression-baseline.json)と照合します。件数が異なるか、基準で正解だった行が第 1 候補または上位 9 件で外れると失敗します。別の行で正解が増えても、悪化した行の番号を指標ごとに表示します。上位 9 件の判定では、選択中の文節だけを各候補に置き換えます。
+`make input-regression` は macOS の CI と同じく、[合成入力 152 件](../eval/input-regression.jsonl)を学習しない入力欄として変換し、[基準](../eval/input-regression-baseline.json)と照合します。件数が異なるか、基準で正解だった行が第 1 候補または上位 9 件で外れると失敗します。別の行で正解が増えても、悪化した行の番号を指標ごとに表示します。変換した直後は全文が 1 つの文節なので、上位 9 件には全文の候補が並びます。
 
-Windows x64 で Mozc 3.35.6354 とデバッグ版の `kanade-eval` を使い、ワーカー起動から照合まで 2 回測ると、1.53 秒と 1.80 秒でした。ビルド時間は含みません。CI ではワーカーのビルドと結合テストを含む 90 分のステップ内で、評価の所要時間をミリ秒で記録します。
+CI では結合テストを含む 90 分のステップ内で、評価の所要時間をミリ秒で記録します。Mozc を使っていた版の記録では、Windows x64 とデバッグ版の `kanade-eval` で、ワーカー起動から照合までが 1.53 秒と 1.80 秒でした（2 回の測定。ビルド時間は含みません）。
 
 意図した変更で基準を更新するときは、次の手順を使います。
 
-1. `make worker` で固定版のワーカーを用意します。行番号は 1 から始まるので、合成入力に空行を入れず、新しいケースは末尾に追加します。
+1. `make prepare` で変換用の辞書を用意します。行番号は 1 から始まるので、合成入力に空行を入れず、新しいケースは末尾に追加します。
 2. `mise exec -- cargo run --locked -p kanade-eval -- evaluate eval/input-regression.jsonl` で集計します。`--baseline` を省くと照合は行いません。各分野の `missed_cases` と `not_in_top9_cases` を基準と比べ、変更した行を確認します。
-3. 基準の `domains` を集計結果で置き換えます。各分野の `cases`、`correct`、`top9_correct` の合計をそれぞれ基準の `cases`、`top1_correct`、`top9_correct` に記入します。Mozc を更新した場合は `worker` の版も合わせます。
+3. 基準の `domains` を集計結果で置き換えます。各分野の `cases`、`correct`、`top9_correct` の合計をそれぞれ基準の `cases`、`top1_correct`、`top9_correct` に記入します。`worker` には、その結果を出した変換器と版を書きます。
 4. `make input-regression` が通ることを確認し、変更と基準を同じコミットに含めます。
 
 ## ソースからのインストール
@@ -137,7 +159,7 @@ WiX の実行には .NET SDK が必要です。チェックアウトで `install
 
 ## 候補の生成時間を測る
 
-候補の生成時間は、次のコマンドで Mozc ワーカーを起動せずに測れます。通常候補の重複を除き、絵文字辞書を引いて候補をまとめるまでの時間を、1 回あたりのナノ秒で表示します。ワーカーとの通信時間は `make bench` で別に測れます。
+候補の生成時間は、次のコマンドで変換を含めずに測れます。通常候補の重複を除き、絵文字辞書を引いて候補をまとめるまでの時間を、1 回あたりのナノ秒で表示します。変換を含むキー入力の処理時間は `make bench` で別に測れます。
 
 ```bash
 mise exec -- cargo test --locked --release -p kanade-engine --lib benchmark_emoji_choices -- --ignored --nocapture --test-threads 1
@@ -149,7 +171,7 @@ mise exec -- cargo test --locked --release -p kanade-engine --lib benchmark_emoj
 mise exec -- cargo test --locked --release -p kanade-engine --lib benchmark_frozen_order -- --ignored --nocapture --test-threads 1
 ```
 
-ライブ変換では、候補が 9 件と 128 件の合成応答で、仮表示まで（`preview`）、続けて 1 文字入力するまで（`edit`）、Space で一覧を開くまで（`open`）を測れます。いずれも文書反映の ACK を含み、タイマーの待機と Mozc との通信は含みません。各条件を 500 回ずつ 8 組実行し、最初の組を除いた 7 組の平均時間の中央値をナノ秒で表示します。
+ライブ変換では、候補が 9 件と 128 件の合成応答で、仮表示まで（`preview`）、続けて 1 文字入力するまで（`edit`）、Space で一覧を開くまで（`open`）を測れます。いずれも文書反映の ACK を含み、タイマーの待機と実際の変換は含みません。各条件を 500 回ずつ 8 組実行し、最初の組を除いた 7 組の平均時間の中央値をナノ秒で表示します。
 
 ```bash
 mise exec -- cargo test --locked --release -p kanade-engine --lib benchmark_live_preview -- --ignored --nocapture --test-threads 1
@@ -167,7 +189,7 @@ mise exec -- cargo test --locked --release -p kanade-engine --lib benchmark_live
 mise exec -- cargo test --locked --release -p kanade-engine --lib benchmark_sentence_pipeline -- --ignored --nocapture --test-threads 1
 ```
 
-`make contract` と `mise run contract` は `cargo xtask contract` で同じ試験を選びます。手動計測には `benchmark_` を付け、契約試験から外します。手動計測には、上の文の評価のほかに `benchmark_probe_restoration`、`benchmark_dictionary_pages`、`benchmark_private_key_suggestions`、`benchmark_enter_worker_calls_and_latency` があります。
+`make contract` と `mise run contract` は `cargo xtask contract` で同じ試験を選びます。手動計測には `benchmark_` を付け、契約試験から外します。手動計測には、上の文の評価のほかに `benchmark_key_suggestions`、`benchmark_long_reading_suggestions`、`benchmark_navigation`、`benchmark_enter_latency`、`benchmark_dictionary_pages` があります。
 
 ## バージョンの管理
 
@@ -178,10 +200,11 @@ mise exec -- cargo test --locked --release -p kanade-engine --lib benchmark_sent
 | 文書 | 内容 |
 |---|---|
 | [アーキテクチャ](architecture.md) | 入力処理、文書への反映、学習、別プロセスとの境界 |
-| [ワーカープロトコル](worker-protocol.md) | Mozcアダプターの契約 |
+| [Rust の変換コア](rust-conversion.md) | 変換の評価方法、品質の目標、測定結果 |
+| [旧ワーカープロトコル](worker-protocol.md) | v26.12.109 まで使っていた Mozc ワーカーとの通信の記録 |
 | [実装状況](status.md) | 測定結果と未検証の項目 |
 | [操作ガイド](usage.md) | 個別の操作例と開発用コマンド |
 | [ローカル AI](llm.md) | モデルのビルドと検証 |
-| [変換精度と応答時間](accuracy.md) | Windows での採点結果と測定条件 |
-| [入力と常駐負荷](input-performance.md) | 予測、学習、候補窓、辞書の計測結果と再現手順 |
+| [変換精度と応答時間](accuracy.md) | Mozc 版の Windows での採点結果と測定条件 |
+| [入力と常駐負荷](input-performance.md) | Mozc 版の予測、学習、候補窓、辞書の計測結果と再現手順 |
 | [配布とインストール](distribution.md) | 対象OS、署名、インストーラーの検証 |

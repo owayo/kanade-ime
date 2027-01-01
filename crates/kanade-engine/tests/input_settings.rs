@@ -4,7 +4,7 @@
 //! A scripted backend records every call; no worker is involved.
 use kanade_engine::{Engine, InputChange, config::Config};
 use kanade_ipc::*;
-use kanade_mozc::{
+use kanade_session::{
     ConversionEngine, Error, FocusCandidate, InputSettings, PunctuationMethod, Result, SessionId,
     Snapshot, SpaceCharacterForm,
 };
@@ -87,7 +87,7 @@ impl Backend {
         let value = surface(&shown.preedit);
         Snapshot {
             consumed: !value.is_empty(),
-            undo_mozc_commit: !value.is_empty(),
+            undo_backend_commit: !value.is_empty(),
             commit: (!value.is_empty()).then(|| Commit {
                 reading: composition.reading,
                 value,
@@ -918,7 +918,7 @@ fn application_shortcuts_preserve_the_reading_and_selected_conversion() {
 
 #[test]
 fn keypad_uses_applied_settings_and_observations_do_not_edit_candidates() {
-    use kanade_mozc::NumpadCharacterForm::{DirectInput, FullWidth};
+    use kanade_session::NumpadCharacterForm::{DirectInput, FullWidth};
     let mut f = fixture();
     let mut peer = f.open();
     let pad = Key {
@@ -997,7 +997,7 @@ fn a_keypad_decimal_is_not_sentence_punctuation() {
     let mut f = fixture();
     assert_eq!(
         f.engine.configure(Config {
-            numpad_character_form: kanade_mozc::NumpadCharacterForm::FullWidth,
+            numpad_character_form: kanade_session::NumpadCharacterForm::FullWidth,
             punctuation_method: WESTERN,
             punctuation_commit: true,
             ..Default::default()

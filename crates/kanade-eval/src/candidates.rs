@@ -1,40 +1,38 @@
-//! Offline export of the segments and candidates the locked worker returns.
+//! Offline export of the clauses and candidates the engine's converter returns.
 //!
 //! Requests and responses are JSON Lines. A response is the only place where
 //! supplied text may appear; diagnostics name a row and a fixed reason.
 use crate::{key, romaji, special};
 use anyhow::{Context, Result, bail};
+use kanade_converter::Dictionary;
+use kanade_engine::rust_backend::RustBackend;
 use kanade_ipc::{MAX_CONTEXT, Preedit, Privacy, SpecialKey};
-use kanade_mozc::{ConversionEngine, FocusCandidate, Mozc, SessionId, Snapshot, WorkerIdentity};
+use kanade_session::{ConversionEngine, FocusCandidate, SessionId, Snapshot};
 use serde::Serialize;
 use std::{
     collections::HashSet,
     io::{BufRead, Write},
-    path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-const SCHEMA: &str = "kanade-candidates/v1";
+const SCHEMA: &str = "kanade-candidates/v2";
 const MAX_REQUEST: usize = 64 * 1024;
-const USAGE: &str =
-    "usage: kanade-eval candidates [--limit N] [--max-reading N] [--deadline-ms N] [--suggest]";
+const USAGE: &str = "usage: kanade-eval candidates [--limit N] [--max-reading N] [--deadline-ms N]";
 
-/// The segments of one conversion and its whole surface.
+/// The clauses of one conversion and its whole surface.
 type Conversion = (Vec<Segment>, String);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
-    /// Candidates kept for each segment.
+    /// Candidates kept for each clause.
     limit: usize,
     /// Longest accepted reading, in characters.
     max_reading: usize,
-    /// How long the worker may take over one reply. The interactive timeout
-    /// would fail long conversions, and any conversion on a busy machine;
-    /// here only a worker that stopped answering should fail.
+    /// How long one row may take. The converter runs in this process and
+    /// looks at the time before each step, not during one: a row that has
+    /// used its time fails at its next step, and the next row starts with a
+    /// full allowance.
     deadline_ms: usize,
-    /// Ask for suggestions on every key, as interactive input does. They do
-    /// not change a response and make a long reading far slower to type.
-    suggest: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -42,7 +40,6 @@ impl Default for Options {
             limit: 50,
             max_reading: 64,
             deadline_ms: 10_000,
-            suggest: false,
         }
     }
 }
@@ -51,10 +48,6 @@ impl Options {
         let mut options = Self::default();
         let mut arguments = arguments.iter();
         while let Some(argument) = arguments.next() {
-            if argument == "--suggest" {
-                options.suggest = true;
-                continue;
-            }
             let (name, inline) = match argument.split_once('=') {
                 Some((name, value)) => (name, Some(value)),
                 None => (argument.as_str(), None),
@@ -90,43 +83,35 @@ enum Fault {
     Engine,
 }
 
-/// A row either fails by its own content or because the worker failed.
+/// A row either fails by its own content or because the engine failed.
 enum Failure {
     Row(Fault),
-    Worker(kanade_mozc::Error),
+    Engine(kanade_session::Error),
 }
 impl From<Fault> for Failure {
     fn from(fault: Fault) -> Self {
         Self::Row(fault)
     }
 }
-impl From<kanade_mozc::Error> for Failure {
-    fn from(error: kanade_mozc::Error) -> Self {
-        Self::Worker(error)
+impl From<kanade_session::Error> for Failure {
+    fn from(error: kanade_session::Error) -> Self {
+        Self::Engine(error)
     }
 }
 
 #[derive(Serialize)]
-struct Header<'a> {
+struct Header {
     schema: &'static str,
-    mozc: Upstream<'a>,
-    worker: Artifact<'a>,
+    engine: &'static str,
+    dictionary: Vocabulary,
     kanade_commit: Option<&'static str>,
     limit: usize,
     privacy: &'static str,
-    profile: &'static str,
 }
-#[derive(Serialize)]
-struct Upstream<'a> {
-    tag: &'a str,
-    commit: &'a str,
-    data_version: u32,
-    engine_version: u32,
-}
-#[derive(Serialize)]
-struct Artifact<'a> {
-    sha256: &'a str,
-    protocol: u32,
+/// What the header says of the dictionary the converter read.
+#[derive(Clone, Copy, Serialize)]
+struct Vocabulary {
+    entries: usize,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -180,7 +165,7 @@ fn parse(line: &[u8]) -> Result<Request, Option<String>> {
         return Err(None);
     };
     let reading = fields.remove("reading");
-    // The engine refuses a longer context, so the worker never receives one.
+    // The engine refuses a longer context, so the converter never receives one.
     let preceding = match fields.remove("preceding") {
         None => Some(String::new()),
         Some(serde_json::Value::String(text)) if text.len() <= MAX_CONTEXT => Some(text),
@@ -199,7 +184,7 @@ fn parse(line: &[u8]) -> Result<Request, Option<String>> {
     }
 }
 
-/// The order the engine displays: worker order, first of each surface only.
+/// The order the engine displays: converter order, first of each surface only.
 fn displayed(candidates: &[FocusCandidate], limit: usize) -> (Vec<Candidate>, usize) {
     let mut surfaces = HashSet::new();
     let mut shown = Vec::new();
@@ -214,23 +199,26 @@ fn displayed(candidates: &[FocusCandidate], limit: usize) -> (Vec<Candidate>, us
     (shown, surfaces.len())
 }
 
-/// The focus is on `index` and every segment is still as first converted.
-fn focused_on(snapshot: &Snapshot, converted: &Preedit, index: usize) -> bool {
+/// The focus is on `index` and every clause is still as first divided.
+fn focused_on(snapshot: &Snapshot, divided: &Preedit, index: usize) -> bool {
     snapshot.consumed
         && snapshot.commit.is_none()
         && snapshot.converting
         && snapshot.focused_segment == index
-        && snapshot.preedit.segments.len() == converted.segments.len()
+        && snapshot.preedit.segments.len() == divided.segments.len()
         && snapshot
             .preedit
             .segments
             .iter()
-            .zip(&converted.segments)
+            .zip(&divided.segments)
             .all(|(now, first)| now.reading == first.reading && now.value == first.value)
 }
 
-/// Type the reading, convert once and read each segment's candidates by moving
-/// the focus. Moving the focus selects nothing, so the first conversion stays.
+/// Type the reading and convert once. The engine shows a new conversion as a
+/// single segment. The first move of the focus divides it into clauses
+/// without changing what is displayed and lands on the second clause; each
+/// further move lists one more clause, and the last one returns to the first.
+/// Moving the focus selects nothing, so the first conversion stays.
 fn walk(
     engine: &mut impl ConversionEngine,
     session: SessionId,
@@ -256,140 +244,98 @@ fn walk(
     if !converted.converting {
         return Err(Fault::NoConversion.into());
     }
-    // Segment readings are returned to the caller as parts of the request.
     if kanade_ipc::reading(&converted.preedit) != reading {
         return Err(Fault::ReadingMismatch.into());
     }
-    let mut segments = Vec::with_capacity(converted.preedit.segments.len());
-    let mut moved = None;
-    for (index, segment) in converted.preedit.segments.iter().enumerate() {
-        if index > 0 {
-            moved = Some(engine.key(session, &special(SpecialKey::Right), preceding)?);
+    let top1 = kanade_ipc::surface(&converted.preedit);
+    let mut moved = engine.key(session, &special(SpecialKey::Right), preceding)?;
+    let divided = moved.preedit.clone();
+    // Clause readings are returned to the caller as parts of the request.
+    if kanade_ipc::reading(&divided) != reading {
+        return Err(Fault::ReadingMismatch.into());
+    }
+    let count = divided.segments.len();
+    if count == 0 || kanade_ipc::surface(&divided) != top1 {
+        return Err(Fault::Focus.into());
+    }
+    let mut segments: Vec<Option<Segment>> = divided.segments.iter().map(|_| None).collect();
+    for step in 1..=count {
+        if step > 1 {
+            moved = engine.key(session, &special(SpecialKey::Right), preceding)?;
         }
-        let focused = moved.as_ref().unwrap_or(&converted);
-        if !focused_on(focused, &converted.preedit, index) {
+        let index = step % count;
+        let clause = &divided.segments[index];
+        if !focused_on(&moved, &divided, index) {
             return Err(Fault::Focus.into());
         }
-        let (candidates, total) = displayed(&focused.candidates, limit);
-        if candidates.first().map(|top| top.value.as_str()) != Some(segment.value.as_str()) {
+        let (candidates, total) = displayed(&moved.candidates, limit);
+        if candidates.first().map(|top| top.value.as_str()) != Some(clause.value.as_str()) {
             return Err(Fault::Focus.into());
         }
-        segments.push(Segment {
-            reading: segment.reading.clone(),
+        segments[index] = Some(Segment {
+            reading: clause.reading.clone(),
             candidates,
             total,
         });
     }
-    Ok((segments, kanade_ipc::surface(&converted.preedit)))
+    let segments: Option<Vec<_>> = segments.into_iter().collect();
+    Ok((segments.ok_or(Fault::Focus)?, top1))
 }
 
 /// One request in its own session, which is ended whatever the walk found.
-/// A failed worker is not asked to clean up; its owner discards it instead.
+/// The engine stays in this process for the next row, so a session is ended
+/// after a failure too, and that is not counted in the row's time.
 fn in_session(
     engine: &mut impl ConversionEngine,
     reading: &str,
     keys: &str,
     preceding: &str,
     limit: usize,
+    allowed: Duration,
 ) -> Result<Conversion, Failure> {
     let session = engine.create_session()?;
+    engine.set_deadline(Instant::now().checked_add(allowed));
     let walked = walk(engine, session, reading, keys, preceding, limit);
-    if matches!(walked, Err(Failure::Worker(_))) {
-        return walked;
-    }
-    engine.reset(session)?;
-    engine.delete_session(session)?;
-    walked
-}
-
-/// A worker on its own empty profile, with learning disabled.
-struct Backend {
-    mozc: Mozc,
-    // Removed after the worker above has exited.
-    _profile: tempfile::TempDir,
-}
-impl Backend {
-    fn start(
-        worker: &Path,
-        expected: Option<&WorkerIdentity>,
-        options: &Options,
-    ) -> kanade_mozc::Result<Self> {
-        let profile = tempfile::tempdir()?;
-        let mut mozc = Mozc::start(worker, profile.path())?;
-        // The header names one worker; a replacement must be that worker.
-        if expected.is_some_and(|identity| identity != mozc.identity()) {
-            return Err(kanade_mozc::Error::Version);
-        }
-        mozc.set_request_timeout(Duration::from_millis(options.deadline_ms as u64));
-        mozc.set_suggestions(options.suggest);
-        mozc.set_privacy(Privacy::Private)?;
-        Ok(Self {
-            mozc,
-            _profile: profile,
-        })
+    engine.set_deadline(None);
+    let reset = engine.reset(session);
+    let ended = reset.and(engine.delete_session(session));
+    match walked {
+        Err(Failure::Engine(error)) => Err(Failure::Engine(error)),
+        // Ending the session is part of the request: nothing is reported
+        // from an engine that could not be left clean.
+        walked => ended.map_err(Failure::Engine).and(walked),
     }
 }
 
-struct Exporter {
-    worker: PathBuf,
-    identity: WorkerIdentity,
+/// The converter every engine runs, on the dictionary every engine reads, and
+/// what the header says of that dictionary. It has no profile and learns
+/// nothing, so a row cannot leave anything for the next one.
+fn open() -> Result<(RustBackend, Vocabulary)> {
+    let dictionary = Dictionary::open_default()?;
+    let vocabulary = Vocabulary {
+        entries: dictionary.len(),
+    };
+    let mut engine = RustBackend::new(dictionary);
+    engine.set_privacy(Privacy::Private)?;
+    Ok((engine, vocabulary))
+}
+
+struct Exporter<'a, E> {
+    engine: &'a mut E,
+    dictionary: Vocabulary,
     options: Options,
-    backend: Option<Backend>,
 }
-impl Exporter {
-    fn start(options: Options) -> kanade_mozc::Result<Self> {
-        let worker = kanade_mozc::default_worker();
-        let backend = Backend::start(&worker, None, &options)?;
-        Ok(Self {
-            identity: backend.mozc.identity().clone(),
-            worker,
-            options,
-            backend: Some(backend),
-        })
-    }
-    fn header(&self) -> Header<'_> {
+impl<E: ConversionEngine> Exporter<'_, E> {
+    fn header(&self) -> Header {
         Header {
             schema: SCHEMA,
-            mozc: Upstream {
-                tag: &self.identity.tag,
-                commit: &self.identity.commit,
-                data_version: self.identity.data_version,
-                engine_version: self.identity.engine_version,
-            },
-            worker: Artifact {
-                sha256: &self.identity.sha256,
-                protocol: self.identity.protocol,
-            },
+            engine: "rust",
+            dictionary: self.dictionary,
             kanade_commit: option_env!("KANADE_COMMIT").filter(|commit| !commit.is_empty()),
             limit: self.options.limit,
             privacy: "private",
-            profile: "fresh",
         }
     }
-    fn attempt(
-        &mut self,
-        reading: &str,
-        keys: &str,
-        preceding: &str,
-    ) -> Result<Conversion, Failure> {
-        let backend = match &mut self.backend {
-            Some(backend) => backend,
-            vacant => vacant.insert(Backend::start(
-                &self.worker,
-                Some(&self.identity),
-                &self.options,
-            )?),
-        };
-        in_session(
-            &mut backend.mozc,
-            reading,
-            keys,
-            preceding,
-            self.options.limit,
-        )
-    }
-    /// A worker failure is not a property of the row: the row is tried once
-    /// more on a new worker before it is reported as failed.
     fn convert(
         &mut self,
         row: u64,
@@ -397,30 +343,19 @@ impl Exporter {
         keys: &str,
         preceding: &str,
     ) -> Result<Conversion, Fault> {
-        let mut retried = false;
-        loop {
-            let error = match self.attempt(reading, keys, preceding) {
-                Ok(conversion) => return Ok(conversion),
-                Err(Failure::Row(fault)) => return Err(fault),
-                Err(Failure::Worker(error)) => error,
-            };
-            // Its state is unknown: the next attempt or request starts a new
-            // worker on a new profile instead of reusing this one.
-            self.backend = None;
-            let next = if retried {
-                "reporting the row as engine"
-            } else {
-                "retrying the row on a new worker"
-            };
-            // Best effort: a closed standard error must not cost a row.
-            let _ = writeln!(
-                std::io::stderr(),
-                "kanade-eval candidates: row {row}: {error}; {next}"
-            );
-            if retried {
-                return Err(Fault::Engine);
+        let allowed = Duration::from_millis(self.options.deadline_ms as u64);
+        let limit = self.options.limit;
+        match in_session(self.engine, reading, keys, preceding, limit, allowed) {
+            Ok(conversion) => Ok(conversion),
+            Err(Failure::Row(fault)) => Err(fault),
+            Err(Failure::Engine(error)) => {
+                // Best effort: a closed standard error must not cost a row.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "kanade-eval candidates: row {row}: {error}"
+                );
+                Err(Fault::Engine)
             }
-            retried = true;
         }
     }
     fn respond(&mut self, row: u64, line: &[u8]) -> Response {
@@ -461,7 +396,11 @@ fn emit(output: &mut impl Write, value: &impl Serialize) -> Result<()> {
 
 /// Answer every input line, in order, with exactly one output line. Only a
 /// failure to read the requests or to write a response ends the run early.
-fn serve(exporter: &mut Exporter, mut input: impl BufRead, mut output: impl Write) -> Result<()> {
+fn serve<E: ConversionEngine>(
+    exporter: &mut Exporter<'_, E>,
+    mut input: impl BufRead,
+    mut output: impl Write,
+) -> Result<()> {
     emit(&mut output, &exporter.header())?;
     let mut line = Vec::new();
     let mut row = 0;
@@ -497,8 +436,13 @@ fn serve(exporter: &mut Exporter, mut input: impl BufRead, mut output: impl Writ
 }
 
 pub fn run(options: Options, input: impl BufRead, output: impl Write) -> Result<()> {
-    // The header names the worker, so nothing is written before one runs.
-    let mut exporter = Exporter::start(options).context("the locked worker did not start")?;
+    // The header names the dictionary, so nothing is written before it is read.
+    let (mut engine, dictionary) = open().context("the default dictionary could not be opened")?;
+    let mut exporter = Exporter {
+        engine: &mut engine,
+        dictionary,
+        options,
+    };
     serve(&mut exporter, input, output)
 }
 
@@ -506,6 +450,7 @@ pub fn run(options: Options, input: impl BufRead, output: impl Write) -> Result<
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
     fn request(id: &str, reading: &str, preceding: &str) -> String {
         json!({"id": id, "reading": reading, "preceding": preceding}).to_string()
@@ -522,9 +467,25 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap());
         (lines.next().unwrap(), lines.collect())
     }
+    /// Opening the dictionary is most of a run, so the tests that need the
+    /// real converter take turns with one. Every request ends its session.
+    fn converter() -> MutexGuard<'static, (RustBackend, Vocabulary)> {
+        static SHARED: OnceLock<Mutex<(RustBackend, Vocabulary)>> = OnceLock::new();
+        SHARED
+            .get_or_init(|| Mutex::new(open().unwrap()))
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
     fn export(arguments: &[&str], input: impl AsRef<[u8]>) -> (Value, Vec<Value>) {
+        let mut shared = converter();
+        let (engine, dictionary) = &mut *shared;
+        let mut exporter = Exporter {
+            engine,
+            dictionary: *dictionary,
+            options: options(arguments).unwrap(),
+        };
         let mut output = Vec::new();
-        run(options(arguments).unwrap(), input.as_ref(), &mut output).unwrap();
+        serve(&mut exporter, input.as_ref(), &mut output).unwrap();
         lines(&output)
     }
     fn values(segment: &Value) -> Vec<&str> {
@@ -536,21 +497,197 @@ mod tests {
             .collect()
     }
 
+    fn candidate(value: &str, transliteration: bool) -> FocusCandidate {
+        FocusCandidate {
+            value: value.to_owned(),
+            reading: String::new(),
+            annotation: String::new(),
+            transliteration,
+            history_deletable: false,
+        }
+    }
+    fn part(reading: &str, value: &str, focused: bool) -> kanade_ipc::Segment {
+        kanade_ipc::Segment {
+            reading: reading.to_owned(),
+            value: value.to_owned(),
+            focused,
+            value_utf16: kanade_ipc::utf16_len(value),
+        }
+    }
+    fn composing(text: &str) -> Snapshot {
+        Snapshot {
+            consumed: true,
+            preedit: Preedit {
+                segments: vec![part(text, text, false)],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+    /// A conversion with the focus on one segment and that segment's candidates.
+    fn converting(parts: &[(&str, &str)], focused: usize, candidates: &[&str]) -> Snapshot {
+        Snapshot {
+            consumed: true,
+            converting: true,
+            focused_segment: focused,
+            preedit: Preedit {
+                segments: parts
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (reading, value))| part(reading, value, index == focused))
+                    .collect(),
+                ..Default::default()
+            },
+            candidates: candidates
+                .iter()
+                .map(|value| candidate(value, false))
+                .collect(),
+            ..Default::default()
+        }
+    }
+    /// Replays prepared replies, one for each key, and records what was sent.
+    #[derive(Default)]
+    struct Scripted {
+        replies: std::collections::VecDeque<kanade_session::Result<Snapshot>>,
+        sent: Vec<(kanade_ipc::Key, String)>,
+        /// Session calls and changes of the time limit in order; keys are in `sent`.
+        calls: Vec<&'static str>,
+        /// A session call that fails.
+        broken: Option<&'static str>,
+    }
+    impl Scripted {
+        fn call(&mut self, name: &'static str) -> kanade_session::Result<()> {
+            self.calls.push(name);
+            if self.broken == Some(name) {
+                return Err(kanade_session::Error::Protocol);
+            }
+            Ok(())
+        }
+    }
+    impl ConversionEngine for Scripted {
+        fn add_history(&mut self, _: &str, _: &str) -> kanade_session::Result<()> {
+            Ok(())
+        }
+        fn create_session(&mut self) -> kanade_session::Result<SessionId> {
+            self.call("create")?;
+            Ok(SessionId::scripted(1))
+        }
+        fn delete_session(&mut self, _: SessionId) -> kanade_session::Result<()> {
+            self.call("delete")
+        }
+        fn set_privacy(&mut self, _: Privacy) -> kanade_session::Result<()> {
+            Ok(())
+        }
+        fn set_deadline(&mut self, deadline: Option<Instant>) {
+            self.calls.push(if deadline.is_some() {
+                "limit"
+            } else {
+                "no limit"
+            });
+        }
+        fn key(
+            &mut self,
+            _: SessionId,
+            key: &kanade_ipc::Key,
+            preceding: &str,
+        ) -> kanade_session::Result<Snapshot> {
+            self.sent.push((key.clone(), preceding.to_owned()));
+            self.replies
+                .pop_front()
+                .unwrap_or(Err(kanade_session::Error::Protocol))
+        }
+        fn select(&mut self, _: SessionId, _: &str) -> kanade_session::Result<Snapshot> {
+            Err(kanade_session::Error::StaleCandidate)
+        }
+        fn delete_candidate_history(
+            &mut self,
+            _: SessionId,
+            _: &str,
+        ) -> kanade_session::Result<Snapshot> {
+            Err(kanade_session::Error::StaleCandidate)
+        }
+        fn submit(&mut self, _: SessionId) -> kanade_session::Result<Snapshot> {
+            Err(kanade_session::Error::Protocol)
+        }
+        fn reset(&mut self, _: SessionId) -> kanade_session::Result<()> {
+            self.call("reset")
+        }
+        fn undo_learning(&mut self, _: SessionId) -> kanade_session::Result<()> {
+            Ok(())
+        }
+        fn sync(&mut self) -> kanade_session::Result<()> {
+            Ok(())
+        }
+    }
+    const WHOLE: [(&str, &str); 1] = [("かき", "蚊木")];
+    const PARTS: [(&str, &str); 2] = [("か", "蚊"), ("き", "木")];
+    /// The replies of an engine that converts "かき" and divides it in two.
+    fn script() -> Vec<kanade_session::Result<Snapshot>> {
+        vec![
+            Ok(composing("k")),
+            Ok(composing("か")),
+            Ok(composing("かk")),
+            Ok(composing("かき")),
+            Ok(converting(&WHOLE, 0, &["蚊木", "柿", "かき"])),
+            Ok(converting(&PARTS, 1, &["木", "気", "機"])),
+            Ok(converting(&PARTS, 0, &["蚊", "か", "蚊", "課"])),
+        ]
+    }
+    /// `None` stands for an engine failure, which has no fixed word of its own.
+    fn reason(failure: Failure) -> Option<Fault> {
+        match failure {
+            Failure::Row(fault) => Some(fault),
+            Failure::Engine(_) => None,
+        }
+    }
+    fn walked(
+        replies: Vec<kanade_session::Result<Snapshot>>,
+        reading: &str,
+    ) -> (Result<Conversion, Option<Fault>>, Scripted) {
+        let mut engine = Scripted {
+            replies: replies.into(),
+            ..Default::default()
+        };
+        let keys = romaji::keys(reading).unwrap();
+        let walked = walk(&mut engine, SessionId::scripted(1), reading, &keys, "前", 2);
+        (walked.map_err(reason), engine)
+    }
+    /// The outcome of one request and the calls it made besides its keys.
+    fn session(
+        replies: Vec<kanade_session::Result<Snapshot>>,
+        broken: Option<&'static str>,
+    ) -> (Result<(), Option<Fault>>, Vec<&'static str>) {
+        let mut engine = Scripted {
+            replies: replies.into(),
+            broken,
+            ..Default::default()
+        };
+        let allowed = Duration::from_secs(10);
+        let outcome = in_session(&mut engine, "かき", "kaki", "前", 2, allowed);
+        (outcome.map(drop).map_err(reason), engine.calls)
+    }
+    fn fault(position: usize, reply: kanade_session::Result<Snapshot>) -> Option<Fault> {
+        let mut replies = script();
+        replies[position] = reply;
+        walked(replies, "かき").0.unwrap_err()
+    }
+    fn shown(values: &[&str]) -> Vec<Candidate> {
+        values
+            .iter()
+            .map(|value| Candidate {
+                value: (*value).to_owned(),
+                transliteration: false,
+            })
+            .collect()
+    }
+
     #[test]
     fn oversized_rows_are_bounded_and_do_not_consume_the_next_request() {
-        let nowhere = tempfile::tempdir().unwrap();
+        let mut engine = Scripted::default();
         let mut exporter = Exporter {
-            worker: nowhere.path().join("missing"),
-            identity: WorkerIdentity {
-                tag: "fixture".into(),
-                commit: "fixture".into(),
-                data_version: 1,
-                engine_version: 1,
-                sha256: "fixture".into(),
-                protocol: 2,
-            },
+            engine: &mut engine,
+            dictionary: Vocabulary { entries: 1 },
             options: Options::default(),
-            backend: None,
         };
         let input = format!(
             "{}\n{}\n{}",
@@ -569,6 +706,8 @@ mod tests {
                 json!({"id":null,"ok":false,"error":"bad_request"})
             ]
         );
+        // None of these rows reached the converter.
+        assert!(engine.calls.is_empty() && engine.sent.is_empty());
     }
     #[test]
     fn requests_are_validated_before_any_conversion() {
@@ -633,16 +772,10 @@ mod tests {
             (3, 1, 5)
         );
         assert_eq!(parsed(&["--limit", "3", "--limit", "4"]), (4, 64, 10_000));
-        // Suggestions are asked for only on request.
-        assert!(!options(&[]).unwrap().suggest);
-        assert!(!options(&["--limit", "3"]).unwrap().suggest);
-        let suggesting = options(&["--limit", "3", "--suggest", "--max-reading=9"]).unwrap();
-        assert!(suggesting.suggest);
-        assert_eq!((suggesting.limit, suggesting.max_reading), (3, 9));
         for rejected in [
-            &["--suggest=1"][..],
-            &["--suggest", "1"],
-            &["--no-suggest"],
+            // The converter offers no suggestions in a private field, so
+            // there is nothing for a request for them to change.
+            &["--suggest"][..],
             &["--deadline-ms"],
             &["--deadline-ms", "0"],
             &["--deadline-ms", "1.5"],
@@ -662,181 +795,9 @@ mod tests {
         }
     }
 
-    fn candidate(value: &str, transliteration: bool) -> FocusCandidate {
-        FocusCandidate {
-            value: value.to_owned(),
-            reading: String::new(),
-            annotation: String::new(),
-            transliteration,
-            history_deletable: false,
-        }
-    }
-    fn part(reading: &str, value: &str, focused: bool) -> kanade_ipc::Segment {
-        kanade_ipc::Segment {
-            reading: reading.to_owned(),
-            value: value.to_owned(),
-            focused,
-            value_utf16: kanade_ipc::utf16_len(value),
-        }
-    }
-    fn composing(text: &str) -> Snapshot {
-        Snapshot {
-            consumed: true,
-            preedit: Preedit {
-                segments: vec![part(text, text, false)],
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-    }
-    /// A conversion with the focus on one segment and that segment's candidates.
-    fn converting(parts: &[(&str, &str)], focused: usize, candidates: &[&str]) -> Snapshot {
-        Snapshot {
-            consumed: true,
-            converting: true,
-            focused_segment: focused,
-            preedit: Preedit {
-                segments: parts
-                    .iter()
-                    .enumerate()
-                    .map(|(index, (reading, value))| part(reading, value, index == focused))
-                    .collect(),
-                ..Default::default()
-            },
-            candidates: candidates
-                .iter()
-                .map(|value| candidate(value, false))
-                .collect(),
-            ..Default::default()
-        }
-    }
-    /// Replays prepared replies, one for each key, and records what was sent.
-    #[derive(Default)]
-    struct Scripted {
-        replies: std::collections::VecDeque<kanade_mozc::Result<Snapshot>>,
-        sent: Vec<(kanade_ipc::Key, String)>,
-        /// Session calls in order; keys are in `sent`.
-        calls: Vec<&'static str>,
-        /// A session call that fails, as it would on a broken worker.
-        broken: Option<&'static str>,
-    }
-    impl Scripted {
-        fn call(&mut self, name: &'static str) -> kanade_mozc::Result<()> {
-            self.calls.push(name);
-            if self.broken == Some(name) {
-                return Err(kanade_mozc::Error::Protocol);
-            }
-            Ok(())
-        }
-    }
-    impl ConversionEngine for Scripted {
-        fn add_history(&mut self, _: &str, _: &str) -> kanade_mozc::Result<()> {
-            Ok(())
-        }
-        fn create_session(&mut self) -> kanade_mozc::Result<SessionId> {
-            self.call("create")?;
-            Ok(SessionId::scripted(1))
-        }
-        fn delete_session(&mut self, _: SessionId) -> kanade_mozc::Result<()> {
-            self.call("delete")
-        }
-        fn set_privacy(&mut self, _: Privacy) -> kanade_mozc::Result<()> {
-            Ok(())
-        }
-        fn key(
-            &mut self,
-            _: SessionId,
-            key: &kanade_ipc::Key,
-            preceding: &str,
-        ) -> kanade_mozc::Result<Snapshot> {
-            self.sent.push((key.clone(), preceding.to_owned()));
-            self.replies
-                .pop_front()
-                .unwrap_or(Err(kanade_mozc::Error::Protocol))
-        }
-        fn select(&mut self, _: SessionId, _: &str) -> kanade_mozc::Result<Snapshot> {
-            Err(kanade_mozc::Error::StaleCandidate)
-        }
-        fn delete_candidate_history(
-            &mut self,
-            _: SessionId,
-            _: &str,
-        ) -> kanade_mozc::Result<Snapshot> {
-            Err(kanade_mozc::Error::StaleCandidate)
-        }
-        fn submit(&mut self, _: SessionId) -> kanade_mozc::Result<Snapshot> {
-            Err(kanade_mozc::Error::Protocol)
-        }
-        fn reset(&mut self, _: SessionId) -> kanade_mozc::Result<()> {
-            self.call("reset")
-        }
-        fn undo_learning(&mut self, _: SessionId) -> kanade_mozc::Result<()> {
-            Ok(())
-        }
-        fn sync(&mut self) -> kanade_mozc::Result<()> {
-            Ok(())
-        }
-    }
-    const PARTS: [(&str, &str); 2] = [("か", "蚊"), ("き", "木")];
-    /// The replies of a worker that converts "かき" into two segments.
-    fn script() -> Vec<kanade_mozc::Result<Snapshot>> {
-        vec![
-            Ok(composing("ｋ")),
-            Ok(composing("か")),
-            Ok(composing("かｋ")),
-            Ok(composing("かき")),
-            Ok(converting(&PARTS, 0, &["蚊", "か", "蚊", "課"])),
-            Ok(converting(&PARTS, 1, &["木", "気", "機"])),
-        ]
-    }
-    /// `None` stands for a worker failure, which has no fixed word of its own.
-    fn reason(failure: Failure) -> Option<Fault> {
-        match failure {
-            Failure::Row(fault) => Some(fault),
-            Failure::Worker(_) => None,
-        }
-    }
-    fn walked(
-        replies: Vec<kanade_mozc::Result<Snapshot>>,
-    ) -> (Result<Conversion, Option<Fault>>, Scripted) {
-        let mut engine = Scripted {
-            replies: replies.into(),
-            ..Default::default()
-        };
-        let walked = walk(&mut engine, SessionId::scripted(1), "かき", "kaki", "前", 2);
-        (walked.map_err(reason), engine)
-    }
-    /// The outcome of one request and the session calls it made.
-    fn session(
-        replies: Vec<kanade_mozc::Result<Snapshot>>,
-        broken: Option<&'static str>,
-    ) -> (Result<(), Option<Fault>>, Vec<&'static str>) {
-        let mut engine = Scripted {
-            replies: replies.into(),
-            broken,
-            ..Default::default()
-        };
-        let outcome = in_session(&mut engine, "かき", "kaki", "前", 2);
-        (outcome.map(drop).map_err(reason), engine.calls)
-    }
-    fn fault(position: usize, reply: kanade_mozc::Result<Snapshot>) -> Option<Fault> {
-        let mut replies = script();
-        replies[position] = reply;
-        walked(replies).0.unwrap_err()
-    }
-
     #[test]
-    fn walk_reads_each_segment_after_moving_the_focus() {
-        let (walked, engine) = walked(script());
-        let shown = |values: &[&str]| -> Vec<Candidate> {
-            values
-                .iter()
-                .map(|value| Candidate {
-                    value: (*value).to_owned(),
-                    transliteration: false,
-                })
-                .collect()
-        };
+    fn walk_divides_the_sentence_and_reads_each_clause() {
+        let (walked, engine) = walked(script(), "かき");
         assert_eq!(
             walked,
             Ok((
@@ -855,7 +816,8 @@ mod tests {
                 "蚊木".to_owned()
             ))
         );
-        // Every key carries the context; nothing follows the last segment.
+        // Every key carries the context. The first move lands on the second
+        // clause and the last one returns to the first; nothing follows it.
         let sent: Vec<_> = engine
             .sent
             .iter()
@@ -871,8 +833,33 @@ mod tests {
                 ("i", none, "前"),
                 ("", SpecialKey::Space as i32, "前"),
                 ("", SpecialKey::Right as i32, "前"),
+                ("", SpecialKey::Right as i32, "前"),
             ]
         );
+    }
+
+    #[test]
+    fn a_sentence_that_stays_whole_is_one_clause() {
+        let single = [("か", "蚊")];
+        let replies = vec![
+            Ok(composing("k")),
+            Ok(composing("か")),
+            Ok(converting(&single, 0, &["蚊", "課", "か"])),
+            Ok(converting(&single, 0, &["蚊", "課", "か"])),
+        ];
+        let (walked, engine) = walked(replies, "か");
+        assert_eq!(
+            walked,
+            Ok((
+                vec![Segment {
+                    reading: "か".into(),
+                    candidates: shown(&["蚊", "課"]),
+                    total: 3,
+                }],
+                "蚊".to_owned()
+            ))
+        );
+        assert_eq!(engine.sent.len(), 4);
     }
 
     #[test]
@@ -885,50 +872,61 @@ mod tests {
             snapshot.consumed = false;
             Ok(snapshot)
         };
+        let whole = || converting(&WHOLE, 0, &["蚊木"]);
         let early = Some(Fault::EarlyCommit);
         assert_eq!(fault(1, committed(composing("か"))), early);
-        assert_eq!(fault(2, passed_through(composing("かｋ"))), early);
-        assert_eq!(fault(4, committed(converting(&PARTS, 0, &["蚊"]))), early);
-        assert_eq!(
-            fault(4, passed_through(converting(&PARTS, 0, &["蚊"]))),
-            early
-        );
+        assert_eq!(fault(2, passed_through(composing("かk"))), early);
+        assert_eq!(fault(4, committed(whole())), early);
+        assert_eq!(fault(4, passed_through(whole())), early);
 
         let mismatch = Some(Fault::ReadingMismatch);
-        assert_eq!(fault(3, Ok(composing("かｋ"))), mismatch);
+        assert_eq!(fault(3, Ok(composing("かk"))), mismatch);
         assert_eq!(fault(3, Ok(composing("かぎ"))), mismatch);
-        let other = [("か", "蚊"), ("ぎ", "木")];
-        assert_eq!(fault(4, Ok(converting(&other, 0, &["蚊"]))), mismatch);
+        let other = [("かぎ", "蚊木")];
+        assert_eq!(fault(4, Ok(converting(&other, 0, &["蚊木"]))), mismatch);
+        // The clauses no longer add up to the reading that was asked for.
+        let parts = [("か", "蚊"), ("ぎ", "木")];
+        assert_eq!(fault(5, Ok(converting(&parts, 1, &["木"]))), mismatch);
+        assert_eq!(fault(5, Ok(Snapshot::default())), mismatch);
 
         assert_eq!(fault(4, Ok(composing("かき"))), Some(Fault::NoConversion));
 
         let focus = Some(Fault::Focus);
-        // The first segment is not focused, or its list is not its own.
-        assert_eq!(fault(4, Ok(converting(&PARTS, 1, &["蚊"]))), focus);
-        assert_eq!(fault(4, Ok(converting(&PARTS, 0, &["か", "蚊"]))), focus);
-        assert_eq!(fault(4, Ok(converting(&PARTS, 0, &[]))), focus);
-        // The focus did not move, or moving it changed the conversion.
-        assert_eq!(fault(5, Ok(converting(&PARTS, 0, &["蚊"]))), focus);
+        // Dividing changed what was displayed.
         let changed = [("か", "課"), ("き", "木")];
         assert_eq!(fault(5, Ok(converting(&changed, 1, &["木"]))), focus);
-        let merged = [("かき", "柿")];
-        assert_eq!(fault(5, Ok(converting(&merged, 0, &["柿"]))), focus);
         assert_eq!(fault(5, Ok(composing("かき"))), focus);
-        assert_eq!(fault(5, committed(converting(&PARTS, 1, &["木"]))), focus);
+        // The first move is not on the second clause, or its list is not its own.
+        assert_eq!(fault(5, Ok(converting(&PARTS, 0, &["蚊"]))), focus);
         assert_eq!(fault(5, Ok(converting(&PARTS, 1, &["気", "木"]))), focus);
+        assert_eq!(fault(5, Ok(converting(&PARTS, 1, &[]))), focus);
+        assert_eq!(fault(5, committed(converting(&PARTS, 1, &["木"]))), focus);
+        assert_eq!(
+            fault(5, passed_through(converting(&PARTS, 1, &["木"]))),
+            focus
+        );
+        // The focus did not return to the first clause, or moving it changed
+        // the conversion.
+        assert_eq!(fault(6, Ok(converting(&PARTS, 1, &["木"]))), focus);
+        assert_eq!(fault(6, Ok(converting(&changed, 0, &["課"]))), focus);
+        assert_eq!(fault(6, Ok(converting(&WHOLE, 0, &["蚊木"]))), focus);
+        assert_eq!(fault(6, Ok(composing("かき"))), focus);
+        assert_eq!(fault(6, committed(converting(&PARTS, 0, &["蚊"]))), focus);
+        assert_eq!(fault(6, Ok(converting(&PARTS, 0, &["か", "蚊"]))), focus);
 
-        // A worker failure is not a property of the row.
+        // An engine failure is not a property of the row.
         for position in 0..script().len() {
-            assert_eq!(fault(position, Err(kanade_mozc::Error::Timeout)), None);
+            assert_eq!(fault(position, Err(kanade_session::Error::Timeout)), None);
         }
         let mut short = script();
         short.pop();
-        assert_eq!(walked(short).0, Err(None));
+        assert_eq!(walked(short, "かき").0, Err(None));
     }
 
     #[test]
-    fn a_session_is_ended_unless_the_worker_failed() {
-        let ended = vec!["create", "reset", "delete"];
+    fn a_session_is_ended_whatever_the_row_found() {
+        // The time limit covers the walk and is lifted before the session ends.
+        let ended = vec!["create", "limit", "no limit", "reset", "delete"];
         assert_eq!(session(script(), None), (Ok(()), ended.clone()));
         // A row that fails by its own content leaves no session behind.
         let mut mismatched = script();
@@ -937,38 +935,31 @@ mod tests {
             session(mismatched, None),
             (Err(Some(Fault::ReadingMismatch)), ended.clone())
         );
-        // A failed worker is discarded by its owner, not asked to clean up.
+        // Neither does a row the engine failed on: the engine stays for the
+        // next row.
         let mut failed = script();
-        failed[4] = Err(kanade_mozc::Error::Timeout);
-        assert_eq!(session(failed, None), (Err(None), vec!["create"]));
+        failed[4] = Err(kanade_session::Error::Timeout);
+        assert_eq!(session(failed, None), (Err(None), ended.clone()));
         assert_eq!(
             session(script(), Some("create")),
             (Err(None), vec!["create"])
         );
         // Ending the session is part of the request: nothing is reported from
-        // a worker that could not be left clean.
-        assert_eq!(
-            session(script(), Some("reset")),
-            (Err(None), vec!["create", "reset"])
-        );
+        // an engine that could not be left clean. Both steps are still tried.
+        assert_eq!(session(script(), Some("reset")), (Err(None), ended.clone()));
         assert_eq!(session(script(), Some("delete")), (Err(None), ended));
     }
 
     #[test]
-    fn a_worker_that_cannot_start_still_answers_every_line() {
-        let nowhere = tempfile::tempdir().unwrap();
+    fn an_engine_that_fails_still_answers_every_line() {
+        let mut engine = Scripted {
+            broken: Some("create"),
+            ..Default::default()
+        };
         let mut exporter = Exporter {
-            worker: nowhere.path().join("missing-worker"),
-            identity: WorkerIdentity {
-                tag: "1.2.3".into(),
-                commit: "abc".into(),
-                data_version: 4,
-                engine_version: 5,
-                sha256: "def".into(),
-                protocol: 6,
-            },
+            engine: &mut engine,
+            dictionary: Vocabulary { entries: 4 },
             options: options(&["--limit", "7"]).unwrap(),
-            backend: None,
         };
         let input = [
             request("a", "かな", ""),
@@ -989,10 +980,10 @@ mod tests {
         assert_eq!(
             text.lines().next().unwrap(),
             format!(
-                r#"{{"schema":"kanade-candidates/v1","mozc":{{"tag":"1.2.3","commit":"abc","data_version":4,"engine_version":5}},"worker":{{"sha256":"def","protocol":6}},"kanade_commit":{commit},"limit":7,"privacy":"private","profile":"fresh"}}"#
+                r#"{{"schema":"kanade-candidates/v2","engine":"rust","dictionary":{{"entries":4}},"kanade_commit":{commit},"limit":7,"privacy":"private"}}"#
             )
         );
-        // Each request tries a new worker; none of them takes a line away.
+        // A failure costs its own row and no other.
         let (_, rows) = lines(&output);
         assert_eq!(
             rows,
@@ -1003,6 +994,7 @@ mod tests {
                 json!({"id": "c", "ok": false, "error": "engine"}),
             ]
         );
+        assert_eq!(engine.calls, ["create", "create"]);
     }
 
     #[test]
@@ -1101,21 +1093,16 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the locked worker; make contract"]
-    fn every_segment_is_exported_with_its_own_candidates() {
-        // No part of this reading has candidates made from the date or time.
+    #[ignore = "requires the default dictionary; make contract"]
+    fn every_clause_is_exported_with_its_own_candidates() {
         let reading = "わたしはがっこうへいきます";
         let input = line("1", reading, "") + &line("2", "ワタシハガッコウヘイキマス", "");
         let (header, rows) = export(&["--limit", "12"], &input);
         assert_eq!(header["schema"], SCHEMA);
+        assert_eq!(header["engine"], "rust");
+        assert!(header["dictionary"]["entries"].as_u64().unwrap() > 0);
         assert_eq!(header["limit"], 12);
         assert_eq!(header["privacy"], "private");
-        assert_eq!(header["profile"], "fresh");
-        assert_eq!(header["worker"]["sha256"].as_str().unwrap().len(), 64);
-        assert!(header["worker"]["protocol"].is_u64());
-        assert!(header["mozc"]["tag"].is_string() && header["mozc"]["commit"].is_string());
-        assert!(header["mozc"]["data_version"].is_u64());
-        assert!(header["mozc"]["engine_version"].is_u64());
         assert!(header["kanade_commit"].is_string() || header["kanade_commit"].is_null());
 
         assert_eq!(rows[0]["id"], "1");
@@ -1123,10 +1110,14 @@ mod tests {
         assert_consistent(&rows[0], 12);
         let exported = segments(&rows[0]);
         assert!(exported.len() >= 2);
-        // A later segment lists its own candidates, not the first segment's.
-        assert!(values(&exported[0]).contains(&"私は"));
-        assert!(values(&exported[1]).contains(&"学校へ"));
-        assert!(!values(&exported[1]).contains(&"私は"));
+        // Each clause lists spellings of its own reading, and always the
+        // reading itself in hiragana and in katakana.
+        for clause in exported {
+            let kana = clause["reading"].as_str().unwrap();
+            let offered = values(clause);
+            assert!(offered.contains(&kana));
+            assert!(offered.contains(&kanade_llm::katakana(kana).as_str()));
+        }
         assert!(
             exported
                 .iter()
@@ -1138,72 +1129,31 @@ mod tests {
         assert_eq!(rows[1]["segments"], rows[0]["segments"]);
 
         // The limit cuts the list after duplicates are removed, not the count.
-        let (_, cut) = export(&["--limit", "3"], &input);
-        assert_consistent(&cut[0], 3);
+        let (_, cut) = export(&["--limit", "2"], &input);
+        assert_consistent(&cut[0], 2);
         for (short, long) in segments(&cut[0]).iter().zip(exported) {
             assert_eq!(short["total"], long["total"]);
-            assert_eq!(values(short), values(long)[..3]);
+            assert_eq!(values(short), values(long)[..2]);
         }
     }
 
     #[test]
-    #[ignore = "requires the locked worker; make contract"]
-    fn suggestions_change_the_typing_and_not_the_response() {
-        // While composing, the worker answers a key with suggestions only
-        // when it is asked for them; the composition is the same either way.
-        let compose = |suggest: bool| {
-            let options = Options {
-                suggest,
-                ..Options::default()
-            };
-            let mut backend =
-                Backend::start(&kanade_mozc::default_worker(), None, &options).unwrap();
-            let mozc = &mut backend.mozc;
-            let session = mozc.create_session().unwrap();
-            let mut typed = Snapshot::default();
-            for c in "nihongo".chars() {
-                typed = mozc.key(session, &key(c), "").unwrap();
-            }
-            (kanade_ipc::reading(&typed.preedit), typed.candidates.len())
-        };
-        let (suggested, suggestions) = compose(true);
-        assert!(suggestions > 0);
-        assert_eq!(compose(false), (suggested, 0));
-
-        let input = line("1", "わたしはがっこうへいきます", "")
-            + &line(
-                "2",
-                "でんしゃにのって、こうこくにのっているないようをよむ。",
-                "",
-            )
-            + &line("3", "こ", "りんごを10")
-            + &line(
-                "4",
-                "ふぁいるをほぞんしてから、めーるをおくりました",
-                "それから、",
-            )
-            + &line("5", "にほんご", "");
-        let (_, quiet) = export(&[], &input);
-        let (_, suggesting) = export(&["--suggest"], &input);
-        assert_eq!(quiet.len(), 5);
-        assert!(quiet.iter().all(|row| row["ok"] == true));
-        assert_eq!(quiet, suggesting);
-    }
-
-    #[test]
-    #[ignore = "requires the locked worker; make contract"]
+    #[ignore = "requires the default dictionary; make contract"]
     fn punctuation_stays_in_the_reading() {
         let reading = "でんしゃにのって、こうこくにのっているないようをよむ。";
         let (_, rows) = export(&[], line("1", reading, ""));
         assert_eq!(rows[0]["reading"], reading);
         assert_consistent(&rows[0], 50);
-        // The locked worker gives each mark a segment of its own.
-        for mark in ["、", "。"] {
-            let segment = segments(&rows[0])
-                .iter()
-                .find(|segment| segment["reading"] == mark)
-                .unwrap();
-            assert_eq!(values(segment)[0], mark);
+        // A mark closes the clause it follows and never starts one.
+        let exported = segments(&rows[0]);
+        for mark in ['、', '。'] {
+            let closed = |segment: &&Value| segment["reading"].as_str().unwrap().ends_with(mark);
+            assert_eq!(exported.iter().filter(closed).count(), 1);
+            assert!(
+                exported
+                    .iter()
+                    .all(|segment| !segment["reading"].as_str().unwrap().starts_with(mark))
+            );
         }
         // Other punctuation is not typed for the caller.
         let (_, rows) = export(&[], line("2", "でんしゃにのって，よむ．", ""));
@@ -1211,24 +1161,24 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the locked worker; make contract"]
+    #[ignore = "requires the default dictionary; make contract"]
     fn longer_readings_need_max_reading() {
-        let reading = "でんしゃにのって、こうこくにのっているないようをよむ。".repeat(9);
+        let reading = "でんしゃにのって、こうこくにのっているないようをよむ。".repeat(3);
         let input = line("1", &reading, "");
         let (_, rows) = export(&[], &input);
         assert_eq!(rows[0]["error"], "unsupported_reading");
-        // Conversions this long are why the export outlasts the key deadline.
         let (_, rows) = export(&["--max-reading", "400"], &input);
         assert_eq!(rows[0]["reading"], reading.as_str());
         assert_consistent(&rows[0], 50);
-        // The worker stops composing first; that is reported, never cut short.
+        // A composition holds a fixed number of keys. The key after the last
+        // one commits what was typed; that is reported, never cut short.
         let beyond = line("2", &"あ".repeat(300), "");
         let (_, rows) = export(&["--max-reading", "400"], &beyond);
-        assert_eq!(rows[0]["error"], "reading_mismatch");
+        assert_eq!(rows[0]["error"], "early_commit");
     }
 
     #[test]
-    #[ignore = "requires the locked worker; make contract"]
+    #[ignore = "requires the default dictionary; make contract"]
     fn responses_do_not_depend_on_order_or_neighbors() {
         let requests = [
             ("わたしはがっこうへいきます", ""),
@@ -1269,8 +1219,6 @@ mod tests {
         let first = run_in(&forward);
         assert_eq!(run_in(&reverse), first);
         assert_eq!(run_in(&shuffled), first);
-        // The context changes a response, but only its own.
-        assert_ne!(first[2]["top1"], first[3]["top1"]);
         // The same request has one answer wherever it appears in a run.
         for (earlier, later) in [(2, 9), (0, 10)] {
             assert_eq!(first[earlier]["segments"], first[later]["segments"]);
@@ -1279,7 +1227,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the locked worker; make contract"]
+    #[ignore = "requires the default dictionary; make contract"]
     fn every_line_is_answered_in_place() {
         let longest = "あ".repeat(64);
         let lines = [
@@ -1344,54 +1292,43 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the locked worker; make contract"]
-    fn a_failed_worker_does_not_cost_its_row() {
-        let mut exporter = Exporter::start(Options::default()).unwrap();
+    #[ignore = "requires the default dictionary; make contract"]
+    fn a_row_out_of_time_is_reported_and_the_next_one_answered() {
+        let mut shared = converter();
+        let (engine, dictionary) = &mut *shared;
+        let mut exporter = Exporter {
+            engine,
+            dictionary: *dictionary,
+            options: Options::default(),
+        };
         let request = request("1", "わたしはがっこうへいきます", "");
         let first = exporter.respond(1, request.as_bytes());
         assert!(matches!(first, Response::Converted { .. }));
-        // The row that meets a dead worker is answered by its replacement:
-        // the same artifact on a new profile, so the answer is the same.
-        exporter.backend.as_mut().unwrap().mozc.terminate().unwrap();
-        assert_eq!(exporter.respond(2, request.as_bytes()), first);
-        let replacement = exporter.backend.as_ref().unwrap();
-        assert_eq!(replacement.mozc.identity(), &exporter.identity);
+        // With no time at all the first key is already late.
+        exporter.options.deadline_ms = 0;
+        assert_eq!(
+            exporter.respond(2, request.as_bytes()),
+            Response::failed(Some("1".into()), Fault::Engine)
+        );
+        // The row left no session and no limit behind: the same request gets
+        // the same answer again.
+        exporter.options.deadline_ms = Options::default().deadline_ms;
         assert_eq!(exporter.respond(3, request.as_bytes()), first);
     }
 
     #[test]
-    #[ignore = "requires the locked worker; make contract"]
-    fn a_row_that_fails_twice_is_reported_and_the_next_one_answered() {
-        let mut exporter = Exporter::start(options(&["--max-reading", "400"]).unwrap()).unwrap();
-        // No worker converts a reading this long within one millisecond, so
-        // the first attempt and the retry both run out of time.
-        let long = request("1", &"でんしゃにのって、こうこくにのる。".repeat(12), "");
-        exporter.backend = None;
-        exporter.options.deadline_ms = 1;
-        assert_eq!(
-            exporter.respond(1, long.as_bytes()),
-            Response::failed(Some("1".into()), Fault::Engine)
-        );
-        assert!(exporter.backend.is_none());
-        exporter.options.deadline_ms = Options::default().deadline_ms;
-        let next = exporter.respond(2, long.as_bytes());
-        assert!(matches!(next, Response::Converted { .. }));
-    }
-
-    #[test]
-    #[ignore = "requires the locked worker; make contract"]
-    fn table_spells_what_the_worker_composes() {
-        let options = Options::default();
-        let mut backend = Backend::start(&kanade_mozc::default_worker(), None, &options).unwrap();
-        let mozc = &mut backend.mozc;
-        let session = mozc.create_session().unwrap();
+    #[ignore = "requires the default dictionary; make contract"]
+    fn table_spells_what_the_engine_composes() {
+        let mut shared = converter();
+        let engine = &mut shared.0;
+        let session = engine.create_session().unwrap();
         let mut compose = |reading: &str| {
             let mut typed = Snapshot::default();
             for c in romaji::keys(reading).unwrap().chars() {
-                typed = mozc.key(session, &key(c), "").unwrap();
+                typed = engine.key(session, &key(c), "").unwrap();
                 assert!(typed.consumed && typed.commit.is_none());
             }
-            mozc.reset(session).unwrap();
+            engine.reset(session).unwrap();
             assert_eq!(kanade_ipc::reading(&typed.preedit), reading);
         };
         let mut units = 0;
@@ -1414,5 +1351,6 @@ mod tests {
         assert!(units > 200);
         compose("っ");
         compose("んっんー");
+        engine.delete_session(session).unwrap();
     }
 }

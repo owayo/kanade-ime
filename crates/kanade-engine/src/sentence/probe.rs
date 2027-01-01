@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 //! Explore candidate boundaries without borrowing the live input process or its profile.
 use super::{Alternatives, Fixed, Pending, Scan, Scoring, alternatives};
+use crate::rust_backend::RustBackend;
+use kanade_converter::Dictionary;
 use kanade_ipc::{Preedit, Privacy, RefinementOutcome, WORKER_KEY_TIMEOUT, diagnostics};
 use kanade_llm::{Rerank, limits, profile::Preview};
-use kanade_mozc::{ConversionEngine, Mozc};
+use kanade_session::ConversionEngine;
 use std::{
-    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, Weak,
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
@@ -16,7 +17,6 @@ use std::{
 
 // Match the inference service's ten-minute grace period between bursts of input.
 const IDLE: Duration = Duration::from_secs(600);
-const RETRY_DELAY: Duration = Duration::from_secs(1);
 const CLEANUP_TIMEOUT: Duration = Duration::from_millis(100);
 
 type Answer = Result<Option<Alternatives>, RefinementOutcome>;
@@ -134,28 +134,25 @@ impl Request {
 }
 
 pub(crate) struct Worker {
-    binary: PathBuf,
-    /// Where the profile of a search is created; the system's directory for
-    /// temporary files when none is named.
-    scratch: Option<PathBuf>,
+    dictionary: Arc<Dictionary>,
     jobs: Option<Arc<Queue>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Worker {
-    pub(crate) fn new(binary: &Path) -> Self {
+    pub(crate) fn new(dictionary: Arc<Dictionary>) -> Self {
         Self {
-            binary: binary.to_owned(),
-            scratch: None,
+            dictionary,
             jobs: None,
             thread: None,
         }
     }
 
-    /// Creates the profiles of later searches under `directory`.
-    pub(crate) fn keep_profiles_in(&mut self, directory: PathBuf) {
-        self.stop();
-        self.scratch = Some(directory);
+    #[cfg(test)]
+    fn fixture() -> Self {
+        Self::new(Arc::new(
+            Dictionary::parse("1\n0\n", &["あ\t0\t0\t1\t亜\n"]).unwrap(),
+        ))
     }
 
     pub(crate) fn stop(&mut self) {
@@ -178,11 +175,10 @@ impl Worker {
                 return;
             }
             let (tx, requests) = Requests::channel();
-            let binary = self.binary.clone();
-            let scratch = self.scratch.clone();
+            let dictionary = self.dictionary.clone();
             let Ok(thread) = std::thread::Builder::new()
                 .name(diagnostics::Thread::SENTENCE_SEARCH.into())
-                .spawn(move || run(&binary, scratch.as_deref(), requests, IDLE))
+                .spawn(move || run(dictionary, requests, IDLE))
             else {
                 return;
             };
@@ -239,21 +235,6 @@ impl Worker {
             }
         }
     }
-}
-
-/// Starts a search worker on a profile of its own, which is removed when
-/// the worker is let go. A process that is ended from outside removes
-/// nothing, so the profile is created where its owner looks for leftovers.
-fn open(binary: &Path, scratch: Option<&Path>) -> kanade_mozc::Result<(Mozc, tempfile::TempDir)> {
-    let profile = match scratch {
-        Some(directory) => {
-            std::fs::create_dir_all(directory)?;
-            tempfile::tempdir_in(directory)?
-        }
-        None => tempfile::tempdir()?,
-    };
-    let mozc = Mozc::start_probe(binary, profile.path())?;
-    Ok((mozc, profile))
 }
 
 // A single wakeup covers both activity and work. A preparation signal never
@@ -389,33 +370,19 @@ impl Requests {
     }
 }
 
-fn run(binary: &Path, scratch: Option<&Path>, requests: Requests, idle: Duration) {
-    let mut process = None;
-    let mut retry_at = Instant::now();
-    while let Some(request) = requests.next_with_start(&mut process, idle, || {
-        if Instant::now() < retry_at {
-            return None;
-        }
-        let process = open(binary, scratch).ok();
-        if process.is_none() {
-            diagnostics::record(diagnostics::Event::ProbeCallFailed);
-            retry_at = Instant::now() + RETRY_DELAY;
-        }
-        process
+/// Only immutable system data is shared. Compositions and private vocabulary never cross over.
+fn run(dictionary: Arc<Dictionary>, requests: Requests, idle: Duration) {
+    let mut backend = None;
+    while let Some(request) = requests.next_with_start(&mut backend, idle, || {
+        let mut backend = RustBackend::shared(dictionary.clone());
+        backend.use_sentence_search(true);
+        Some(backend)
     }) {
-        let Some((backend, _profile)) = &mut process else {
-            let _ = request
-                .reply
-                .try_send(Scan::Finished(None, RefinementOutcome::Unavailable));
-            continue;
-        };
         if requests.stopped() {
             break;
         }
-        requests.explore(&request, backend);
-        if !backend.healthy() {
-            process = None;
-            retry_at = Instant::now() + RETRY_DELAY;
+        if let Some(backend) = &mut backend {
+            requests.explore(&request, backend);
         }
     }
 }
@@ -428,35 +395,7 @@ mod tests {
     use super::super::{TEST_POLICY, search};
     use super::*;
     use kanade_ipc::{self as ipc, Key, Segment, SpecialKey};
-    use kanade_mozc::{FocusCandidate, Result, SessionId, Snapshot};
-
-    fn entries(directory: &Path) -> usize {
-        std::fs::read_dir(directory).map_or(0, Iterator::count)
-    }
-    #[test]
-    fn a_profile_is_created_where_it_is_told_and_removed_with_its_worker() {
-        let temp = tempfile::tempdir().unwrap();
-        let scratch = temp.path().join("probe");
-        // A worker that cannot be started leaves nothing behind.
-        let absent = temp.path().join("absent-worker");
-        assert!(open(&absent, Some(&scratch)).is_err());
-        assert!(scratch.is_dir());
-        assert_eq!(entries(&scratch), 0);
-    }
-    #[test]
-    #[ignore = "requires the locked Mozc worker"]
-    fn the_profile_of_a_search_is_kept_under_the_named_directory() {
-        let temp = tempfile::tempdir().unwrap();
-        let scratch = temp.path().join("probe");
-        let (mozc, profile) = open(&kanade_mozc::default_worker(), Some(&scratch)).unwrap();
-        assert!(profile.path().starts_with(&scratch));
-        assert_eq!(entries(&scratch), 1);
-        // Let go in this order, as the search thread does: the worker
-        // first, then the profile it held open.
-        drop(mozc);
-        drop(profile);
-        assert_eq!(entries(&scratch), 0);
-    }
+    use kanade_session::{FocusCandidate, Result, SessionId, Snapshot};
 
     const WAIT: Duration = Duration::from_secs(10);
 
@@ -501,7 +440,7 @@ mod tests {
     #[test]
     fn a_preparation_signal_uses_no_request_slot_or_conversion_deadline() {
         let (tx, requests) = Requests::channel();
-        let mut worker = Worker::new(Path::new("unused"));
+        let mut worker = Worker::fixture();
         worker.jobs = Some(tx);
         worker.note_input();
         worker.note_input();
@@ -523,7 +462,7 @@ mod tests {
     #[test]
     fn a_preparation_signal_survives_a_full_queue_without_replacing_the_search() {
         let (tx, requests) = Requests::channel();
-        let mut worker = Worker::new(Path::new("unused"));
+        let mut worker = Worker::fixture();
         worker.jobs = Some(tx);
         for before in [true, false] {
             if before {
@@ -547,7 +486,7 @@ mod tests {
     #[test]
     fn a_live_request_keeps_its_slot_but_an_expired_one_can_be_replaced() {
         let (tx, requests) = Requests::channel();
-        let mut worker = Worker::new(Path::new("unused"));
+        let mut worker = Worker::fixture();
         worker.jobs = Some(tx);
         let expired = submit(&mut worker, Instant::now());
         let latest = submit(&mut worker, Instant::now() + WAIT);
@@ -593,31 +532,8 @@ mod tests {
     }
 
     #[test]
-    fn losing_the_receiver_with_a_request_waiting_does_not_strand_the_next_search() {
-        let temp = tempfile::tempdir().unwrap();
-        let scratch = temp.path().join("probe");
-        let mut worker = Worker::new(&temp.path().join("absent-worker"));
-        worker.keep_profiles_in(scratch.clone());
-        // The waiting conversion has been abandoned, so replacing the slot
-        // alone would succeed even though nobody will take it.
-        drop(lose_receiver(&mut worker));
-        let next = submit(&mut worker, Instant::now() + WAIT);
-        assert!(matches!(
-            next.result.recv_timeout(WAIT),
-            Ok(Scan::Finished(None, RefinementOutcome::Unavailable))
-        ));
-        // The replacement thread tried to start its worker.
-        assert!(scratch.is_dir());
-        worker.stop();
-        worker.thread.take().unwrap().join().unwrap();
-    }
-
-    #[test]
-    #[ignore = "requires the locked Mozc worker"]
     fn a_replacement_answers_even_when_the_lost_receiver_had_a_live_request() {
-        let scratch = tempfile::tempdir().unwrap();
-        let mut worker = Worker::new(&kanade_mozc::default_worker());
-        worker.keep_profiles_in(scratch.path().to_owned());
+        let mut worker = Worker::fixture();
         let queued = lose_receiver(&mut worker);
         let next = submit(&mut worker, Instant::now() + WAIT);
         assert!(matches!(
@@ -633,7 +549,6 @@ mod tests {
         ));
         worker.stop();
         worker.thread.take().unwrap().join().unwrap();
-        assert_eq!(entries(scratch.path()), 0);
     }
 
     #[derive(Default)]
@@ -752,7 +667,7 @@ mod tests {
     #[test]
     fn a_reply_at_the_search_deadline_leaves_time_only_to_delete_the_session() {
         let (tx, requests) = Requests::channel();
-        let mut worker = Worker::new(Path::new("unused"));
+        let mut worker = Worker::fixture();
         worker.jobs = Some(tx);
         let ticket = submit(&mut worker, Instant::now() + WAIT);
         let mut request = requests.next(&mut Some(()), IDLE).unwrap();
@@ -798,7 +713,7 @@ mod tests {
         // Hold restore, conversion and the first segment move in turn.
         for (pause_at, key) in [(1, None), (2, Some(typing)), (3, Some(space))] {
             let (tx, requests) = Requests::channel();
-            let mut worker = Worker::new(Path::new("unused"));
+            let mut worker = Worker::fixture();
             worker.jobs = Some(tx);
             let mut live = crate::Engine::new(Script::default(), None);
             let id = live.open(&ipc::Hello::for_input()).unwrap().connection;
@@ -876,7 +791,7 @@ mod tests {
     #[test]
     fn dropping_a_ticket_during_a_fragment_skips_the_remaining_calls_and_the_other_half() {
         let (tx, requests) = Requests::channel();
-        let mut worker = Worker::new(Path::new("unused"));
+        let mut worker = Worker::fixture();
         worker.jobs = Some(tx);
         let mut probe = Script::default();
         let displayed = probe.snapshot().preedit;
@@ -944,13 +859,11 @@ mod tests {
             }
         }
         let (tx, requests) = Requests::channel();
-        let mut worker = Worker::new(Path::new("unused"));
+        let mut worker = Worker::fixture();
         worker.jobs = Some(tx);
         let (closing, started) = mpsc::sync_channel(1);
         let (resume, gate) = mpsc::sync_channel(1);
-        let scratch = tempfile::tempdir().unwrap();
-        let profile = tempfile::tempdir_in(scratch.path()).unwrap();
-        let mut process = Some((Child(closing, gate), profile));
+        let mut process = Some(Child(closing, gate));
         // A queued request can reuse the existing process. Its execution
         // does not run an idle timer on another thread.
         let _active = submit(&mut worker, Instant::now() + WAIT);
@@ -964,7 +877,6 @@ mod tests {
                 .send(Scan::Finished(None, RefinementOutcome::Unspecified));
         });
         started.recv_timeout(WAIT).unwrap();
-        assert_eq!(entries(scratch.path()), 1);
         let ticket = submit(&mut worker, Instant::now() + WAIT);
         resume.send(()).unwrap();
         assert!(matches!(
@@ -972,13 +884,12 @@ mod tests {
             Ok(Scan::Finished(None, RefinementOutcome::Unspecified))
         ));
         thread.join().unwrap();
-        assert_eq!(entries(scratch.path()), 0);
     }
 
     #[test]
     fn stopping_with_a_queued_request_does_not_start_a_probe() {
         let (tx, requests) = Requests::channel();
-        let mut worker = Worker::new(Path::new("unused"));
+        let mut worker = Worker::fixture();
         worker.jobs = Some(tx);
         let queued = submit(&mut worker, Instant::now() + WAIT);
         worker.stop();
@@ -990,116 +901,17 @@ mod tests {
     }
 
     #[test]
-    fn an_expired_request_does_not_start_a_probe_and_a_failed_start_leaves_no_profile() {
-        let temp = tempfile::tempdir().unwrap();
-        let scratch = temp.path().join("probe");
-        let mut worker = Worker::new(&temp.path().join("absent-worker"));
-        worker.keep_profiles_in(scratch.clone());
-        let expired = submit(&mut worker, Instant::now());
-        assert!(matches!(
-            expired.result.recv_timeout(WAIT),
-            Ok(Scan::Finished(None, RefinementOutcome::TimedOut))
-        ));
-        assert!(!scratch.exists());
-        let next = submit(&mut worker, Instant::now() + WAIT);
-        assert!(matches!(
-            next.result.recv_timeout(WAIT),
-            Ok(Scan::Finished(None, RefinementOutcome::Unavailable))
-        ));
-        assert!(scratch.is_dir());
-        assert_eq!(entries(&scratch), 0);
-        worker.stop();
-    }
-
-    #[test]
-    #[ignore = "requires the locked Mozc worker"]
-    fn idle_and_disabling_ai_release_only_the_search_worker() {
-        let temp = tempfile::tempdir().unwrap();
-        let scratch = temp.path().join("probe");
-        let live = tempfile::tempdir_in(temp.path()).unwrap();
-        let binary = kanade_mozc::default_worker();
-        let mut engine = crate::Engine::new(Mozc::start(&binary, live.path()).unwrap(), None);
-        engine.configure(crate::config::Config {
-            llm: true,
-            ..Default::default()
-        });
-        let worker = engine.probe.as_mut().unwrap();
+    fn expired_requests_do_not_start_a_conversion() {
         let (tx, requests) = Requests::channel();
+        let mut worker = Worker::fixture();
         worker.jobs = Some(tx);
-        let root = scratch.clone();
-        let thread = std::thread::spawn(move || {
-            run(&binary, Some(&root), requests, Duration::from_secs(1));
-        });
-        // A single segment needs preceding text to be eligible for scoring.
-        let preedit = Preedit {
-            segments: vec![Segment {
-                reading: "こうえん".into(),
-                value: "公園".into(),
-                focused: true,
-                value_utf16: 2,
-            }],
-            cursor_utf16: 2,
-        };
-        let search = |worker: &mut Worker| {
-            let request = Pending {
-                context: "明日は市民ホールで".into(),
-                ..pending(Instant::now() + WAIT)
-            };
-            let ticket = worker
-                .submit(&preedit, &request, TEST_POLICY, model())
-                .unwrap();
-            assert!(matches!(
-                ticket.result.recv_timeout(WAIT),
-                Ok(Scan::Finished(Some(_), RefinementOutcome::Evaluated))
-            ));
-            std::fs::read_dir(&scratch)
-                .unwrap()
-                .next()
-                .unwrap()
-                .unwrap()
-                .path()
-        };
-        // Typing alone, without any search, must release the temporary profile too.
-        worker.note_input();
-        let limit = Instant::now() + WAIT;
-        while entries(&scratch) == 0 && Instant::now() < limit {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(entries(&scratch), 1);
-        while entries(&scratch) != 0 && Instant::now() < limit {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(entries(&scratch), 0);
-        assert!(engine.backend.running().unwrap());
-        let first = search(worker);
-        assert!(search(worker) == first);
-        let limit = Instant::now() + WAIT;
-        while first.exists() && Instant::now() < limit {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(entries(&scratch), 0);
-        assert!(engine.backend.running().unwrap());
-
-        // An unusable scratch directory blocks a restart; it must not
-        // redirect the search to another profile or end the live process.
-        std::fs::remove_dir(&scratch).unwrap();
-        std::fs::write(&scratch, []).unwrap();
-        let failed = submit(worker, Instant::now() + WAIT);
-        assert!(matches!(
-            failed.result.recv_timeout(WAIT),
-            Ok(Scan::Finished(None, RefinementOutcome::Unavailable))
-        ));
-        assert!(engine.backend.running().unwrap());
-        std::fs::remove_file(&scratch).unwrap();
-        std::thread::sleep(RETRY_DELAY);
-        assert!(search(worker) != first);
-
-        engine.configure(crate::config::Config {
-            llm: false,
-            ..Default::default()
-        });
-        thread.join().unwrap();
-        assert_eq!(entries(&scratch), 0);
-        assert!(engine.backend.running().unwrap());
+        let expired = submit(&mut worker, Instant::now() - Duration::from_millis(1));
+        worker.stop();
+        assert!(
+            requests
+                .next_with_start(&mut None::<()>, IDLE, || panic!("expired"))
+                .is_none()
+        );
+        drop(expired);
     }
 }

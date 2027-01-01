@@ -14,7 +14,7 @@ struct Server {
 }
 
 #[test]
-#[ignore = "requires the locked worker and a debug engine; mise run contract"]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
 fn learning_exclusions_migrate_and_round_trip_without_accepting_legacy_edits() {
     let temp = tempfile::Builder::new()
         .prefix("kanade-")
@@ -71,7 +71,7 @@ fn learning_exclusions_migrate_and_round_trip_without_accepting_legacy_edits() {
 }
 
 #[test]
-#[ignore = "requires the locked worker and a debug engine; mise run contract"]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
 fn unreadable_files_keep_features_off_stay_unwritten_and_settings_are_read_again() {
     let temp = tempfile::Builder::new()
         .prefix("kanade-")
@@ -154,7 +154,6 @@ impl Server {
         let child = Command::new(env!("CARGO_BIN_EXE_kanade-engine"))
             .env("TMPDIR", temp.path())
             .env("KANADE_DATA_DIR", temp.path().join("data"))
-            .env("KANADE_MOZC_WORKER", kanade_mozc::default_worker())
             .env("KANADE_ALLOW_UNSIGNED", "1")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -261,7 +260,7 @@ impl Drop for Server {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn project_management_rejects_stale_edits_and_revokes_displayed_candidates() {
     for operation in [
         json!({"kind":"set_enabled","enabled":false}),
@@ -424,7 +423,7 @@ struct Input {
 }
 
 #[test]
-#[ignore = "requires the pinned analyzer and locked worker; set KANADE_ASTRO_SIGHT"]
+#[ignore = "requires the pinned analyzer and the pinned dictionary; set KANADE_ASTRO_SIGHT"]
 fn project_approval_and_rebuild_do_not_end_an_active_composition() {
     let temp = temp();
     let source = temp.path().join("source");
@@ -752,10 +751,10 @@ fn temp() -> tempfile::TempDir {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn editing_waits_for_document_ack_and_composition_and_supports_cancellation() {
     let server = Server::start(temp());
-    let original = kanade_mozc::dictionary::read(&server.profile(), 0).unwrap();
+    let original = kanade_session::dictionary::read(&server.profile(), 0).unwrap();
     assert_eq!(
         server
             .manage(manage::Action::DictionaryJobStatus, Value::Null, 0, 0)
@@ -769,7 +768,7 @@ fn editing_waits_for_document_ack_and_composition_and_supports_cancellation() {
     std::thread::sleep(Duration::from_millis(2250));
     assert_eq!(server.status(first)["state"], "waiting_for_idle");
     assert_eq!(
-        kanade_mozc::dictionary::read(&server.profile(), 0).unwrap(),
+        kanade_session::dictionary::read(&server.profile(), 0).unwrap(),
         original
     );
     input.ack();
@@ -782,7 +781,7 @@ fn editing_waits_for_document_ack_and_composition_and_supports_cancellation() {
     }
     server.wait(first, "cancelled");
     assert_eq!(
-        kanade_mozc::dictionary::read(&server.profile(), 0).unwrap(),
+        kanade_session::dictionary::read(&server.profile(), 0).unwrap(),
         original
     );
     let second = server.submit(fixture(&original.revision));
@@ -804,7 +803,7 @@ fn editing_waits_for_document_ack_and_composition_and_supports_cancellation() {
     assert_eq!(server.status(second)["state"], "waiting_for_idle");
     input.ack();
     let ready = server.wait(second, "ready");
-    let saved = kanade_mozc::dictionary::read(&server.profile(), 0).unwrap();
+    let saved = kanade_session::dictionary::read(&server.profile(), 0).unwrap();
     assert_eq!(saved.total, 1);
     assert_eq!(ready["saved_revision"], saved.revision);
     assert!(!serde_json::to_string(&ready).unwrap().contains("Fixture"));
@@ -815,14 +814,14 @@ fn editing_waits_for_document_ack_and_composition_and_supports_cancellation() {
     let stale = server.submit(fixture(&original.revision));
     assert_eq!(server.wait(stale, "failed")["reason"], "revision_conflict");
     assert_eq!(
-        kanade_mozc::dictionary::read(&server.profile(), 0).unwrap(),
+        kanade_session::dictionary::read(&server.profile(), 0).unwrap(),
         saved
     );
     drop(input);
     let removal = server.submit(json!({"operation":"delete","revision":saved.revision,"dictionary_index":0,"entry_index":0}));
     server.wait(removal, "ready");
     assert_eq!(
-        kanade_mozc::dictionary::read(&server.profile(), 0)
+        kanade_session::dictionary::read(&server.profile(), 0)
             .unwrap()
             .total,
         0
@@ -831,7 +830,7 @@ fn editing_waits_for_document_ack_and_composition_and_supports_cancellation() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn explicit_promotion_uses_only_the_selected_acknowledged_record() {
     use kanade_learn::{Correction, Evidence, Store};
     let temp = temp();
@@ -852,7 +851,7 @@ fn explicit_promotion_uses_only_the_selected_acknowledged_record() {
         .save(&temp.path().join("data/kanade/learning.json"))
         .unwrap();
     let server = Server::start(temp);
-    let revision = kanade_mozc::dictionary::read(&server.profile(), 0)
+    let revision = kanade_session::dictionary::read(&server.profile(), 0)
         .unwrap()
         .revision;
     assert!(
@@ -878,14 +877,14 @@ fn explicit_promotion_uses_only_the_selected_acknowledged_record() {
         .parse()
         .unwrap();
     server.wait(job, "ready");
-    let saved = kanade_mozc::dictionary::read(&server.profile(), 0).unwrap();
+    let saved = kanade_session::dictionary::read(&server.profile(), 0).unwrap();
     assert_eq!(saved.total, 1);
     assert_eq!(saved.entries[0].value, "KanadeDictionaryFixture");
     server
         .manage(manage::Action::ClearLearning, Value::Null, 0, 0)
         .unwrap();
     assert_eq!(
-        kanade_mozc::dictionary::read(&server.profile(), 0).unwrap(),
+        kanade_session::dictionary::read(&server.profile(), 0).unwrap(),
         saved
     );
     assert!(

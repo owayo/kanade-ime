@@ -6,12 +6,13 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+kanade-engine.workspace = true
 anyhow.workspace = true
 kanade-composer = { path = "../kanade-composer" }
 kanade-converter = { path = "../kanade-converter" }
 kanade-ipc.workspace = true
 kanade-llm = { path = "../kanade-llm" }
-kanade-mozc.workspace = true
+kanade-session.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

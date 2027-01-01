@@ -215,7 +215,7 @@ pub(super) fn paired(p: &mut Proposal, parts: &[Segment], lists: &[Vec<FocusCand
 
 fn fragment<C: ConversionEngine>(
     backend: &mut C,
-    probe: kanade_mozc::SessionId,
+    probe: kanade_session::SessionId,
     kana: &str,
     context: &str,
     check: &impl Fn() -> Option<()>,
@@ -253,7 +253,7 @@ fn fragment<C: ConversionEngine>(
 
 pub(super) fn resegment<C: ConversionEngine>(
     backend: &mut C,
-    probe: kanade_mozc::SessionId,
+    probe: kanade_session::SessionId,
     lattice: &Lattice,
     p: &mut Proposal,
     deadline: Instant,

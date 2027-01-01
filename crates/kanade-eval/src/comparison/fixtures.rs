@@ -1,4 +1,4 @@
-//! Inputs are read only from the pinned checkout. No exported text corpus.
+//! Inputs are read only from this repository's fixtures. No exported text corpus.
 use crate::{Case, romaji};
 use anyhow::{Result, ensure};
 use kanade_composer::Composer;
@@ -12,7 +12,8 @@ use std::{
 
 pub const BASE: &str = "eval/input-regression.jsonl";
 pub const CHALLENGE: &str = "eval/core-challenge.jsonl";
-pub const UPSTREAM: &str = "third_party/mozc/src/data/test/quality_regression_test";
+/// Two unchanged files of the pinned upstream quality regression tests.
+pub const UPSTREAM: &str = "eval/upstream";
 
 // IDs are positional. Bind the baseline to the ordered, decoded public cases
 // so reordering rows or editing accepted spellings cannot mask a regression.

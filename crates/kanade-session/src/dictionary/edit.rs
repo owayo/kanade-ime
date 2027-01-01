@@ -61,6 +61,7 @@ impl Edit {
 
 /// Holds the writer lock and an already-synced immutable replacement.
 pub struct Prepared {
+    personal: PersonalDictionary,
     target: PathBuf,
     staged: PathBuf,
     revision: String,
@@ -76,6 +77,12 @@ impl Drop for WriterLock {
     }
 }
 impl Prepared {
+    /// Exchange indexes after the rename. Drop the old one on the management thread.
+    pub fn exchange(&mut self, live: &mut PersonalDictionary) {
+        assert!(self.published);
+        std::mem::swap(&mut self.personal, live);
+    }
+
     pub fn revision(&self) -> &str {
         &self.revision
     }
@@ -166,6 +173,7 @@ pub fn prepare(profile: &Path, edit: Edit) -> Result<Prepared, Error> {
         }
     };
     let prepared = Prepared {
+        personal: PersonalDictionary::index(storage),
         target: profile.join("user_dictionary.db"),
         staged,
         revision: revision(&bytes),
@@ -208,7 +216,7 @@ fn text(value: &str, required: bool) -> Result<(), Error> {
 }
 // Mozc's UserDictionary::AddEntry applies NormalizeReading and then
 // NormalizeVoicedSoundMark. Only comparisons use this form, never storage.
-fn normalized_reading(reading: &str) -> impl Iterator<Item = char> {
+pub(super) fn normalized_reading(reading: &str) -> impl Iterator<Item = char> {
     // U+FF61..=U+FF9F, with the katakana-to-hiragana step folded in.
     const KANA: [char; 63] = [
         '。', '「', '」', '、', '・', 'を', 'ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ', 'ゃ', 'ゅ', 'ょ', 'っ',

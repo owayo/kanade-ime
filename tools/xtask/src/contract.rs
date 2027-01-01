@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
-//! Real Mozc contracts, selected independently of the host's cfg attributes.
+//! Engine contracts, selected independently of the host's cfg attributes.
 use anyhow::{Context, Result, ensure};
 use std::{fs, path::Path, process::Command};
 
-const MOZC: &[&str] = &["learning", "symbols"];
 const ENGINE: &[&str] = &[
     "continuous_input",
     "contracts",
@@ -18,7 +17,7 @@ const ENGINE: &[&str] = &[
 ];
 
 // These targets need an installed IME or an inference worker and model, or
-// contain only manual measurements. Never run them as ordinary Mozc contracts.
+// contain only manual measurements. Never run them as ordinary contracts.
 const OTHER_ENGINE_TESTS: &[&str] = &[
     "candidate_navigation",
     "installed_windows_model",
@@ -38,11 +37,7 @@ pub(super) fn run(root: &Path) -> Result<()> {
         "--",
         "contract",
     ]))?;
-    for (package, targets) in [
-        ("kanade-eval", &[][..]),
-        ("kanade-mozc", MOZC),
-        ("kanade-engine", ENGINE),
-    ] {
+    for (package, targets) in [("kanade-eval", &[][..]), ("kanade-engine", ENGINE)] {
         let mut cargo = Command::new("cargo");
         cargo
             .current_dir(root)
@@ -70,14 +65,13 @@ pub(super) fn run(root: &Path) -> Result<()> {
                 "project_approval_and_rebuild_do_not_end_an_active_composition",
             ]);
         }
-        super::run(&mut cargo).with_context(|| format!("{package} worker contracts"))?;
+        super::run(&mut cargo).with_context(|| format!("{package} contracts"))?;
     }
     Ok(())
 }
 
 pub(super) fn check(root: &Path) -> Result<()> {
-    // kanade-eval runs all targets. The other packages select integration tests by name.
-    check_targets(&root.join("crates/kanade-mozc/tests"), MOZC, &[])?;
+    // kanade-eval runs all targets. The engine selects integration tests by name.
     check_targets(
         &root.join("crates/kanade-engine/tests"),
         ENGINE,
@@ -118,7 +112,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_worker_test_target_is_registered_even_on_other_platforms() {
+    fn every_ignored_engine_test_is_registered_even_on_other_platforms() {
         check(&crate::root().unwrap()).unwrap();
     }
 
@@ -130,7 +124,7 @@ mod tests {
         check_targets(dir.path(), &[], &[]).unwrap();
         fs::write(
             &path,
-            "#![cfg(unix)]\n#[test]\n#[ignore = \"requires the locked worker\"]\nfn reconnect() {}",
+            "#![cfg(unix)]\n#[test]\n#[ignore = \"make contract\"]\nfn reconnect() {}",
         )
         .unwrap();
         let error = check_targets(dir.path(), &[], &[]).unwrap_err();

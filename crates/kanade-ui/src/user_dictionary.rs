@@ -1,7 +1,7 @@
 //! Explicit dictionary management. Drafts are memory-only and never retried.
 use anyhow::{Result, bail};
 use kanade_ipc::{Manage, manage::Action};
-pub use kanade_mozc::dictionary::{DictionaryInfo, Edit, Entry, NewEntry, Page};
+pub use kanade_session::dictionary::{DictionaryInfo, Edit, Entry, NewEntry, Page};
 use serde::Deserialize;
 
 pub const PAGE_SIZE: u32 = 50;

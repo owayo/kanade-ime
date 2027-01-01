@@ -16,7 +16,7 @@ INSTALL_DICTIONARY ?= 1
 ENABLE_INPUT_SOURCE ?= 0
 KANADE_DATA_DIR ?= $(HOME)/Library/Application Support/kanade-ime
 MISE_CANDIDATES ?= $(HOME)/.local/bin/mise /opt/homebrew/bin/mise /usr/local/bin/mise
-SETUP_TOOLS ?= rust bazelisk python make cmake ninja cargo:owayo/astro-sight github:owayo/depup $(if $(filter Darwin,$(shell uname -s)),,cargo-deny)
+SETUP_TOOLS ?= rust python make cmake ninja cargo:owayo/astro-sight github:owayo/depup $(if $(filter Darwin,$(shell uname -s)),,cargo-deny)
 
 ifeq ($(SYSTEM_TOOLS),1)
 RUN :=
@@ -42,7 +42,7 @@ export CODESIGN_IDENTITY
 export KANADE_DATA_DIR
 export KANADE_INSTALL_DIR = $(INSTALL_DIR)
 
-.PHONY: help setup prepare build release worker bundle install verify-sign settings status \
+.PHONY: help setup prepare build release bundle bundle-check install verify-sign settings status \
 	test lint fmt fmt-check check ci contract learning-contract project-contract evaluate input-regression bench \
 	dictionary llm-worker llm-contract depup clean require-macos require-signing version bump-version verify native-check uninstall dev run distribution-check
 
@@ -56,25 +56,16 @@ setup: ## ツールチェーン (mise) と依存を取得する
 	$(MAKE) prepare
 	$(RUN) cargo fetch $(CARGO_FLAGS)
 
-# depup 直後はコミット前のロックに一致する Mozc を検証し、古い版に戻さない。
-prepare: ## 固定したサブモジュールを取得し、未変更であることを検証する
-	@if git diff --quiet HEAD -- locks/mozc.lock.toml; then \
-		git submodule update --init --recursive; \
-	else \
-		$(XTASK) verify; \
-	fi
+prepare: ## 依存を取得し、固定した変換辞書を検証して展開する
 	$(XTASK) prepare
 
 build: prepare ## デバッグ版をビルドする
 	$(RUN) cargo build $(CARGO_FLAGS) --workspace
 
-worker: prepare ## 無改造のMozcワーカーをBazelで明示的にビルドする
-	$(XTASK) build-worker
-
 llm-worker: prepare ## CPU用のモデルワーカーをビルドする (CMakeとlibclangが必要)
 	$(RUN) cargo build $(CARGO_FLAGS) -p kanade-llm --features llama --bin kanade-llm-worker --release
 
-llm-contract: worker ## 手動導入したモデルを検証する (KANADE_LLM_MODELに絶対パスを指定)
+llm-contract: prepare ## 手動導入したモデルを検証する (KANADE_LLM_MODELに絶対パスを指定)
 	@test -n "$(KANADE_LLM_MODEL)" || { echo 'Set KANADE_LLM_MODEL to the supported GGUF file. python3 .github/scripts/bundled_model.py --fetch prints the path of the bundled one.' >&2; exit 1; }
 	$(RUN) cargo test $(CARGO_FLAGS) -p kanade-llm --features llama --bin kanade-llm-worker
 	KANADE_LLM_MODEL="$(KANADE_LLM_MODEL)" $(RUN) cargo test $(CARGO_FLAGS) -p kanade-llm --features llama --test real_model -- --ignored --nocapture --test-threads 1
@@ -92,18 +83,10 @@ require-signing: require-macos ## コード署名用の証明書を確認する
 
 # ビルド前に署名条件を確認する。
 bundle: require-signing release ## リリース版をアプリにまとめる
-	$(MAKE) worker
 	$(XTASK) bundle-macos
 
-.PHONY: rust-core-bundle rust-core-check rust-core-install
-rust-core-bundle: require-signing worker ## Rust 変換器を使うローカル検証版を別の場所に作る
-	$(XTASK) bundle-macos --rust-core
-
-rust-core-check: rust-core-bundle ## 署名済みの Rust 版で変換から確定までを検証する
-	artifacts/rust-core.noindex/Kanade.app/Contents/MacOS/kanade-eval core-session
-
-rust-core-install: rust-core-check ## 検証版を通常版と同じ入力ソースとして導入する
-	KANADE_INSTALL_DIR="$(INSTALL_DIR)" $(XTASK) install-macos --bundle "$(CURDIR)/artifacts/rust-core.noindex/Kanade.app" $(if $(filter 1,$(ENABLE_INPUT_SOURCE)),--enable,)
+bundle-check: bundle ## 署名済みのアプリで変換から確定までを検証する
+	artifacts/macos.noindex/Kanade.app/Contents/MacOS/kanade-eval core-session
 
 release: prepare ## リリース版をビルドする
 	$(RUN) cargo build --release $(CARGO_FLAGS) --workspace --features kanade-ui/native,kanade-llm/llama
@@ -126,7 +109,7 @@ install: require-signing bundle ## リリース版のアプリを INSTALL_DIR �
 	KANADE_INSTALL_DIR="$(INSTALL_DIR)" $(XTASK) install-macos $(if $(filter 1,$(ENABLE_INPUT_SOURCE)),--enable,)
 
 .PHONY: macos-preview-pkg
-macos-preview-pkg: require-signing worker ## macOSプレビュー用の未公証PKGを作る
+macos-preview-pkg: require-signing prepare ## macOSプレビュー用の未公証PKGを作る
 	$(RUN) python .github/scripts/bundled_model.py --fetch
 	$(RUN) bash .github/scripts/package-macos.sh --preview-pkg
 
@@ -166,41 +149,40 @@ macos-installer-check: ## macOSインストーラーを検証する
 distribution-check: ## 配布アーカイブの欠落・混入・改ざんの拒否を検証する
 	$(RUN) python -m unittest discover -s .github/scripts -p 'test_*.py'
 
-verify: prepare ## バージョン、生成済みデータとMozcの固定を検証する
+verify: prepare ## バージョンと生成済みデータを検証する
 	$(XTASK) version
 	$(XTASK) verify
 
 native-check: ## macOSの設定画面を検証する
 	@if [ "$$(uname -s)" = Darwin ]; then $(RUN) cargo check $(CARGO_FLAGS) -p kanade-ui --features native; fi
 
-contract: worker ## 実ワーカーの変換・反映・復旧を検証する
+contract: prepare ## エンジンの変換・反映・復旧を検証する
 	$(XTASK) contract
 
-learning-contract: worker dictionary ## 辞書を使う訂正学習を検証する
+learning-contract: dictionary ## 辞書を使う訂正学習を検証する
 	KANADE_TEST_DICT="$(KANADE_DATA_DIR)/dict/ipadic.hsd" $(RUN) python .github/scripts/feature_tests.py learning
 
-evaluate: worker ## 変換の基本的な評価を実行する
+evaluate: prepare ## 変換の基本的な評価を実行する
 	$(RUN) cargo run $(CARGO_FLAGS) -p kanade-eval -- evaluate
 
-input-regression: worker ## 合成入力の各行で第1候補と上位9件の正解を基準と照合する
+input-regression: prepare ## 合成入力の各行で第1候補と上位9件の正解を基準と照合する
 	$(RUN) cargo run $(CARGO_FLAGS) -p kanade-eval -- evaluate eval/input-regression.jsonl --baseline eval/input-regression-baseline.json
 
-project-contract: worker ## 固定した解析器でプロジェクト索引・監視・エンジン連携を検証する
+project-contract: prepare ## 固定した解析器でプロジェクト索引・監視・エンジン連携を検証する
 	$(RUN) sh -c 'KANADE_ASTRO_SIGHT="$${KANADE_ASTRO_SIGHT:-$$(command -v astro-sight)}" exec cargo test $(CARGO_FLAGS) -p kanade-indexer --lib --test indexing --test watching -- --include-ignored --test-threads 1'
 
 	$(RUN) sh -c 'KANADE_ASTRO_SIGHT="$${KANADE_ASTRO_SIGHT:-$$(command -v astro-sight)}" exec cargo test $(CARGO_FLAGS) -p kanade-engine --test dictionary project_approval_and_rebuild -- --ignored --test-threads 1'
 
-bench: worker ## 起動済みワーカーへの通信遅延を測定する
+bench: prepare ## キー入力と変換の処理時間を測定する
 	$(RUN) cargo run $(CARGO_FLAGS) -p kanade-eval -- bench
 
 dictionary: prepare ## 固定した学習辞書とライセンス表示を取得・検証する
 	$(XTASK) fetch-dictionary
 
-depup: ## 依存と Mozc の番号付きタグを更新する
+depup: ## 依存とツールの版を更新する
 ifeq ($(SYSTEM_TOOLS),1)
 	depup --rust --swift --exclude hasami --exclude noslop --exclude gpui --exclude gpui_platform --exclude windows --exclude windows-core --exclude llama-cpp-sys-2 --install
 	depup --mise --age 14d --install
-	$(XTASK) update-mozc
 else
 	"$(MISE)" run depup
 endif

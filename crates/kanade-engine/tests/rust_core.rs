@@ -131,6 +131,36 @@ fn selection_survives_a_stale_handle_and_commit_retries() {
 }
 
 #[test]
+fn recovery_ends_every_session_without_replaying_an_edit() {
+    let (mut engine, space, handle) = converted();
+    let id = space.revision.unwrap().connection;
+    engine.recover_worker();
+    // The displayed conversion and its handle belong to a session that is gone.
+    let click = select(&space, handle, true);
+    assert_eq!(engine.handle(id, click), Err(Code::Stale));
+    let enter = key(space.revision.unwrap(), 4, "", SpecialKey::Enter);
+    assert_eq!(engine.handle(id, enter), Err(Code::Stale));
+    // A new connection starts an empty reading with the same converter.
+    let fresh = engine
+        .open(&Hello {
+            min_version: SELECT_PRIVACY_VERSION,
+            max_version: SELECT_PRIVACY_VERSION,
+            ..Default::default()
+        })
+        .unwrap()
+        .connection;
+    assert!(fresh != id);
+    let revision = Revision {
+        connection: fresh,
+        context: 1,
+        composition: 0,
+    };
+    let reply = send(&mut engine, fresh, key(revision, 1, "a", SpecialKey::None));
+    assert!(reply.commit.is_none());
+    assert!(surface(reply.preedit.as_ref().unwrap()) == "あ");
+}
+
+#[test]
 fn rejected_document_edit_invalidates_even_the_cached_commit() {
     let (mut engine, space, handle) = converted();
     let id = space.revision.unwrap().connection;

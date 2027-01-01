@@ -1,11 +1,11 @@
 //! Deterministic romaji keys for a kana reading.
 //!
 //! Every kana unit has exactly one spelling, so a reading always yields the
-//! same keys. The spellings follow the pinned upstream table: kunrei forms as
-//! in its kana-to-romaji table, with the remaining digraphs taken from its
-//! romaji-to-kana table. The Japanese comma and full stop are typed in place.
-//! A caller must still compare the worker's composition with the reading;
-//! this table alone is not proof of what the worker reads.
+//! same keys. The spellings are ones the engine's composer reads: kunrei
+//! forms, and for the remaining digraphs the common alternatives. The
+//! Japanese comma and full stop are typed in place. A caller must still
+//! compare the engine's composition with the reading; this table alone is
+//! not proof of what the engine reads.
 
 /// Units of a reading and the keys typed for them. Two-kana units take
 /// precedence.
@@ -82,8 +82,9 @@ const SYLLABLES: &[(&str, &str)] = &[
     ("ゐ", "wyi"),
     ("ゑ", "wye"),
     ("を", "wo"),
-    // A single "n" depends on the next key and stays pending at the end.
-    ("ん", "nn"),
+    // A single "n" depends on the next key and stays pending at the end, and
+    // the second key of "nn" also starts a syllable before a vowel.
+    ("ん", "n'"),
     ("ゔ", "vu"),
     ("ー", "-"),
     // Punctuation is composed as part of the reading; the default
@@ -235,9 +236,8 @@ fn spelling(unit: &str) -> Option<&'static str> {
         .map(|(_, keys)| *keys)
 }
 
-/// The upstream table doubles every consonant except "n", which is the
-/// moraic nasal. Vowels, the long vowel mark and punctuation have nothing to
-/// double.
+/// The composer doubles every consonant except "n", which is the moraic
+/// nasal. Vowels, the long vowel mark and punctuation have nothing to double.
 fn doubles(key: u8) -> bool {
     key.is_ascii_lowercase() && !b"aiueon".contains(&key)
 }
@@ -297,7 +297,7 @@ pub fn keys(reading: &str) -> Option<String> {
     Some(keys)
 }
 
-/// Every unit with its keys, for checking the table against a real worker.
+/// Every unit with its keys, for checking the table against the composer.
 #[cfg(test)]
 pub fn syllables() -> impl Iterator<Item = (&'static str, &'static str)> {
     SYLLABLES.iter().copied()
@@ -320,10 +320,10 @@ mod tests {
             assert!(!keys.is_empty());
             assert!(
                 keys.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b"-,.".contains(&b))
+                    .all(|b| b.is_ascii_lowercase() || b"-,.'".contains(&b))
             );
-            // A lone "n" is the only spelling that waits for the next key.
-            assert_ne!(*keys, "n");
+            // Neither spelling of the nasal that depends on the next key.
+            assert!(!matches!(*keys, "n" | "nn"));
             if let Some(small) = kana.chars().nth(1) {
                 assert!("ぁぃぅぇぉゃゅょ".contains(small));
             }
@@ -342,12 +342,12 @@ mod tests {
 
     #[test]
     fn punctuation_is_typed_in_place() {
-        assert_eq!(typed("きょうは、いいてんきです。"), "kyouha,iitennkidesu.");
+        assert_eq!(typed("きょうは、いいてんきです。"), "kyouha,iiten'kidesu.");
         assert_eq!(typed("、"), ",");
         assert_eq!(typed("。。"), "..");
         assert_eq!(typed("、あ"), ",a");
         // Neither mark takes part in the sounds before it.
-        assert_eq!(typed("ほん、"), "honn,");
+        assert_eq!(typed("ほん、"), "hon',");
         assert_eq!(typed("あっ、"), "axtu,");
         assert_eq!(typed("あっ。"), "axtu.");
         assert_eq!(typed("らー。"), "ra-.");
@@ -355,7 +355,7 @@ mod tests {
 
     #[test]
     fn plain_and_voiced_syllables() {
-        assert_eq!(typed("にほんご"), "nihonngo");
+        assert_eq!(typed("にほんご"), "nihon'go");
         assert_eq!(typed("あいうえお"), "aiueo");
         assert_eq!(typed("しちつふじ"), "sitituhuzi");
         assert_eq!(typed("ぱぴぷぺぽ"), "papipupepo");
@@ -363,12 +363,12 @@ mod tests {
 
     #[test]
     fn moraic_nasal_never_depends_on_the_next_kana() {
-        assert_eq!(typed("かんじ"), "kannzi");
-        assert_eq!(typed("ほんや"), "honnya");
-        assert_eq!(typed("あんない"), "annnai");
-        assert_eq!(typed("きんえん"), "kinnenn");
-        assert_eq!(typed("にほん"), "nihonn");
-        assert_eq!(typed("ん"), "nn");
+        assert_eq!(typed("かんじ"), "kan'zi");
+        assert_eq!(typed("ほんや"), "hon'ya");
+        assert_eq!(typed("あんない"), "an'nai");
+        assert_eq!(typed("きんえん"), "kin'en'");
+        assert_eq!(typed("にほん"), "nihon'");
+        assert_eq!(typed("ん"), "n'");
     }
 
     #[test]
@@ -389,9 +389,9 @@ mod tests {
         assert_eq!(typed("っ"), "xtu");
         assert_eq!(typed("あっあ"), "axtua");
         assert_eq!(typed("いっぬ"), "ixtunu");
-        assert_eq!(typed("あっん"), "axtunn");
+        assert_eq!(typed("あっん"), "axtun'");
         assert_eq!(typed("あっー"), "axtu-");
-        // Three equal keys would select the upstream "www" rule.
+        // Only the last sokuon of a run doubles the consonant after it.
         assert_eq!(typed("っっわ"), "xtuwwa");
         assert_eq!(typed("かっっか"), "kaxtukka");
         assert_eq!(typed("っっ"), "xtuxtu");
@@ -400,7 +400,7 @@ mod tests {
     #[test]
     fn contracted_sounds() {
         assert_eq!(typed("きょう"), "kyou");
-        assert_eq!(typed("しゃしん"), "syasinn");
+        assert_eq!(typed("しゃしん"), "syasin'");
         assert_eq!(typed("ちゅうい"), "tyuui");
         assert_eq!(typed("じゅうしょ"), "zyuusyo");
         assert_eq!(typed("りょこう"), "ryokou");
@@ -427,9 +427,9 @@ mod tests {
         assert_eq!(typed("でゅえっと"), "dhuetto");
         assert_eq!(typed("とぅどぅ"), "twudwu");
         assert_eq!(typed("ゔ"), "vu");
-        assert_eq!(typed("ゔぁいおりん"), "vaiorinn");
+        assert_eq!(typed("ゔぁいおりん"), "vaiorin'");
         assert_eq!(typed("ゔぃゔぇゔぉ"), "vivevo");
-        assert_eq!(typed("うぃんどう"), "winndou");
+        assert_eq!(typed("うぃんどう"), "win'dou");
         assert_eq!(typed("うぇぶ"), "webu");
         assert_eq!(typed("うぉーく"), "who-ku");
         assert_eq!(typed("しぇあ"), "syea");
@@ -442,7 +442,7 @@ mod tests {
 
     #[test]
     fn long_vowel_mark_and_historical_kana() {
-        assert_eq!(typed("らーめん"), "ra-menn");
+        assert_eq!(typed("らーめん"), "ra-men'");
         assert_eq!(typed("ー"), "-");
         assert_eq!(typed("を"), "wo");
         assert_eq!(typed("ぢづ"), "didu");

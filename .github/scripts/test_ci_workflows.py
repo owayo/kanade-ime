@@ -1,10 +1,23 @@
-"""Check the link between CI cancellation and release eligibility offline."""
+"""Check the order of CI steps and the link to release eligibility offline."""
 
 import re
 import unittest
 from pathlib import Path
 
-WORKFLOWS = Path(__file__).resolve().parents[1] / "workflows"
+SCRIPTS = Path(__file__).resolve().parent
+WORKFLOWS = SCRIPTS.parent / "workflows"
+
+
+def job_steps(workflow, job):
+    """Cut one job out of a workflow.
+
+    Returns:
+        The text between the name of the job and the next one.
+
+    """
+    text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
+    body = text.split(f"\n  {job}:\n", 1)[1]
+    return re.split(r"\n  \S", body, maxsplit=1)[0]
 
 
 class WorkflowTests(unittest.TestCase):
@@ -22,11 +35,9 @@ class WorkflowTests(unittest.TestCase):
 
     def test_release_requires_successful_push_ci_for_this_commit(self):
         """Both channels must reject an empty list of matching runs."""
-        release = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
         for job in ("preview", "prepare-release"):
             with self.subTest(job=job):
-                body = release.split(f"\n  {job}:\n", 1)[1]
-                steps = re.split(r"\n  \S", body, maxsplit=1)[0]
+                steps = job_steps("release.yml", job)
                 self.assertIn(
                     'test "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH"', steps
                 )
@@ -48,3 +59,25 @@ class WorkflowTests(unittest.TestCase):
                     self.assertIn(
                         'assert sys.stdin.read().strip() == "true"', queries[0]
                     )
+
+    def test_the_retired_engine_is_refused_before_anything_is_installed(self):
+        """The guard needs no tool, so that it reports before the long steps."""
+        steps = job_steps("ci.yml", "quality")
+        guard = steps.index("run: python3 .github/scripts/check_rust_only.py")
+        self.assertLess(steps.index("actions/checkout@"), guard)
+        self.assertLess(guard, steps.index("jdx/mise-action@"))
+
+    def test_the_conversion_dictionary_is_prepared_before_its_first_use(self):
+        """Git tracks it compressed. A clean runner has no expanded copy."""
+        prepare = "cargo xtask prepare"
+        build = job_steps("ci.yml", "build")
+        self.assertLess(
+            build.index(prepare), build.index("cargo test --locked --workspace")
+        )
+        for script, use in (
+            ("package-macos.sh", "cargo xtask bundle-macos"),
+            ("package-windows.ps1", "cargo xtask stage-windows"),
+        ):
+            text = (SCRIPTS / script).read_text(encoding="utf-8")
+            with self.subTest(script=script):
+                self.assertLess(text.index(prepare), text.index(use))

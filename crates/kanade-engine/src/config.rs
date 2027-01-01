@@ -1,4 +1,4 @@
-use kanade_mozc::{
+use kanade_session::{
     InputSettings, NumpadCharacterForm, PunctuationMethod, SpaceCharacterForm, SuggestionSettings,
     SymbolMethod,
 };

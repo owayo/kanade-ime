@@ -1,14 +1,13 @@
-use kanade_engine::Engine;
+use kanade_engine::{Engine, rust_backend::RustBackend};
 use kanade_ipc::*;
 use kanade_llm::{Job, Lattice, Path, Poll, Rerank};
-use kanade_mozc::Mozc;
 use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-fn engine() -> (tempfile::TempDir, Engine<Mozc>, u64, Revision) {
+fn engine() -> (tempfile::TempDir, Engine<RustBackend>, u64, Revision) {
     let temp = tempfile::tempdir().unwrap();
-    let backend = Mozc::start(&kanade_mozc::default_worker(), temp.path()).unwrap();
+    let backend = RustBackend::open_default().unwrap();
     let mut engine = Engine::new(backend, None);
     let w = engine
         .open(&Hello {
@@ -57,8 +56,8 @@ fn ack(reply: &KeyReply, applied: bool) -> Request {
     }
 }
 #[test]
-#[ignore = "requires the locked Mozc artifact; mise run contract"]
-fn repeated_event_is_not_sent_to_mozc_twice() {
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
+fn repeated_event_is_not_sent_to_the_backend_twice() {
     let (_temp, mut e, id, rev) = engine();
     let request = input(rev, 1, "a");
     let first = reply(e.handle(id, request.clone()).unwrap());
@@ -73,9 +72,9 @@ fn repeated_event_is_not_sent_to_mozc_twice() {
     assert_eq!(reading(second.preedit.as_ref().unwrap()), "ああ");
 }
 #[test]
-#[ignore = "requires the locked Mozc artifact; mise run contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn shifted_tilde_is_consumed_and_committed_once() {
-    // The locked Mozc worker normalizes U+301C to U+FF5E on Windows.
+    // The wave dash is U+FF5E on Windows and U+301C elsewhere.
     let tilde = if cfg!(windows) { "～" } else { "〜" };
     let (_temp, mut e, id, rev) = engine();
     let mut typed_request = input(rev, 1, "~");
@@ -105,7 +104,7 @@ fn shifted_tilde_is_consumed_and_committed_once() {
     assert_eq!(surface(next.preedit.as_ref().unwrap()), "あ");
 }
 #[test]
-#[ignore = "requires the locked Mozc artifact; mise run contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn unacknowledged_edits_and_stale_contexts_are_rejected() {
     let (_temp, mut e, id, rev) = engine();
     let first = reply(e.handle(id, input(rev, 1, "a")).unwrap());
@@ -129,48 +128,7 @@ fn unacknowledged_edits_and_stale_contexts_are_rejected() {
     );
 }
 #[test]
-#[ignore = "requires the locked Mozc artifact; make contract"]
-fn mozc_clear_refuses_unacknowledged_and_active_composition() {
-    use kanade_mozc::LearningKind;
-    let (_temp, mut e, id, rev) = engine();
-    let first = reply(e.handle(id, input(rev, 1, "a")).unwrap());
-    assert_eq!(
-        e.clear_mozc_learning(LearningKind::Conversion),
-        Err(failure::Code::Sequence)
-    );
-    e.handle(id, ack(&first, true)).unwrap();
-    assert_eq!(
-        e.clear_mozc_learning(LearningKind::Prediction),
-        Err(failure::Code::Sequence)
-    );
-    e.handle(
-        id,
-        Request {
-            body: Some(request::Body::Reset(Reset { context: 2 })),
-        },
-    )
-    .unwrap();
-    e.clear_mozc_learning(LearningKind::Conversion).unwrap();
-    e.clear_mozc_learning(LearningKind::Prediction).unwrap();
-    let next = reply(
-        e.handle(
-            id,
-            input(
-                Revision {
-                    connection: id,
-                    context: 2,
-                    composition: 0,
-                },
-                1,
-                "i",
-            ),
-        )
-        .unwrap(),
-    );
-    assert_eq!(reading(next.preedit.as_ref().unwrap()), "い");
-}
-#[test]
-#[ignore = "requires the locked Mozc artifact; mise run contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn failed_document_application_ends_the_old_session() {
     let (_temp, mut e, id, rev) = engine();
     let first = reply(e.handle(id, input(rev, 1, "a")).unwrap());
@@ -179,7 +137,7 @@ fn failed_document_application_ends_the_old_session() {
         e.handle(id, input(first.revision.unwrap(), 2, "a"))
             .is_err()
     );
-    e.recover_worker().unwrap();
+    e.recover_worker();
     let welcome = e
         .open(&Hello {
             min_version: 1,
@@ -191,7 +149,7 @@ fn failed_document_application_ends_the_old_session() {
 }
 
 #[test]
-#[ignore = "requires the locked Mozc artifact; mise run contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn synthetic_candidates_keep_click_and_digit_selection_consistent() {
     use kanade_indexer::{Catalog, Generation, Project, Registry, Term, write_json};
     use std::{collections::BTreeMap, sync::Arc};
@@ -370,7 +328,7 @@ fn synthetic_candidates_keep_click_and_digit_selection_consistent() {
 }
 
 struct Editor {
-    engine: Engine<Mozc>,
+    engine: Engine<RustBackend>,
     id: u64,
     revision: Revision,
     seq: u64,
@@ -518,10 +476,9 @@ fn wait_for_sentence(editor: &mut Editor) -> RefinementOutcome {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
-fn sentence_probe_scores_the_segments_displayed_by_the_live_worker() {
-    let temp = tempfile::tempdir().unwrap();
-    let backend = Mozc::start(&kanade_mozc::default_worker(), temp.path()).unwrap();
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
+fn sentence_probe_scores_the_segments_displayed_by_the_live_session() {
+    let backend = RustBackend::open_default().unwrap();
     let mut engine = Engine::new(backend, None);
     engine.configure(kanade_engine::config::Config {
         llm: true,
@@ -578,7 +535,7 @@ fn sentence_probe_scores_the_segments_displayed_by_the_live_worker() {
         for ch in keys.chars() {
             editor.key(&ch.to_string(), SpecialKey::None);
         }
-        // Verifying the worker binary in a debug build can outlast the first
+        // Preparing the search in a debug build can outlast the first
         // preview. Request a fresh conversion only while the probe starts.
         let until = Instant::now() + Duration::from_secs(10);
         loop {
@@ -649,9 +606,9 @@ fn sentence_probe_scores_the_segments_displayed_by_the_live_worker() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn keypad_direct_input_commits_once_with_a_reading_or_a_synthetic_preview() {
-    use kanade_mozc::NumpadCharacterForm;
+    use kanade_session::NumpadCharacterForm;
     let (_temp, engine, id, revision) = engine();
     let mut editor = Editor {
         engine,
@@ -705,7 +662,7 @@ fn keypad_direct_input_commits_once_with_a_reading_or_a_synthetic_preview() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn english_spellings_appear_on_the_first_page_and_commit() {
     for (keys, expected, katakana) in [
         ("mande-", "Monday", false),
@@ -769,7 +726,7 @@ fn english_spellings_appear_on_the_first_page_and_commit() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn spoken_amounts_offer_kanji_and_ascii_from_the_keyboard() {
     let (_temp, engine, id, revision) = engine();
     let mut editor = Editor {
@@ -822,7 +779,7 @@ fn spoken_amounts_offer_kanji_and_ascii_from_the_keyboard() {
                 .find(|item| {
                     item.value == expected || format!("{}{suffix}", item.value) == expected
                 })
-                .expect("missing amount on the first page");
+                .unwrap_or_else(|| panic!("missing amount on the first page for {keys}"));
             let number = item.number.to_string();
             let segment_only = item.value != expected;
             editor.key(&number, SpecialKey::None);
@@ -837,7 +794,7 @@ fn spoken_amounts_offer_kanji_and_ascii_from_the_keyboard() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn conversion_keys_page_and_cycle_kana_only_in_an_active_composition() {
     use SpecialKey::{Henkan, Muhenkan, PageDown, PageUp};
     let (_temp, mut engine, old, revision) = engine();
@@ -900,7 +857,7 @@ fn conversion_keys_page_and_cycle_kana_only_in_an_active_composition() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn standard_character_conversions_preserve_composition_and_commit() {
     for convert in [None, Some(SpecialKey::Space), Some(SpecialKey::Tab)] {
         for (control, expected) in [
@@ -951,7 +908,7 @@ fn standard_character_conversions_preserve_composition_and_commit() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn alphanumeric_case_cycling_is_not_repeated_by_request_retries() {
     let (_temp, mut engine, id, mut revision) = engine();
     let mut seq = 0;
@@ -980,7 +937,7 @@ fn alphanumeric_case_cycling_is_not_repeated_by_request_retries() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn character_conversion_handles_pending_romaji_and_halfwidth_dakuten() {
     for (typed, control, expected) in [
         ("n", "t", "n"),
@@ -1016,7 +973,7 @@ fn character_conversion_handles_pending_romaji_and_halfwidth_dakuten() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn character_conversion_is_not_replaced_by_learned_kanji() {
     use kanade_learn::{Correction, Evidence, Store, service::LearningService};
     let temp = tempfile::tempdir().unwrap();
@@ -1037,7 +994,7 @@ fn character_conversion_is_not_replaced_by_learned_kanji() {
     store.save(&path).unwrap();
     // Morphology is lazy and is not needed to read this existing preference.
     let learner = LearningService::start(path, temp.path().join("unused.hsd")).unwrap();
-    let backend = Mozc::start(&kanade_mozc::default_worker(), &temp.path().join("mozc")).unwrap();
+    let backend = RustBackend::open_default().unwrap();
     let mut engine = Engine::new(backend, Some(learner));
     let welcome = engine
         .open(&Hello {
@@ -1079,7 +1036,7 @@ fn character_conversion_is_not_replaced_by_learned_kanji() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn digits_and_clicks_keep_each_segment_selected_until_enter() {
     for click in [false, true] {
         let (_temp, engine, id, revision) = engine();
@@ -1095,6 +1052,9 @@ fn digits_and_clicks_keep_each_segment_selected_until_enter() {
             editor.key(&ch.to_string(), SpecialKey::None);
         }
         editor.key("", SpecialKey::Space);
+        // The initial page offers whole sentences. Enter clause editing and return to the first clause.
+        editor.key("", SpecialKey::Right);
+        editor.key("", SpecialKey::Left);
         assert_eq!(editor.last.preedit.as_ref().unwrap().segments.len(), 2);
         for (index, value) in ["公演を", "聴く"].into_iter().enumerate() {
             if index == 1 {
@@ -1127,7 +1087,7 @@ fn digits_and_clicks_keep_each_segment_selected_until_enter() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn ordinary_candidate_digits_match_clicks_on_each_page() {
     for click in [true, false] {
         for down in [0, 9] {
@@ -1167,7 +1127,7 @@ fn ordinary_candidate_digits_match_clicks_on_each_page() {
 }
 
 #[test]
-#[ignore = "requires the locked worker and KANADE_TEST_DICT; mise run learning-contract"]
+#[ignore = "requires the pinned dictionary and KANADE_TEST_DICT; mise run learning-contract"]
 fn dictionary_correction_persists_after_ack_and_is_revoked_after_deletion() {
     use kanade_learn::service::LearningService;
     let temp = tempfile::tempdir().unwrap();
@@ -1175,7 +1135,7 @@ fn dictionary_correction_persists_after_ack_and_is_revoked_after_deletion() {
         .expect("KANADE_TEST_DICT must point to the pinned IPAdic dictionary");
     let learner =
         LearningService::start(temp.path().join("kanade/learning.json"), dict.into()).unwrap();
-    let backend = Mozc::start(&kanade_mozc::default_worker(), &temp.path().join("mozc")).unwrap();
+    let backend = RustBackend::open_default().unwrap();
     let mut engine = Engine::new(backend, Some(learner.clone()));
     let welcome = engine
         .open(&Hello {
@@ -1233,7 +1193,7 @@ fn dictionary_correction_persists_after_ack_and_is_revoked_after_deletion() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn candidate_pages_keep_script_forms_without_duplicate_surfaces() {
     let (_temp, engine, id, revision) = engine();
     let mut editor = Editor {
@@ -1272,69 +1232,13 @@ fn candidate_pages_keep_script_forms_without_duplicate_surfaces() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
-fn candidate_history_deletion_is_scoped_cached_and_does_not_replay_commits() {
-    use kanade_mozc::ConversionEngine;
-    let profile = tempfile::tempdir().unwrap();
-    let mut backend = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
-    backend.set_privacy(Privacy::Normal).unwrap();
-    let session = backend.create_session().unwrap();
-    let convert = |backend: &mut Mozc| {
-        for ch in "kami.".chars() {
-            backend
-                .key(
-                    session,
-                    &Key {
-                        text: ch.to_string(),
-                        ..Default::default()
-                    },
-                    "",
-                )
-                .unwrap();
-        }
-        backend
-            .key(
-                session,
-                &Key {
-                    special: SpecialKey::Space as i32,
-                    ..Default::default()
-                },
-                "",
-            )
-            .unwrap()
-    };
-    let initial = convert(&mut backend);
-    let baseline = initial.preedit.segments[0].value.clone();
-    let learned = initial
-        .candidates
-        .iter()
-        .find(|c| !c.transliteration && c.value != baseline)
-        .unwrap()
-        .value
-        .clone();
-    backend.reset(session).unwrap();
-    for _ in 0..4 {
-        convert(&mut backend);
-        backend.select(session, &learned).unwrap();
-        backend.submit(session).unwrap();
-    }
-    backend.delete_session(session).unwrap();
-    let mut engine = Engine::new(backend, None);
-    let welcome = engine
-        .open(&Hello {
-            min_version: 2,
-            max_version: 2,
-            ..Default::default()
-        })
-        .unwrap();
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
+fn history_deletion_key_keeps_the_conversion_and_does_not_replay_commits() {
+    let (_temp, engine, id, revision) = engine();
     let mut editor = Editor {
         engine,
-        id: welcome.connection,
-        revision: Revision {
-            connection: welcome.connection,
-            context: 1,
-            composition: 0,
-        },
+        id,
+        revision,
         seq: 0,
         document: String::new(),
         last: KeyReply::default(),
@@ -1343,15 +1247,13 @@ fn candidate_history_deletion_is_scoped_cached_and_does_not_replay_commits() {
         editor.key(&ch.to_string(), SpecialKey::None);
     }
     editor.key("", SpecialKey::Space);
-    assert_eq!(
-        editor.last.preedit.as_ref().unwrap().segments[0].value,
-        learned
-    );
     editor.engine.configure(kanade_engine::config::Config {
         punctuation_commit: true,
         ..Default::default()
     });
-    for privacy in [Privacy::Private, Privacy::Unknown] {
+    // The converter keeps no history of its own. The key is used up in every
+    // kind of field, removes nothing and leaves the conversion displayed.
+    for privacy in [Privacy::Private, Privacy::Unknown, Privacy::Normal] {
         editor.seq += 1;
         let before = editor.last.preedit.clone();
         let request = Request {
@@ -1371,9 +1273,14 @@ fn candidate_history_deletion_is_scoped_cached_and_does_not_replay_commits() {
                 passed_through: false,
             })),
         };
-        let response = reply(editor.engine.handle(editor.id, request).unwrap());
+        let response = reply(editor.engine.handle(editor.id, request.clone()).unwrap());
+        assert!(response.consumed);
         assert_eq!(response.preedit, before);
         assert!(response.commit.is_none());
+        assert_eq!(
+            reply(editor.engine.handle(editor.id, request).unwrap()),
+            response
+        );
         editor
             .engine
             .handle(editor.id, ack(&response, true))
@@ -1381,47 +1288,6 @@ fn candidate_history_deletion_is_scoped_cached_and_does_not_replay_commits() {
         editor.revision = response.revision.unwrap();
         editor.last = response;
     }
-    editor.seq += 1;
-    let deletion = Request {
-        body: Some(request::Body::Key(KeyRequest {
-            revision: Some(editor.revision),
-            event_seq: editor.seq,
-            key: Some(Key {
-                special: SpecialKey::Delete as i32,
-                modifiers: MOD_CONTROL,
-                ..Default::default()
-            }),
-            context: Some(Context {
-                privacy: Privacy::Normal as i32,
-                app: "com.apple.TextEdit".into(),
-                ..Default::default()
-            }),
-            passed_through: false,
-        })),
-    };
-    let deleted = reply(editor.engine.handle(editor.id, deletion.clone()).unwrap());
-    assert!(deleted.commit.is_none());
-    assert_eq!(reading(deleted.preedit.as_ref().unwrap()), "かみ。");
-    assert!(deleted.candidates.is_none());
-    assert_eq!(
-        reply(editor.engine.handle(editor.id, deletion.clone()).unwrap()),
-        deleted
-    );
-    editor
-        .engine
-        .handle(editor.id, ack(&deleted, true))
-        .unwrap();
-    assert_eq!(
-        reply(editor.engine.handle(editor.id, deletion).unwrap()),
-        deleted
-    );
-    editor.revision = deleted.revision.unwrap();
-    editor.last = deleted;
-    editor.key("", SpecialKey::Space);
-    assert_eq!(
-        editor.last.preedit.as_ref().unwrap().segments[0].value,
-        baseline
-    );
     editor.modified_key("t", SpecialKey::None, MOD_CONTROL);
     let script = editor.last.preedit.clone();
     editor.modified_key("", SpecialKey::Delete, MOD_CONTROL);
@@ -1463,7 +1329,7 @@ fn candidate_history_deletion_is_scoped_cached_and_does_not_replay_commits() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn calculated_dates_replace_all_segments_and_keep_the_displayed_date_across_midnight() {
     use kanade_engine::dates::Date;
     for click in [true, false] {
@@ -1603,8 +1469,8 @@ fn calculated_dates_replace_all_segments_and_keep_the_displayed_date_across_midn
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
-fn calculated_dates_are_not_added_to_persistent_mozc_history() {
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
+fn calculated_dates_are_not_added_to_persistent_history() {
     use kanade_engine::dates::Date;
     let (_profile, mut engine, id, revision) = engine();
     engine.set_date(Date::new(2024, 1, 31));
@@ -1623,11 +1489,11 @@ fn calculated_dates_are_not_added_to_persistent_mozc_history() {
     let committed = editor.choose("2024-02-29");
     assert!(committed.commit.as_ref().unwrap().transient);
     editor.confirm(committed);
-    // This is the point where an ordinary synthetic word would enter Mozc history.
+    // This is the point where an ordinary synthetic word would enter the suggestion history.
     editor.key("a", SpecialKey::None);
     editor.key("", SpecialKey::Escape);
     editor.engine.sync().unwrap();
-    editor.engine.recover_worker().unwrap();
+    editor.engine.recover_worker();
     editor.engine.configure(kanade_engine::config::Config {
         calculated_dates: false,
         ..Default::default()
@@ -1662,7 +1528,7 @@ fn calculated_dates_are_not_added_to_persistent_mozc_history() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn application_shortcut_preserves_emoji_and_date_previews_until_enter() {
     for (roman, expected) in [("iine", "👍"), ("raigetsumatsu", "2024-02-29")] {
         let (_profile, mut engine, id, revision) = engine();
@@ -1702,7 +1568,7 @@ fn application_shortcut_preserves_emoji_and_date_previews_until_enter() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn typing_after_a_date_preview_commits_the_displayed_value_once() {
     use kanade_engine::dates::Date;
     for text in ["a", "A", "0", "."] {
@@ -1805,7 +1671,7 @@ fn typing_after_a_date_preview_commits_the_displayed_value_once() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn a_digit_beyond_the_page_size_starts_a_reading_even_after_tab() {
     let down = (SpecialKey::Down, 0);
     for (keys, expected) in [
@@ -1846,7 +1712,7 @@ fn a_digit_beyond_the_page_size_starts_a_reading_even_after_tab() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn a_number_without_a_row_on_the_last_candidate_page_does_not_commit() {
     let (_profile, engine, id, revision) = engine();
     let mut editor = Editor {
@@ -1906,10 +1772,8 @@ fn emoji_editor(roman: &str) -> (tempfile::TempDir, Editor) {
     }
     editor.key("", SpecialKey::Space);
     if roman == "watashiharoketto" {
-        let count = editor.last.preedit.as_ref().unwrap().segments.len();
-        for _ in 1..count {
-            editor.key("", SpecialKey::Right);
-        }
+        editor.key("", SpecialKey::Left);
+        assert!(editor.last.preedit.as_ref().unwrap().segments.len() > 1);
     }
     (profile, editor)
 }
@@ -1930,7 +1794,7 @@ fn emoji_item(editor: &mut Editor, value: &str) -> CandidateItem {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn surface_emoji_can_be_reached_using_only_down() {
     // 「と」の読みにはない「人」の絵文字を、表記を通り過ぎた後に選ぶ。
     let (_profile, mut editor) = emoji_editor("to");
@@ -1954,7 +1818,7 @@ fn surface_emoji_can_be_reached_using_only_down() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn emoji_clicks_digits_scopes_and_utf16_agree() {
     for (roman, value, prefix) in [
         ("iine", "👍", ""),
@@ -2023,7 +1887,7 @@ fn emoji_clicks_digits_scopes_and_utf16_agree() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn emoji_preview_can_move_segments_continue_and_reject_disabled_handles() {
     let (_profile, mut editor) = emoji_editor("watashiharoketto");
     let item = emoji_item(&mut editor, "🚀");
@@ -2111,7 +1975,7 @@ fn emoji_preview_can_move_segments_continue_and_reject_disabled_handles() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn emoji_transient_commits_do_not_create_prediction_history() {
     let (_profile, mut editor) = emoji_editor("uchuuryokou");
     let _ = emoji_item(&mut editor, "🚀");
@@ -2121,7 +1985,7 @@ fn emoji_transient_commits_do_not_create_prediction_history() {
     editor.key("a", SpecialKey::None);
     editor.key("", SpecialKey::Escape);
     editor.engine.sync().unwrap();
-    editor.engine.recover_worker().unwrap();
+    editor.engine.recover_worker();
     editor.engine.configure(kanade_engine::config::Config {
         emoji_dictionary: false,
         ..Default::default()

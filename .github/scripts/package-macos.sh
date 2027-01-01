@@ -7,7 +7,8 @@ esac
 test "$(uname -m)" = arm64
 : "${CODESIGN_IDENTITY:?A certificate identity is required}"
 test "$CODESIGN_IDENTITY" != -
-# Use the worker built by the calling workflow or Make target.
+# A clean checkout has the conversion dictionary only in compressed form.
+cargo xtask prepare
 cargo xtask bundle-macos
 # Remap build paths in the relocatable installer as in the native bundle.
 flags="${CARGO_ENCODED_RUSTFLAGS:-}"

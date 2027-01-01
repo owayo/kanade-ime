@@ -25,13 +25,13 @@ pub(super) fn request_for_key(snapshot: &Snapshot, key: &Key) -> bool {
         return true;
     }
     // Pending romaji just before the caret may collapse into one kana, even
-    // in the middle of the reading. Use the same bound as Mozc::restore_reading.
+    // in the middle of the reading. Account for both ASCII and full-width pending letters.
     let mut offset = 0;
     let mut pending = 0;
     for (i, ch) in reading_chars(&snapshot.preedit).enumerate() {
         offset += ch.len_utf16() as u32;
         if offset <= snapshot.preedit.cursor_utf16 {
-            pending = if ('ａ'..='ｚ').contains(&ch) {
+            pending = if ch.is_ascii_lowercase() || ('ａ'..='ｚ').contains(&ch) {
                 pending + 1
             } else {
                 0
@@ -108,7 +108,7 @@ impl<C: ConversionEngine> Engine<C> {
                     .backend
                     .submit_suggestion(session.id, &choice.value)
                     .map_err(|e| match e {
-                        kanade_mozc::Error::StaleCandidate => Code::Stale,
+                        kanade_session::Error::StaleCandidate => Code::Stale,
                         _ => Code::Unavailable,
                     })?;
                 let choice = choice.clone();

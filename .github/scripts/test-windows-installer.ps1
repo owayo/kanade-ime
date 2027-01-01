@@ -284,7 +284,7 @@ try {
             throw 'The setup launcher is not installed.'
         }
         python .github/scripts/bundled_dictionary.py $application
-        if ($LASTEXITCODE -ne 0) { throw 'The installed dictionary or notices differ from the release lock' }
+        if ($LASTEXITCODE -ne 0) { throw 'The installed dictionaries or notices differ from the tracked digests' }
         python .github/scripts/bundled_model.py --verify-windows-install $application
         if ($LASTEXITCODE -ne 0) { throw 'The installed Tsumugi model does not match the release lock' }
         $engine = Start-Process (Join-Path $application kanade-engine.exe) -PassThru -NoNewWindow -RedirectStandardOutput artifacts/windows/engine-out.log -RedirectStandardError artifacts/windows/engine-error.log

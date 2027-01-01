@@ -5,7 +5,7 @@ use super::*;
 pub fn stage(root: &Path) -> Result<()> {
     ensure!(cfg!(windows), "Windows staging requires a Windows host");
     version::check(root)?;
-    verify(root)?;
+    verify_generated(root)?;
     let stage = root.join("artifacts/windows/payload");
     if stage.exists() {
         fs::remove_dir_all(&stage)?;
@@ -25,14 +25,6 @@ pub fn stage(root: &Path) -> Result<()> {
         root.join("target/i686-pc-windows-msvc/release/kanade_tip.dll"),
         stage.join("x86/kanade_tip.dll"),
     )?;
-    fs::copy(
-        root.join("artifacts/mozc/kanade-mozc-worker.exe"),
-        stage.join("kanade-mozc-worker.exe"),
-    )?;
-    fs::copy(
-        root.join("artifacts/mozc/manifest.json"),
-        stage.join("manifest.json"),
-    )?;
     analyzer::package(root, &stage.join("kanade-project-analyzer.exe"), &stage)?;
     dictionary::package(root, &stage)?;
     notices::collect(root, &stage)?;
@@ -44,13 +36,11 @@ pub fn stage(root: &Path) -> Result<()> {
         ),
         ("crates/kanade-ui/LICENSE-APACHE", "LICENSE-APACHE.ui"),
         ("docs/third-party.md", "THIRD_PARTY.md"),
-        ("third_party/mozc/LICENSE", "LICENSE.mozc"),
-        (
-            "third_party/mozc/src/data/installer/credits_en.html",
-            "credits_en.html",
-        ),
     ] {
         fs::copy(root.join(source), stage.join(name))?;
+    }
+    for name in dictionary::NOTICES {
+        fs::copy(root.join("data").join(name), stage.join(name))?;
     }
     fs::create_dir_all(stage.join("emoji-notices"))?;
     for entry in fs::read_dir(root.join("crates/kanade-emoji/data/notices"))? {

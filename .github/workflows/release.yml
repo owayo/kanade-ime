@@ -120,7 +120,7 @@ jobs:
       contents: write
       actions: read
     env:
-      MISE_DISABLE_TOOLS: cargo:owayo/astro-sight,bazelisk
+      MISE_DISABLE_TOOLS: cargo:owayo/astro-sight
     outputs:
       version: ${{ steps.resume.outputs.version || steps.bump.outputs.version }}
       tag: ${{ steps.resume.outputs.tag || steps.bump.outputs.tag }}
@@ -164,7 +164,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: ${{ inputs.resume_tag != '' && '0' || '1' }}
-          submodules: ${{ inputs.resume_tag == '' && 'recursive' || 'false' }}
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           minimum_release_age: 14d
@@ -257,7 +256,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare-release.outputs.revision }}
-          submodules: recursive
           persist-credentials: false
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
@@ -267,9 +265,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python .github/scripts/bundled_model.py --fetch
-      - name: Build the pinned Mozc worker
-        if: runner.os == 'macOS'
-        run: cargo xtask build-worker
       - name: Import macOS signing credentials
         if: runner.os == 'macOS' && inputs.macos_package == 'dmg'
         shell: bash
@@ -372,7 +367,7 @@ jobs:
     permissions:
       contents: write
     env:
-      MISE_DISABLE_TOOLS: rust,bazelisk,cargo:owayo/astro-sight
+      MISE_DISABLE_TOOLS: rust,cargo:owayo/astro-sight
       MACOS_PACKAGE: ${{ inputs.macos_package }}
       TAG: ${{ needs.prepare-release.outputs.tag }}
     steps:

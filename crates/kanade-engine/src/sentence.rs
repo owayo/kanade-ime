@@ -18,7 +18,7 @@ use super::*;
 use kanade_llm::{
     Job, Lattice as Spellings, Path, Poll, Rerank, SPAN_STEP, Span, limits, profile::Preview,
 };
-use kanade_mozc::FocusCandidate;
+use kanade_session::FocusCandidate;
 use std::borrow::Cow;
 use std::time::Duration;
 

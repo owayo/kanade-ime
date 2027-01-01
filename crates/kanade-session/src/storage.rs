@@ -48,17 +48,7 @@ pub mod user_dictionary {
         pub locale: ::core::option::Option<::prost::alloc::string::String>,
     }
     /// LINT.IfChange
-    #[derive(
-        Clone,
-        Copy,
-        Debug,
-        PartialEq,
-        Eq,
-        Hash,
-        PartialOrd,
-        Ord,
-        ::prost::Enumeration
-    )]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
     #[repr(i32)]
     pub enum PosType {
         /// Use this when the POS tag is not provided or unknown.

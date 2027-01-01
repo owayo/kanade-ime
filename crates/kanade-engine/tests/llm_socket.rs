@@ -1,4 +1,4 @@
-//! Real socket, Mozc and model integration. All data lives in a temporary profile.
+//! Real socket, converter and model integration. All data lives in a temporary profile.
 #![cfg(unix)]
 use kanade_ipc::{frontend::*, unix::DeadlineStream, *};
 use std::{
@@ -82,7 +82,6 @@ fn start_server(temp: &Path, worker: &Path) -> (Server, PathBuf) {
         Command::new(env!("CARGO_BIN_EXE_kanade-engine"))
             .env("TMPDIR", temp)
             .env("KANADE_DATA_DIR", temp.join("data"))
-            .env("KANADE_MOZC_WORKER", kanade_mozc::default_worker())
             .env("KANADE_LLM_WORKER", worker)
             .env("KANADE_ALLOW_UNSIGNED", "1")
             .stdout(Stdio::null())
@@ -122,7 +121,7 @@ fn wait_for_ready(socket: &Path) -> serde_json::Value {
 }
 
 #[test]
-#[ignore = "requires KANADE_LLM_MODEL, KANADE_LLM_WORKER and the locked Mozc worker"]
+#[ignore = "requires KANADE_LLM_MODEL, KANADE_LLM_WORKER and the pinned dictionary"]
 fn real_model_refines_candidates_after_ack_without_editing_the_document() {
     let model = std::env::var_os("KANADE_LLM_MODEL").expect("set KANADE_LLM_MODEL");
     let worker = std::env::var_os("KANADE_LLM_WORKER").expect("set KANADE_LLM_WORKER");
@@ -188,7 +187,7 @@ fn real_model_refines_candidates_after_ack_without_editing_the_document() {
         consent
     );
     // This contract measures a warm refinement. A cold worker may legitimately
-    // miss the display deadline and leave Mozc's order untouched.
+    // miss the display deadline and leave the converter's order untouched.
     std::thread::sleep(Duration::from_secs(1));
     let stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
     let mut client = Client::connect(DeadlineStream::new(stream, KEY_TIMEOUT).unwrap()).unwrap();

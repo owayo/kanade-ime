@@ -16,7 +16,7 @@
 //!
 //! 入力の内容が診断出力に混じらないよう、どの型にも `Debug` を実装しない。
 use kanade_composer::Composer;
-use kanade_mozc::InputSettings;
+use kanade_session::InputSettings;
 
 /// 一つの未確定文字列に入る打鍵の数。そのまま入れた文字は一文字を一打鍵と数える。
 const MAX_KEYS: usize = 256;
@@ -543,7 +543,7 @@ fn narrow(ch: char) -> char {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kanade_mozc::{PunctuationMethod, SymbolMethod};
+    use kanade_session::{PunctuationMethod, SymbolMethod};
 
     // 失敗しても入力の内容が出ないよう、文字列は `assert_eq!` で比べない。
     // 表の検査は行番号だけを出す。

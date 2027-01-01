@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! Engine contracts for keeping sessions alive and for rebuilding a lost
-//! composition, with a scripted backend and the pinned worker.
-use kanade_engine::Engine;
+//! composition, with a scripted backend and the Rust converter.
+use kanade_engine::{Engine, rust_backend::RustBackend};
 use kanade_ipc::*;
-use kanade_mozc::{ConversionEngine, Error, FocusCandidate, Mozc, Result, SessionId, Snapshot};
+use kanade_session::{ConversionEngine, Error, FocusCandidate, Result, SessionId, Snapshot};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -111,7 +111,7 @@ impl ConversionEngine for Backend {
             let committed = std::mem::take(reading);
             return Ok(Snapshot {
                 consumed: !committed.is_empty(),
-                undo_mozc_commit: !committed.is_empty(),
+                undo_backend_commit: !committed.is_empty(),
                 commit: (!committed.is_empty()).then(|| Commit {
                     reading: committed.clone(),
                     value: committed,
@@ -400,7 +400,7 @@ fn restore_rebuilds_the_reading_without_a_commit_and_follows_event_rules() {
 }
 
 #[test]
-#[ignore = "requires the locked Mozc artifact"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn reconnect_edits_the_acknowledged_reading_at_the_same_cursor() {
     use frontend::{Client, Document, Transport};
     use std::{
@@ -409,7 +409,7 @@ fn reconnect_edits_the_acknowledged_reading_at_the_same_cursor() {
     };
 
     struct Link<'a> {
-        engine: &'a RefCell<Engine<Mozc>>,
+        engine: &'a RefCell<Engine<RustBackend>>,
         connection: u64,
         open: &'a Cell<bool>,
     }
@@ -461,14 +461,13 @@ fn reconnect_edits_the_acknowledged_reading_at_the_same_cursor() {
         }
     }
 
-    let profile = tempfile::tempdir().unwrap();
-    let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
-    let engine = RefCell::new(Engine::new(worker, None));
+    let backend = RustBackend::open_default().unwrap();
+    let engine = RefCell::new(Engine::new(backend, None));
     for (keys, initial, cursor, edit, expected, after) in [
         ("kana", "かな", 1, special(SpecialKey::Backspace), "な", 0),
         ("kana", "かな", 0, special(SpecialKey::Delete), "な", 0),
         ("kana", "かな", 2, special(SpecialKey::Backspace), "か", 1),
-        ("kan", "かｎ", 2, typed("i"), "かに", 2),
+        ("kan", "かn", 2, typed("i"), "かに", 2),
     ] {
         for reconnect in [false, true] {
             let open = Cell::new(true);
@@ -506,26 +505,26 @@ fn reconnect_edits_the_acknowledged_reading_at_the_same_cursor() {
 }
 
 #[test]
-#[ignore = "requires the locked Mozc artifact"]
-fn restore_counts_a_surrogate_pair_as_one_mozc_cursor_step() {
-    let profile = tempfile::tempdir().unwrap();
-    let mut worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
-    worker.set_privacy(Privacy::Private).unwrap();
-    let id = worker.create_session().unwrap();
-    let restored = worker.restore_at(id, "あ😀い", 3).unwrap();
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
+fn restore_counts_a_surrogate_pair_as_one_cursor_step() {
+    let mut backend = RustBackend::open_default().unwrap();
+    backend.set_privacy(Privacy::Private).unwrap();
+    let id = backend.create_session().unwrap();
+    let restored = backend.restore_at(id, "あ😀い", 3).unwrap();
     assert_eq!(restored.preedit.cursor_utf16, 3);
-    let edit = worker.key(id, &special(SpecialKey::Backspace), "").unwrap();
+    let edit = backend
+        .key(id, &special(SpecialKey::Backspace), "")
+        .unwrap();
     assert_eq!(reading(&edit.preedit), "あい");
     assert_eq!(edit.preedit.cursor_utf16, 1);
-    worker.delete_session(id).unwrap();
+    backend.delete_session(id).unwrap();
 }
 
 #[test]
-#[ignore = "requires the locked Mozc artifact"]
-fn restore_hides_worker_suggestions_only_until_typing_resumes() {
-    let profile = tempfile::tempdir().unwrap();
-    let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
-    let mut engine = Engine::new(worker, None);
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
+fn restore_hides_suggestions_only_until_typing_resumes() {
+    let backend = RustBackend::open_default().unwrap();
+    let mut engine = Engine::new(backend, None);
     for privacy in [Privacy::Normal, Privacy::Private] {
         let context = Context {
             app: ALLOWED.into(),
@@ -534,7 +533,7 @@ fn restore_hides_worker_suggestions_only_until_typing_resumes() {
         };
         for (initial, keys) in [
             ("かんじ", [("a", "かんじあ"), ("i", "かんじあい")]),
-            ("にほん", [("g", "にほんｇ"), ("o", "にほんご")]),
+            ("にほん", [("g", "にほんg"), ("o", "にほんご")]),
         ] {
             let peer = open(&mut engine, CURRENT_VERSION);
             let request = restore(peer.revision, 1, initial, context.clone());
@@ -914,19 +913,18 @@ fn pending_romaji_can_shrink_the_reading_to_twenty_characters() {
 const TWENTY: &str = "kyouhaiitenkinanodedenshaninotte";
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn long_reading_suggestions_and_edit_keys() {
-    let profile = tempfile::tempdir().unwrap();
-    let mut worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
-    worker.set_privacy(Privacy::Normal).unwrap();
-    let id = worker.create_session().unwrap();
+    let mut backend = RustBackend::open_default().unwrap();
+    backend.set_privacy(Privacy::Normal).unwrap();
+    let id = backend.create_session().unwrap();
     let keys: Vec<_> = TWENTY.chars().map(|ch| typed(&ch.to_string())).collect();
     let reference: Vec<_> = keys
         .iter()
-        .map(|key| worker.key_with_suggestions(id, key, "", true).unwrap())
+        .map(|key| backend.key_with_suggestions(id, key, "", true).unwrap())
         .collect();
-    worker.delete_session(id).unwrap();
-    let mut engine = Engine::new(worker, None);
+    backend.delete_session(id).unwrap();
+    let mut engine = Engine::new(backend, None);
     let mut peer = open(&mut engine, CURRENT_VERSION);
     for (key, expected) in keys.iter().zip(&reference) {
         let edit = peer.edit(&mut engine, key.clone(), Privacy::Normal);
@@ -943,7 +941,11 @@ fn long_reading_suggestions_and_edit_keys() {
             .iter()
             .flat_map(|page| &page.items)
             .map(|item| (&item.value, &item.reading));
-        assert!(shown.eq(expected));
+        assert!(
+            shown.eq(expected),
+            "suggestions diverged at event {}",
+            edit.event_seq
+        );
     }
     let before = reference.last().unwrap();
     assert_eq!(reading(&before.preedit).chars().count(), 20);
@@ -991,11 +993,10 @@ fn long_reading_suggestions_and_edit_keys() {
 }
 
 #[test]
-#[ignore = "requires the locked Mozc artifact, run in release mode with --nocapture"]
+#[ignore = "requires the pinned dictionary, run in release mode with --nocapture"]
 fn benchmark_long_reading_suggestions() {
-    let profile = tempfile::tempdir().unwrap();
-    let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
-    let mut engine = Engine::new(worker, None);
+    let backend = RustBackend::open_default().unwrap();
+    let mut engine = Engine::new(backend, None);
     let mut peer = open(&mut engine, CURRENT_VERSION);
     let text = format!("{TWENTY}kouenniikimasu").repeat(3);
     let keys: Vec<_> = text.chars().map(|ch| typed(&ch.to_string())).collect();

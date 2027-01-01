@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-//! The engine process on Windows: its named pipe, its worker and its own
-//! survival. Every test starts its own engine on a private endpoint with a
-//! temporary data directory, so an installed engine is never reached.
+//! The engine process on Windows: its named pipe and its own survival.
+//! Every test starts its own engine on a private endpoint with a temporary
+//! data directory, so an installed engine is never reached.
 #![cfg(windows)]
 mod windows_support;
 
@@ -17,10 +17,8 @@ use std::{
 };
 use windows_support::{Engine, Frozen, children, troubled, wait_until};
 
-const WORKER: &str = "kanade-mozc-worker.exe";
-
 #[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
 fn management_handshake_never_accepts_a_key_or_returns_suggestions() {
     let engine = Engine::start("management-only");
     let mut management = engine.pipe().unwrap();
@@ -88,7 +86,7 @@ impl Document for Editor {
 }
 
 #[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
 fn live_preview_round_trip_uses_one_mark_and_one_commit() {
     let engine = Engine::start_with_files(
         "live",
@@ -134,7 +132,7 @@ fn live_preview_round_trip_uses_one_mark_and_one_commit() {
 }
 
 #[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
 fn composing_suggestions_reach_a_windows_client_and_its_document() {
     let engine = Engine::start("suggestions");
     let mut client = engine.client().unwrap();
@@ -227,8 +225,8 @@ fn hello() -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
-fn menu_status_observes_the_worker_without_changing_composition() {
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn menu_status_observes_the_engine_without_changing_composition() {
     let engine = Engine::start("menu-status");
     let mut client = engine.client().unwrap();
     let mut editor = Editor::default();
@@ -242,15 +240,11 @@ fn menu_status_observes_the_worker_without_changing_composition() {
     assert!(press(&mut client, &mut editor, SpecialKey::Space));
     assert!(press(&mut client, &mut editor, SpecialKey::Enter));
     assert_eq!(editor.committed, "日本");
-    let [worker] = children(engine.id(), WORKER)[..] else {
-        panic!("expected one worker")
-    };
-    windows_support::terminate(worker);
-    assert_eq!(status().engine_running, Some(false));
+    assert_eq!(status().engine_running, Some(true));
 }
 
 #[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
 fn a_peer_that_connects_and_leaves_does_not_stop_the_listener() {
     let engine = Engine::start("leave");
     assert!(fresh_frontend_converts(&engine));
@@ -318,7 +312,7 @@ fn a_peer_that_connects_and_leaves_does_not_stop_the_listener() {
 }
 
 #[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
 fn many_frontends_convert_at_once_without_losing_a_connection() {
     let engine = Engine::start("many");
     const FRONTENDS: usize = 16;
@@ -347,14 +341,14 @@ fn many_frontends_convert_at_once_without_losing_a_connection() {
         assert_eq!(frontend.join().unwrap(), "日本".repeat(ROUNDS));
     }
     assert!(engine.running());
-    // The worker served all of them: none of its calls failed and it was
-    // not replaced. On a loaded machine some are answered late.
+    // All of them were served: no call failed and no session was replaced.
+    // On a loaded machine some are answered late.
     let events = engine.events();
     assert!(!events.iter().any(|event| troubled(event)), "{events:?}");
 }
 
 #[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
 fn a_frontend_that_leaves_during_a_request_frees_its_session() {
     let engine = Engine::start("midway");
     for round in 0..96 {
@@ -422,7 +416,7 @@ fn a_frontend_that_leaves_during_a_request_frees_its_session() {
 }
 
 #[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
 fn a_full_engine_refuses_one_more_frontend_and_says_so() {
     let engine = Engine::start("full");
     let mut frontends: Vec<_> = (0..32).map(|_| engine.client().unwrap()).collect();
@@ -444,223 +438,13 @@ fn a_full_engine_refuses_one_more_frontend_and_says_so() {
 }
 
 #[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
-fn a_worker_that_stops_answering_is_replaced_and_the_engine_stays() {
-    let engine = Engine::start("silent");
-    let mut client = engine.client().unwrap();
-    let mut editor = Editor::default();
-    assert!(letters(&mut client, &mut editor, "ka"));
-    let [worker] = children(engine.id(), WORKER)[..] else {
-        panic!("expected one worker");
-    };
-    let frozen = Frozen::suspend(&[worker]);
-    // The key that meets the silent worker is used up; the composition stays.
-    assert!(letters(&mut client, &mut editor, "n"));
-    assert!(client.is_held());
-    assert_eq!(editor.committed, "");
-    assert!(wait_until(Duration::from_secs(20), || {
-        engine
-            .events()
-            .iter()
-            .any(|event| event.starts_with("worker-restarted"))
-    }));
-    drop(frozen);
-    assert!(
-        engine
-            .events()
-            .iter()
-            .any(|event| event.starts_with("worker-call-timed-out"))
-    );
-    assert_ne!(children(engine.id(), WORKER), [worker]);
-    // The frontend opens a new connection and keeps the reading it showed.
-    // The key that failed is not typed again by anyone but the user.
-    assert!(client.needs_transport());
-    client.reattach(engine.pipe().unwrap()).unwrap();
-    assert!(letters(&mut client, &mut editor, "na"));
-    assert!(!client.is_held());
-    assert!(press(&mut client, &mut editor, SpecialKey::Enter));
-    assert_eq!(editor.committed, "かな");
-    assert!(engine.running());
-}
-
-/// The worker that replaces a silent one is slow as well, as a cold process
-/// on a loaded machine is: the sync that ends its first configuration answers
-/// after 1.5 seconds. That is longer than an ordinary call may take and far
-/// shorter than a start may. The same would hold for the two workers after it.
-#[cfg(feature = "fault-injection")]
-#[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
-fn a_slow_replacement_worker_is_waited_for_and_the_reading_is_restored() {
-    use kanade_mozc::fault;
-    let faults = tempfile::tempdir().unwrap();
-    let record = faults.path().join("held");
-    let engine = Engine::start_with("slow-replacement", |command| {
-        command
-            .env(fault::SLOW_CONFIGURATION, "2-4:1500")
-            .env(fault::RECORD, &record);
-    });
-    let mut client = engine.client().unwrap();
-    let mut editor = Editor::default();
-    // かｎ: the last letter still waits for its vowel.
-    assert!(letters(&mut client, &mut editor, "kan"));
-    assert_eq!(editor.preedit, "かｎ");
-    let [worker] = children(engine.id(), WORKER)[..] else {
-        panic!("expected one worker");
-    };
-    let frozen = Frozen::suspend(&[worker]);
-    // The key that meets the silent worker is used up and inserts nothing.
-    assert!(letters(&mut client, &mut editor, "x"));
-    assert!(client.is_held());
-    assert_eq!(editor.committed, "");
-    assert_eq!(editor.preedit, "かｎ");
-    // The engine waits for the slow replacement. It neither gives up on it
-    // and starts a third worker, nor ends.
-    let replaced = wait_until(Duration::from_secs(30), || {
-        !engine.running()
-            || engine
-                .events()
-                .iter()
-                .any(|event| event.starts_with("worker-restarted"))
-    });
-    let gave_up =
-        |event: &String| event.starts_with("worker-restart-failed") || event.starts_with("fatal-");
-    let events = engine.events();
-    assert!(engine.running(), "the engine ended: {events:?}");
-    assert!(replaced && !events.iter().any(gave_up), "{events:?}");
-    drop(frozen);
-    // The same frontend opens a new connection. Its next key restores the
-    // reading first, and the waiting ｎ still combines. The key that failed is
-    // not typed again by anyone but the user.
-    assert!(client.needs_transport());
-    client.reattach(engine.pipe().unwrap()).unwrap();
-    assert!(letters(&mut client, &mut editor, "i"));
-    assert!(!client.is_held());
-    assert_eq!(editor.preedit, "かに");
-    assert_eq!(editor.committed, "");
-    assert!(press(&mut client, &mut editor, SpecialKey::Enter));
-    assert_eq!(editor.committed, "かに");
-    assert_eq!(editor.preedit, "");
-    // One engine process throughout, and one replacement of its worker.
-    assert!(engine.running());
-    let events = engine.events();
-    let count = |name: &str| {
-        events
-            .iter()
-            .filter(|event| event.split(' ').next() == Some(name))
-            .count()
-    };
-    assert_eq!(count("engine-started"), 1, "{events:?}");
-    assert_eq!(count("worker-call-timed-out"), 1, "{events:?}");
-    assert_eq!(count("request-rejected"), 1, "{events:?}");
-    assert!(
-        events
-            .iter()
-            .any(|event| event == "request-rejected request=key code=unavailable"),
-        "{events:?}"
-    );
-    assert_eq!(count("worker-restarted"), 1, "{events:?}");
-    assert!(!events.iter().any(gave_up), "{events:?}");
-    assert_eq!(children(engine.id(), WORKER).len(), 1);
-    // The reply that was held back came in time for a start and is on
-    // record as an answer that took long, with the wait and its limit.
-    let slow = events
-        .iter()
-        .find(|event| event.starts_with("worker-call-slow call=sync-after-config result=answered"))
-        .unwrap_or_else(|| panic!("{events:?}"));
-    let waited: u32 = slow
-        .split(' ')
-        .find_map(|field| field.strip_prefix("elapsed_ms="))
-        .and_then(|waited| waited.parse().ok())
-        .unwrap();
-    assert!(waited >= 1500, "{slow}");
-    // The worker that was frozen was stopped by the engine: it has no exit
-    // of its own on record.
-    assert_eq!(count("worker-exited"), 0, "{events:?}");
-    // The delay was met, once, by the second worker.
-    assert_eq!(
-        std::fs::read_to_string(&record).unwrap(),
-        "worker=2 delay_ms=1500\n"
-    );
-}
-
-#[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
-fn a_worker_that_ends_is_replaced_and_the_engine_stays() {
-    let engine = Engine::start("ended");
-    let mut idle = engine.client().unwrap();
-    let mut first = Editor::default();
-    assert!(convert(&mut idle, &mut first));
-    let mut composing = engine.client().unwrap();
-    let mut second = Editor::default();
-    for round in 1..=5 {
-        assert!(letters(&mut composing, &mut second, "kan"));
-        assert_eq!(second.preedit, "かｎ");
-        assert!(!idle.needs_transport() && !composing.needs_transport());
-        let [worker] = children(engine.id(), WORKER)[..] else {
-            panic!("expected one worker");
-        };
-        windows_support::terminate(worker);
-        // The next frontend meets the missing worker, which is then replaced.
-        assert!(
-            wait_until(Duration::from_secs(20), || fresh_frontend_converts(&engine)),
-            "{:?}",
-            engine.events()
-        );
-        assert!(engine.running());
-        // Both had a session on the old worker. Neither has sent a key to
-        // discover the loss. The next key belongs to the new session.
-        assert!(idle.needs_transport() && !idle.is_held());
-        idle.reattach(engine.pipe().unwrap()).unwrap();
-        assert!(letters(&mut idle, &mut first, "k"));
-        assert_eq!(first.preedit, "ｋ");
-        assert!(composing.needs_transport() && composing.is_held());
-        composing.reattach(engine.pipe().unwrap()).unwrap();
-        assert!(letters(&mut composing, &mut second, "i"));
-        assert_eq!(second.preedit, "かに");
-        assert!(!composing.is_held());
-        assert!(press(&mut composing, &mut second, SpecialKey::Enter));
-        assert_eq!(second.committed, "かに".repeat(round));
-        assert!(letters(&mut idle, &mut first, "a"));
-        assert!(press(&mut idle, &mut first, SpecialKey::Enter));
-        assert_eq!(first.committed, format!("日本{}", "か".repeat(round)));
-    }
-    let events = engine.events();
-    assert!(
-        events
-            .iter()
-            .any(|event| event.starts_with("worker-restarted"))
-    );
-    assert!(!events.iter().any(|event| event.starts_with("fatal-")));
-    // Each worker that was ended from outside is recorded with the exit
-    // code it was given, which a closed pipe alone does not show.
-    let exited = |event: &&String| *event == "worker-exited code=1";
-    assert_eq!(events.iter().filter(exited).count(), 5, "{events:?}");
-    // The first worker and each replacement say how long they took to
-    // become ready and how much of that was the engine's own reading of the
-    // artifact and creating of the process.
-    let started = |name: &str| {
-        events
-            .iter()
-            .filter(|event| event.starts_with(name))
-            .filter(|event| {
-                event.contains(" verify_ms=")
-                    && event.contains(" verify_open_ms=")
-                    && event.contains(" spawn_ms=")
-            })
-            .count()
-    };
-    assert_eq!(started("worker-started elapsed_ms="), 1, "{events:?}");
-    assert_eq!(started("worker-restarted elapsed_ms="), 5, "{events:?}");
-}
-
-#[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
-fn saved_input_settings_hold_from_the_first_key_and_after_the_worker_is_replaced() {
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn saved_input_settings_hold_from_the_first_key_and_for_every_fresh_frontend() {
     let settings = "space_character_form = \"full_width\"\n\
                     punctuation_method = \"comma_period\"\n\
                     symbol_method = \"square_bracket_slash\"\n";
     let mut engine = Engine::start_with_files("input", &[("kanade/settings.toml", settings)]);
-    // Settings requests leave the editing session's Mozc configuration and
+    // Settings requests leave the editing session's input settings and
     // undo state alone, even if the editor is waiting for its document.
     let mut management = engine.pipe().unwrap();
     send(
@@ -702,22 +486,8 @@ fn saved_input_settings_hold_from_the_first_key_and_after_the_worker_is_replaced
         "\u{3000}，．［］／日本".to_owned(),
     );
     assert_eq!(typed_by_a_fresh_frontend(&engine), Some(chosen.clone()));
-    // The worker that replaces a lost one starts with the same settings.
-    let [worker] = children(engine.id(), WORKER)[..] else {
-        panic!("expected one worker");
-    };
-    windows_support::terminate(worker);
-    let mut typed = None;
-    assert!(
-        wait_until(Duration::from_secs(20), || {
-            typed = typed_by_a_fresh_frontend(&engine);
-            typed.is_some()
-        }),
-        "{:?}",
-        engine.events()
-    );
-    assert_eq!(typed, Some(chosen));
-    assert_ne!(children(engine.id(), WORKER), [worker]);
+    // The next frontend to connect types with the same settings.
+    assert_eq!(typed_by_a_fresh_frontend(&engine), Some(chosen));
     // Starting and typing wrote nothing to the file.
     let file = engine.data().join("kanade/settings.toml");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), settings);
@@ -742,21 +512,19 @@ fn saved_input_settings_hold_from_the_first_key_and_after_the_worker_is_replaced
 }
 
 #[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
-fn typing_continues_after_the_engine_and_its_worker_were_frozen() {
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn typing_continues_after_the_engine_was_frozen() {
     // A machine that sleeps stops every process and wakes with every pending
-    // time limit already past. Freeze both processes for longer than any limit.
+    // time limit already past. Freeze the engine for longer than any limit.
     let engine = Engine::start("frozen");
     let mut client = engine.client().unwrap();
     let mut editor = Editor::default();
     for round in 0..3 {
         assert!(letters(&mut client, &mut editor, "ka"));
-        let mut processes = children(engine.id(), WORKER);
-        processes.push(engine.id());
-        let frozen = Frozen::suspend(&processes);
+        let frozen = Frozen::suspend(&[engine.id()]);
         std::thread::sleep(KEY_TIMEOUT + Duration::from_millis(500));
         drop(frozen);
-        // Nothing was in flight, so the same connection and worker continue.
+        // Nothing was in flight, so the same connection and session continue.
         assert!(letters(&mut client, &mut editor, "na"), "round {round}");
         assert!(!client.is_held(), "round {round}");
         assert!(press(&mut client, &mut editor, SpecialKey::Enter));
@@ -765,9 +533,7 @@ fn typing_continues_after_the_engine_and_its_worker_were_frozen() {
     // A key that was waiting for its reply while everything was frozen is
     // used up; the frontend holds the reading and continues on a new session.
     assert!(letters(&mut client, &mut editor, "ka"));
-    let mut processes = children(engine.id(), WORKER);
-    processes.push(engine.id());
-    let frozen = Frozen::suspend(&processes);
+    let frozen = Frozen::suspend(&[engine.id()]);
     let started = Instant::now();
     assert!(letters(&mut client, &mut editor, "n"));
     assert!(started.elapsed() >= KEY_TIMEOUT - Duration::from_millis(100));
@@ -793,7 +559,7 @@ fn typing_continues_after_the_engine_and_its_worker_were_frozen() {
 }
 
 #[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
 fn a_frontend_notices_a_replaced_engine_before_its_next_key() {
     let mut engine = Engine::start("replaced");
     let mut client = engine.client().unwrap();
@@ -810,24 +576,19 @@ fn a_frontend_notices_a_replaced_engine_before_its_next_key() {
 }
 
 #[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
 fn an_engine_started_at_sign_in_has_no_console_window_to_close() {
     let engine = Engine::start_as_at_sign_in("console");
     assert!(fresh_frontend_converts(&engine));
-    let [worker] = children(engine.id(), WORKER)[..] else {
-        panic!("expected one worker");
-    };
     // A console window can be closed, and closing it ends every process
     // attached to it without a record. The engine gets no console at all.
-    // The worker communicates only through pipes and needs no console host.
     assert!(children(engine.id(), "conhost.exe").is_empty());
-    assert!(children(worker, "conhost.exe").is_empty());
-    assert_eq!(windows_support::console_windows(&[engine.id(), worker]), 0);
+    assert_eq!(windows_support::console_windows(&[engine.id()]), 0);
 }
 
 #[cfg(feature = "fault-injection")]
 #[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
 fn a_panic_while_handling_a_request_is_recorded_and_the_engine_stays() {
     use kanade_engine::server::fault;
     let engine = Engine::start("panic");
@@ -886,12 +647,12 @@ fn a_panic_while_handling_a_request_is_recorded_and_the_engine_stays() {
 }
 
 /// Everything at once, for `KANADE_SOAK_SECONDS` (twenty by default):
-/// frontends that convert without a pause, peers that connect and leave, a
-/// worker that is ended every other second and a freeze of both processes.
+/// frontends that convert without a pause, peers that connect and leave, and
+/// an engine that is frozen for longer than any limit every few seconds.
 /// Whatever each frontend meets, the engine process must still be the same
 /// one at the end, with no fatal record and no panic.
 #[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
 fn mixed_load_for_a_while_never_ends_the_engine() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let seconds = std::env::var("KANADE_SOAK_SECONDS")
@@ -930,7 +691,7 @@ fn mixed_load_for_a_while_never_ends_the_engine() {
                         own += 1;
                         converted.fetch_add(1, Ordering::Relaxed);
                     } else {
-                        // The worker was replaced or everything was frozen.
+                        // The engine was frozen while this was in flight.
                         // End what is displayed, as leaving the field does.
                         interrupted.fetch_add(1, Ordering::Relaxed);
                         assert!(!connected.finish(&mut editor));
@@ -962,15 +723,10 @@ fn mixed_load_for_a_while_never_ends_the_engine() {
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_secs(2));
         round += 1;
-        let workers = children(process, WORKER);
         if round % 3 == 0 {
-            let mut processes = workers;
-            processes.push(process);
-            let frozen = Frozen::suspend(&processes);
+            let frozen = Frozen::suspend(&[process]);
             std::thread::sleep(KEY_TIMEOUT + Duration::from_millis(300));
             drop(frozen);
-        } else if let Some(&worker) = workers.first() {
-            windows_support::terminate(worker);
         }
     }
     stop.store(true, Ordering::Release);
@@ -983,7 +739,7 @@ fn mixed_load_for_a_while_never_ends_the_engine() {
     }
     let events = engine.events();
     println!(
-        "{seconds} s: {} conversions, {} interrupted, per frontend {each:?}, {} worker restarts",
+        "{seconds} s: {} conversions, {} interrupted, per frontend {each:?}, {} session restarts",
         converted.load(Ordering::Relaxed),
         interrupted.load(Ordering::Relaxed),
         events
@@ -1007,7 +763,7 @@ fn mixed_load_for_a_while_never_ends_the_engine() {
 }
 
 #[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
 fn files_that_cannot_be_read_leave_conversion_working_and_unchanged() {
     // Written by a newer version, and cut off in the middle of a record.
     let settings = "learning = true\nfrom_a_newer_version = 1\n";

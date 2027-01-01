@@ -57,6 +57,7 @@ class PublicationTests(unittest.TestCase):
         card = (self.dest / "README.md").read_text(encoding="utf8")
         for value in (TAG, MODEL["version"], MODEL["sha256"], "license: other"):
             self.assertIn(value, card)
+        self.assertNotIn("Mozc", card)
         files = "https://huggingface.co/owayo/Tsumugi/blob/main"
         self.assertIn(f"license_link: {files}/LICENSE\n", card)
         for filename in ("LICENSE", "NOTICE.md", "SHA256SUMS"):

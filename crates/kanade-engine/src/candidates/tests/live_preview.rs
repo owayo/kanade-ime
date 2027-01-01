@@ -2,7 +2,7 @@
 //! Real key, poll and ACK handling with ready-made synthetic worker responses.
 use super::*;
 use kanade_learn::{Correction, Store};
-use kanade_mozc::{Error, Result};
+use kanade_session::{Error, Result};
 
 const APP: &str = "com.example.Editor";
 
@@ -50,7 +50,7 @@ impl ConversionEngine for LiveBackend {
         let selected = self.selected.take().ok_or(Error::Protocol)?;
         Ok(Snapshot {
             consumed: true,
-            undo_mozc_commit: true,
+            undo_backend_commit: true,
             commit: Some(Commit {
                 value: surface(&selected.preedit),
                 reading: reading(&selected.preedit),

@@ -313,7 +313,6 @@ fn program_command(program: &Path, label: &str, data: &Path) -> Command {
     command
         .env("KANADE_INSTANCE", label)
         .env("KANADE_DATA_DIR", data)
-        .env("KANADE_MOZC_WORKER", kanade_mozc::default_worker())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

@@ -3,7 +3,7 @@
 use kanade_engine::{Engine, config::Config, dates::Date};
 use kanade_ipc::*;
 use kanade_learn::service::LearningService;
-use kanade_mozc::{ConversionEngine, FocusCandidate, Result, SessionId, Snapshot};
+use kanade_session::{ConversionEngine, FocusCandidate, Result, SessionId, Snapshot};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,

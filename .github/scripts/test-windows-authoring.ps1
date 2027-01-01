@@ -15,14 +15,14 @@ $previousRollForward = $env:DOTNET_ROLL_FORWARD
 Push-Location $fixture
 try {
     $payload = 'artifacts/windows/payload'
-    New-Item -ItemType Directory "$payload/models" | Out-Null
-    Set-Content "$payload/models/tsumugi.gguf" 'authoring fixture'
-    foreach ($name in @('kanade-engine.exe', 'kanade-ui.exe', 'kanade_tip.dll', 'kanade-mozc-worker.exe', 'kanade-project-analyzer.exe')) {
+    New-Item -ItemType Directory "$payload/models", "$payload/dict" | Out-Null
+    foreach ($name in @('models/tsumugi.gguf', 'dict/kanade.knd')) { Set-Content "$payload/$name" 'authoring fixture' }
+    foreach ($name in @('kanade-engine.exe', 'kanade-ui.exe', 'kanade_tip.dll', 'kanade-project-analyzer.exe')) {
         Copy-Item "$env:WINDIR/System32/cmd.exe" "$payload/$name"
     }
     Copy-Item "$env:WINDIR/SysWOW64/cmd.exe" "$payload/x86/kanade_tip.dll"
     Copy-Item "$env:WINDIR/System32/cmd.exe" artifacts/windows/kanade-installer.exe
-    foreach ($name in @('manifest.json', 'project-analyzer.json')) { Set-Content "$payload/$name" '{}' }
+    Set-Content "$payload/project-analyzer.json" '{}'
     Run-Native { python "$source/.github/scripts/windows-payload.py" }
     # The fixture's client is cmd.exe. Supply the same Burn variable schema as a release.
     $variables = foreach ($id in 'ModelName', 'ModelLicense', 'ModelLicenseUrl', 'ModelTerms', 'ModelTermsDigest') {

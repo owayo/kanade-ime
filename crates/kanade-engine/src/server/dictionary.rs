@@ -1,6 +1,6 @@
 //! Explicit management work; no vocabulary is kept in job diagnostics.
 use super::*;
-use kanade_mozc::dictionary::{self as storage, Edit, Prepared, Reload, ReloadState};
+use kanade_session::dictionary::{self as storage, Edit, Prepared};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -68,9 +68,8 @@ impl Service {
         std::thread::Builder::new()
             .name("kanade-dictionary".into())
             .spawn(move || {
-                let mut generation = seed.max(1);
                 while let Ok(job) = rx.recv() {
-                    run(job, &profile, &engine, &shared, &mut generation);
+                    run(job, &profile, &engine, &shared);
                 }
             })?;
         Ok(Self { state, tx })
@@ -151,105 +150,39 @@ impl Service {
 pub(super) enum Admission {
     Busy,
     Cancelled,
-    Published(Result<Reload, ()>),
+    Published,
     SaveFailed,
 }
 type Publication = (Prepared, Admission);
-pub(super) enum Command {
-    Publish {
-        prepared: Prepared,
-        permit: Arc<AtomicU8>,
-        generation: u64,
-        reply: SyncSender<Publication>,
-    },
-    Reload {
-        generation: u64,
-        reply: SyncSender<Result<Reload, ()>>,
-    },
-    Status(SyncSender<Result<Reload, ()>>),
+pub(super) struct Command {
+    prepared: Prepared,
+    permit: Arc<AtomicU8>,
+    reply: SyncSender<Publication>,
 }
+
 impl Command {
-    /// Returns true only when the transport failed and requires conservative recovery.
-    pub(super) fn execute(self, engine: &mut Engine<impl ManagedBackend>) -> bool {
-        let Some(worker) = engine.backend.mozc_worker() else {
-            match self {
-                Self::Publish {
-                    prepared, reply, ..
-                } => {
-                    let _ = reply.send((prepared, Admission::SaveFailed));
-                }
-                Self::Reload { reply, .. } | Self::Status(reply) => {
-                    let _ = reply.send(Err(()));
-                }
-            }
-            return false;
+    pub(super) fn execute(self, engine: &mut Engine<RustBackend>) {
+        let Self {
+            mut prepared,
+            permit,
+            reply,
+        } = self;
+        let admission = if permit.load(Ordering::Acquire) == CANCELLED {
+            Admission::Cancelled
+        } else if engine.last_activity.elapsed() < Duration::from_secs(2) || engine.composing() {
+            Admission::Busy
+        } else if permit
+            .compare_exchange(CANCELLABLE, PUBLISHING, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            Admission::Cancelled
+        } else if prepared.publish().is_err() {
+            Admission::SaveFailed
+        } else {
+            prepared.exchange(&mut engine.backend.personal);
+            Admission::Published
         };
-        match self {
-            Self::Publish {
-                mut prepared,
-                permit,
-                generation,
-                reply,
-            } => {
-                let mut failed = false;
-                let admission = if permit.load(Ordering::Acquire) == CANCELLED {
-                    Admission::Cancelled
-                } else if engine.last_activity.elapsed() < Duration::from_secs(2)
-                    || engine
-                        .sessions
-                        .values()
-                        .any(|s| s.pending.is_some() || !s.snapshot.preedit.segments.is_empty())
-                {
-                    Admission::Busy
-                } else {
-                    // Do not replace a file still being read by an earlier loader.
-                    match worker.dictionary_reload_status() {
-                        Ok(status)
-                            if matches!(status.state, ReloadState::Loading | ReloadState::Busy) =>
-                        {
-                            Admission::Busy
-                        }
-                        Err(_) => {
-                            failed = true;
-                            Admission::Busy
-                        }
-                        Ok(_) => {
-                            if permit
-                                .compare_exchange(
-                                    CANCELLABLE,
-                                    PUBLISHING,
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                )
-                                .is_err()
-                            {
-                                Admission::Cancelled
-                            } else if prepared.publish().is_err() {
-                                Admission::SaveFailed
-                            } else {
-                                let result = worker.reload_dictionary(generation).map_err(|_| ());
-                                failed = result.is_err();
-                                Admission::Published(result)
-                            }
-                        }
-                    }
-                };
-                let _ = reply.send((prepared, admission));
-                failed
-            }
-            Self::Reload { generation, reply } => {
-                let result = worker.reload_dictionary(generation).map_err(|_| ());
-                let failed = result.is_err();
-                let _ = reply.send(result);
-                failed
-            }
-            Self::Status(reply) => {
-                let result = worker.dictionary_reload_status().map_err(|_| ());
-                let failed = result.is_err();
-                let _ = reply.send(result);
-                failed
-            }
-        }
+        let _ = reply.send((prepared, admission));
     }
 }
 
@@ -270,13 +203,7 @@ fn update(
         slot.status.reason = reason;
     }
 }
-fn run(
-    job: Job,
-    profile: &Path,
-    engine: &SyncSender<Work>,
-    state: &Mutex<State>,
-    generation: &mut u64,
-) {
+fn run(job: Job, profile: &Path, engine: &SyncSender<Work>, state: &Mutex<State>) {
     let Job { id, edit, permit } = job;
     update(state, id, Stage::Preparing, None, None);
     let mut prepared = match storage::prepare(profile, edit) {
@@ -293,15 +220,9 @@ fn run(
             return;
         }
     };
-    let Some(first_generation) = generation.checked_add(1) else {
-        drop(prepared);
-        update(state, id, Stage::Failed, None, Some("generation_exhausted"));
-        return;
-    };
-    *generation = first_generation;
     update(state, id, Stage::WaitingForIdle, None, None);
     let deadline = Instant::now() + Duration::from_secs(600);
-    let initial = loop {
+    loop {
         if permit.load(Ordering::Acquire) == CANCELLED || Instant::now() > deadline {
             // Prevent a queued publication from winning cancellation after timeout.
             permit.store(CANCELLED, Ordering::Release);
@@ -310,21 +231,17 @@ fn run(
             return;
         }
         let (reply, done) = mpsc::sync_channel(1);
-        let work = Work::Dictionary(Box::new(Command::Publish {
+        let work = Work::Dictionary(Box::new(Command {
             prepared,
             permit: permit.clone(),
-            generation: *generation,
             reply,
         }));
         match engine.try_send(work) {
             Ok(()) => {}
             Err(mpsc::TrySendError::Full(Work::Dictionary(command))) => {
-                let Command::Publish {
+                let Command {
                     prepared: returned, ..
-                } = *command
-                else {
-                    unreachable!()
-                };
+                } = *command;
                 prepared = returned;
                 std::thread::sleep(POLL);
                 continue;
@@ -351,9 +268,9 @@ fn run(
                 update(state, id, Stage::Failed, None, Some("save_failed"));
                 return;
             }
-            Admission::Published(result) => break result,
+            Admission::Published => break,
         }
-    };
+    }
     let durable = prepared.sync_directory().is_ok();
     update(
         state,
@@ -362,12 +279,9 @@ fn run(
         Some(prepared.revision().to_owned()),
         None,
     );
-    let loaded = load(engine, generation, initial);
     // Keep the writer lock until the load completes. Cleanup happens on this thread.
     drop(prepared);
-    let reason = if !loaded {
-        Some("reload_failed")
-    } else if !durable {
+    let reason = if !durable {
         Some("directory_sync_failed")
     } else {
         None
@@ -383,64 +297,4 @@ fn run(
         None,
         reason,
     );
-}
-
-fn query(engine: &SyncSender<Work>, generation: Option<u64>) -> Result<Reload, ()> {
-    let (reply, done) = mpsc::sync_channel(1);
-    let command = match generation {
-        Some(generation) => Command::Reload { generation, reply },
-        None => Command::Status(reply),
-    };
-    let mut work = Work::Dictionary(Box::new(command));
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        match engine.try_send(work) {
-            Ok(()) => break,
-            Err(mpsc::TrySendError::Full(returned)) if Instant::now() < deadline => {
-                work = returned;
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => return Err(()),
-        }
-    }
-    done.recv().map_err(|_| ())?
-}
-fn load(engine: &SyncSender<Work>, generation: &mut u64, initial: Result<Reload, ()>) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut current = initial;
-    let mut attempts = 1;
-    while Instant::now() < deadline {
-        match current {
-            Ok(status)
-                if status.generation == *generation && status.state == ReloadState::Ready =>
-            {
-                return true;
-            }
-            Ok(status)
-                if status.generation == *generation && status.state == ReloadState::Loading =>
-            {
-                std::thread::sleep(POLL);
-                current = query(engine, None);
-            }
-            Ok(status)
-                if status.state == ReloadState::Loading || status.state == ReloadState::Busy =>
-            {
-                std::thread::sleep(POLL);
-                current = query(engine, None);
-            }
-            _ => {
-                if attempts >= 3 {
-                    return false;
-                }
-                let Some(next) = generation.checked_add(1) else {
-                    return false;
-                };
-                *generation = next;
-                attempts += 1;
-                std::thread::sleep(POLL);
-                current = query(engine, Some(*generation));
-            }
-        }
-    }
-    false
 }

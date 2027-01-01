@@ -7,7 +7,6 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 pub(super) struct Administration {
-    pub(super) has_mozc: bool,
     data: PathBuf,
     settings: Mutex<Settings>,
     /// `None` when the learning store could not be read at start.
@@ -16,7 +15,7 @@ pub(super) struct Administration {
     project_jobs: OnceLock<io::Result<Arc<kanade_indexer::workflow::Service>>>,
     project_monitor: OnceLock<io::Result<kanade_indexer::monitor::Manager>>,
     dictionary: OnceLock<io::Result<dictionary::Service>>,
-    dictionary_pages: kanade_mozc::dictionary::PageCache,
+    dictionary_pages: kanade_session::dictionary::PageCache,
     llm: kanade_llm::Manager,
     /// How long a request waits for the engine to answer settings handed to it.
     patience: Duration,
@@ -115,7 +114,6 @@ impl Administration {
             .is_some_and(|config| config.project_dictionary);
         Self {
             data,
-            has_mozc: true,
             settings: Mutex::new(Settings {
                 unreadable: settings.is_none(),
                 config: settings.unwrap_or_else(config::Config::unreadable),
@@ -170,21 +168,6 @@ impl Administration {
         let mut settings_state = None;
         use manage::Action;
         let action = Action::try_from(request.action).map_err(|_| io::ErrorKind::InvalidInput)?;
-        // The Rust preview never opens or modifies the worker's user profile.
-        if !self.has_mozc
-            && matches!(
-                action,
-                Action::ListMozcDictionary
-                    | Action::EditMozcDictionary
-                    | Action::PromoteLearning
-                    | Action::ClearMozcConversion
-                    | Action::ClearMozcPrediction
-                    | Action::CancelDictionaryJob
-                    | Action::DictionaryJobStatus
-            )
-        {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
         let value = match action {
             Action::ProjectMonitorStatus => {
                 let _ = self.projects(tx);
@@ -388,11 +371,11 @@ impl Administration {
                     store.records().find(|r| r.id == request.record_id)
                         .map(|r| r.correction.clone())
                 }).flatten().ok_or(io::ErrorKind::NotFound)?;
-                let edit = kanade_mozc::dictionary::Edit::Upsert {
+                let edit = kanade_session::dictionary::Edit::Upsert {
                     revision: proposal.revision,
                     dictionary_index: proposal.dictionary_index,
                     entry_index: None,
-                    entry: kanade_mozc::dictionary::NewEntry {
+                    entry: kanade_session::dictionary::NewEntry {
                         reading: correction.reading,
                         value: correction.accepted,
                         pos: proposal.pos.unwrap_or_else(|| "noun".into()),
@@ -424,21 +407,8 @@ impl Administration {
                 }
             }
             Action::ClearMozcConversion | Action::ClearMozcPrediction => {
-                let kind = if action == Action::ClearMozcConversion {
-                    kanade_mozc::LearningKind::Conversion
-                } else {
-                    kanade_mozc::LearningKind::Prediction
-                };
-                let (ack, done) = mpsc::sync_channel(1);
-                tx.try_send(Work::ClearMozcLearning(
-                    kind, Instant::now() + Duration::from_secs(4), ack
-                )).map_err(|_| io::ErrorKind::WouldBlock)?;
-                match done.recv_timeout(Duration::from_secs(5))
-                    .map_err(|_| io::ErrorKind::TimedOut)? {
-                    Ok(()) => serde_json::json!({"cleared":true}),
-                    Err(failure::Code::Sequence) => serde_json::json!({"cleared":false,"reason":"composition_in_progress"}),
-                    Err(_) => serde_json::json!({"cleared":false,"reason":"worker_unavailable"}),
-                }
+                // Reserved wire operations from older clients. No external history exists.
+                return Err(io::ErrorKind::Unsupported.into());
             }
         };
         let (settings, learning) = self.stores();
@@ -803,7 +773,7 @@ fn listing_dictionary_pages_does_not_enqueue_input_work() {
             ..Default::default()
         };
         let reply = admin.handle(&request, &tx).unwrap();
-        let page: kanade_mozc::dictionary::Page = serde_json::from_str(&reply.json).unwrap();
+        let page: kanade_session::dictionary::Page = serde_json::from_str(&reply.json).unwrap();
         assert_eq!(page.offset, offset);
     }
     assert!(admin.dictionary.get().is_none());

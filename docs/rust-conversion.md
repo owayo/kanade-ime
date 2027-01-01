@@ -1,8 +1,8 @@
-# 奏の変換コアを Rust へ移行する計画
+# 奏の Rust 変換コアと評価方法
 
 [親課題 #302](https://github.com/owayo/kanade-ime/issues/302) · [設計判断 0029](adr/0029-rust-conversion.md)
 
-利用者が一度の Space で意図した表記を得られ、候補を選び直すときも待たされず、障害時にも入力を失わないことを目指す。最終的に製品と通常ビルドは Mozc ワーカー、専用プロトコル、辞書生成処理、Bazel に依存しない。旧版の比較環境は再現可能な形で保管する。
+通常版は [設計判断 0031](adr/0031-rust-only.md) に従い、Rust で読みの編集、かな漢字変換、文節と候補の操作を処理する。ワーカーと Bazel は不要になった。旧版との比較を続け、以下の目標ごとに達成状況を記録する。
 
 ## 実装順と完了条件
 
@@ -18,7 +18,7 @@
 
 同じ番号の作業は並行する。1 の比較器を固定してから 2 の辞書とセッションを別々に差し替え、最後に組み合わせる。3 の品質改善と高速化は、それぞれ単独の測定と併用時の測定を残す。評価の変更で過去の退行が消えないよう、例と実装の版を対で記録する。
 
-## 既定化の判断基準
+## 継続して検証する品質目標
 
 以下は開発目標であり、測定済みの値ではない。基準は同一機材、同一入力、同一の学習・モデル設定で測った現行安定版とする。
 
@@ -35,43 +35,18 @@
 - 表示中は辞書と候補の世代を固定する。候補選択後や別世代への非同期応答で表記を上書きしない。Tsumugi、設定画面、ディスク更新を同期入力の経路に置かない。
 - 辞書は出典、採否、削除要求を語彙単位で追えるようにする。読み索引の圧縮、連接表の圧縮、増分探索、作業領域の再利用は、全探索との照合と実測を伴って採用する。
 
-## 導入と復帰
+## 起動と検証
 
-合成データによる比較、実験用ビルド、明示選択のプレビュー、既定化、旧依存の除去の順で進める。切り替えるのは未確定文字も未応答の編集もない境界に限る。設定、ユーザー辞書、選択履歴、予測履歴の移行可否を区別し、原本を上書きしない。移行を中断しても前版が起動できるようにする。重大な入力障害が一件でも起きた場合は既定化を止め、前版への復帰を再確認する。
-
-## 評価版を動かす
-
-ルートで固定サブモジュールを準備する。現段階では両経路とも同じサブモジュールの辞書原データを使う。
+`make setup` でツールを準備し、変換辞書を検証して展開する。[出典と再生成手順](../data/README.md) を参照。ユーザー辞書は従来のファイルを読み、通常欄の変換に使う。旧ワーカーの学習履歴は引き継がない。辞書の破損時には起動前にエラーを返す。別の変換器への切り替えや入力の再送は行わない。
 
 ### Mac で入力から確定まで試す
 
-[開発環境](development.md)と署名用の証明書を用意して `make rust-core-check` を実行する。検証用のアプリは `artifacts/rust-core.noindex/Kanade.app` にできる。現在の入力ソースは変わらない。
+署名済みの通常版を使う。テスト用のプロファイルとエンジンを起動し、製品の通信経路を通して未確定文字、候補選択、確定、再接続を確かめる。
 
-検査では同じアプリに署名したクライアントとエンジンを使う。ソケットとデータの保存先は試験ごとに作る。Rust の試験ではワーカーを起動できないようにし、変換例の照合では入力欄を非公開に設定する。予測の検査には通常の入力欄を使う。失敗した時点で終了する。変換の内容をログに残さず、合計と所要時間を出力する。
-
-次のコマンドでビルド済みのアプリを再検査し、同じエンジンで各変換器の応答時間を測れる。
-
-```bash
-client=artifacts/rust-core.noindex/Kanade.app/Contents/MacOS/kanade-eval
-"$client" core-session
-"$client" core-session --bench
-"$client" core-session --bench --mozc
+```sh
+make bundle
+artifacts/macos.noindex/Kanade.app/Contents/MacOS/kanade-eval core-session
 ```
-
-普段の入力に使う場合は、編集中の文字を確定してから `make rust-core-install` を実行する。再ビルドと検査に成功すると、通常版と同じ登録先の奏を更新する。通常版に戻すには `make install` を使う。
-
-既存の設定と奏の学習データは共通なので、通常の入力欄で確定した結果は設定に従って学習の対象になる。Rust 版では Mozc の個人辞書と予測履歴を読み込まず、管理画面からの Mozc 辞書の変更や学習消去も受け付けない。
-
-Space で全文候補を表示し、左右キーで文節を移動する。Shift と左右キーで境界を変更できる。Enter は確定、変換中の Escape は読みに戻る操作。F6〜F10 はフロントエンドが対応する変換キーに割り当てている場合に使える。
-
-### 辞書だけを作る
-
-```bash
-mkdir -p artifacts/rust-core
-mise exec -- cargo run --release --locked -p kanade-eval -- build-core-dictionary artifacts/rust-core/dictionary.knd
-```
-
-作成先にファイルがあると上書きせずに終了する。開発用エンジンの `KANADE_RUST_DICTIONARY` に作成したファイルの絶対パスを指定できる。明示した辞書が不正な場合は起動に失敗する。同梱辞書を使う起動では、辞書に破損があったときに限り最初の接続前にワーカーに戻れる。比較用の `KANADE_USE_MOZC=1` は同梱辞書を無視する。明示した辞書のパスが優先される。[設計判断 0030](adr/0030-rust-engine-preview.md) に選択の条件を記録した。
 
 ### 任意の読みを変換する
 
@@ -85,30 +60,20 @@ mise exec -- cargo run --release --locked -p kanade-eval -- convert-core --limit
 
 ### 固定例で比較する
 
-```bash
-mise exec -- cargo test --locked -p kanade-composer -p kanade-converter
-mise exec -- cargo run --release --locked -p kanade-eval -- compare-core --rust-only
-mise exec -- cargo xtask build-worker
-mise exec -- cargo run --locked -p kanade-eval -- contract
+```sh
 mise exec -- cargo run --release --locked -p kanade-eval -- compare-core --check
 mise exec -- cargo run --release --locked -p kanade-eval -- compare-core --challenge --check
 mise exec -- cargo run --release --locked -p kanade-eval -- compare-core --upstream --check
 mise exec -- cargo run --release --locked -p kanade-eval -- bench-core
 ```
 
-既存の[合成入力](../eval/input-regression.jsonl)と、`--challenge` で選ぶ[追加の合成入力](../eval/core-challenge.jsonl)は開発用に使った。追加例は口語、同音語、数字、技術用語、長文を各 8 件とした。
-
-`--upstream` は固定した Mozc の `src/data/test/quality_regression_test` から `oss.tsv`、`regression.tsv` の順に読む。対象は `Conversion Expected` と `Conversion Match` の完全一致行。ひらがなと長音符で入力できる読みを使い、開発用の読みや許容表記と重なる行を除く。読みが同じ行では許容表記をまとめる。出典と元の行番号は `selection.source_lines` で追える。上流の文節ごとの採点とは別に、ここでは各行の目標表記と全文を照合する。上流の辞書開発にも使われるため、一般的な文章の正解率は推定できない。
-
-どちらの実行でも Rust でローマ字から読みを組み立てる。比較実行では一時プロファイルの固定ワーカーを非公開設定にして、Space が語末の `n` や数字を処理した後の読みも取得する。読みが異なる行ではその読みでも Rust の変換器を動かす。`rust_first_on_same_reading` はこの条件での正解数を示す。例えば `nna` を Rust は「んな」と解釈し、「んあ」は `n'a` で入力する。
+既存 152 件、追加 40 件、[上流](../eval/upstream/)の 349 件を別々に採点する。旧版の比較環境はコミット `c7b8bac` に固定した。旧版のビルドには当時のサブモジュールとワーカーが必要になる。
 
 全文上位 9 件に正解がなければ、読みと許容表記を先頭から照合して可能な分割を調べる。語彙と未知文字の組み合わせで作れない行は `unreachable`、作れても上位に入らない行は `reachable_outside_nine` に分ける。正解の参照は候補を選び終わった後だけに限る。`rust_rank_counts` は正解が最初に見つかる順位の分布。候補を一つずつ進める場合の追加操作数は順位から 1 を引いた値になる。
 
 `--check` は評価行の順序・内容の変化、Rust 単体で正解していた行の退行、探索失敗、打ち切り、比較時の読み取得失敗を検出する。[既存例](../eval/core-baseline.json)、[追加例](../eval/core-challenge-baseline.json)、[上流例](../eval/core-upstream-baseline.json)を別々に検査する。各基準の `fixture_sha256` は順序を含む評価例のハッシュ。上流更新時は行対応と差分を確認し、過去に正解した行を黙って基準から外さない。
 
-`bench-core` は初期化後にテキスト辞書をメモリ上でバイナリに変換し、復元した索引で測る。元の辞書と順位・表記・費用を照合し、先頭だけと最大 9 件を交互に各 1 万回以上測る。復元時間はファイルの読込みを含まない。評価用のバイナリはプロセス終了時に破棄する。形式の検査に加え、配布時は出典とダイジェストの検証が必要になる。
-
-辞書の初期化、Rust のローマ字処理、Rust の全文探索、ワーカーとの Space 往復は別々の区間である。ワーカー側だけに通信と状態更新が含まれるため、単純な比を製品の高速化率とはみなさない。
+`bench-core` は先頭だけの探索と最大 9 件の探索を分けて測る。実際の入力は未確定文字の更新や通信も含むため、別にアプリを起動して測る。
 
 ### Tsumugi の評価
 
@@ -123,7 +88,9 @@ mise exec -- cargo run --release --locked -p kanade-eval -- compare-core --tsumu
 
 直前の文脈は空とし、Rust の全文候補を一文節として渡す。モデルの登録値に従い、順位に応じた費用を引いた得点が初期候補を十分に上回れば、既存の候補から一つ選ぶ。この結果が `unguarded`。さらに、未知語がなく分割が同じで、漢字を含む一語だけが変わり、ほかに漢字またはカタカナを含む語が共通するときだけ採用する結果が `guarded` と `reranked_first`。採点対象外、失敗、遅延では初期候補を使い、全件を分母に残す。モデルの失敗と遅延は `--check` でも検出する。順位の増減は Rust 単体を基準に別途報告する。
 
-## 初回の測定結果
+## 切り替え前の測定結果
+
+以下の測定は旧版と検証版の記録である。上流の 349 件には正規表現での評価を指定した 52 件が含まれている。当時は全行を文字列の完全一致で採点したため、正規表現による再集計とは区別する。
 
 2027 年 1 月 1 日、Apple M2、macOS 27.3.1、Rust 1.100.1 の release ビルドで測定した。固定版は Mozc 3.35.6354、公開辞書から取り込んだ語は 1,289,014 件。学習履歴なしで、同一打鍵からの全文一致を数えた。Mozc の列は単独のワーカーで、製品の学習や Tsumugi を含まない。
 

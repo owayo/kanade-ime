@@ -1,5 +1,5 @@
 use super::*;
-use kanade_mozc::FocusCandidate;
+use kanade_session::FocusCandidate;
 
 mod live_preview;
 

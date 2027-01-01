@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! The inference worker of the local model when no memory is left for it, on
-//! Windows: the engine, the real conversion worker, the real inference worker
-//! and the registered model. A limit on what a process may commit stands for
+//! Windows: the engine with its converter, the real inference worker and the
+//! registered model. A limit on what a process may commit stands for
 //! a machine that has no memory to spare. The test starts its own engine on
 //! a private endpoint with a temporary data directory, so an installed
 //! engine and its model are never reached.
@@ -157,7 +157,7 @@ fn required(name: &str) -> PathBuf {
 }
 
 #[test]
-#[ignore = "requires the locked worker, a debug engine, the inference worker (KANADE_LLM_WORKER) and the model (KANADE_LLM_MODEL)"]
+#[ignore = "requires the pinned dictionary, a debug engine, the inference worker (KANADE_LLM_WORKER) and the model (KANADE_LLM_MODEL)"]
 fn an_inference_worker_without_memory_is_recorded_and_waited_for_and_conversion_goes_on() {
     let worker = required("KANADE_LLM_WORKER");
     let model = required("KANADE_LLM_MODEL");

@@ -18,11 +18,11 @@ use std::{ffi::OsStr, path::Path, process::Command, time::Duration};
 use windows_support::{Engine, engine_binary, sandbox, stand_in_binary};
 
 #[test]
-#[ignore = "requires the locked Mozc worker and the sandbox frontend"]
+#[ignore = "requires the pinned dictionary and the sandbox frontend"]
 fn a_connected_app_container_uses_each_new_width_on_its_first_space() {
-    use kanade_engine::{InputChange, config::Config};
+    use kanade_engine::{InputChange, config::Config, rust_backend::RustBackend};
     use kanade_ipc::{self as ipc, windows};
-    use kanade_mozc::{Mozc, SpaceCharacterForm};
+    use kanade_session::SpaceCharacterForm;
 
     let endpoint = windows::instance_endpoint(&windows_support::label("space")).unwrap();
     let mut listener = windows::Listener::bind_to(&endpoint).unwrap();
@@ -30,9 +30,8 @@ fn a_connected_app_container_uses_each_new_width_on_its_first_space() {
     windows::identify_to_packages().unwrap();
     let expected = windows::native_executable().unwrap();
     let published = windows::SpacePublisher::create(false).unwrap();
-    let profile = tempfile::tempdir().unwrap();
-    let worker = Mozc::start(&kanade_mozc::default_worker(), profile.path()).unwrap();
-    let mut engine = kanade_engine::Engine::new(worker, None);
+    let backend = RustBackend::open_default().unwrap();
+    let mut engine = kanade_engine::Engine::new(backend, None);
     let server = std::thread::spawn(move || {
         let mut pipe = listener.accept().unwrap();
         pipe.begin(ipc::FRAME_TIMEOUT);
@@ -125,7 +124,7 @@ fn a_connected_app_container_uses_each_new_width_on_its_first_space() {
 /// installed. It then runs in the same sandbox, under the very path that the
 /// engine expects of a peer that manages settings and stored learning.
 #[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
 fn a_settings_program_inside_an_app_container_manages_nothing() {
     let folder = tempfile::tempdir().unwrap();
     let place = |program: std::path::PathBuf, name: &str| {
@@ -168,9 +167,9 @@ fn a_settings_program_inside_an_app_container_manages_nothing() {
 
 /// Chooses the third candidate of a word in another application. Returns that
 /// application's connection and the word, which the stand-in's `look` finds
-/// there again. Keep the connection until it has looked: Mozc saves its
-/// history when a session ends, and suggests nothing until it is saved.
-/// `program` is what `engine` was started from.
+/// there again. Keep the connection until it has looked, so that the other
+/// application is still typing there. `program` is what `engine` was started
+/// from.
 fn choose_elsewhere(engine: &Engine, program: &Path) -> (Client<Pipe>, String) {
     struct Editor(KeyReply);
     impl Document for Editor {
@@ -202,18 +201,18 @@ fn choose_elsewhere(engine: &Engine, program: &Path) -> (Client<Pipe>, String) {
     (client, editor.0.commit.unwrap().value)
 }
 
-/// What was chosen in another application is offered there again, before and
-/// after the conversion. A sandboxed process that claims an ordinary field of
-/// an application that learns gets none of it, nor the names of applications.
+/// What was chosen in another application comes first in the next
+/// conversion. A sandboxed process that claims an ordinary field of an
+/// application that learns gets none of it, nor the names of applications.
 #[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
 fn an_app_container_gets_nothing_that_was_typed_elsewhere() {
     let settings =
         "use_dictionary_suggest = false\nlearning_excluded_apps = ['C:\\excluded\\app.exe']\n";
-    // All there is to get: the suggestion, the policy, the order and the
-    // excluded applications. In the sandbox the word has the place that it had
-    // when it was chosen.
-    for (sandboxed, expected) in [(false, 100 + 1 + 2 + 4), (true, 300)] {
+    // All there is to get: the policy, the order and the excluded
+    // applications. The converter keeps no history to suggest from. In the
+    // sandbox the word has the place that it had when it was chosen.
+    for (sandboxed, expected) in [(false, 100 + 2 + 4), (true, 300)] {
         // Each has an engine of its own, so that no session ends before it
         // has looked.
         let engine = Engine::start_with_files("elsewhere", &[("kanade/settings.toml", settings)]);
@@ -239,7 +238,7 @@ fn an_app_container_gets_nothing_that_was_typed_elsewhere() {
 /// An exclusion of the path it had two versions ago holds all the same: the
 /// engine compares the path that the system has for the process as well.
 #[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
 fn an_exclusion_holds_for_a_later_version_that_is_started_through_a_link() {
     let folder = tempfile::tempdir().unwrap();
     // The system tells paths without short names, which a temporary folder
@@ -257,11 +256,11 @@ fn an_exclusion_holds_for_a_later_version_that_is_started_through_a_link() {
         .stdout(std::process::Stdio::null())
         .status();
     assert!(linked.unwrap().success());
-    // Where the application learns, the word is suggested and comes first.
-    // Elsewhere it keeps the place it had when it was chosen, and the engine
-    // says that the application does not learn: a frontend from before this
-    // comparison would not find itself among the exclusions.
-    let (learns, excluded) = (100 + 1 + 2 + 4, 300 + 4);
+    // Where the application learns, the word comes first. Elsewhere it keeps
+    // the place it had when it was chosen, and the engine says that the
+    // application does not learn: a frontend from before this comparison
+    // would not find itself among the exclusions.
+    let (learns, excluded) = (100 + 2 + 4, 300 + 4);
     for (entry, started, expected) in [
         (format!(r"{root}\other\tool.exe"), "current", learns),
         (format!(r"{root}\1.0.0\tool.exe"), "current", excluded),
@@ -300,7 +299,7 @@ fn type_in_sandbox(engine: &Engine, expected: &str) -> Option<u32> {
 }
 
 #[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
 fn a_frontend_in_an_app_container_connects_and_types() {
     let engine = Engine::start("sandbox");
     // A frontend connects only after it has checked which program serves

@@ -9,7 +9,7 @@
 //! 入力の内容が診断出力に混じらないよう、どの型にも `Debug` を実装しない。
 use kanade_converter::{Candidate, Dictionary, convert};
 use kanade_ipc::{Commit, Preedit, Segment, Word, utf16_len};
-use kanade_mozc::{FocusCandidate, Snapshot};
+use kanade_session::{FocusCandidate, Snapshot};
 
 /// 変換器が一度に返せる候補の上限。
 const CANDIDATES: usize = 9;
@@ -41,10 +41,48 @@ struct Choice {
 
 impl Clauses {
     /// 空の読みと、変換器の上限を超える読みでは `None`。
+    #[cfg(test)]
     pub(super) fn new(dict: &Dictionary, reading: &str) -> Option<Self> {
-        let choices = converted(dict, reading, CANDIDATES)?;
+        Self::with_personal(dict, reading, None)
+    }
+
+    pub(super) fn with_personal(
+        dict: &Dictionary,
+        reading: &str,
+        personal: Option<&kanade_session::dictionary::PersonalDictionary>,
+    ) -> Option<Self> {
+        let mut choices = converted(dict, reading, CANDIDATES)?;
+        if let Some(personal) = personal {
+            let registered = personal.values(reading, false).collect::<Vec<_>>();
+            choices.retain(|c| {
+                !registered.contains(&c.value.as_str()) && !personal.blocked(reading, &c.value)
+            });
+            for &value in registered.iter().rev() {
+                choices.insert(
+                    0,
+                    Choice::new(
+                        vec![vec![Word {
+                            reading: reading.to_owned(),
+                            value: value.to_owned(),
+                        }]],
+                        false,
+                    ),
+                );
+            }
+            choices.truncate(CANDIDATES);
+            if choices.is_empty() {
+                choices.push(Choice::new(
+                    vec![vec![Word {
+                        reading: reading.to_owned(),
+                        value: reading.to_owned(),
+                    }]],
+                    true,
+                ));
+            }
+        }
         let mut clause = Clause::unlisted(reading.to_owned(), choices);
         clause.add_kana();
+        clause.extend_homophones(dict, personal);
         clause.listed = true;
         Some(Self {
             items: vec![clause],
@@ -96,6 +134,11 @@ impl Clauses {
     /// 注目文節の候補から選ぶ。候補にない表記では何も変えない。
     pub(super) fn select(&mut self, value: &str) -> bool {
         self.items[self.focus].select(value)
+    }
+
+    pub(super) fn begin_sentence(&mut self, dict: &Dictionary) {
+        self.split(false);
+        self.items[self.focus].list(dict);
     }
 
     pub(super) fn cycle(&mut self, forward: bool) {
@@ -240,6 +283,60 @@ impl Clause {
     fn add(&mut self, choice: Choice) {
         if self.choices.iter().all(|c| c.value != choice.value) {
             self.choices.push(choice);
+        }
+    }
+
+    // The first nine are complete paths. For a short standalone reading keep
+    // exact dictionary homophones accessible on later pages as well.
+    fn extend_homophones(
+        &mut self,
+        dict: &Dictionary,
+        personal: Option<&kanade_session::dictionary::PersonalDictionary>,
+    ) {
+        if self.reading.chars().count() > 4 {
+            return;
+        }
+        let reading = self.reading.clone();
+        let mut inspected = 0;
+        dict.visit_prefixes(&reading, |word| {
+            if word.reading != reading {
+                return true;
+            }
+            inspected += 1;
+            if !personal.is_some_and(|p| p.blocked(&reading, word.surface))
+                && !self.choices.iter().any(|c| c.value == word.surface)
+            {
+                self.choices.push(Choice::new(
+                    vec![vec![Word {
+                        reading: reading.clone(),
+                        value: word.surface.into(),
+                    }]],
+                    false,
+                ));
+            }
+            inspected < 64 && self.choices.len() < 32
+        });
+
+        static KANJI: std::sync::LazyLock<std::collections::HashMap<&'static str, &'static str>> =
+            std::sync::LazyLock::new(|| {
+                include_str!("../../../../data/single_kanji.tsv")
+                    .lines()
+                    .filter_map(|line| line.split_once('\t'))
+                    .collect()
+            });
+        if let Some(values) = KANJI.get(reading.as_str()) {
+            for ch in values.chars().take(128) {
+                let value = ch.to_string();
+                if !personal.is_some_and(|p| p.blocked(&reading, &value)) {
+                    self.add(Choice::new(
+                        vec![vec![Word {
+                            reading: reading.clone(),
+                            value,
+                        }]],
+                        false,
+                    ));
+                }
+            }
         }
     }
 

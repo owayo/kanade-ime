@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, ensure};
+use kanade_engine::rust_backend::RustBackend;
 use kanade_ipc::{Key, Privacy, SpecialKey};
-use kanade_mozc::{ConversionEngine, Mozc, SessionId, Snapshot};
+use kanade_session::{ConversionEngine, SessionId, Snapshot};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -24,83 +25,158 @@ fn special(key: SpecialKey) -> Key {
         ..Default::default()
     }
 }
-fn type_text(mozc: &mut Mozc, id: SessionId, text: &str) -> Result<Snapshot> {
+fn type_text(engine: &mut impl ConversionEngine, id: SessionId, text: &str) -> Result<Snapshot> {
     let mut out = Snapshot::default();
     for c in text.chars() {
-        out = mozc.key(id, &key(c), "")?;
+        out = engine.key(id, &key(c), "")?;
     }
     Ok(out)
 }
-fn fresh(profile: &Path) -> Result<Mozc> {
-    Ok(Mozc::start(&kanade_mozc::default_worker(), profile)?)
+/// The engine's converter, in this process, on the dictionary every engine
+/// reads. It keeps no profile and learns nothing, so a second one answers
+/// exactly like the first.
+fn open(privacy: Privacy) -> Result<RustBackend> {
+    let mut engine =
+        RustBackend::open_default().context("the default dictionary could not be opened")?;
+    engine.set_privacy(privacy)?;
+    Ok(engine)
 }
 fn contract() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let profile = temp.path().join("profile");
-    let mut mozc = fresh(&profile)?;
-    mozc.set_privacy(Privacy::Normal)?;
-    let id = mozc.create_session()?;
-    let typed = type_text(&mut mozc, id, "nihongo")?;
+    let mut engine = open(Privacy::Normal)?;
+    let id = engine.create_session()?;
+    let typed = type_text(&mut engine, id, "nihongo")?;
     ensure!(
         kanade_ipc::reading(&typed.preedit) == "にほんご",
         "romaji preedit contract"
     );
-    let converted = mozc.key(id, &special(SpecialKey::Space), "")?;
-    ensure!(!converted.candidates.is_empty(), "candidate contract");
+    let converted = engine.key(id, &special(SpecialKey::Space), "")?;
+    ensure!(
+        converted.converting && !converted.candidates.is_empty(),
+        "candidate contract"
+    );
     ensure!(
         converted.candidates.iter().any(|c| c.value == "日本語"),
         "known conversion contract"
     );
-    mozc.select(id, "日本語")?;
-    let committed = mozc.submit(id)?;
+    engine.select(id, "日本語")?;
+    let committed = engine.submit(id)?;
     let commit = committed.commit.context("submit did not return a result")?;
     ensure!(
         commit.value == "日本語" && commit.reading == "にほんご",
         "select + submit contract"
     );
     ensure!(!commit.words.is_empty(), "result token contract");
-    let undone = mozc.key(id, &special(SpecialKey::Backspace), "日本語")?;
+    let idle = engine.key(id, &special(SpecialKey::Backspace), "日本語")?;
+    ensure!(!idle.consumed, "Backspace must pass through after a commit");
+    // A new conversion is one segment. The first move divides it into
+    // clauses and must not change what is displayed.
+    let reading = "きょうはいいてんきです";
+    type_text(&mut engine, id, "kyouhaiitenkidesu")?;
+    let whole = engine.key(id, &special(SpecialKey::Space), "")?;
     ensure!(
-        !undone.consumed,
-        "Backspace must pass through after a commit"
+        whole.converting
+            && whole.preedit.segments.len() == 1
+            && kanade_ipc::reading(&whole.preedit) == reading,
+        "whole sentence contract"
     );
-    type_text(&mut mozc, id, "kyouhaiitenkidesu")?;
-    let multi = mozc.key(id, &special(SpecialKey::Space), "")?;
+    let moved = engine.key(id, &special(SpecialKey::Right), "")?;
     ensure!(
-        multi.preedit.segments.len() > 1,
-        "multiple segments contract"
+        moved.preedit.segments.len() > 1
+            && kanade_ipc::reading(&moved.preedit) == reading
+            && kanade_ipc::surface(&moved.preedit) == kanade_ipc::surface(&whole.preedit),
+        "clause contract"
     );
-    let moved = mozc.key(id, &special(SpecialKey::Right), "")?;
+    let focused = moved.preedit.segments.get(moved.focused_segment);
     ensure!(
-        !moved.preedit.segments.is_empty(),
-        "focus move must preserve preedit"
+        moved.focused_segment == 1
+            && focused.is_some_and(|segment| {
+                segment.focused
+                    && moved.candidates.first().map(|c| c.value.as_str())
+                        == Some(segment.value.as_str())
+            }),
+        "focus contract"
     );
-    mozc.reset(id)?;
-    mozc.sync()?;
-    mozc.reload()?;
-    mozc.delete_session(id)?;
+    engine.reset(id)?;
+    let fresh = type_text(&mut engine, id, "a")?;
     ensure!(
-        mozc.key(id, &key('a'), "").is_err(),
+        !fresh.converting && kanade_ipc::reading(&fresh.preedit) == "あ",
+        "reset contract"
+    );
+    engine.reset(id)?;
+    // A frontend that lost its engine restores the reading it last showed,
+    // with its caret, and goes on typing there.
+    let restored = engine.restore_at(id, "かな", 1)?;
+    ensure!(
+        restored.commit.is_none()
+            && !restored.converting
+            && kanade_ipc::reading(&restored.preedit) == "かな"
+            && restored.preedit.cursor_utf16 == 1,
+        "restore contract"
+    );
+    let continued = engine.key(id, &key('i'), "")?;
+    ensure!(
+        kanade_ipc::reading(&continued.preedit) == "かいな" && continued.preedit.cursor_utf16 == 2,
+        "typing after a restore contract"
+    );
+    engine.reset(id)?;
+    let other = engine.create_session()?;
+    type_text(&mut engine, id, "ni")?;
+    let apart = type_text(&mut engine, other, "hongo")?;
+    let joined = type_text(&mut engine, id, "hongo")?;
+    ensure!(
+        kanade_ipc::reading(&apart.preedit) == "ほんご"
+            && kanade_ipc::reading(&joined.preedit) == "にほんご",
+        "sessions must not share a composition"
+    );
+    engine.delete_session(other)?;
+    engine.reset(id)?;
+    engine.delete_session(id)?;
+    ensure!(
+        engine.key(id, &key('a'), "").is_err(),
         "expired session must fail"
     );
-    mozc.shutdown()?;
-    drop(mozc);
-    let mut mozc = fresh(&profile)?;
-    mozc.set_privacy(Privacy::Private)?;
-    let id = mozc.create_session()?;
-    type_text(&mut mozc, id, "nihongo")?;
-    let out = mozc.key(id, &special(SpecialKey::Space), "")?;
+    // Only an ordinary field is offered words while it is still composing.
+    let id = engine.create_session()?;
+    let suggested = type_with_suggestions(&mut engine, id, "nihongo")?;
     ensure!(
-        !out.candidates.is_empty(),
+        suggested.suggesting && !suggested.converting && !suggested.candidates.is_empty(),
+        "suggestion contract"
+    );
+    engine.reset(id)?;
+    engine.set_privacy(Privacy::Private)?;
+    let private = type_with_suggestions(&mut engine, id, "nihongo")?;
+    ensure!(
+        !private.suggesting && private.candidates.is_empty(),
+        "private input must not be offered suggestions"
+    );
+    let out = engine.key(id, &special(SpecialKey::Space), "")?;
+    ensure!(
+        out.converting && !out.candidates.is_empty(),
         "private input must still convert"
     );
-    mozc.reset(id)?;
-    mozc.delete_session(id)?;
-    mozc.shutdown()?;
+    engine.reset(id)?;
+    engine.set_privacy(Privacy::Password)?;
+    ensure!(
+        engine.key(id, &key('a'), "").is_err(),
+        "a password field must not reach the converter"
+    );
+    engine.set_privacy(Privacy::Private)?;
+    engine.delete_session(id)?;
     println!(
-        "{{\"contract\":\"passed\",\"checks\":[\"romaji\",\"candidates\",\"select-submit\",\"result-tokens\",\"undo-pass-through\",\"segments\",\"focus\",\"reset\",\"sync-reload\",\"expired-session\",\"restart\",\"private-input\"]}}"
+        "{{\"contract\":\"passed\",\"checks\":[\"romaji\",\"candidates\",\"select-submit\",\"result-tokens\",\"idle-pass-through\",\"whole-sentence\",\"clauses\",\"focus\",\"reset\",\"restore\",\"sessions\",\"expired-session\",\"suggestions\",\"private-input\",\"password\"]}}"
     );
     Ok(())
+}
+fn type_with_suggestions(
+    engine: &mut impl ConversionEngine,
+    id: SessionId,
+    text: &str,
+) -> Result<Snapshot> {
+    let mut out = Snapshot::default();
+    for c in text.chars() {
+        out = engine.key_with_suggestions(id, &key(c), "", true)?;
+    }
+    Ok(out)
 }
 #[derive(Deserialize)]
 struct Case {
@@ -192,16 +268,13 @@ fn evaluation_paths(args: &[String]) -> Result<(&Path, Option<&Path>)> {
 struct Trial {
     first: bool,
     focused_nine: bool,
-    // A shared reading exists only for an ordinary conversion with no early commit.
-    reading: Option<String>,
-    space_time: std::time::Duration,
 }
 
-fn trial(mozc: &mut Mozc, case: &Case) -> Result<Trial> {
-    let id = mozc.create_session()?;
+fn trial(engine: &mut impl ConversionEngine, case: &Case) -> Result<Trial> {
+    let id = engine.create_session()?;
     let mut committed = String::new();
     for c in case.romaji.chars() {
-        let typed = mozc.key(id, &key(c), &case.preceding)?;
+        let typed = engine.key(id, &key(c), &case.preceding)?;
         if let Some(commit) = &typed.commit {
             committed.push_str(&commit.value);
         }
@@ -209,14 +282,14 @@ fn trial(mozc: &mut Mozc, case: &Case) -> Result<Trial> {
             committed.push(c);
         }
     }
-    let start = Instant::now();
-    let out = mozc.key(id, &special(SpecialKey::Space), &case.preceding)?;
-    let space_time = start.elapsed();
+    let out = engine.key(id, &special(SpecialKey::Space), &case.preceding)?;
     if let Some(commit) = &out.commit {
         committed.push_str(&commit.value);
     }
     let value = format!("{committed}{}", kanade_ipc::surface(&out.preedit));
     let first = case.accepted.contains(&value);
+    // A new conversion is one segment, so each candidate is a whole sentence.
+    // Replacing only the focused segment also holds for a divided one.
     let focused_nine = first
         || out.candidates.iter().take(9).any(|candidate| {
             let mut value = committed.clone();
@@ -229,16 +302,11 @@ fn trial(mozc: &mut Mozc, case: &Case) -> Result<Trial> {
             }
             case.accepted.contains(&value)
         });
-    mozc.reset(id)?;
-    mozc.delete_session(id)?;
-    // Space resolves a pending nasal and normalizes digits in the reading.
-    let reading = kanade_ipc::reading(&out.preedit);
-    let comparable = committed.is_empty() && out.converting && !reading.is_empty();
+    engine.reset(id)?;
+    engine.delete_session(id)?;
     Ok(Trial {
         first,
         focused_nine,
-        reading: comparable.then_some(reading),
-        space_time,
     })
 }
 
@@ -251,9 +319,7 @@ fn evaluate(args: &[String]) -> Result<()> {
         })
         .transpose()?;
     let started = Instant::now();
-    let temp = tempfile::tempdir()?;
-    let mut mozc = fresh(temp.path())?;
-    mozc.set_privacy(Privacy::Private)?;
+    let mut engine = open(Privacy::Private)?;
     let mut domains = Domains::new();
     for (row, line) in std::fs::read_to_string(path)?.lines().enumerate() {
         if line.trim().is_empty() {
@@ -262,7 +328,7 @@ fn evaluate(args: &[String]) -> Result<()> {
         }
         let case: Case = serde_json::from_str(line)
             .map_err(|_| anyhow::anyhow!("invalid evaluation row {}", row + 1))?;
-        let result = trial(&mut mozc, &case)?;
+        let result = trial(&mut engine, &case)?;
         let score = domains.entry(case.domain).or_default();
         score.cases += 1;
         if result.first {
@@ -281,7 +347,6 @@ fn evaluate(args: &[String]) -> Result<()> {
         score.top1 = score.correct as f64 / score.cases as f64;
         score.top9 = score.top9_correct as f64 / score.cases as f64;
     }
-    mozc.shutdown()?;
     if let Some(baseline) = baseline {
         baseline.check(&domains)?;
         eprintln!(
@@ -293,35 +358,39 @@ fn evaluate(args: &[String]) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(&domains)?);
     Ok(())
 }
+/// Seven keys and Space, a hundred times, in an ordinary field: every key
+/// also looks for suggestions, as it does while a user types. The timer holds
+/// one call into the converter and nothing else. No process is between the
+/// caller and the converter, so this is not a transport measurement.
 fn bench() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let mut mozc = fresh(temp.path())?;
-    mozc.set_privacy(Privacy::Private)?;
-    let id = mozc.create_session()?;
-    // Keep the original benchmark comparable with earlier private-profile runs.
     let request_suggestion = true;
+    let mut engine = open(Privacy::Normal)?;
+    let id = engine.create_session()?;
     let mut times = vec![];
-    for _ in 0..100 {
+    // The first round only brings the dictionary into memory.
+    for round in 0..=100 {
         for c in "nihongo".chars() {
             let start = Instant::now();
-            mozc.key_with_suggestions(id, &key(c), "", request_suggestion)?;
-            times.push(start.elapsed().as_micros() as u64);
+            engine.key_with_suggestions(id, &key(c), "", request_suggestion)?;
+            times.push(start.elapsed().as_nanos() as u64);
         }
         let start = Instant::now();
-        mozc.key_with_suggestions(id, &special(SpecialKey::Space), "", request_suggestion)?;
-        times.push(start.elapsed().as_micros() as u64);
-        mozc.reset(id)?;
+        engine.key_with_suggestions(id, &special(SpecialKey::Space), "", request_suggestion)?;
+        times.push(start.elapsed().as_nanos() as u64);
+        engine.reset(id)?;
+        if round == 0 {
+            times.clear();
+        }
     }
-    println!("{}", worker_timings(&mut times, request_suggestion));
-    mozc.delete_session(id)?;
-    mozc.shutdown()?;
+    println!("{}", key_timings(&mut times, request_suggestion));
+    engine.delete_session(id)?;
     Ok(())
 }
-fn worker_timings(times: &mut [u64], request_suggestion: bool) -> serde_json::Value {
+fn key_timings(times: &mut [u64], request_suggestion: bool) -> serde_json::Value {
     times.sort_unstable();
     let n = times.len();
     serde_json::json!({
-        "metric": "worker_round_trip_us",
+        "metric": "in_process_key_ns",
         "samples": n,
         "p50": times[n / 2],
         "p95": times[n * 95 / 100],
@@ -329,30 +398,29 @@ fn worker_timings(times: &mut [u64], request_suggestion: bool) -> serde_json::Va
         "max": times[n - 1],
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
-        "profile": "private, warm",
+        "privacy": "normal",
+        "state": "warm",
         "request_suggestion": request_suggestion,
     })
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
-fn private_conversion_is_unchanged_by_suggestion_requests() -> Result<()> {
-    private_key_suggestions(false)
+#[ignore = "requires the default dictionary; make contract"]
+fn conversion_is_unchanged_by_suggestion_requests() -> Result<()> {
+    key_suggestions(false)
 }
 
 #[test]
-#[ignore = "requires the locked Mozc artifact, run in release mode with --nocapture"]
-fn benchmark_private_key_suggestions() -> Result<()> {
-    private_key_suggestions(true)
+#[ignore = "requires the default dictionary, run in release mode with --nocapture"]
+fn benchmark_key_suggestions() -> Result<()> {
+    key_suggestions(true)
 }
 
 #[cfg(test)]
-fn private_key_suggestions(measure: bool) -> Result<()> {
+fn key_suggestions(measure: bool) -> Result<()> {
     let (warmup, pairs) = if measure { (10, 100) } else { (0, 1) };
-    let temp = tempfile::tempdir()?;
-    let mut mozc = fresh(temp.path())?;
-    mozc.set_privacy(Privacy::Private)?;
-    let id = mozc.create_session()?;
+    let mut engine = open(Privacy::Normal)?;
+    let id = engine.create_session()?;
     let space = special(SpecialKey::Space);
     for text in ["nihongo", "kyouhaiitenkinanodedenshaninottekouenniikimasu"] {
         let keys: Vec<_> = text.chars().map(key).collect();
@@ -365,17 +433,17 @@ fn private_key_suggestions(measure: bool) -> Result<()> {
                 let slot = usize::from(request);
                 for input in &keys {
                     let start = measure.then(Instant::now);
-                    let typed = mozc.key_with_suggestions(id, input, "", request)?;
+                    let typed = engine.key_with_suggestions(id, input, "", request)?;
                     let elapsed = start.map(|t| t.elapsed());
                     ensure!(typed.consumed && typed.commit.is_none(), "unexpected edit");
                     if pair >= warmup {
                         if let Some(elapsed) = elapsed {
-                            times[slot].push(elapsed.as_micros() as u64);
+                            times[slot].push(elapsed.as_nanos() as u64);
                         }
                         suggestions[slot] += usize::from(typed.suggesting);
                     }
                 }
-                let converted = mozc.key_with_suggestions(id, &space, "", request)?;
+                let converted = engine.key_with_suggestions(id, &space, "", request)?;
                 ensure!(
                     converted.converting && !converted.candidates.is_empty(),
                     "conversion failed"
@@ -385,7 +453,7 @@ fn private_key_suggestions(measure: bool) -> Result<()> {
                 } else {
                     first = Some(converted);
                 }
-                mozc.reset(id)?;
+                engine.reset(id)?;
             }
         }
         ensure!(
@@ -396,32 +464,28 @@ fn private_key_suggestions(measure: bool) -> Result<()> {
             continue;
         }
         for (slot, samples) in times.iter_mut().enumerate() {
-            let mut report = worker_timings(samples, slot == 1);
+            let mut report = key_timings(samples, slot == 1);
             report["keys_per_sequence"] = keys.len().into();
             report["matched_conversions"] = pairs.into();
             report["suggestion_replies"] = suggestions[slot].into();
             println!("{report}");
         }
     }
-    mozc.delete_session(id)?;
-    mozc.shutdown()?;
+    engine.delete_session(id)?;
     Ok(())
 }
 
 fn convert(romaji: &str) -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let mut mozc = fresh(temp.path())?;
-    mozc.set_privacy(Privacy::Private)?;
-    let id = mozc.create_session()?;
-    type_text(&mut mozc, id, romaji)?;
-    let out = mozc.key(id, &special(SpecialKey::Space), "")?;
+    let mut engine = open(Privacy::Private)?;
+    let id = engine.create_session()?;
+    type_text(&mut engine, id, romaji)?;
+    let out = engine.key(id, &special(SpecialKey::Space), "")?;
     println!(
         "{}",
         serde_json::json!({"preedit":out.preedit,"candidates":out.candidates.iter().take(9).map(|c|&c.value).collect::<Vec<_>>()})
     );
-    mozc.reset(id)?;
-    mozc.delete_session(id)?;
-    mozc.shutdown()?;
+    engine.reset(id)?;
+    engine.delete_session(id)?;
     Ok(())
 }
 fn main() -> Result<()> {
@@ -432,9 +496,6 @@ fn main() -> Result<()> {
         Some("bench-core") if args.len() == 2 => comparison::bench(),
         #[cfg(unix)]
         Some("core-session") => comparison::session::run(&args[2..]),
-        Some("build-core-dictionary") if args.len() == 3 => {
-            comparison::build_dictionary(Path::new(&args[2]))
-        }
         Some("evaluate") => evaluate(&args[2..]),
         Some("compare-core") => comparison::run(&args[2..]),
         Some("convert-core") => comparison::convert_core(&args[2..]),
@@ -445,7 +506,7 @@ fn main() -> Result<()> {
             std::io::stdout().lock(),
         ),
         _ => anyhow::bail!(
-            "usage: kanade-eval <contract|bench|bench-core|build-core-dictionary FILE|evaluate [dataset] [--baseline FILE]|compare-core [--rust-only | --tsumugi] [--challenge | --upstream] [--check]|convert-core [--kana] [--limit N]|convert ROMAJI|candidates [--limit N] [--max-reading N] [--deadline-ms N] [--suggest]>"
+            "usage: kanade-eval <contract|bench|bench-core|evaluate [dataset] [--baseline FILE]|compare-core [--rust-only | --tsumugi] [--challenge | --upstream] [--check]|convert-core [--kana] [--limit N]|convert ROMAJI|candidates [--limit N] [--max-reading N] [--deadline-ms N]>"
         ),
     }
 }

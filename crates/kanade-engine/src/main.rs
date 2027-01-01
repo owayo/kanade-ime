@@ -19,17 +19,16 @@ use kanade_ipc::diagnostics::{self, Component, Event};
 use std::process::ExitCode;
 
 fn run(data: &std::path::Path) -> anyhow::Result<()> {
-    let worker = kanade_mozc::default_worker();
     #[cfg(unix)]
     {
         let path = kanade_ipc::unix::socket_path()?;
-        kanade_engine::server::serve(&path, &worker, data)
+        kanade_engine::server::serve(&path, data)
     }
     #[cfg(windows)]
     {
         let endpoint = kanade_engine::config::endpoint()
             .inspect_err(|_| diagnostics::record(Event::FatalConfiguration))?;
-        kanade_engine::server::serve(std::path::Path::new(&endpoint), &worker, data)
+        kanade_engine::server::serve(std::path::Path::new(&endpoint), data)
     }
 }
 fn serve(data: &std::path::Path) -> u8 {

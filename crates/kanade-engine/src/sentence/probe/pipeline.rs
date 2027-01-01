@@ -4,7 +4,7 @@ use super::{Input, Request as Search, Requests, Worker, alternatives};
 use crate::{Engine, config::Config, sentence::TEST_POLICY};
 use kanade_ipc::*;
 use kanade_llm::{Job, Poll, Rerank, limits};
-use kanade_mozc::{ConversionEngine, FocusCandidate, Result, SessionId, Snapshot};
+use kanade_session::{ConversionEngine, FocusCandidate, Result, SessionId, Snapshot};
 use std::{
     sync::{
         Arc, Mutex,
@@ -198,7 +198,7 @@ impl Fixture {
             ..Config::default()
         });
         let (tx, rx) = Requests::channel();
-        let mut worker = Worker::new(std::path::Path::new("synthetic"));
+        let mut worker = Worker::fixture();
         worker.jobs = Some(tx);
         engine.probe = Some(worker);
         let connection = engine.open(&Hello::for_input()).unwrap().connection;

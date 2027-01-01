@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 use kanade_ipc::{Key, MOD_SHIFT, SpecialKey};
-use kanade_mozc::Snapshot;
+use kanade_session::Snapshot;
 
 const SOURCE: &str = include_str!("../data/english-spellings.tsv");
 

@@ -1,54 +1,36 @@
-//! Paired offline evaluation. Neither the input nor the candidates are diagnostics.
+//! Offline evaluation of the converter on fixed cases, paired row by row with
+//! the results recorded for them. Neither the input nor the candidates are
+//! diagnostics.
 mod convert;
 mod fixtures;
 mod rerank;
 #[cfg(unix)]
 pub(crate) mod session;
 
-use super::{Case, fresh, trial};
-use anyhow::{Result, ensure};
+use super::Case;
+use anyhow::{Context, Result, ensure};
 pub(super) use convert::run as convert_core;
 use kanade_composer::Composer;
 use kanade_converter::{Dictionary, convert};
-use kanade_ipc::Privacy;
-use kanade_mozc::ConversionEngine;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::Path,
     time::{Duration, Instant},
 };
 
+/// The dictionary an engine reads. No command here reads another one.
 fn dictionary() -> Result<Dictionary> {
-    let dir = Path::new("third_party/mozc/src/data/dictionary_oss");
-    let matrix = fs::read_to_string(dir.join("connection_single_column.txt"))?;
-    let shards = (0..10)
-        .map(|i| fs::read_to_string(dir.join(format!("dictionary{i:02}.txt"))))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    let sources: Vec<_> = shards.iter().map(String::as_str).collect();
-    Ok(Dictionary::parse(&matrix, &sources)?)
+    Dictionary::open_default().context("the default dictionary could not be opened")
 }
 
-/// Build a local, self-contained dictionary. Publish only a complete file,
-/// and never replace a previous working dictionary or any other user file.
-pub(super) fn build_dictionary(path: &Path) -> Result<()> {
-    use std::io::Write;
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let bytes = dictionary()?.image()?;
-    let entries = Dictionary::from_image(&bytes)?.len();
-    let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
-    temporary.write_all(&bytes)?;
-    temporary.as_file().sync_all()?;
-    temporary.persist_noclobber(path).map_err(|err| err.error)?;
-    println!(
-        "{}",
-        serde_json::json!({"entries":entries, "bytes":bytes.len()})
-    );
-    Ok(())
+/// The rows recorded for a fixture.
+fn baseline_path(dataset: &str) -> &'static str {
+    match dataset {
+        fixtures::UPSTREAM => "eval/core-upstream-baseline.json",
+        fixtures::CHALLENGE => "eval/core-challenge-baseline.json",
+        _ => "eval/core-baseline.json",
+    }
 }
 
 #[derive(Default, Serialize)]
@@ -61,15 +43,14 @@ struct Counts {
     #[serde(skip_serializing_if = "Option::is_none")]
     reranked_first: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    mozc: Option<ReferenceCounts>,
+    baseline: Option<ReferenceCounts>,
 }
 
+/// What the recorded baseline had right among the same rows.
 #[derive(Default, Serialize)]
 struct ReferenceCounts {
     first: usize,
-    focused_nine: usize,
-    rust_first_on_same_reading: usize,
-    rust_whole_nine_on_same_reading: usize,
+    whole_nine: usize,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -80,12 +61,27 @@ struct Baseline {
     missed_whole_nine: BTreeSet<usize>,
 }
 
+/// Rows whose result differs from the recorded one.
+#[derive(Default, Serialize)]
+struct Shift {
+    gained_first: Vec<usize>,
+    lost_first: Vec<usize>,
+    gained_whole_nine: Vec<usize>,
+    lost_whole_nine: Vec<usize>,
+}
+
 impl Baseline {
-    fn check(&self, actual: &Self) -> Result<()> {
+    fn read(path: &str) -> Result<Self> {
+        Ok(serde_json::from_slice(&fs::read(path)?)?)
+    }
+
+    /// Row numbers are positions. A baseline speaks only for the ordered
+    /// cases it was recorded on, so nothing else can be paired with it.
+    fn describes(&self, fixture_sha256: &str, cases: usize) -> Result<()> {
         ensure!(
-            self.fixture_sha256 == actual.fixture_sha256
+            self.fixture_sha256 == fixture_sha256
                 && self.cases != 0
-                && self.cases == actual.cases
+                && self.cases == cases
                 && self.missed_whole_nine.is_subset(&self.missed_first)
                 && self
                     .missed_first
@@ -93,11 +89,26 @@ impl Baseline {
                     .all(|i| (1..=self.cases).contains(i)),
             "invalid core baseline or changed evaluation cases"
         );
-        let first: Vec<_> = actual.missed_first.difference(&self.missed_first).collect();
-        let nine: Vec<_> = actual
-            .missed_whole_nine
-            .difference(&self.missed_whole_nine)
-            .collect();
+        Ok(())
+    }
+
+    fn shift(&self, actual: &Self) -> Shift {
+        let only = |a: &BTreeSet<usize>, b: &BTreeSet<usize>| a.difference(b).copied().collect();
+        Shift {
+            gained_first: only(&self.missed_first, &actual.missed_first),
+            lost_first: only(&actual.missed_first, &self.missed_first),
+            gained_whole_nine: only(&self.missed_whole_nine, &actual.missed_whole_nine),
+            lost_whole_nine: only(&actual.missed_whole_nine, &self.missed_whole_nine),
+        }
+    }
+
+    fn check(&self, actual: &Self) -> Result<()> {
+        self.describes(&actual.fixture_sha256, actual.cases)?;
+        let Shift {
+            lost_first: first,
+            lost_whole_nine: nine,
+            ..
+        } = self.shift(actual);
         ensure!(
             first.is_empty() && nine.is_empty(),
             "core regression: first {first:?}, whole nine {nine:?}"
@@ -106,7 +117,7 @@ impl Baseline {
     }
 }
 
-// Nearest-rank percentiles of successful calls. The worker includes IPC.
+// Nearest-rank percentiles of successful calls.
 fn percentiles(times: &mut [Duration]) -> serde_json::Value {
     times.sort_unstable();
     let at = |p: usize| {
@@ -119,10 +130,12 @@ fn percentiles(times: &mut [Duration]) -> serde_json::Value {
 /// Warm the dictionary, then alternate first-only and full-list searches on
 /// exactly the same synthetic readings. Never include scoring in the timer.
 pub(super) fn bench() -> Result<()> {
+    // Whatever an engine started here would read: an installed image, or in
+    // a checkout the repository's archive, which is also decompressed.
     let start = Instant::now();
     let dict = dictionary()?;
-    let source_load_ms = start.elapsed().as_millis();
-    let fixture = fs::read_to_string("eval/input-regression.jsonl")?;
+    let load_ms = start.elapsed().as_millis();
+    let fixture = fs::read_to_string(fixtures::BASE)?;
     let mut readings = Vec::new();
     for (i, line) in fixture.lines().enumerate() {
         let case: Case = serde_json::from_str(line)
@@ -141,18 +154,6 @@ pub(super) fn bench() -> Result<()> {
         readings.push((reading, result.candidates));
     }
     ensure!(!readings.is_empty(), "empty benchmark");
-    // Only public dictionary data is packed. Keep it in memory and use the
-    // original text dictionary's answers to check the restored index.
-    let packed = dict.pack()?;
-    let packed_bytes = packed.len();
-    drop(dict);
-    let start = Instant::now();
-    let dict = Dictionary::unpack(&packed)?;
-    let restore_ms = start.elapsed().as_millis();
-    drop(packed);
-    for (reading, _) in &readings {
-        std::hint::black_box(convert(&dict, reading, 9)?);
-    }
     let rounds = 10_000_usize.div_ceil(readings.len());
     let mut first = Vec::with_capacity(rounds * readings.len());
     let mut nine = Vec::with_capacity(first.capacity());
@@ -184,8 +185,7 @@ pub(super) fn bench() -> Result<()> {
         "{}",
         serde_json::json!({
             "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
-            "source_load_ms": source_load_ms, "packed_bytes": packed_bytes,
-            "restore_from_memory_ms": restore_ms,
+            "dictionary_entries": dict.len(), "dictionary_load_ms": load_ms,
             "readings": readings.len(), "rounds": rounds,
             "rust_first_ns": percentiles(&mut first), "rust_whole_nine_ns": percentiles(&mut nine),
         })
@@ -319,32 +319,28 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             ),
         }
     }
-    let baseline = match dataset {
-        fixtures::UPSTREAM => "eval/core-upstream-baseline.json",
-        fixtures::CHALLENGE => "eval/core-challenge-baseline.json",
-        _ => "eval/core-baseline.json",
-    };
+    let baseline = baseline_path(dataset);
     let (cases, selection) = fixtures::read(dataset)?;
-    let start = Instant::now();
-    let dict = dictionary()?;
-    let load_ms = start.elapsed().as_millis();
-    let temp = (!rust_only).then(tempfile::tempdir).transpose()?;
-    let mut worker = temp.as_ref().map(|dir| fresh(dir.path())).transpose()?;
-    if let Some(mozc) = &mut worker {
-        mozc.set_privacy(Privacy::Private)?;
-    }
-    let mut domains = BTreeMap::<String, Counts>::new();
-    let mut total = Counts::default();
     let mut actual = Baseline {
         fixture_sha256: fixtures::fingerprint(&cases),
         ..Default::default()
     };
-    let mut gained = Vec::new();
-    let mut lost = Vec::new();
-    let mut unpaired = Vec::new();
-    let mut reading_mismatches = Vec::new();
+    // The recorded rows stand where a second converter stood: they say what
+    // was right on exactly these cases. `--rust-only` scores this converter
+    // alone, which is how rows are first recorded for new or edited cases.
+    let reference = if rust_only {
+        None
+    } else {
+        let recorded = Baseline::read(baseline)?;
+        recorded.describes(&actual.fixture_sha256, cases.len())?;
+        Some(recorded)
+    };
+    let start = Instant::now();
+    let dict = dictionary()?;
+    let load_ms = start.elapsed().as_millis();
+    let mut domains = BTreeMap::<String, Counts>::new();
+    let mut total = Counts::default();
     let mut search = SearchStats::default();
-    let mut worker_times = Vec::new();
     let mut compose_times = Vec::new();
     let mut reranker = tsumugi.then(rerank::Reranker::start).transpose()?;
 
@@ -363,11 +359,6 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             .map(|_| composer.reading())
             .ok();
         compose_times.push(start.elapsed());
-        let reference = worker
-            .as_mut()
-            .map(|mozc| trial(mozc, &case))
-            .transpose()
-            .map_err(|_| anyhow::anyhow!("worker failed at row {row}, comparison incomplete"))?;
         let (rank, final_first) = match composed.as_deref() {
             Some(text) => search.rank(&dict, row, text, &case, reranker.as_mut()),
             None => {
@@ -375,29 +366,6 @@ pub(super) fn run(args: &[String]) -> Result<()> {
                 (None, false)
             }
         };
-        // Keep the primary scores identical with or without the worker.
-        // Separately measure how search behaves on the worker's reading.
-        let mut same_reading_rank = rank;
-        if let Some(reference) = &reference {
-            worker_times.push(reference.space_time);
-            if let Some(text) = reference.reading.as_deref() {
-                if Some(text) != composed.as_deref() {
-                    reading_mismatches.push(row);
-                    let result = convert(&dict, text, 9)?;
-                    ensure!(
-                        !result.truncated && !result.candidates.is_empty(),
-                        "incomplete paired search at row {row}"
-                    );
-                    same_reading_rank = result
-                        .candidates
-                        .iter()
-                        .position(|c| case.accepted.contains(&c.surface));
-                }
-            } else {
-                unpaired.push(row);
-                same_reading_rank = None;
-            }
-        }
         let first = rank == Some(0);
         let nine = rank.is_some();
         for counts in [&mut total, domains.entry(case.domain).or_default()] {
@@ -408,12 +376,10 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             if let Some(rank) = rank {
                 counts.rust_rank_counts[rank] += 1;
             }
-            if let Some(reference) = &reference {
-                let old = counts.mozc.get_or_insert_default();
-                old.first += usize::from(reference.first);
-                old.focused_nine += usize::from(reference.focused_nine);
-                old.rust_first_on_same_reading += usize::from(same_reading_rank == Some(0));
-                old.rust_whole_nine_on_same_reading += usize::from(same_reading_rank.is_some());
+            if let Some(recorded) = &reference {
+                let old = counts.baseline.get_or_insert_default();
+                old.first += usize::from(!recorded.missed_first.contains(&row));
+                old.whole_nine += usize::from(!recorded.missed_whole_nine.contains(&row));
             }
             counts.rust_first += usize::from(first);
             counts.rust_whole_nine += usize::from(nine);
@@ -425,30 +391,25 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         if !nine {
             actual.missed_whole_nine.insert(row);
         }
-        if let Some(reference) = &reference {
-            if first && !reference.first {
-                gained.push(row);
-            }
-            if !first && reference.first {
-                lost.push(row);
-            }
-        }
     }
-    if let Some(mozc) = &mut worker {
-        mozc.shutdown()?;
-    }
+    let changes = reference.as_ref().map(|recorded| {
+        let shift = recorded.shift(&actual);
+        serde_json::json!({
+            "baseline": baseline,
+            "gained_first": shift.gained_first, "lost_first": shift.lost_first,
+            "gained_whole_nine": shift.gained_whole_nine,
+            "lost_whole_nine": shift.lost_whole_nine,
+        })
+    });
     let report = serde_json::json!({
         "dataset": dataset,
         "selection": selection,
-        "worker": worker.as_ref().map(|m| &m.identity().tag),
         "dictionary_entries": dict.len(),
         "dictionary_load_ms": load_ms,
         "total": total, "domains": domains,
-        "gained_first": gained, "lost_first": lost,
-        "unpaired": unpaired, "failed": search.failed, "truncated": search.truncated,
+        "reference": changes,
+        "failed": search.failed, "truncated": search.truncated,
         "unreachable": search.unreachable, "reachable_outside_nine": search.outside_nine,
-        "reading_mismatches": reading_mismatches,
-        "mozc_space_roundtrip_ns": percentiles(&mut worker_times),
         "rust_compose_row_ns": percentiles(&mut compose_times),
         "rust_search_ns": percentiles(&mut search.times),
         "reranking": reranker.as_mut().map(|r| serde_json::json!({
@@ -459,13 +420,15 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(&report)?);
     if check {
         ensure!(
-            unpaired.is_empty()
-                && search.failed.is_empty()
+            search.failed.is_empty()
                 && search.truncated.is_empty()
                 && reranker.as_ref().is_none_or(rerank::Reranker::complete),
             "incomplete core comparison"
         );
-        let expected: Baseline = serde_json::from_slice(&fs::read(baseline)?)?;
+        let expected = match reference {
+            Some(recorded) => recorded,
+            None => Baseline::read(baseline)?,
+        };
         expected.check(&actual)?;
     }
     Ok(())
@@ -480,12 +443,7 @@ mod tests {
         let mut composer = Composer::default();
         for (a, first) in crate::romaji::syllables() {
             for (b, second) in crate::romaji::syllables() {
-                // "nna" is んな in this composer. Request んあ explicitly.
-                let first = if first == "nn" && second.starts_with(['a', 'i', 'u', 'e', 'o']) {
-                    "n'"
-                } else {
-                    first
-                };
+                // "nna" is んな in this composer, so the table spells ん as "n'".
                 for c in first.chars().chain(second.chars()) {
                     composer.push(c).unwrap();
                 }
@@ -532,6 +490,57 @@ mod tests {
         new.missed_whole_nine.clear();
         new.cases = 2;
         assert!(old.check(&new).is_err());
+    }
+
+    #[test]
+    fn recorded_rows_pair_only_with_the_cases_they_were_recorded_on() {
+        let old = Baseline {
+            fixture_sha256: "a".repeat(64),
+            cases: 4,
+            missed_first: [1, 2].into(),
+            missed_whole_nine: [1].into(),
+        };
+        let new = Baseline {
+            fixture_sha256: old.fixture_sha256.clone(),
+            cases: 4,
+            missed_first: [2, 3].into(),
+            missed_whole_nine: [3].into(),
+        };
+        // A gain elsewhere is reported beside a loss and never offsets it.
+        let shift = old.shift(&new);
+        assert_eq!(shift.gained_first, [1]);
+        assert_eq!(shift.lost_first, [3]);
+        assert_eq!(shift.gained_whole_nine, [1]);
+        assert_eq!(shift.lost_whole_nine, [3]);
+        assert_eq!(
+            old.check(&new).unwrap_err().to_string(),
+            "core regression: first [3], whole nine [3]"
+        );
+        old.describes(&old.fixture_sha256, 4).unwrap();
+        assert!(old.describes(&"b".repeat(64), 4).is_err());
+        assert!(old.describes(&old.fixture_sha256, 5).is_err());
+        // Rows outside the cases, or found in nine but not first, are no record.
+        let mut broken = Baseline {
+            missed_whole_nine: [3].into(),
+            ..old
+        };
+        assert!(broken.describes(&broken.fixture_sha256, 4).is_err());
+        broken.missed_whole_nine.clear();
+        broken.missed_first.insert(5);
+        assert!(broken.describes(&broken.fixture_sha256, 4).is_err());
+    }
+
+    #[test]
+    fn each_fixture_has_its_own_recorded_rows() {
+        let paths = [fixtures::BASE, fixtures::CHALLENGE, fixtures::UPSTREAM].map(baseline_path);
+        assert_eq!(
+            paths,
+            [
+                "eval/core-baseline.json",
+                "eval/core-challenge-baseline.json",
+                "eval/core-upstream-baseline.json"
+            ]
+        );
     }
 
     #[test]

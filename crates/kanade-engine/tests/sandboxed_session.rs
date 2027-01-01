@@ -2,10 +2,9 @@
 //! A process in a sandbox converts, and gets nothing that the user typed or
 //! registered elsewhere. The frontend here claims an ordinary field of an
 //! application that learns, as such a process may.
-use kanade_engine::{Engine, Origin, config::Config};
+use kanade_engine::{Engine, Origin, config::Config, rust_backend::RustBackend};
 use kanade_ipc::*;
 use kanade_learn::service::LearningService;
-use kanade_mozc::Mozc;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 const APP: &str = "editor";
@@ -16,7 +15,7 @@ struct Frontend {
     seq: u64,
 }
 impl Frontend {
-    fn open(engine: &mut Engine<Mozc>, origin: Origin) -> Self {
+    fn open(engine: &mut Engine<RustBackend>, origin: Origin) -> Self {
         let welcome = engine.open_from(&Hello::for_input(), origin).unwrap();
         Self {
             policy: welcome.learning_policy.unwrap(),
@@ -30,7 +29,7 @@ impl Frontend {
     }
     /// Types letters, digits and, for a space, the Space key. Every edit is
     /// acknowledged. Returns the last reply.
-    fn keys(&mut self, engine: &mut Engine<Mozc>, keys: &str) -> KeyReply {
+    fn keys(&mut self, engine: &mut Engine<RustBackend>, keys: &str) -> KeyReply {
         let mut last = KeyReply::default();
         for letter in keys.chars() {
             let mut key = Key::default();
@@ -109,7 +108,7 @@ fn project(folder: &Path) -> Arc<kanade_indexer::Catalog> {
 /// Where the system does not tell the program of a connection, it may be any
 /// that the user excluded.
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn an_unknown_program_learns_only_where_nothing_is_excluded() {
     for (excluded, learned) in [(vec![], 1), (vec!["excluded".to_owned()], 0)] {
         let temp = tempfile::tempdir().unwrap();
@@ -118,8 +117,8 @@ fn an_unknown_program_learns_only_where_nothing_is_excluded() {
             temp.path().join("absent.hsd"),
         )
         .unwrap();
-        let worker = Mozc::start(&kanade_mozc::default_worker(), temp.path()).unwrap();
-        let mut engine = Engine::new(worker, Some(learning.clone()));
+        let backend = RustBackend::open_default().unwrap();
+        let mut engine = Engine::new(backend, Some(learning.clone()));
         engine.configure(Config {
             learning_excluded_apps: excluded,
             ..Default::default()
@@ -141,7 +140,7 @@ fn an_unknown_program_learns_only_where_nothing_is_excluded() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn a_sandboxed_session_neither_gets_nor_adds_what_the_user_typed_elsewhere() {
     let temp = tempfile::tempdir().unwrap();
     let learning = LearningService::start(
@@ -155,13 +154,11 @@ fn a_sandboxed_session_neither_gets_nor_adds_what_the_user_typed_elsewhere() {
             learning.read(|store| serde_json::to_value(store.records().collect::<Vec<_>>()));
         records.unwrap().unwrap()
     };
-    let worker = Mozc::start(&kanade_mozc::default_worker(), &temp.path().join("mozc")).unwrap();
-    let mut engine = Engine::new(worker, Some(learning.clone()));
+    let backend = RustBackend::open_default().unwrap();
+    let mut engine = Engine::new(backend, Some(learning.clone()));
     engine.configure(Config {
         learning_excluded_apps: vec!["excluded".into()],
         project_dictionary: true,
-        use_history_suggest: true,
-        use_dictionary_suggest: false,
         ..Default::default()
     });
     engine.set_projects(project(&temp.path().join("projects")));
@@ -178,7 +175,8 @@ fn a_sandboxed_session_neither_gets_nor_adds_what_the_user_typed_elsewhere() {
     let mut desktop = Frontend::open(&mut engine, Origin::default());
     assert_eq!(desktop.policy.excluded_apps, ["excluded"]);
     assert!(desktop.policy.enabled);
-    assert!(values(&desktop.keys(&mut engine, "kami")).contains(&chosen));
+    let suggested = desktop.keys(&mut engine, "kami").candidates;
+    assert!(suggested.is_some_and(|page| page.suggestion && !page.items.is_empty()));
     assert_eq!(values(&desktop.keys(&mut engine, " "))[0], chosen);
     desktop.keys(&mut engine, "1");
     assert!(values(&desktop.keys(&mut engine, "kanade ")).contains(&"奏IME".into()));

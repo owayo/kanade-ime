@@ -36,7 +36,7 @@ Kanade converts Japanese readings to text on Windows and macOS. The optional **T
 
 | Feature | What it does |
 |---|---|
-| Conversion | Mozc supplies candidates in a native window. |
+| Conversion | The Rust conversion engine supplies candidates in a native window. |
 | Suggestions | See up to nine suggestions while typing a reading of up to 20 characters. Select with `Tab` and confirm with `Enter`, or click a suggestion. |
 | Learning | Kanade remembers choices and corrections. |
 | Exclusions | You can exclude apps from learning or turn it off for all apps. |
@@ -51,7 +51,7 @@ Kanade keeps ordinary typing on your device. Diagnostic logs omit input, individ
 
 ### Bundled Tsumugi model
 
-Press `Space` to see Mozc’s candidates immediately. With AI conversion enabled, Tsumugi can use the beginning of the sentence to rank the rest, even in an empty field. Try くるまにのります and ざっしにのります as complete sentences. The 文脈 and AI badges mark choices that Tsumugi changed.
+Press `Space` to see conversion candidates immediately. With AI conversion enabled, Tsumugi can use the beginning of the sentence to rank the rest, even in an empty field. Try くるまにのります and ざっしにのります as complete sentences. The 文脈 and AI badges mark choices that Tsumugi changed.
 
 Installers built from this source include Tsumugi 26.12.101 (28 million parameters, 66.5 MB). The app and model have independent versions. Check the [release notes](https://github.com/owayo/kanade-ime/releases) for the model in your installer. There is no separate download step. The latest stable model and its checksum are also on [Hugging Face](https://huggingface.co/owayo/Tsumugi).
 
@@ -128,7 +128,7 @@ Open Kanade の設定 from the Mac input menu or Windows Start menu. On Windows 
 
 ### Learning and history
 
-Under 学習設定, add an app to 学習しないアプリ and save. This covers every window of that app. On Windows enter the executable name or path. Turn off 候補・訂正学習 to stop learning in all apps. Use 候補・訂正記録 to review or remove individual records. Mozc conversion and prediction learning can be cleared separately.
+Under 学習設定, add an app to 学習しないアプリ and save. This covers every window of that app. On Windows enter the executable name or path. Turn off 候補・訂正学習 to stop learning in all apps. Use 候補・訂正記録 to review or remove individual records. Existing user dictionaries remain available. Kanade leaves legacy Mozc conversion and prediction history untouched.
 
 ### Additional candidates and local AI
 

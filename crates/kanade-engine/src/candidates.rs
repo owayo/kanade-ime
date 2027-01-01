@@ -160,7 +160,18 @@ fn insert_numerals(choices: &mut Vec<Choice>, snapshot: &Snapshot, whole: &str) 
     if snapshot.focused_segment != 0 || choices.is_empty() {
         return;
     }
-    let Some((mut values, counter)) = sentence::amount(whole) else {
+    // A doubled n followed by e can be the start of ね or the boundary in 千円.
+    // Offer both spellings of the amount without displacing a duration in 年.
+    let amount = sentence::amount(whole);
+    let alternate = || {
+        let root = whole.strip_suffix("ねん")?;
+        if !root.ends_with("せん") && !root.ends_with("ぜん") {
+            return None;
+        }
+        sentence::amount(&format!("{root}えん"))
+    };
+    let unambiguous = amount.is_some();
+    let Some((mut values, counter)) = amount.or_else(alternate) else {
         return;
     };
     let segments = &snapshot.preedit.segments;
@@ -184,7 +195,7 @@ fn insert_numerals(choices: &mut Vec<Choice>, snapshot: &Snapshot, whole: &str) 
     } else {
         segments[0].value.clone()
     };
-    let counted = !counter.is_empty() && !values.contains(&displayed);
+    let counted = unambiguous && !counter.is_empty() && !values.contains(&displayed);
     // Reuse existing Mozc rows, including their selection and learning
     // semantics. A missing counted form can be previewed immediately.
     let mut missing = Vec::new();
@@ -1159,7 +1170,7 @@ impl<C: ConversionEngine> Engine<C> {
                 .map_err(|_| Code::Unavailable)?
         };
         let mut committed = submitted.commit.ok_or(Code::Unavailable)?;
-        if self.input.numpad == kanade_mozc::NumpadCharacterForm::DirectInput
+        if self.input.numpad == kanade_session::NumpadCharacterForm::DirectInput
             && frontend::is_keypad_character(key)
         {
             // 合成候補の確定でワーカーは待機状態に戻る。テンキーの直接入力が
@@ -1187,11 +1198,11 @@ impl<C: ConversionEngine> Engine<C> {
         }
         let mut next = self.dispatch_key(session, key, &context).inspect_err(|_| {
             // ACK を待つ前に失敗した場合も、先に確定した変換を取り消す。
-            if submitted.undo_mozc_commit && self.backend.healthy() {
+            if submitted.undo_backend_commit && self.backend.healthy() {
                 let _ = self.backend.undo_learning(session.id);
             }
         })?;
-        next.undo_mozc_commit |= submitted.undo_mozc_commit;
+        next.undo_backend_commit |= submitted.undo_backend_commit;
         next.commit = Some(append_commit(committed, next.commit.take()));
         Ok(next)
     }
@@ -1219,7 +1230,7 @@ impl<C: ConversionEngine> Engine<C> {
             .delete_candidate_history(session.id, &choice.value)
         {
             Ok(snapshot) => snapshot,
-            Err(kanade_mozc::Error::StaleCandidate) => return Ok(unchanged),
+            Err(kanade_session::Error::StaleCandidate) => return Ok(unchanged),
             Err(_) => return Err(Code::Unavailable),
         };
         // 遅延登録で削除した語を復活させない。他の確定や訂正の記録は残す。

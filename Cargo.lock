@@ -2683,6 +2683,7 @@ version = "26.12.109"
 name = "kanade-converter"
 version = "26.12.109"
 dependencies = [
+ "flate2",
  "sha2 0.11.3",
 ]
 
@@ -2709,7 +2710,7 @@ dependencies = [
  "kanade-ipc",
  "kanade-learn",
  "kanade-llm",
- "kanade-mozc",
+ "kanade-session",
  "libc",
  "serde",
  "serde_json",
@@ -2724,9 +2725,10 @@ dependencies = [
  "anyhow",
  "kanade-composer",
  "kanade-converter",
+ "kanade-engine",
  "kanade-ipc",
  "kanade-llm",
- "kanade-mozc",
+ "kanade-session",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -2800,9 +2802,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "kanade-mozc"
+name = "kanade-session"
 version = "26.12.109"
 dependencies = [
+ "kanade-converter",
  "kanade-ipc",
  "libc",
  "prost",
@@ -2811,7 +2814,6 @@ dependencies = [
  "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
- "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
@@ -2837,7 +2839,7 @@ dependencies = [
  "kanade-indexer",
  "kanade-ipc",
  "kanade-llm",
- "kanade-mozc",
+ "kanade-session",
  "kanade-winres",
  "noslop",
  "objc2 0.6.5",
@@ -6644,14 +6646,13 @@ version = "26.12.109"
 dependencies = [
  "anyhow",
  "hasami",
+ "kanade-converter",
  "kanade-emoji",
  "kanade-ipc",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
- "prost",
  "prost-build",
- "prost-types",
  "protoc-bin-vendored",
  "serde",
  "serde_json",

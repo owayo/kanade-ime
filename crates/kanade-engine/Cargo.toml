@@ -11,7 +11,7 @@ default-run = "kanade-engine"
 [features]
 # エンジンの障害やワーカーの応答遅延を再現する。下の開発用依存で
 # テスト時だけ有効にし、配布用ビルドには含めない。
-fault-injection = ["kanade-mozc/fault-injection"]
+fault-injection = []
 
 # テスト時に別プロセスでフロントエンドの役割を担う。
 [[bin]]
@@ -25,7 +25,7 @@ hasami.workspace = true
 kanade-ipc.workspace = true
 kanade-composer = { path = "../kanade-composer" }
 kanade-converter = { path = "../kanade-converter" }
-kanade-mozc.workspace = true
+kanade-session.workspace = true
 kanade-learn.workspace = true
 kanade-emoji = { path = "../kanade-emoji" }
 kanade-indexer = { path = "../kanade-indexer" }

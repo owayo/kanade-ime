@@ -14,10 +14,10 @@ from bundled_model import check_model_files, locked_model, verify_model
 
 
 def verify_payload(payload: Path, container: Path, version: str) -> None:
-    """Verify bundle versions and the locked model and auxiliary executables.
+    """Verify bundle versions, the model, the dictionaries and the analyzer.
 
     Raises:
-        ValueError: Bundle versions or payload hashes differ.
+        ValueError: Versions or hashes differ, or the retired worker is present.
 
     """
     settings = payload / "Contents/Helpers/Settings.app"
@@ -36,16 +36,14 @@ def verify_payload(payload: Path, container: Path, version: str) -> None:
     check_model_files(container, gguf)
     verify_model(gguf, model)
     verify_dictionary(payload / "Contents/Resources")
-    for manifest, binary in [
-        ("manifest.json", "kanade-mozc-worker"),
-        ("project-analyzer.json", "kanade-project-analyzer"),
-    ]:
-        manifest_data = (payload / "Contents/Resources" / manifest).read_text()
-        expected = json.loads(manifest_data)["sha256"]
-        with (payload / "Contents/MacOS" / binary).open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if expected != digest:
-            raise ValueError("packaged executable hash differs")
+    for retired in ("MacOS/kanade-mozc-worker", "Resources/manifest.json"):
+        if os.path.lexists(payload / "Contents" / retired):
+            raise ValueError(f"retired conversion worker in the bundle: {retired}")
+    manifest = (payload / "Contents/Resources/project-analyzer.json").read_text()
+    with (payload / "Contents/MacOS/kanade-project-analyzer").open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if json.loads(manifest)["sha256"] != digest:
+        raise ValueError("packaged analyzer hash differs")
 
 
 def verify_dmg(image: Path, version: str) -> None:

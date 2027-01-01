@@ -2,7 +2,7 @@
 use kanade_engine::{Engine, InputChange, config::Config, dates::Date};
 use kanade_ipc::*;
 use kanade_learn::{Correction, Evidence, Store, service::LearningService};
-use kanade_mozc::{ConversionEngine, Error, FocusCandidate, Result, SessionId, Snapshot};
+use kanade_session::{ConversionEngine, Error, FocusCandidate, Result, SessionId, Snapshot};
 use std::{cell::Cell, rc::Rc};
 
 struct Backend {
@@ -128,7 +128,7 @@ impl ConversionEngine for Backend {
         };
         Ok(Snapshot {
             consumed: true,
-            undo_mozc_commit: true,
+            undo_backend_commit: true,
             commit: Some(Commit {
                 reading: reading.into(),
                 value: self.selected.clone(),
@@ -139,7 +139,7 @@ impl ConversionEngine for Backend {
         })
     }
     fn delete_candidate_history(&mut self, _: SessionId, _: &str) -> Result<Snapshot> {
-        Err(kanade_mozc::Error::StaleCandidate)
+        Err(kanade_session::Error::StaleCandidate)
     }
     fn reset(&mut self, _: SessionId) -> Result<()> {
         self.composing = false;
@@ -153,7 +153,7 @@ impl ConversionEngine for Backend {
     fn sync(&mut self) -> Result<()> {
         Ok(())
     }
-    fn set_input(&mut self, _: kanade_mozc::InputSettings) -> Result<()> {
+    fn set_input(&mut self, _: kanade_session::InputSettings) -> Result<()> {
         Ok(())
     }
     fn add_history(&mut self, reading: &str, value: &str) -> Result<()> {

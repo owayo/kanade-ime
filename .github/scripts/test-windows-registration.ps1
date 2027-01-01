@@ -1,4 +1,4 @@
-# Exercise real x64/x86 registration without building the conversion worker.
+# Exercise real x64/x86 registration without building the engine or an installer.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if (-not $env:GITHUB_ACTIONS) { throw 'Run only on a disposable CI runner' }

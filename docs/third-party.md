@@ -4,7 +4,7 @@ Kanade's original source is MIT licensed. Components retain their own licenses; 
 
 | Component | Pin | License and notice |
 |---|---|---|
-| Mozc | [Version and commit](../locks/mozc.lock.toml) | BSD 3-Clause; `third_party/mozc/LICENSE` and generated `credits_en.html` |
+| Conversion dictionary | System dictionary data 00–09 and the connection matrix of Mozc 3.35.6354, converted and compressed as `data/kanade.knd.gz`. `data/kanade.knd.sha256` pins its contents. `data/single_kanji.tsv` holds the single-kanji readings of the same release | BSD 3-Clause, and the licenses of IPAdic and the other sources named in the dictionary notice; `data/LICENSE.mozc` and `data/NOTICE.dictionary.txt`. Kanade includes none of Mozc's code |
 | hasami | [v26.12.102](https://github.com/owayo/hasami/releases/tag/v26.12.102), shared with noslop in Cargo.lock | MIT code; embedded exception data also uses NAIST-2003, Apache-2.0 and BSD-3-Clause. Include its LICENSE, THIRD_PARTY_LICENSES.md, Apache license and builtin_exceptions.NOTICE; IME APIs are included upstream |
 | Project analyzer | astro-sight `429f894188842b0ba183db766793d4aafca19e12` | MIT source and separately licensed dependencies. The macOS bundle includes `ANALYZER_LICENSES.md` with the pinned root, vendored packages and dependency notices; `project-analyzer.json` records its revision, version and signed-binary digest |
 | noslop | [v26.12.102](https://github.com/owayo/noslop/releases/tag/v26.12.102) | MIT; its repository LICENSE |
@@ -15,7 +15,7 @@ Kanade's original source is MIT licensed. Components retain their own licenses; 
 | Kana to English spellings | SudachiDict raw v1, 20261015 | Copyright (c) 2017–2023 Works Applications Co., Ltd. Kanade extracts readings and Latin spellings, ranks homophones and adds calendar variants. Both installers include `SudachiDict-LEGAL.txt` and the Apache License 2.0 in `LICENSE-APACHE-2.0.hasami`. [Upstream notices](https://github.com/WorksApplications/SudachiDict/blob/v20261015/LEGAL) |
 | Emoji readings | `locks/emoji.lock.json` and generated manifest | emojibase-data, emoji-ja and emojilib: MIT; Unicode emoji sequences and CLDR data: Unicode License V3. Exact source notices and the pinned IPAdic reading-data notice are in `crates/kanade-emoji/data/notices` and copied into the app bundle |
 
-The build copies Mozc's license/credits, hasami's code/data notices and collected Cargo dependency licenses into the macOS bundle. hasami's sentence exception table is embedded even without a separate dictionary file, so its data notices always accompany the binary. Before distribution, audit the collected notices for the exact release. A developer bundle is not a distribution package.
+The build copies the conversion dictionary's license and notice, hasami's code/data notices and collected Cargo dependency licenses into the macOS bundle and the Windows installer. hasami's sentence exception table is embedded even without a separate dictionary file, so its data notices always accompany the binary. Before distribution, audit the collected notices for the exact release. A developer bundle is not a distribution package.
 
 The optional IPAdic `.hsd` dictionary is acquired separately from hasami release v26.11.103. Its artifact pin in `locks/dictionary.lock.toml` is independent of the library commit; both use dictionary format v6. Preserve its IPAdic copyright and license notices with the dictionary.
 

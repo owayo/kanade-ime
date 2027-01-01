@@ -11,7 +11,7 @@ use kanade_ipc::{
     *,
 };
 use std::time::Duration;
-use windows_support::{Engine, children, label, leaves_crash_records, terminate, wait_until};
+use windows_support::{Engine, label, leaves_crash_records, terminate, wait_until};
 
 #[derive(Default)]
 struct Editor(String);
@@ -47,8 +47,8 @@ fn convert(client: &mut Client<Pipe>, editor: &mut Editor) -> bool {
 fn count(events: &[String], event: &str) -> usize {
     events.iter().filter(|line| *line == event).count()
 }
-/// Each engine checks the optional dictionary asynchronously, even if the
-/// worker cannot start. The learning log has its own single-event test.
+/// Each engine checks the optional dictionary asynchronously, even if it
+/// cannot start. The learning log has its own single-event test.
 fn startup_events(events: &[String]) -> impl Iterator<Item = &str> {
     events
         .iter()
@@ -64,24 +64,18 @@ fn names(events: &[String]) -> Vec<&str> {
         .filter(|name| *name != "worker-call-slow")
         .collect()
 }
-/// The `name=number` fields of a record, in their order.
-fn numbers(fields: &str) -> Vec<(&str, u32)> {
-    fields
-        .split(' ')
-        .filter_map(|field| field.split_once('='))
-        .filter_map(|(name, value)| Some((name, value.parse().ok()?)))
-        .collect()
-}
 
 #[test]
 fn an_engine_that_cannot_start_is_tried_again_and_each_exit_is_recorded() {
     let label = label("unstartable");
-    let missing_worker = |command: &mut std::process::Command| {
-        command
-            .arg("--supervise")
-            .env("KANADE_MOZC_WORKER", r"C:\kanade-test\no-such-worker.exe");
+    // A development build opens the dictionary that this variable names.
+    let missing_dictionary = |command: &mut std::process::Command| {
+        command.arg("--supervise").env(
+            "KANADE_RUST_DICTIONARY",
+            r"C:\kanade-test\no-such-dictionary.knd",
+        );
     };
-    let supervisor = Engine::spawn_with(&label, missing_worker);
+    let supervisor = Engine::spawn_with(&label, missing_dictionary);
     assert!(
         wait_until(Duration::from_secs(30), || {
             supervisor
@@ -103,41 +97,22 @@ fn an_engine_that_cannot_start_is_tried_again_and_each_exit_is_recorded() {
         names,
         [
             "watch-started",
-            "fatal-worker-start",
+            "rust-dictionary-rejected",
             "engine-exited",
             "engine-restarted",
-            "fatal-worker-start",
+            "rust-dictionary-rejected",
             "engine-exited",
             "engine-restarted",
         ]
     );
+    // There is no dictionary, so the start stopped before any connection was
+    // admitted. The record says so in a predefined word and nothing else.
     assert_eq!(
-        [details[0], details[2], details[3], details[5], details[6]],
-        ["", "code=1", "count=1", "code=1", "count=2"]
+        details,
+        ["", "", "code=1", "count=1", "", "code=1", "count=2"]
     );
-    // There is no worker and no manifest, so the start stopped before any
-    // process existed. The record says so in predefined words and durations:
-    // of the attempt, of reading the artifact and of creating the process,
-    // which was not tried.
-    for failed in [details[1], details[4]] {
-        let durations = failed
-            .strip_prefix("stage=verify-artifact result=io ")
-            .map(numbers);
-        assert!(
-            matches!(
-                durations.as_deref(),
-                Some([
-                    ("elapsed_ms", _),
-                    ("verify_ms", _),
-                    ("verify_open_ms", 0),
-                    ("spawn_ms", 0)
-                ])
-            ),
-            "{failed}"
-        );
-    }
     // A second supervisor for the same endpoint leaves the first in charge.
-    let mut second = Engine::spawn_with(&label, missing_worker);
+    let mut second = Engine::spawn_with(&label, missing_dictionary);
     assert_eq!(second.exit_code(Duration::from_secs(10)), Some(0));
     assert!(second.events().is_empty());
     assert!(supervisor.running());
@@ -157,8 +132,8 @@ fn an_unknown_mode_is_refused() {
 /// that is being typed. The mode is checked and not a crash: where the mode
 /// is missing, a crash here would leave a record and might be sent on.
 #[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
-fn neither_the_engine_nor_its_worker_leaves_a_crash_record() {
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn neither_the_supervisor_nor_the_engine_leaves_a_crash_record() {
     use std::os::windows::process::CommandExt;
     let supervisor = Engine::start_supervised_with("crash-record", |command| {
         // CREATE_DEFAULT_ERROR_MODE, which a program gets at sign-in. The
@@ -167,15 +142,13 @@ fn neither_the_engine_nor_its_worker_leaves_a_crash_record() {
     });
     let engines = supervisor.supervised();
     assert_eq!(engines.len(), 1);
-    let workers = children(engines[0], "kanade-mozc-worker.exe");
-    assert!(!workers.is_empty());
-    for process in [supervisor.id()].iter().chain(&engines).chain(&workers) {
+    for process in [supervisor.id()].iter().chain(&engines) {
         assert!(!leaves_crash_records(*process), "{process}");
     }
 }
 
 #[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
 fn an_engine_that_ends_is_started_again_and_frontends_continue() {
     let mut supervisor = Engine::start_supervised("ended");
     let mut client = supervisor.client().unwrap();
@@ -214,7 +187,7 @@ fn an_engine_that_ends_is_started_again_and_frontends_continue() {
 }
 
 #[test]
-#[ignore = "requires the locked worker and a debug engine; cargo xtask build-worker"]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
 fn an_engine_started_by_other_means_is_taken_over_only_after_it_ends() {
     // An engine that an older sign-in entry started directly.
     let other = Engine::start("other");
@@ -244,71 +217,11 @@ fn an_engine_started_by_other_means_is_taken_over_only_after_it_ends() {
     let mut editor = Editor::default();
     assert!(convert(&mut client, &mut editor));
     assert_eq!(editor.0, "日本");
-    // The engine it started says how long its worker took to become ready.
+    // The engine it started says that its converter is ready before it serves.
     let events = supervisor.events();
     assert_eq!(
         names(&events),
-        ["watch-started", "worker-started", "engine-started"],
+        ["watch-started", "rust-core-started", "engine-started"],
         "{events:?}"
     );
-}
-
-/// At a sign-in the artifact of the worker took 37 seconds to read, of the
-/// 30 that a start had for everything. The start gave the verified artifact
-/// up, the engine exited and the supervisor started another. Here every
-/// reading takes longer than the budget, so an engine that counted it would
-/// never start.
-#[cfg(feature = "fault-injection")]
-#[test]
-#[ignore = "requires the locked worker and a debug engine; takes more than half a minute"]
-fn an_engine_starts_although_its_worker_takes_longer_to_verify_than_a_start_may_take() {
-    use kanade_mozc::fault;
-    let reading = Duration::from_secs(31);
-    let supervisor = Engine::spawn_with(&label("slow-disk"), |command| {
-        command
-            .arg("--supervise")
-            .env(fault::SLOW_VERIFICATION, reading.as_millis().to_string());
-    });
-    let started = wait_until(Duration::from_secs(90), || {
-        supervisor
-            .events()
-            .iter()
-            .any(|event| event == "engine-started" || event.starts_with("engine-exited"))
-    });
-    let events = supervisor.events();
-    assert!(started, "{events:?}");
-    // One engine, started once: nothing was given up and nothing restarted.
-    assert_eq!(
-        names(&events),
-        ["watch-started", "worker-started", "engine-started"],
-        "{events:?}"
-    );
-    // The record of the start says where the time went: all but a little of
-    // it was the engine's own reading, which no limit bounds.
-    let ready = events
-        .iter()
-        .find(|event| event.starts_with("worker-started "))
-        .expect("the start of the worker is recorded");
-    let [
-        ("elapsed_ms", elapsed),
-        ("verify_ms", verify),
-        ("verify_open_ms", opened),
-        ("spawn_ms", spawn),
-    ] = numbers(ready)[..]
-    else {
-        panic!("{events:?}");
-    };
-    let reading = reading.as_millis() as u32;
-    assert!(
-        verify >= opened && opened >= reading && elapsed >= verify + spawn,
-        "{events:?}"
-    );
-    assert!(elapsed - verify < 30_000, "{events:?}");
-    // And the engine converts.
-    let pipe = wait_until(Duration::from_secs(10), || supervisor.pipe().is_ok());
-    assert!(pipe);
-    let mut client = supervisor.client().unwrap();
-    let mut editor = Editor::default();
-    assert!(convert(&mut client, &mut editor));
-    assert_eq!(editor.0, "日本");
 }

@@ -5,7 +5,7 @@ use kanade_engine::{Engine, config::Config, dates::Date};
 use kanade_ipc::*;
 use kanade_learn::service::LearningService;
 use kanade_llm::{Job, Lattice, Path, Poll, Rerank, SPAN_STEP};
-use kanade_mozc::{
+use kanade_session::{
     ConversionEngine, FocusCandidate, PunctuationMethod, Result, SessionId, Snapshot,
 };
 use std::sync::{Arc, Mutex};
@@ -29,7 +29,6 @@ struct Backend {
     history_first: Option<&'static str>,
     /// Only the live converter knows this dictionary entry.
     registered_last: Option<&'static str>,
-    probe_binary: Option<std::path::PathBuf>,
     calls: Arc<Mutex<Calls>>,
     reading: String,
     segments: Vec<(String, Vec<&'static str>, usize)>,
@@ -237,9 +236,6 @@ impl Backend {
     }
 }
 impl ConversionEngine for Backend {
-    fn probe_binary(&self) -> Option<&std::path::Path> {
-        self.probe_binary.as_deref()
-    }
     fn add_history(&mut self, _: &str, _: &str) -> Result<()> {
         Ok(())
     }
@@ -312,7 +308,7 @@ impl ConversionEngine for Backend {
         *selected = values
             .iter()
             .position(|v| *v == value)
-            .ok_or(kanade_mozc::Error::StaleCandidate)?;
+            .ok_or(kanade_session::Error::StaleCandidate)?;
         Ok(self.snapshot())
     }
     fn delete_candidate_history(&mut self, _: SessionId, _: &str) -> Result<Snapshot> {
@@ -1669,7 +1665,7 @@ fn commits_and_acknowledgements_match_the_disabled_engine() {
     assert_eq!(run(true), run(false));
 }
 
-/// End to end with the real worker and model, still without Mozc:
+/// End to end with the real inference worker and model, and a scripted converter:
 ///
 /// ```sh
 /// cargo build -p kanade-llm --features llama --bin kanade-llm-worker
@@ -1768,46 +1764,11 @@ fn the_real_model_reorders_candidates_through_the_engine() {
 }
 
 #[test]
-fn unavailable_search_leaves_the_displayed_conversion_committable() {
-    let temp = tempfile::tempdir().unwrap();
-    let backend = Backend {
-        probe_binary: Some(temp.path().join("absent-worker")),
-        ..Default::default()
-    };
-    let mut f = fixture_with_backend(settings(true), backend, None);
+fn no_search_session_keeps_the_displayed_conversion_committable() {
+    let mut f = fixture_with_backend(settings(true), Backend::default(), None);
     f.context.preceding_text.clear();
     let initial = f.convert("かめらでとります");
     let initial_surface = surface(initial.preedit.as_ref().unwrap());
-    let page = page(&initial);
-    assert!(page.refinement_pending);
-    let request = Request {
-        body: Some(request::Body::Poll(CandidatePoll {
-            revision: Some(f.revision),
-            candidate_revision: page.candidate_revision,
-            preview_event_seq: Some(f.seq + 1),
-        })),
-    };
-    let start = std::time::Instant::now();
-    loop {
-        let response = f
-            .engine
-            .handle(f.connection, request.clone())
-            .unwrap()
-            .unwrap();
-        let Some(response::Body::Candidates(update)) = response.body else {
-            panic!("unexpected preview")
-        };
-        assert!(update.candidates.is_none());
-        if !update.pending {
-            assert_eq!(
-                update.refinement_outcome,
-                RefinementOutcome::Unavailable as i32
-            );
-            break;
-        }
-        assert!(start.elapsed() < std::time::Duration::from_secs(2));
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
     assert!(f.engine.worker_healthy());
     assert_eq!(
         f.special(SpecialKey::Enter).commit.unwrap().value,

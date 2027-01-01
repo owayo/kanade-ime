@@ -7,7 +7,7 @@ permissions:
   contents: read
 env:
   MISE_LOCKED: "1"
-  MISE_DISABLE_TOOLS: cargo:owayo/astro-sight,bazelisk,cmake,make,ninja,python,github:owayo/depup
+  MISE_DISABLE_TOOLS: cargo:owayo/astro-sight,cmake,make,ninja,python,github:owayo/depup
 jobs:
   policy:
     runs-on: ubuntu-latest

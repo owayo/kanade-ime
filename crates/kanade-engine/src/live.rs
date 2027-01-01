@@ -120,7 +120,7 @@ impl<C: ConversionEngine> Engine<C> {
         // A timer may never insert text, even if a backend violates the
         // conversion contract. Hold the last acknowledged reading on failure.
         if !valid(&snapshot) {
-            if snapshot.undo_mozc_commit {
+            if snapshot.undo_backend_commit {
                 let _ = self.backend.undo_learning(session.id);
             }
             return Err(Code::Unavailable);
@@ -226,7 +226,7 @@ impl<C: ConversionEngine> Engine<C> {
                     .is_none_or(|c| c.value != surface(&session.snapshot.preedit))
                 || !submitted.preedit.segments.is_empty()
             {
-                if submitted.undo_mozc_commit {
+                if submitted.undo_backend_commit {
                     let _ = self.backend.undo_learning(session.id);
                 }
                 return Err(Code::Unavailable);
@@ -254,7 +254,7 @@ impl<C: ConversionEngine> Engine<C> {
             || surface(&base.preedit) != original
             || base.preedit.cursor_utf16 != utf16_len(&original)
         {
-            if base.undo_mozc_commit {
+            if base.undo_backend_commit {
                 let _ = self.backend.undo_learning(session.id);
             }
             return Err(Code::Unavailable);

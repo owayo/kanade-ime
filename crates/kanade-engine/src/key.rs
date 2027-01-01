@@ -223,7 +223,7 @@ impl<C: ConversionEngine> Engine<C> {
         // 残った数字も先に変換を確定し、Mozc に画面外の候補を選ばせない。
         // テンキーの直接入力だけは Mozc が変換と一緒に確定する。
         !self.configured_keypad(input)
-            || self.input.numpad != kanade_mozc::NumpadCharacterForm::DirectInput
+            || self.input.numpad != kanade_session::NumpadCharacterForm::DirectInput
     }
 
     pub(super) fn punctuation_marks(&self, input: &Key) -> Option<[char; 2]> {
@@ -290,7 +290,7 @@ impl<C: ConversionEngine> Engine<C> {
             && visible.remaining_in(&session.preceding) == Some(visible.remaining)
         {
             match self.backend.add_history(&word.reading, &word.value) {
-                Ok(()) | Err(kanade_mozc::Error::HistoryRejected) => visible.history_word = None,
+                Ok(()) | Err(kanade_session::Error::HistoryRejected) => visible.history_word = None,
                 Err(_) => return Err(Code::Unavailable),
             }
         }

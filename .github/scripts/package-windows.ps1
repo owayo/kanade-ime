@@ -15,10 +15,11 @@ function Run-Wix([scriptblock]$Command) {
 }
 
 Run-Native { rustup target add i686-pc-windows-msvc x86_64-pc-windows-msvc }
+# A clean checkout has the conversion dictionary only in compressed form.
+Run-Native { cargo xtask prepare }
 Run-Native { cargo build --release --locked --target x86_64-pc-windows-msvc -p kanade-engine -p kanade-ui -p kanade-llm -p kanade-indexer -p kanade-tip --features kanade-ui/native,kanade-llm/llama }
 Run-Native { cargo build --release --locked --target i686-pc-windows-msvc -p kanade-tip }
 Run-Native { cargo build --release --locked --target x86_64-pc-windows-msvc -p xtask --bin kanade-installer }
-Run-Native { cargo xtask build-worker }
 Run-Native { cargo xtask stage-windows }
 $payload = (Resolve-Path artifacts/windows/payload).Path
 Copy-Item packaging/windows/WIX-LICENSE.txt (Join-Path $payload WIX-LICENSE.txt)

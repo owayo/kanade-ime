@@ -16,11 +16,13 @@
 
 配布ページの `tsumugi-kanade-<バージョン>.gguf` または `tsumugi.gguf` は同梱モデルの写しです。インストーラーのビルドに使うため、Kanade を使うだけならダウンロードは不要です。
 
-Windows の開発用チェックアウトでは、`install.bat` を実行すると、現在の HEAD のインストーラーを作って起動します。同じ HEAD で再実行すると、`artifacts/windows/install-head/<コミットID>/` に保存した EXE の SHA-256 を照合して再利用します。未コミットの変更がある場合は、一時フォルダーに HEAD をチェックアウトしてビルドします。ビルドには [Mozc ワーカーの開発環境](usage.md#ビルドと検証) に加えて、WiX を実行するための .NET SDK が必要です。[Windows のパッケージ作成](../packaging/windows/README.md)
+Windows の開発用チェックアウトでは、`install.bat` を実行すると、現在の HEAD のインストーラーを作って起動します。同じ HEAD で再実行すると、`artifacts/windows/install-head/<コミットID>/` に保存した EXE の SHA-256 を照合して再利用します。未コミットの変更がある場合は、一時フォルダーに HEAD をチェックアウトしてビルドします。ビルドには [Windows の開発環境](development.md#開発環境)に加えて、WiX を実行するための .NET SDK が必要です。[Windows のパッケージ作成](../packaging/windows/README.md)
 
 配布 EXE を使う場合は、チェックアウトの外で `install.bat` と目的の EXE 1つだけを同じフォルダーに置いて実行できます。Windows では Tsumugi をインストール先の `models/` に、macOS では Kanade 内の設定アプリに配置します。インストール中にモデルのライセンスと端末内処理に同意すると、現在のユーザー用にモデルを検証し、AI 変換を有効にします。スキップした場合も[設定画面から有効にできます](usage.md#ローカルaiによる候補の並べ替え)。同梱モデルが替わらない版に更新したときは、並べ替えを有効にしていれば、Kanade がモデルを検証し直します。`install.bat` は `--accept-tsumugi-terms` を指定した場合にだけ検証の完了を待ちます。同梱モデルが替わった版に更新したときは、モデルを取り込み直すまで候補の並べ替えが働きません。その手順も同じページにあります。
 
-訂正学習用の `ipadic.hsd` と `THIRD_PARTY_LICENSES.md` は、Windows ではインストール先の `dict/`、macOS ではアプリの `Contents/Resources/dict/` に配置します。両ファイルの SHA-256 を [辞書の固定情報](../locks/dictionary.lock.toml) と照合します。学習用のスレッドは起動時に利用者のデータディレクトリの辞書を優先し、開けなければ同梱版を試します。どちらも開けない場合は `correction-dictionary-unreadable` を一度記録します。
+変換用の辞書 `kanade.knd` は、Windows ではインストール先の `dict/`、macOS ではアプリの `Contents/Resources/dict/` に配置します。インストーラーの作成時と起動時に、リポジトリの `data/kanade.knd.sha256` と照合します。ファイルが欠けているか内容が違うと、エンジンは変換を始めず、`rust-dictionary-rejected` を記録して終了します。同梱した辞書は、ほかの場所の辞書より優先して使います。辞書のもとは Mozc 3.35.6354 の公開辞書データで、`LICENSE.mozc` と `NOTICE.dictionary.txt` を同梱します。
+
+訂正学習用の `ipadic.hsd` と `THIRD_PARTY_LICENSES.md` も同じ `dict/` に配置します。両ファイルの SHA-256 を [辞書の固定情報](../locks/dictionary.lock.toml) と照合します。学習用のスレッドは起動時に利用者のデータディレクトリの辞書を優先し、開けなければ同梱版を試します。どちらも開けない場合は `correction-dictionary-unreadable` を一度記録します。
 
 ## macOS
 
@@ -128,7 +130,7 @@ gh release delete-asset <前の Release のタグ> tsumugi-<モデルの版>.ggu
 
 採番は`cargo xtask bump-version`を使います。日本時間の`yy.m.counter`で、ワークスペースと両方のmacOSアプリを一括更新します。インストーラーの版は本体から生成します。同じタグがある場合は止めます。ブランチとタグは`git push --atomic`で一度に送信します。
 
-ビルドではキャッシュを使いません。通常のCIでは、同じMacで `make ci` に続けて `make contract project-contract evaluate` を実行し、テストに使ったMozcワーカーをインストーラーに同梱します。
+ビルドではキャッシュを使いません。通常のCIでは、macOS で `make ci` に続けて `make contract project-contract evaluate input-regression learning-contract` を実行し、エンジンの結合テスト、プロジェクト辞書、変換の評価、訂正学習を確かめてからインストーラーを作ります。Mozc のソースや Bazel が紛れ込んでいないかは、最初に `.github/scripts/check_rust_only.py` で検査します。
 
 通常のCIと正式版のReleaseでは、PKGを作成した後、署名用の一時証明書を信頼したことのない別のMacで導入を検証します。現在のユーザーにPKGをインストールし、アプリの署名と版、同梱ファイルのハッシュ、変換エンジンへの接続を確認します。初回はAI変換が無効であることを確かめ、いったん削除してからモデルの利用に同意して再インストールし、AI変換が使えることを確認します。すべての検査に合格したPKGだけを公開します。[導入テストに別のMacを使う理由](adr/0012-pkg-install-runner.md)
 

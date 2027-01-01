@@ -1,4 +1,37 @@
 use super::*;
+use std::io::Write;
+
+/// 変換辞書の配布条件が求める、`data` にあるライセンス表示。
+pub const NOTICES: [&str; 2] = ["LICENSE.mozc", "NOTICE.dictionary.txt"];
+
+/// 固定した変換辞書を検証し、ビルドで使う場所に展開する。
+pub fn unpack(root: &Path) -> Result<PathBuf> {
+    let bytes = kanade_converter::Dictionary::unpack_distribution(&root.join("data/kanade.knd.gz"))
+        .context("data/kanade.knd.gz does not match the pinned conversion dictionary")?;
+    let target = root.join("artifacts/dict/kanade.knd");
+    publish(&target, &bytes)?;
+    println!("conversion dictionary verified");
+    Ok(target)
+}
+
+/// 書き終えたファイルだけを置き、使用中の辞書を途中の内容で上書きしない。
+fn publish(target: &Path, bytes: &[u8]) -> Result<()> {
+    let folder = target.parent().context("missing dictionary directory")?;
+    fs::create_dir_all(folder)?;
+    let mut file = tempfile::NamedTempFile::new_in(folder)?;
+    file.write_all(bytes)?;
+    // 一時ファイルは所有者しか読めない。梱包したコピーは導入先の利用者も読む。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+    }
+    file.as_file().sync_all()?;
+    file.persist(target)?;
+    Ok(())
+}
+
 pub fn fetch(root: &Path) -> Result<()> {
     let data = PathBuf::from(
         std::env::var_os("KANADE_DATA_DIR")
@@ -8,8 +41,21 @@ pub fn fetch(root: &Path) -> Result<()> {
     prepare(root, &data, None)
 }
 
-/// 配布用のキャッシュはユーザーのデータ領域から独立させる。
+/// 変換辞書と学習用の辞書を、エンジンが探す `dict` に入れる。
 pub fn package(root: &Path, resources: &Path) -> Result<()> {
+    package_learning(root, resources)?;
+    let staged = resources.join("dict/kanade.knd");
+    fs::copy(unpack(root)?, &staged)?;
+    let expected = fs::read_to_string(root.join("data/kanade.knd.sha256"))?;
+    ensure!(
+        hash(&staged)? == expected.trim(),
+        "packaged kanade.knd checksum mismatch"
+    );
+    Ok(())
+}
+
+/// 配布用のキャッシュはユーザーのデータ領域から独立させる。
+fn package_learning(root: &Path, resources: &Path) -> Result<()> {
     prepare(
         root,
         &root.join("target/dict"),
@@ -85,6 +131,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn publishing_replaces_the_whole_file_and_leaves_no_temporary_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("artifacts/dict/kanade.knd");
+        for text in ["an earlier and longer dictionary", "current"] {
+            publish(&target, text.as_bytes()).unwrap();
+            assert_eq!(fs::read_to_string(&target).unwrap(), text);
+        }
+        assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o644);
+        }
+    }
+
+    #[test]
     fn package_uses_the_locked_cache_in_both_layouts() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -104,7 +167,7 @@ mod tests {
         .unwrap();
         for layout in ["payload", "Kanade.app/Contents/Resources"] {
             let destination = root.join(layout);
-            package(root, &destination).unwrap();
+            package_learning(root, &destination).unwrap();
             let dict = destination.join("dict");
             assert_eq!(fs::read(dict.join("ipadic.hsd")).unwrap(), b"dictionary");
             assert_eq!(

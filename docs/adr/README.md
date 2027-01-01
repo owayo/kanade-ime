@@ -31,4 +31,5 @@
 | 0027 | [ライブ変換の仮表示を Tsumugi で見直す](0027-live-refinement.md) | 採用 |
 | 0028 | [奏の設定から Windows のキーボードの詳細設定を開く](0028-advanced-keyboard-settings.md) | 採用 |
 | 0029 | [読みの組み立てとかな漢字変換を Rust で分離して評価する](0029-rust-conversion.md) | 採用（評価経路） |
-| 0030 | [ローカル検証版で Rust 変換器を入力エンジンにつなぐ](0030-rust-engine-preview.md) | 採用（macOS のローカル検証版） |
+| 0030 | [ローカル検証版で Rust 変換器を入力エンジンにつなぐ](0030-rust-engine-preview.md) | [0031](0031-rust-only.md) で通常版に移行 |
+| 0031 | [通常版のかな漢字変換を Rust に一本化する](0031-rust-only.md) | 採用 |

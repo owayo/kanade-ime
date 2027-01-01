@@ -1,9 +1,9 @@
 use super::*;
-pub fn macos(root: &Path, debug: bool, rust_core: bool) -> Result<()> {
+pub fn macos(root: &Path, debug: bool) -> Result<()> {
     version::check(root)?;
     emoji::verify(root)?;
     ensure!(cfg!(target_os = "macos"), "macOS packaging requires a Mac");
-    verify(root)?;
+    verify_generated(root)?;
     let mut build = Command::new("cargo");
     let mut flags = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
     if let Some(home) = std::env::var_os("HOME") {
@@ -36,23 +36,18 @@ pub fn macos(root: &Path, debug: bool, rust_core: bool) -> Result<()> {
         "kanade-llm",
         "-p",
         "kanade-indexer",
+        "-p",
+        "kanade-eval",
         "--features",
         "kanade-ui/native,kanade-llm/llama",
     ]);
     if !debug {
         build.arg("--release");
     }
-    if rust_core {
-        build.args(["-p", "kanade-eval"]);
-    }
     run(&mut build)?;
     let legacy = root.join("artifacts/macos");
-    let output = root.join(if rust_core {
-        "artifacts/rust-core.noindex"
-    } else {
-        "artifacts/macos.noindex"
-    });
-    if !rust_core && legacy.is_dir() && !output.exists() {
+    let output = root.join("artifacts/macos.noindex");
+    if legacy.is_dir() && !output.exists() {
         #[cfg(target_os = "macos")]
         install::unregister_build_copy(&legacy.join("Kanade.app"))?;
         fs::rename(&legacy, &output)?;
@@ -76,20 +71,13 @@ pub fn macos(root: &Path, debug: bool, rust_core: bool) -> Result<()> {
         "kanade-imk",
         "kanade-indexer",
         "kanade-llm-worker",
+        // `core-session` checks input through the signed engine beside it.
+        "kanade-eval",
     ] {
         fs::copy(source.join(name), bin.join(name))?;
     }
     analyzer::package(root, &bin.join("kanade-project-analyzer"), &resources)?;
     dictionary::package(root, &resources)?;
-    if rust_core {
-        let evaluator = bin.join("kanade-eval");
-        fs::copy(source.join("kanade-eval"), &evaluator)?;
-        fs::create_dir_all(resources.join("dict"))?;
-        run(Command::new(&evaluator)
-            .current_dir(root)
-            .arg("build-core-dictionary")
-            .arg(resources.join("dict/rust-core.knd")))?;
-    }
     let settings = bundle.join("Helpers/Settings.app");
     fs::create_dir_all(settings.join("Contents/MacOS"))?;
     fs::copy(
@@ -100,15 +88,6 @@ pub fn macos(root: &Path, debug: bool, rust_core: bool) -> Result<()> {
         root.join("packaging/macos/Settings.plist"),
         settings.join("Contents/Info.plist"),
     )?;
-    fs::copy(
-        root.join("artifacts/mozc/kanade-mozc-worker"),
-        bin.join("kanade-mozc-worker"),
-    )?;
-    fs::copy(
-        root.join("artifacts/mozc/manifest.json"),
-        resources.join("manifest.json"),
-    )?;
-    let _ = fs::remove_file(bin.join("manifest.json"));
     fs::copy(
         root.join("packaging/macos/Info.plist"),
         bundle.join("Info.plist"),
@@ -162,21 +141,17 @@ pub fn macos(root: &Path, debug: bool, rust_core: bool) -> Result<()> {
         root.join("docs/third-party.md"),
         resources.join("THIRD_PARTY.md"),
     )?;
-    for name in ["LICENSE.mozc", "credits_en.html"] {
-        fs::copy(root.join("artifacts/mozc").join(name), resources.join(name))?;
+    for name in dictionary::NOTICES {
+        fs::copy(root.join("data").join(name), resources.join(name))?;
     }
     if let Ok(identity) = std::env::var("CODESIGN_IDENTITY") {
-        let mut executables = vec![
+        for name in [
             "kanade-engine",
             "kanade-indexer",
-            "kanade-mozc-worker",
             "kanade-llm-worker",
             "kanade-project-analyzer",
-        ];
-        if rust_core {
-            executables.push("kanade-eval");
-        }
-        for name in executables {
+            "kanade-eval",
+        ] {
             run(Command::new("codesign")
                 .args(["--force", "--options", "runtime", "--sign", &identity])
                 .arg(bin.join(name)))?;
@@ -184,14 +159,10 @@ pub fn macos(root: &Path, debug: bool, rust_core: bool) -> Result<()> {
         run(Command::new("codesign")
             .args(["--force", "--options", "runtime", "--sign", &identity])
             .arg(&settings))?;
-        let manifest_path = resources.join("manifest.json");
         let analyzer_path = resources.join("project-analyzer.json");
         let mut analyzer: serde_json::Value = serde_json::from_slice(&fs::read(&analyzer_path)?)?;
         analyzer["sha256"] = hash(&bin.join("kanade-project-analyzer"))?.into();
         fs::write(analyzer_path, serde_json::to_vec_pretty(&analyzer)?)?;
-        let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
-        manifest["sha256"] = hash(&bin.join("kanade-mozc-worker"))?.into();
-        fs::write(manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
         run(Command::new("codesign")
             .args(["--force", "--options", "runtime", "--sign", &identity])
             .arg(bundle.parent().context("bundle")?))?;

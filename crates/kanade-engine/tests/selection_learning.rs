@@ -1,12 +1,11 @@
-//! Candidate-choice learning must be independent of the worker's own history.
-use kanade_engine::Engine;
+//! Candidate-choice learning is Kanade's own. The converter keeps no history.
+use kanade_engine::{Engine, rust_backend::RustBackend};
 use kanade_ipc::*;
 use kanade_learn::service::LearningService;
-use kanade_mozc::{Mozc, fault::worker_calls};
 use std::time::{Duration, Instant};
 
 struct Editor {
-    engine: Engine<Mozc>,
+    engine: Engine<RustBackend>,
     id: u64,
     revision: Revision,
     seq: u64,
@@ -15,11 +14,11 @@ struct Editor {
     app: String,
 }
 impl Editor {
-    fn new(profile: &std::path::Path, learning: LearningService) -> Self {
-        Self::with_version(profile, learning, 2)
+    fn new(learning: LearningService) -> Self {
+        Self::with_version(learning, 2)
     }
-    fn with_version(profile: &std::path::Path, learning: LearningService, version: u32) -> Self {
-        let backend = Mozc::start(&kanade_mozc::default_worker(), profile).unwrap();
+    fn with_version(learning: LearningService, version: u32) -> Self {
+        let backend = RustBackend::open_default().unwrap();
         let mut engine = Engine::new(backend, Some(learning));
         let welcome = engine
             .open(&Hello {
@@ -104,11 +103,9 @@ impl Editor {
         });
         let retry = request.clone();
         self.seq += 1;
-        let before = worker_calls();
         let start = Instant::now();
         let response = self.engine.handle(self.id, request).unwrap().unwrap();
         let elapsed = start.elapsed();
-        assert_eq!(worker_calls() - before, 1);
         let reply = self.receive(response);
         let commit = reply.commit.unwrap();
         assert!(!commit.synthetic && commit.value == displayed);
@@ -178,10 +175,10 @@ impl Editor {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
-fn synthetic_word_reaches_mozc_suggestions_after_punctuation_or_continued_typing() {
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
+fn learned_synthetic_word_commits_once_with_punctuation_or_continued_typing() {
     use kanade_learn::{Correction, Evidence, Store};
-    for (typed, committed, marked) in [(".", "攻声。", "ｎ"), ("a", "攻声", "あｎ")] {
+    for (typed, committed, marked) in [(".", "攻声。", "n"), ("a", "攻声", "あn")] {
         let temp = tempfile::tempdir().unwrap();
         let mut store = Store::default();
         store
@@ -202,8 +199,7 @@ fn synthetic_word_reaches_mozc_suggestions_after_punctuation_or_continued_typing
             temp.path().join("absent.hsd"),
         )
         .unwrap();
-        let mut editor =
-            Editor::with_version(&temp.path().join("worker"), learning, SUGGESTION_VERSION);
+        let mut editor = Editor::with_version(learning, SUGGESTION_VERSION);
         editor.engine.configure(kanade_engine::config::Config {
             punctuation_commit: true,
             use_dictionary_suggest: false,
@@ -236,25 +232,15 @@ fn synthetic_word_reaches_mozc_suggestions_after_punctuation_or_continued_typing
         context.surrounding_available = true;
         editor.seq += 1;
         let next = editor.response(request.clone());
+        assert!(next.commit.is_none());
         assert_eq!(surface(next.preedit.as_ref().unwrap()), marked);
         assert_eq!(editor.response(request), next);
         editor.acknowledge(true);
-        editor.key("", SpecialKey::Escape);
-        for ch in "kousei".chars() {
-            editor.key(&ch.to_string(), SpecialKey::None);
-        }
-        assert!(
-            editor
-                .suggestion()
-                .items
-                .iter()
-                .any(|item| item.value == "攻声")
-        );
     }
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn default_learning_works_across_two_non_textedit_apps() {
     let temp = tempfile::tempdir().unwrap();
     let learning = LearningService::start(
@@ -262,7 +248,7 @@ fn default_learning_works_across_two_non_textedit_apps() {
         temp.path().join("absent.hsd"),
     )
     .unwrap();
-    let mut editor = Editor::new(&temp.path().join("first"), learning.clone());
+    let mut editor = Editor::new(learning.clone());
     editor.app = "com.example.FirstEditor".into();
     editor.convert();
     let chosen = editor.choose_third();
@@ -270,7 +256,7 @@ fn default_learning_works_across_two_non_textedit_apps() {
     learning.flush().unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(1));
     drop(editor);
-    let mut editor = Editor::new(&temp.path().join("second"), learning);
+    let mut editor = Editor::new(learning);
     editor.app = "com.example.SecondEditor".into();
     editor.convert();
     assert_eq!(
@@ -281,7 +267,7 @@ fn default_learning_works_across_two_non_textedit_apps() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn exclusions_stop_a_stale_client_and_allow_learning_again_after_removal() {
     let temp = tempfile::tempdir().unwrap();
     let learning = LearningService::start(
@@ -289,7 +275,7 @@ fn exclusions_stop_a_stale_client_and_allow_learning_again_after_removal() {
         temp.path().join("absent.hsd"),
     )
     .unwrap();
-    let mut editor = Editor::new(&temp.path().join("worker"), learning.clone());
+    let mut editor = Editor::new(learning.clone());
     editor.app = "com.example.Editor".into();
     editor.convert();
     editor.choose_third();
@@ -316,7 +302,7 @@ fn exclusions_stop_a_stale_client_and_allow_learning_again_after_removal() {
 
 /// A field can turn private between the last key and a click on a candidate.
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn a_choice_in_a_field_that_has_turned_private_is_made_and_not_learned() {
     for (version, privacy, learned) in [
         (CURRENT_VERSION, Privacy::Normal, true),
@@ -339,15 +325,14 @@ fn a_choice_in_a_field_that_has_turned_private_is_made_and_not_learned() {
             "version {version}, {privacy:?}"
         );
         // The next conversion in an ordinary field begins with it only if it
-        // was learned, by either.
+        // was learned.
         editor.privacy = Privacy::Normal;
         editor.convert();
         let first = &editor.last.candidates.as_ref().unwrap().items[0].value;
         assert_eq!(*first == chosen, learned, "version {version}, {privacy:?}");
         editor.key("", SpecialKey::Escape);
-        // What the worker learned by itself shows with its profile and an
-        // empty store of Kanade's: in the history it suggests from, and in
-        // the order of its candidates.
+        // The converter keeps no history of its own: with an empty store of
+        // Kanade's the order is the original one, whatever the field was.
         editor.engine.sync().unwrap();
         drop(editor);
         let empty = LearningService::start(
@@ -355,26 +340,15 @@ fn a_choice_in_a_field_that_has_turned_private_is_made_and_not_learned() {
             temp.path().join("absent.hsd"),
         )
         .unwrap();
-        let mut worker = Editor::with_version(&temp.path().join("mozc"), empty, CURRENT_VERSION);
-        worker.engine.configure(kanade_engine::config::Config {
-            use_history_suggest: true,
-            use_dictionary_suggest: false,
-            ..Default::default()
-        });
-        for ch in "kousei".chars() {
-            worker.key(&ch.to_string(), SpecialKey::None);
-        }
-        let suggested = worker.last.candidates.as_ref();
-        let suggested = suggested.is_some_and(|page| page.items.iter().any(|i| i.value == chosen));
-        assert_eq!(suggested, learned, "version {version}, {privacy:?}");
-        worker.key("", SpecialKey::Space);
-        let first = &worker.last.candidates.as_ref().unwrap().items[0].value;
-        assert_eq!(*first == chosen, learned, "version {version}, {privacy:?}");
+        let mut fresh = Editor::with_version(empty, CURRENT_VERSION);
+        fresh.convert();
+        let first = &fresh.last.candidates.as_ref().unwrap().items[0].value;
+        assert_ne!(*first, chosen, "version {version}, {privacy:?}");
     }
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn a_choice_is_refused_in_a_password_field_and_an_older_suggestion_is_still_accepted() {
     let temp = tempfile::tempdir().unwrap();
     let (mut editor, _) = suggestions_editor(temp.path(), CURRENT_VERSION);
@@ -413,15 +387,15 @@ fn a_choice_is_refused_in_a_password_field_and_an_older_suggestion_is_still_acce
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
-fn third_choice_is_acknowledged_once_and_becomes_first_with_a_fresh_worker() {
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
+fn third_choice_is_acknowledged_once_and_becomes_first_with_a_fresh_engine() {
     let temp = tempfile::tempdir().unwrap();
     let learning = LearningService::start(
         temp.path().join("learning.json"),
         temp.path().join("absent.hsd"),
     )
     .unwrap();
-    let mut editor = Editor::new(&temp.path().join("first-worker"), learning.clone());
+    let mut editor = Editor::new(learning.clone());
     editor.convert();
     let chosen = editor.choose_third();
     learning.flush().unwrap();
@@ -438,7 +412,7 @@ fn third_choice_is_acknowledged_once_and_becomes_first_with_a_fresh_worker() {
         temp.path().join("absent.hsd"),
     )
     .unwrap();
-    let mut editor = Editor::new(&temp.path().join("fresh-worker"), learning.clone());
+    let mut editor = Editor::new(learning.clone());
     editor.convert();
     let page = editor.last.candidates.as_ref().unwrap();
     assert_eq!(page.items[0].value, chosen);
@@ -458,7 +432,7 @@ fn third_choice_is_acknowledged_once_and_becomes_first_with_a_fresh_worker() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn explicit_choices_with_particles_or_inflections_learn_the_whole_segment() {
     enum Method {
         Digit,
@@ -473,7 +447,7 @@ fn explicit_choices_with_particles_or_inflections_learn_the_whole_segment() {
                 temp.path().join("absent.hsd"),
             )
             .unwrap();
-            let mut editor = Editor::new(&temp.path().join("original"), learning.clone());
+            let mut editor = Editor::new(learning.clone());
             editor.convert_reading(romaji);
             let reading = reading(editor.last.preedit.as_ref().unwrap());
             let chosen = editor.last.candidates.as_ref().unwrap().items[1].clone();
@@ -506,7 +480,7 @@ fn explicit_choices_with_particles_or_inflections_learn_the_whole_segment() {
             );
             drop(editor);
 
-            let mut fresh = Editor::new(&temp.path().join("fresh"), learning);
+            let mut fresh = Editor::new(learning);
             fresh.convert_reading(romaji);
             let page = fresh.last.candidates.as_ref().unwrap();
             assert_eq!(page.selected, 0);
@@ -517,7 +491,7 @@ fn explicit_choices_with_particles_or_inflections_learn_the_whole_segment() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn navigation_and_digit_choices_learn_only_the_final_committed_choice() {
     for digit in [true, false] {
         let temp = tempfile::tempdir().unwrap();
@@ -526,7 +500,7 @@ fn navigation_and_digit_choices_learn_only_the_final_committed_choice() {
             temp.path().join("absent.hsd"),
         )
         .unwrap();
-        let mut editor = Editor::new(&temp.path().join("first"), learning.clone());
+        let mut editor = Editor::new(learning.clone());
         editor.convert();
         let chosen = editor.last.candidates.as_ref().unwrap().items[2]
             .value
@@ -547,7 +521,7 @@ fn navigation_and_digit_choices_learn_only_the_final_committed_choice() {
             Some(chosen.clone())
         );
         drop(editor);
-        let mut editor = Editor::new(&temp.path().join("second"), learning);
+        let mut editor = Editor::new(learning);
         editor.convert();
         assert_eq!(
             editor.last.candidates.as_ref().unwrap().items[0].value,
@@ -558,25 +532,36 @@ fn navigation_and_digit_choices_learn_only_the_final_committed_choice() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
-fn mozc_navigation_learns_only_the_committed_ordinary_candidate() {
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
+fn navigation_learns_only_the_committed_ordinary_candidate() {
     let down = (SpecialKey::Down, 0);
     let tab = (SpecialKey::Tab, 0);
     let back = (SpecialKey::Tab, MOD_SHIFT);
+    // The row each sequence ends on. Moving back from the first row ends on
+    // a kana spelling of the reading, which is not a choice to learn.
     for (keys, expected) in [
         (&[][..], None),
         (&[back], None),
-        (&[down], Some("厚生")),
-        (&[down, down, (SpecialKey::Space, MOD_SHIFT)], Some("厚生")),
-        (&[tab], Some("厚生")),
-        (&[tab, tab], Some("公正")),
-        (&[tab, tab, back], Some("厚生")),
-        (&[(SpecialKey::Down, MOD_SHIFT)], Some("抗生")),
+        (&[down], Some(1)),
+        (&[down, down, (SpecialKey::Space, MOD_SHIFT)], Some(1)),
+        (&[tab], Some(1)),
+        (&[tab, tab], Some(2)),
+        (&[tab, tab, back], Some(1)),
+        (&[(SpecialKey::Down, MOD_SHIFT)], Some(1)),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (mut editor, learning) = suggestions_editor(dir.path(), 2);
         editor.convert();
         let initial = surface(editor.last.preedit.as_ref().unwrap());
+        let offered: Vec<_> = editor
+            .last
+            .candidates
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .map(|item| item.value.clone())
+            .collect();
         for &(special, modifiers) in keys {
             editor.key_event(Key {
                 special: special as i32,
@@ -591,11 +576,11 @@ fn mozc_navigation_learns_only_the_committed_ordinary_candidate() {
         editor.key("", SpecialKey::Enter);
         assert_eq!(editor.last.commit.as_ref().unwrap().value, shown);
         learning.flush().unwrap();
-        if let Some(value) = expected {
-            assert_eq!(shown, value);
+        if let Some(row) = expected {
+            assert_eq!(shown, offered[row]);
             assert_eq!(
                 learning.read(|s| s.preferences("こうせい")),
-                Some(vec![value.to_owned()])
+                Some(vec![shown.clone()])
             );
         }
         assert_eq!(
@@ -606,7 +591,7 @@ fn mozc_navigation_learns_only_the_committed_ordinary_candidate() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn cancellation_failed_ack_and_disabling_before_ack_do_not_learn() {
     for case in 0..4 {
         let temp = tempfile::tempdir().unwrap();
@@ -615,7 +600,7 @@ fn cancellation_failed_ack_and_disabling_before_ack_do_not_learn() {
             temp.path().join("absent.hsd"),
         )
         .unwrap();
-        let mut editor = Editor::new(&temp.path().join("mozc"), learning.clone());
+        let mut editor = Editor::new(learning.clone());
         editor.convert();
         if case == 0 {
             editor.key("", SpecialKey::Down);
@@ -658,7 +643,7 @@ fn cancellation_failed_ack_and_disabling_before_ack_do_not_learn() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn private_unknown_excluded_and_disabled_contexts_neither_use_nor_update_preferences() {
     let temp = tempfile::tempdir().unwrap();
     let learning = LearningService::start(
@@ -666,26 +651,20 @@ fn private_unknown_excluded_and_disabled_contexts_neither_use_nor_update_prefere
         temp.path().join("absent.hsd"),
     )
     .unwrap();
-    let mut training = Editor::new(&temp.path().join("training"), learning.clone());
+    let mut training = Editor::new(learning.clone());
     training.convert();
     let chosen = training.choose_third();
     training.acknowledge(true);
     learning.flush().unwrap();
     drop(training);
-    for (index, (privacy, app, enabled)) in [
+    for (privacy, app, enabled) in [
         (Privacy::Private, "com.example.Editor", true),
         (Privacy::Unknown, "com.example.Editor", true),
         (Privacy::Normal, "com.example.Excluded", true),
         (Privacy::Normal, "com.example.Editor", false),
         (Privacy::Normal, "", true),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut editor = Editor::new(
-            &temp.path().join(format!("private-{index}")),
-            learning.clone(),
-        );
+    ] {
+        let mut editor = Editor::new(learning.clone());
         editor.privacy = privacy;
         editor.app = app.into();
         editor.engine.configure(kanade_engine::config::Config {
@@ -712,7 +691,7 @@ fn private_unknown_excluded_and_disabled_contexts_neither_use_nor_update_prefere
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn another_composition_keeps_its_order_while_learning_is_published() {
     let temp = tempfile::tempdir().unwrap();
     let learning = LearningService::start(
@@ -720,7 +699,7 @@ fn another_composition_keeps_its_order_while_learning_is_published() {
         temp.path().join("absent.hsd"),
     )
     .unwrap();
-    let mut current = Editor::new(&temp.path().join("current"), learning.clone());
+    let mut current = Editor::new(learning.clone());
     current.convert();
     let original: Vec<_> = current
         .last
@@ -731,7 +710,7 @@ fn another_composition_keeps_its_order_while_learning_is_published() {
         .iter()
         .map(|c| c.value.clone())
         .collect();
-    let mut training = Editor::new(&temp.path().join("training"), learning.clone());
+    let mut training = Editor::new(learning.clone());
     training.convert();
     training.choose_third();
     training.acknowledge(true);
@@ -753,7 +732,7 @@ fn another_composition_keeps_its_order_while_learning_is_published() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn a_multisegment_commit_records_only_the_explicitly_selected_term() {
     let temp = tempfile::tempdir().unwrap();
     let learning = LearningService::start(
@@ -761,13 +740,13 @@ fn a_multisegment_commit_records_only_the_explicitly_selected_term() {
         temp.path().join("absent.hsd"),
     )
     .unwrap();
-    let mut editor = Editor::new(&temp.path().join("mozc"), learning.clone());
+    let mut editor = Editor::new(learning.clone());
     for ch in "nihongonyuuryoku".chars() {
         editor.key(&ch.to_string(), SpecialKey::None);
     }
     editor.key("", SpecialKey::Space);
-    assert!(editor.last.preedit.as_ref().unwrap().segments.len() >= 2);
     editor.key("", SpecialKey::Right);
+    assert!(editor.last.preedit.as_ref().unwrap().segments.len() >= 2);
     let term = editor.last.candidates.as_ref().unwrap().items[2].clone();
     let click = editor.selection_request(term.handle.unwrap(), true);
     editor.seq += 1;
@@ -790,15 +769,12 @@ fn a_multisegment_commit_records_only_the_explicitly_selected_term() {
 fn suggestions_editor(dir: &std::path::Path, version: u32) -> (Editor, LearningService) {
     let learning =
         LearningService::start(dir.join("learning.json"), dir.join("absent.hsd")).unwrap();
-    (
-        Editor::with_version(&dir.join("mozc"), learning.clone(), version),
-        learning,
-    )
+    (Editor::with_version(learning.clone(), version), learning)
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
-fn enter_submits_the_displayed_conversion_in_one_call() {
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
+fn enter_submits_the_displayed_conversion() {
     let temp = tempfile::tempdir().unwrap();
     let (mut editor, _) = suggestions_editor(temp.path(), 2);
     for reading in ["kami", "nihongonyuuryoku"] {
@@ -812,8 +788,8 @@ fn submit_conversion(editor: &mut Editor, reading: &str) -> Duration {
     }
     editor.key("", SpecialKey::Space);
     if reading == "nihongonyuuryoku" {
-        assert!(editor.last.preedit.as_ref().unwrap().segments.len() >= 2);
         editor.key("", SpecialKey::Right);
+        assert!(editor.last.preedit.as_ref().unwrap().segments.len() >= 2);
     }
     let (_, elapsed) = editor.enter();
     editor.acknowledge(true);
@@ -821,8 +797,8 @@ fn submit_conversion(editor: &mut Editor, reading: &str) -> Duration {
 }
 
 #[test]
-#[ignore = "requires the locked worker; run in release with --nocapture --test-threads=1"]
-fn benchmark_enter_worker_calls_and_latency() {
+#[ignore = "requires the pinned dictionary; run in release with --nocapture --test-threads=1"]
+fn benchmark_enter_latency() {
     let temp = tempfile::tempdir().unwrap();
     let (mut editor, _) = suggestions_editor(temp.path(), 2);
     let readings = ["kami", "kousei", "kouen", "nihongo", "nihongonyuuryoku"];
@@ -836,20 +812,20 @@ fn benchmark_enter_worker_calls_and_latency() {
     times.sort_unstable();
     let p95 = times[(times.len() * 95).div_ceil(100) - 1];
     eprintln!(
-        "Enter samples={} calls/event=1 p95_us={:.1}",
+        "Enter samples={} p95_us={:.1}",
         times.len(),
         p95.as_secs_f64() * 1e6
     );
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn enter_after_navigation_retries_once_and_rolls_back_a_rejected_edit() {
     check_navigation_learning(CommitKey::Enter);
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn typing_after_navigation_retries_once_and_learns_only_an_applied_edit() {
     check_navigation_learning(CommitKey::Character);
 }
@@ -901,10 +877,8 @@ fn check_navigation_learning(key: CommitKey) {
                     ..Default::default()
                 });
                 editor.seq += 1;
-                let before = worker_calls();
                 let reply = editor.response(request.clone());
-                assert_eq!(worker_calls() - before, 2);
-                assert!(surface(reply.preedit.as_ref().unwrap()) == "ｋ");
+                assert!(surface(reply.preedit.as_ref().unwrap()) == "k");
                 request
             }
         };
@@ -916,9 +890,7 @@ fn check_navigation_learning(key: CommitKey) {
                 .as_ref()
                 .is_some_and(|c| !c.synthetic && c.value == chosen)
         );
-        let before = worker_calls();
         assert!(editor.response(retry.clone()) == reply);
-        assert_eq!(worker_calls(), before);
         learning.flush().unwrap();
         assert_eq!(learning.read(|s| s.records().count()), Some(0));
         match outcome {
@@ -934,9 +906,6 @@ fn check_navigation_learning(key: CommitKey) {
                     editor.engine.handle(editor.id, reject),
                     Err(failure::Code::Unavailable)
                 );
-                // Revert, ResetContext and DeleteSession, plus one Revert for a new reading.
-                let extra = usize::from(matches!(key, CommitKey::Character));
-                assert_eq!(worker_calls() - before, 3 + extra);
             }
             Outcome::Disconnect => editor.engine.close(editor.id),
             Outcome::Reset => {
@@ -950,7 +919,6 @@ fn check_navigation_learning(key: CommitKey) {
                 editor.acknowledge(true);
                 assert!(editor.response(retry) == reply);
                 editor.acknowledge(true);
-                assert_eq!(worker_calls(), before);
                 if matches!(key, CommitKey::Character) {
                     editor.key("a", SpecialKey::None);
                     assert!(editor.last.commit.is_none());
@@ -967,23 +935,11 @@ fn check_navigation_learning(key: CommitKey) {
         editor.engine.sync().unwrap();
         drop(editor);
 
-        // Reopen only Mozc's history so Kanade's preference cannot mask the result.
-        let fresh = LearningService::start(
-            temp.path().join("fresh.json"),
-            temp.path().join("absent.hsd"),
-        )
-        .unwrap();
-        let mut reopened =
-            Editor::with_version(&temp.path().join("mozc"), fresh, SUGGESTION_VERSION);
+        // A fresh engine on the same store begins with the choice only when
+        // the document applied it. Nothing else remembers the navigation.
+        let mut reopened = Editor::with_version(learning, SUGGESTION_VERSION);
         reopened.engine.configure(history_only);
-        for ch in "kami".chars() {
-            reopened.key(&ch.to_string(), SpecialKey::None);
-        }
-        let recorded = reopened.last.candidates.as_ref().is_some_and(|page| {
-            page.suggestion && page.items.iter().any(|item| item.value == chosen)
-        });
-        assert_eq!(recorded, applied, "{outcome:?}");
-        reopened.key("", SpecialKey::Space);
+        reopened.convert_reading("kami");
         let first = surface(reopened.last.preedit.as_ref().unwrap());
         assert!(
             first == if applied { chosen } else { baseline },
@@ -993,14 +949,13 @@ fn check_navigation_learning(key: CommitKey) {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
-fn enter_optimization_does_not_change_explicit_clicks_or_digits() {
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
+fn explicit_clicks_and_digits_commit_the_first_candidate() {
     for click in [false, true] {
         let temp = tempfile::tempdir().unwrap();
         let (mut editor, _) = suggestions_editor(temp.path(), 2);
         editor.convert();
         let first = editor.last.candidates.as_ref().unwrap().items[0].clone();
-        let before = worker_calls();
         if click {
             let request = editor.selection_request(first.handle.unwrap(), true);
             editor.seq += 1;
@@ -1009,7 +964,6 @@ fn enter_optimization_does_not_change_explicit_clicks_or_digits() {
         } else {
             editor.key("1", SpecialKey::None);
         }
-        assert_eq!(worker_calls() - before, 2);
         assert!(editor.last.commit.as_ref().unwrap().value == first.value);
     }
 }
@@ -1052,7 +1006,7 @@ impl Editor {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn live_conversion_leaves_older_and_protected_clients_in_composition() {
     let dir = tempfile::tempdir().unwrap();
     let (mut editor, _) = suggestions_editor(dir.path(), SUGGESTION_VERSION);
@@ -1074,7 +1028,7 @@ fn live_conversion_leaves_older_and_protected_clients_in_composition() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn live_timer_cannot_replace_a_chosen_suggestion_or_a_newer_reading() {
     let dir = tempfile::tempdir().unwrap();
     let (mut editor, _) = suggestions_editor(dir.path(), LIVE_VERSION);
@@ -1124,7 +1078,7 @@ fn live_timer_cannot_replace_a_chosen_suggestion_or_a_newer_reading() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn live_preview_shares_the_explicit_preference_and_preserves_romaji() {
     let dir = tempfile::tempdir().unwrap();
     let (mut editor, learning) = suggestions_editor(dir.path(), LIVE_VERSION);
@@ -1133,7 +1087,7 @@ fn live_preview_shares_the_explicit_preference_and_preserves_romaji() {
     editor.acknowledge(true);
     learning.flush().unwrap();
     drop(editor);
-    let mut editor = Editor::with_version(&dir.path().join("fresh"), learning, LIVE_VERSION);
+    let mut editor = Editor::with_version(learning, LIVE_VERSION);
     editor.engine.configure(live_settings());
     for ch in "kousei".chars() {
         editor.key(&ch.to_string(), SpecialKey::None);
@@ -1152,10 +1106,10 @@ fn live_preview_shares_the_explicit_preference_and_preserves_romaji() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn live_commit_keys_preserve_the_spelling_and_use_the_applied_punctuation() {
     use kanade_engine::config::Config;
-    use kanade_mozc::{NumpadCharacterForm, PunctuationMethod};
+    use kanade_session::{NumpadCharacterForm, PunctuationMethod};
 
     let dir = tempfile::tempdir().unwrap();
     let (mut editor, learning) = suggestions_editor(dir.path(), LIVE_VERSION);
@@ -1183,16 +1137,14 @@ fn live_commit_keys_preserve_the_spelling_and_use_the_applied_punctuation() {
         if text.is_empty() {
             key.special = SpecialKey::Enter as i32;
         }
-        let calls = worker_calls();
         editor.key_event(key.clone());
-        assert_eq!(worker_calls() - calls, 1);
         assert!(editor.last.consumed && editor.last.preedit.as_ref().unwrap().segments.is_empty());
         assert_eq!(
             editor.last.commit.as_ref().unwrap().value,
             format!("{shown}{suffix}")
         );
         if !text.is_empty() {
-            // ライブ変換を経由しない同じキーとワーカーの表記が一致する。
+            // ライブ変換を経由しない同じキーの表記と一致する。
             editor.key_event(key);
             assert_eq!(editor.last.commit.as_ref().unwrap().value, suffix);
         }
@@ -1223,7 +1175,7 @@ fn live_commit_keys_preserve_the_spelling_and_use_the_applied_punctuation() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn live_preview_edits_the_same_reading_and_submits_on_enter() {
     let dir = tempfile::tempdir().unwrap();
     let (mut editor, learning) = suggestions_editor(dir.path(), LIVE_VERSION);
@@ -1246,7 +1198,7 @@ fn live_preview_edits_the_same_reading_and_submits_on_enter() {
     }
     editor.preview();
     let marked = editor.last.preedit.as_ref().unwrap();
-    assert!(marked.segments.len() >= 2);
+    assert_eq!(marked.segments.len(), 1); // Whole reading until the first clause movement.
     assert_eq!(reading(marked), "にほんごにゅうりょく");
     let displayed = surface(marked);
     editor.key("", SpecialKey::Enter);
@@ -1256,7 +1208,7 @@ fn live_preview_edits_the_same_reading_and_submits_on_enter() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn live_preview_does_not_steal_editing_or_number_keys_without_suggestions() {
     let dir = tempfile::tempdir().unwrap();
     let (mut editor, _) = suggestions_editor(dir.path(), LIVE_VERSION);
@@ -1296,7 +1248,7 @@ fn live_preview_does_not_steal_editing_or_number_keys_without_suggestions() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn composing_suggestions_navigate_without_replacing_the_reading_or_stealing_conversion() {
     let dir = tempfile::tempdir().unwrap();
     let (mut editor, learning) = suggestions_editor(dir.path(), SUGGESTION_VERSION);
@@ -1357,7 +1309,7 @@ fn composing_suggestions_navigate_without_replacing_the_reading_or_stealing_conv
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn composing_suggestions_commit_by_keyboard_or_click_and_learn_only_after_ack() {
     for (click, applied) in [(false, true), (true, true), (true, false)] {
         let dir = tempfile::tempdir().unwrap();
@@ -1430,7 +1382,7 @@ fn composing_suggestions_commit_by_keyboard_or_click_and_learn_only_after_ack() 
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn composing_suggestions_respect_versions_privacy_source_changes_and_separate_size() {
     for (version, privacy) in [
         (1, Privacy::Normal),
@@ -1483,7 +1435,7 @@ fn composing_suggestions_respect_versions_privacy_source_changes_and_separate_si
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn password_and_excluded_contexts_invalidate_a_visible_suggestion_handle() {
     for password in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -1528,10 +1480,10 @@ fn password_and_excluded_contexts_invalidate_a_visible_suggestion_handle() {
 }
 
 #[test]
-#[ignore = "requires the locked worker; make contract"]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn keypad_digits_during_suggestions_and_conversion_keep_their_physical_meaning() {
     use kanade_engine::{InputChange, config::Config};
-    use kanade_mozc::{NumpadCharacterForm as Numpad, SpaceCharacterForm};
+    use kanade_session::{NumpadCharacterForm as Numpad, SpaceCharacterForm};
 
     let dir = tempfile::tempdir().unwrap();
     let (mut editor, learning) = suggestions_editor(dir.path(), SUGGESTION_VERSION);
