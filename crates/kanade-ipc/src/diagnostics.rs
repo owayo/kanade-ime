@@ -156,6 +156,16 @@ pub enum Event {
     UserDictionaryRecovered,
     /// The learning thread could not classify corrections. Choices still work.
     CorrectionDictionaryUnreadable,
+    /// The approvals of project dictionaries could not be read. The engine
+    /// converts without project terms and leaves the file as it is.
+    ProjectApprovalsUnreadable,
+    /// Dictionaries of enabled approvals were left out: a folder was not
+    /// found as it was approved, or a dictionary could not be read. Carries
+    /// how many. Zero follows an earlier record, once all of them loaded.
+    ProjectDictionariesLeftOut,
+    /// A job that builds a project dictionary failed, and the earlier one
+    /// stays in use. Carries the cause and how many files are at fault.
+    ProjectIndexFailed,
     /// The file these records belong in does not take them. This one and
     /// those after it are in another folder. Carries why.
     LogUnwritable,
@@ -249,6 +259,9 @@ impl Event {
             Self::UserDictionaryUnreadable => "user-dictionary-unreadable",
             Self::UserDictionaryRecovered => "user-dictionary-recovered",
             Self::CorrectionDictionaryUnreadable => "correction-dictionary-unreadable",
+            Self::ProjectApprovalsUnreadable => "project-approvals-unreadable",
+            Self::ProjectDictionariesLeftOut => "project-dictionaries-left-out",
+            Self::ProjectIndexFailed => "project-index-failed",
             Self::LogUnwritable => "log-unwritable",
             Self::FatalAlreadyRunning => "fatal-already-running",
             Self::FatalSocketDirectory => "fatal-socket-directory",
@@ -663,6 +676,48 @@ impl StoredFile {
     }
 }
 
+/// Why a job that builds a project dictionary failed: what the status of the
+/// job tells as its reason. None names a project, a folder or a file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IndexFailure {
+    /// The cause has no name of its own.
+    ApprovalOrIndexFailed,
+    /// The same after an approval or a reading had been saved.
+    IndexFailed,
+    AnalysisLimitExceeded,
+    UnreadableEntries,
+    AnalysisIncomplete,
+    OversizedSources,
+    SyntaxErrors,
+    TooManyIdentifiers,
+    AnalyzerUnavailable,
+    AnalyzerFailed,
+    AnalysisTimedOut,
+    AnalysisRejected,
+    DirectoryUnavailable,
+    DirectoryChanged,
+}
+impl IndexFailure {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::ApprovalOrIndexFailed => "approval-or-index-failed",
+            Self::IndexFailed => "index-failed",
+            Self::AnalysisLimitExceeded => "analysis-limit-exceeded",
+            Self::UnreadableEntries => "unreadable-entries",
+            Self::AnalysisIncomplete => "analysis-incomplete",
+            Self::OversizedSources => "oversized-sources",
+            Self::SyntaxErrors => "syntax-errors",
+            Self::TooManyIdentifiers => "too-many-identifiers",
+            Self::AnalyzerUnavailable => "analyzer-unavailable",
+            Self::AnalyzerFailed => "analyzer-failed",
+            Self::AnalysisTimedOut => "analysis-timed-out",
+            Self::AnalysisRejected => "analysis-rejected",
+            Self::DirectoryUnavailable => "directory-unavailable",
+            Self::DirectoryChanged => "directory-changed",
+        }
+    }
+}
+
 /// Only the protocol variant can supply this name. The payload never enters
 /// the diagnostics queue.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -704,6 +759,11 @@ pub enum Detail {
     Rejected {
         request: RequestKind,
         code: crate::failure::Code,
+    },
+    /// A failed job that builds a project dictionary.
+    Index {
+        reason: IndexFailure,
+        files: Option<u32>,
     },
     /// A call to the worker that returned no reply: which call, how it
     /// ended, how long the caller waited and how long it was allowed to wait.
@@ -1143,6 +1203,10 @@ impl Line {
                 request.0,
                 code.as_str_name().to_ascii_lowercase()
             ),
+            Detail::Index { reason, files } => {
+                let _ = write!(line, " reason={}", reason.code());
+                files.map_or(Ok(()), |files| write!(line, " files={files}"))
+            }
             Detail::Site(site) => write!(
                 line,
                 " thread={} at={}:{}",
@@ -1779,6 +1843,48 @@ mod tests {
                 here.line()
             )
         );
+    }
+    #[test]
+    fn project_dictionaries_are_recorded_by_counts_and_fixed_reasons() {
+        let format = |event, detail| {
+            Line {
+                at: 7,
+                event,
+                detail,
+                repeated: 0,
+            }
+            .format(42)
+        };
+        assert_eq!(
+            format(Event::ProjectApprovalsUnreadable, Detail::None),
+            "7 pid=42 project-approvals-unreadable\n"
+        );
+        assert_eq!(
+            format(Event::ProjectDictionariesLeftOut, Detail::Count(2)),
+            "7 pid=42 project-dictionaries-left-out count=2\n"
+        );
+        let failed = |reason, files| Detail::Index { reason, files };
+        let syntax = failed(IndexFailure::SyntaxErrors, Some(3));
+        assert_eq!(
+            format(Event::ProjectIndexFailed, syntax),
+            "7 pid=42 project-index-failed reason=syntax-errors files=3\n"
+        );
+        let limit = failed(IndexFailure::AnalysisTimedOut, None);
+        assert_eq!(
+            format(Event::ProjectIndexFailed, limit),
+            "7 pid=42 project-index-failed reason=analysis-timed-out\n"
+        );
+        // A different cause, or another number of files, is news.
+        let mut run = Run::default();
+        for (detail, lines) in [
+            (syntax, 1),
+            (syntax, 0),
+            (failed(IndexFailure::SyntaxErrors, Some(2)), 2),
+            (limit, 1),
+        ] {
+            let written = run.accept(Event::ProjectIndexFailed, detail, 5);
+            assert_eq!(written.len(), lines, "{detail:?}");
+        }
     }
     #[test]
     fn a_worker_call_and_a_start_are_written_as_names_and_milliseconds() {

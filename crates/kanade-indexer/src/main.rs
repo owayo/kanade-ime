@@ -1,6 +1,7 @@
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use kanade_indexer::{
     Registry,
+    failure::Failure,
     management::{self, Edit, Operation, ScopeQuery},
     overrides, valid_id, workflow,
 };
@@ -11,12 +12,16 @@ fn main() -> Result<()> {
         std::env::var_os("KANADE_DATA_DIR")
             .context("set KANADE_DATA_DIR to the application data directory")?,
     )
-    .join("kanade/projects");
-    let mut registry = Registry::load(&data)?;
+    .join("kanade")
+    .join("projects");
+    let mut registry = Registry::load(&data)
+        .with_context(|| Registry::repair_advice(&Registry::file(&data).display().to_string()))?;
     if args.first().map(String::as_str) == Some("list") {
         ensure!(args.len() == 1, "list accepts no arguments");
-        let projects: Vec<_> = registry.projects.iter().map(|p| serde_json::json!({
-            "id":p.id, "root":p.root, "apps":p.apps, "enabled":p.enabled, "monitoring":p.monitoring, "readings":p.readings
+        let listing = management::Listing::of(&data, &registry);
+        let projects: Vec<_> = registry.projects.iter().zip(listing.projects).map(|(p, summary)| serde_json::json!({
+            "id":p.id, "root":p.root, "apps":p.apps, "enabled":p.enabled, "monitoring":p.monitoring, "readings":p.readings,
+            "indexed":summary.indexed
         })).collect();
         println!("{}", serde_json::to_string_pretty(&projects)?);
         return Ok(());
@@ -46,10 +51,9 @@ fn main() -> Result<()> {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| "astro-sight".into());
             let changed = args.get(2..).filter(|a| !a.is_empty()).map(|a| a.to_vec());
-            println!(
-                "indexed {} terms",
-                workflow::index_once(&data, &scope(&registry, id)?, &binary, changed)?
-            );
+            let terms = workflow::index_once(&data, &scope(&registry, id)?, &binary, changed)
+                .map_err(name_files)?;
+            println!("indexed {terms} terms");
         }
         Some("watch") => {
             ensure!(args.len() == 2, "watch accepts one approved project ID");
@@ -66,8 +70,8 @@ fn main() -> Result<()> {
         Some("monitor") => {
             let query = scope(&registry, id)?;
             let listing = match &args[2..] {
-                [] => management::Listing::from(&registry),
-                [value] if value == "status" => management::Listing::from(&registry),
+                [] => management::Listing::of(&data, &registry),
+                [value] if value == "status" => management::Listing::of(&data, &registry),
                 [value] if matches!(value.as_str(), "on" | "off") => {
                     let enabled = value == "on";
                     ensure!(
@@ -141,6 +145,17 @@ fn main() -> Result<()> {
         _ => bail!("unknown project operation"),
     }
     Ok(())
+}
+/// Adds the files that kept a scan from completing. Only the terminal of the
+/// user who asked for the scan shows them.
+fn name_files(error: anyhow::Error) -> anyhow::Error {
+    let Some(failure) = error.downcast_ref::<Failure>() else {
+        return error;
+    };
+    anyhow!(
+        "{error:#}{}\nThe dictionary was left as it was.",
+        failure.named()
+    )
 }
 fn scope(registry: &Registry, id: &str) -> Result<ScopeQuery> {
     let project = registry

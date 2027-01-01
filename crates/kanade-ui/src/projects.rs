@@ -2,6 +2,7 @@
 //! edit if the outcome of a management request is unknown.
 use anyhow::{Context, Result, bail, ensure};
 use kanade_indexer::{
+    Registry,
     management::{Edit, EditState, Listing, Operation, Reply, ScopeQuery, valid_apps},
     overrides, valid_id,
     workflow::{ApprovalRequest, Request as Job},
@@ -160,9 +161,19 @@ fn execute(args: &[&str], mut send: impl FnMut(Manage) -> Result<Value>) -> Resu
     send(command)
 }
 
+/// Fails for an engine that cannot read the approvals, and says which file it
+/// is. The engine may run with another data directory than this program.
+pub fn readable(reply: Value) -> Result<Value> {
+    ensure!(
+        reply["reason"] != "approvals_unreadable",
+        Registry::repair_advice(reply["file"].as_str().unwrap_or("registry.json"))
+    );
+    Ok(reply)
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
-    let result = execute(&args, kanade_ui::manage)?;
+    let result = execute(&args, |request| readable(kanade_ui::manage(request)?))?;
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
 }
@@ -377,6 +388,31 @@ mod tests {
             })
             .unwrap();
             assert_eq!(reply["received"], true);
+        }
+    }
+
+    #[test]
+    fn approvals_the_engine_cannot_read_are_named_and_not_taken_for_none() {
+        let unreadable = json!({"reason":"approvals_unreadable","file":"example/registry.json"});
+        for args in [
+            &["list"][..],
+            &["scope", "sample"],
+            &["index", "sample"],
+            &["remove", "sample"],
+            &["prepare", "sample", ".", "editor"],
+        ] {
+            let error = execute(args, |r| {
+                assert_eq!(r.action, Action::ListProjects as i32);
+                readable(unreadable.clone())
+            })
+            .unwrap_err();
+            let text = error.to_string();
+            assert!(text.contains("example/registry.json"), "{text}");
+            assert!(text.contains("approve the projects again"));
+        }
+        // Other answers pass, whatever their form.
+        for reply in [listing(), json!([]), json!([{"reason":"syntax_errors"}])] {
+            assert_eq!(readable(reply.clone()).unwrap(), reply);
         }
     }
 }

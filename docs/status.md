@@ -15,6 +15,19 @@ Ordinary conversion, acknowledged candidate-selection and correction learning, s
 
 Windows distribution requires native testing of x64 hosts with x64/x86 applications, AppContainer named-pipe access and UILess candidates. ARM64 hosts and the ARM64X forwarder are outside the release scope. macOS requires native testing of InputMethodKit registration, client exceptions and focus preservation. The Developer ID distribution path also requires signing and notarization checks. Developer builds do not imply these distribution requirements have been completed.
 
+## Project dictionaries with the Rust engine
+
+Unlike the results below, these come from development builds of the current engine, made on 2027-01-01 for [#329](https://github.com/owayo/kanade-ime/issues/329) and [#344](https://github.com/owayo/kanade-ime/issues/344) to [#349](https://github.com/owayo/kanade-ime/issues/349). Other builds were running.
+
+| Check | Result |
+| --- | --- |
+| Start with approved folders that do not answer, Windows x64, debug build, seven starts per case | The pipe appeared after a median of 455 ms with three such folders and 391 ms with three that answer. It took 394 ms with the setting off, 362 ms without an approval and 402 ms with a disabled one. The build before the change took 356 to 405 ms in those four cases and would have waited for the folders. |
+| Terms of a folder that was held back or away | A new client converted ordinary text at once. The terms were offered after the folder answered. They came back without a request after the folder had been away at the start. |
+| Process that ran an index job ended from outside, Windows x64 | Its analyzer ended at once. Another child process kept running at its priority. |
+| Pinned analyzer and native notifications, Linux x64 | The indexing, monitoring and approval contracts passed. A process that used up its processor time was ended. |
+
+Not verified: unreachable network shares and sleeping external drives on a real machine, and macOS beyond type checks and lints.
+
 ## Input latency and memory (v26.12.108 follow-up)
 
 The [investigation](https://github.com/owayo/kanade-ime/issues/294) covers startup, typing, candidate display, local inference and learning. These checks used synthetic input, disposable profiles and isolated Windows x64 processes. Other builds were running during the first measurements. Repeat latency measurements on a quiet machine before comparing absolute times across releases.

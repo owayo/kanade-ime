@@ -11,6 +11,8 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+pub mod failure;
+mod lifetime;
 pub mod management;
 pub use management::remove_project;
 pub mod monitor;
@@ -19,6 +21,39 @@ mod readings;
 pub mod scan;
 pub mod watch;
 pub mod workflow;
+
+/// A volume that does not answer, for the tests of what waits for a look at
+/// an approved folder. Compiled only with the `fault-injection` feature, which
+/// no shipped build enables.
+#[cfg(feature = "fault-injection")]
+pub mod fault {
+    use std::path::{Path, PathBuf};
+
+    /// Keeps every look at one folder from ending, in every process, until
+    /// this is dropped.
+    pub struct Held(PathBuf);
+    pub fn hold(root: &Path) -> Held {
+        let gate = gate(root);
+        std::fs::write(&gate, "").expect("a file beside the folder");
+        Held(gate)
+    }
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    fn gate(root: &Path) -> PathBuf {
+        let mut name = root.as_os_str().to_owned();
+        name.push(".held");
+        name.into()
+    }
+    pub(crate) fn wait(root: &Path) {
+        let gate = gate(root);
+        while gate.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,6 +92,13 @@ pub struct Generation {
 #[derive(Default)]
 pub struct Catalog {
     projects: Vec<ProjectTerms>,
+    /// Enabled approvals whose dictionary could not be loaded: their folder
+    /// was not found as it was approved, or the dictionary could not be read.
+    left_out: usize,
+    /// One of these may load later without anybody changing it: its folder
+    /// could not be looked at, or its dictionary could not be read. A folder
+    /// that was replaced does not become the approved one again by itself.
+    pending: bool,
 }
 struct ProjectTerms {
     project: Project,
@@ -199,8 +241,20 @@ impl Registry {
         );
         Ok(())
     }
+    /// The file that keeps the approvals.
+    pub fn file(data: &Path) -> PathBuf {
+        data.join("registry.json")
+    }
+    /// What can be done about a file that cannot be read, for a terminal. The
+    /// reason alone names neither the file nor a way out.
+    pub fn repair_advice(file: &str) -> String {
+        format!(
+            "cannot read the project approvals in {file}; restore that file, \
+             or move it away and approve the projects again"
+        )
+    }
     pub fn load(data: &Path) -> Result<Self> {
-        let path = data.join("registry.json");
+        let path = Self::file(data);
         if !path.try_exists()? {
             return Ok(Self::default());
         }
@@ -256,7 +310,7 @@ impl Registry {
             revision: self.revision.checked_add(1).context("registry exhausted")?,
             projects: self.projects.clone(),
         };
-        write_json(&data.join("registry.json"), &next)?;
+        write_json(&Self::file(data), &next)?;
         self.revision = next.revision;
         Ok(())
     }
@@ -269,6 +323,25 @@ impl std::fmt::Display for RegistryChanged {
     }
 }
 impl std::error::Error for RegistryChanged {}
+/// Why a load of the dictionaries ended without a catalogue although the
+/// approvals could be read. Any other failure means that they could not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadEnded {
+    /// The approvals changed on the way, so what was read may belong to an
+    /// access that has been taken back.
+    ApprovalsChanged,
+    /// Nobody wants the result any more.
+    Unwanted,
+}
+impl std::fmt::Display for LoadEnded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ApprovalsChanged => "project approvals changed during reload",
+            Self::Unwanted => "project reload was given up",
+        })
+    }
+}
+impl std::error::Error for LoadEnded {}
 struct StorageLock(std::fs::File);
 impl Drop for StorageLock {
     fn drop(&mut self) {
@@ -312,7 +385,26 @@ struct RootIdentity {
     previous_binding: String,
 }
 impl RootIdentity {
+    /// The folder at `root`, as long as it is the one that was approved.
+    fn approved(root: &Path, binding: Option<&str>) -> Result<Self> {
+        use failure::{Failure, FailureKind};
+        let identity = Self::capture(root).map_err(|error| {
+            let kind = if out_of_reach(&error) {
+                FailureKind::DirectoryUnavailable
+            } else {
+                FailureKind::DirectoryChanged
+            };
+            error.context(Failure::from(kind))
+        })?;
+        ensure!(
+            binding.is_none_or(|expected| identity.matches_saved(expected)),
+            Failure::from(FailureKind::DirectoryChanged)
+        );
+        Ok(identity)
+    }
     fn capture(root: &Path) -> Result<Self> {
+        #[cfg(feature = "fault-injection")]
+        fault::wait(root);
         ensure!(root.canonicalize()? == root, "approved root changed");
         #[cfg(windows)]
         {
@@ -380,6 +472,11 @@ impl RootIdentity {
         self.binding == expected
     }
 }
+/// Whether `RootIdentity::capture` could not look at a folder, rather than
+/// found another one than was approved. It may only be away for now.
+fn out_of_reach(error: &anyhow::Error) -> bool {
+    error.is::<std::io::Error>()
+}
 fn directory_matches(root: &Path, expected: &str) -> bool {
     RootIdentity::capture(root).is_ok_and(|identity| identity.matches_saved(expected))
 }
@@ -387,6 +484,15 @@ pub fn directory_binding(root: &Path) -> Result<String> {
     Ok(RootIdentity::capture(root)?.binding)
 }
 impl Project {
+    /// Whether this is the approval that `previous` was, of the same folder.
+    /// One from before folders were bound can have been bound since.
+    fn continues(&self, previous: &Self) -> bool {
+        self.id == previous.id
+            && self.approval == previous.approval
+            && self.root == previous.root
+            && (previous.directory_binding.is_none()
+                || self.directory_binding == previous.directory_binding)
+    }
     fn can_reuse_terms_from(&self, previous: &Self) -> bool {
         // Monitoring only schedules scans. Require an explicit choice for every new field.
         let Self {
@@ -412,24 +518,56 @@ impl Catalog {
     pub fn load(data: &Path) -> Result<Self> {
         Self::refresh(data, &Self::default()).map(|(catalog, _)| catalog)
     }
+    /// Loads what is approved now, and whether a dictionary that is there
+    /// could not be read. Terms of the previous catalogue stay in that case.
     pub fn refresh(data: &Path, previous: &Self) -> Result<(Self, bool)> {
-        Self::refresh_registry(data, previous, &Registry::load(data)?)
+        Self::refresh_while(data, previous, &|| true)
     }
-    fn refresh_registry(data: &Path, previous: &Self, registry: &Registry) -> Result<(Self, bool)> {
+    /// Like `refresh`, and touches no further folder or dictionary once
+    /// `wanted` denies. One look at an approved folder can take as long as
+    /// its volume does.
+    pub fn refresh_while(
+        data: &Path,
+        previous: &Self,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<(Self, bool)> {
+        Self::refresh_registry(data, previous, &Registry::load(data)?, wanted)
+    }
+    fn refresh_registry(
+        data: &Path,
+        previous: &Self,
+        registry: &Registry,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<(Self, bool)> {
         let mut catalog = Self::default();
         let mut retry = false;
         for project in registry.projects.iter().filter(|p| p.enabled) {
-            let identity = RootIdentity::capture(&project.root).ok();
+            if !wanted() {
+                return Err(LoadEnded::Unwanted.into());
+            }
+            // An approval that has published no generation has nothing to
+            // load or to try again: its first scan announces itself. Terms
+            // that were in use and lost their files are another matter.
+            if !previous.holds(project) && published(data, &project.id) == Some(false) {
+                continue;
+            }
+            let identity = RootIdentity::capture(&project.root);
+            // That may have taken long enough for the answer to change.
+            if !wanted() {
+                return Err(LoadEnded::Unwanted.into());
+            }
             if let Some(expected) = &project.directory_binding
-                && identity
+                && !identity
                     .as_ref()
-                    .is_none_or(|root| !root.matches_saved(expected))
+                    .is_ok_and(|root| root.matches_saved(expected))
             {
+                catalog.left_out += 1;
+                catalog.pending |= identity.as_ref().is_err_and(out_of_reach);
                 continue;
             }
             // Legacy approvals without a saved binding are still readable. Only
             // share a validated index when the actual directory is unchanged.
-            let binding = identity.map(|root| root.binding);
+            let binding = identity.ok().map(|root| root.binding);
             let old = previous.projects.iter().find(|p| {
                 p.project.id == project.id
                     && p.project.approval == project.approval
@@ -442,6 +580,8 @@ impl Catalog {
                 Ok(Some(index)) => index,
                 Ok(None) => continue,
                 Err(_) => {
+                    catalog.left_out += 1;
+                    catalog.pending = true;
                     retry = true;
                     let Some(old) = old.filter(|p| project.can_reuse_terms_from(&p.project)) else {
                         continue;
@@ -455,11 +595,79 @@ impl Catalog {
                 index,
             });
         }
-        ensure!(
-            &Registry::load(data)? == registry,
-            "project approvals changed during reload"
-        );
+        if &Registry::load(data)? != registry {
+            return Err(LoadEnded::ApprovalsChanged.into());
+        }
         Ok((catalog, retry))
+    }
+    /// How many enabled approvals could not be loaded. One that has never
+    /// been indexed is not among them. Nothing names a project or a folder.
+    pub fn left_out(&self) -> usize {
+        self.left_out
+    }
+    /// Whether loading again later can find what was left out now.
+    pub fn pending(&self) -> bool {
+        self.pending
+    }
+    /// Whether both offer the very same terms to the same applications.
+    pub fn same_terms(&self, other: &Self) -> bool {
+        self.projects.len() == other.projects.len()
+            && self
+                .projects
+                .iter()
+                .zip(&other.projects)
+                .all(|(a, b)| Arc::ptr_eq(&a.index, &b.index) && a.project.apps == b.project.apps)
+    }
+    /// What is left of this catalogue once it offers only what `registry`
+    /// still allows, or `None` if that is all of it. Terms stay for an approval
+    /// that holds and is enabled, and for the applications that had them and
+    /// are still approved.
+    ///
+    /// This looks at no folder and adds nothing. Another application, or an
+    /// approval that is enabled again, gets its terms from a load, which
+    /// checks the folder first.
+    pub fn narrowed(&self, registry: &Registry) -> Option<Self> {
+        let allowed = |terms: &ProjectTerms| -> Vec<String> {
+            let mut apps = terms.project.apps.clone();
+            let approval = registry
+                .projects
+                .iter()
+                .find(|project| project.enabled && project.continues(&terms.project));
+            apps.retain(|app| approval.is_some_and(|project| project.apps.contains(app)));
+            apps
+        };
+        if self
+            .projects
+            .iter()
+            .all(|terms| allowed(terms).len() == terms.project.apps.len())
+        {
+            return None;
+        }
+        let mut projects = Vec::new();
+        for terms in &self.projects {
+            let apps = allowed(terms);
+            if !apps.is_empty() {
+                projects.push(ProjectTerms {
+                    project: Project {
+                        apps,
+                        ..terms.project.clone()
+                    },
+                    binding: terms.binding.clone(),
+                    index: terms.index.clone(),
+                });
+            }
+        }
+        Some(Self { projects, ..*self })
+    }
+    /// Whether no application is offered any term.
+    pub fn is_empty(&self) -> bool {
+        self.projects.is_empty()
+    }
+    /// Whether terms of this approval are in the catalogue.
+    fn holds(&self, project: &Project) -> bool {
+        self.projects
+            .iter()
+            .any(|p| p.project.id == project.id && p.project.approval == project.approval)
     }
     pub fn lookup(&self, app: &str, reading: &str) -> Vec<String> {
         let key = reading_key(reading);
@@ -475,6 +683,11 @@ impl Catalog {
         values.dedup();
         values
     }
+}
+/// Whether a dictionary was ever published for a project ID. `None` if that
+/// cannot be told.
+pub(crate) fn published(data: &Path, id: &str) -> Option<bool> {
+    data.join(id).join("current.json").try_exists().ok()
 }
 fn project_terms(
     data: &Path,
@@ -574,6 +787,9 @@ fn validated_reading(term: &Term) -> Option<Cow<'_, str>> {
 }
 #[cfg(test)]
 mod catalog_tests;
+#[cfg(test)]
+#[path = "../tests/support/stand_in.rs"]
+mod stand_in;
 #[cfg(test)]
 mod tests {
     use super::*;

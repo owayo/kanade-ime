@@ -1,4 +1,5 @@
 use super::*;
+use crate::failure::{Failure, FailureKind};
 use std::{
     collections::HashSet,
     process::{Command, Stdio},
@@ -7,6 +8,11 @@ use std::{
 };
 
 const MAX_IDENTIFIERS: usize = 10_000;
+const MAX_ANSWER: u64 = 8 * 1024 * 1024;
+/// How long one exchange with the analyzer may take.
+const ANALYSIS_LIMIT: Duration = Duration::from_secs(35);
+/// A configuration that sets nothing, on every system.
+const NO_CONFIGURATION: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
 // The catalogue can still read legacy generations. Reusing one for a partial
 // scan additionally requires proof that every file used the same overrides.
@@ -44,15 +50,19 @@ fn rpc(
     request: serde_json::Value,
     control: Option<&crate::workflow::Control>,
 ) -> Result<serde_json::Value> {
+    rpc_within(ANALYSIS_LIMIT, binary, request, control)
+}
+fn rpc_within(
+    limit: Duration,
+    binary: &Path,
+    request: serde_json::Value,
+    control: Option<&crate::workflow::Control>,
+) -> Result<serde_json::Value> {
     ensure!(
         !control.is_some_and(crate::workflow::Control::cancelled),
         "index cancelled"
     );
-    let deadline = Instant::now() + Duration::from_secs(35);
-    // Never inherit a developer's debug logging configuration. The temporary
-    // file contains fixed options only, not identifiers, paths or source text.
-    let mut config = tempfile::NamedTempFile::new()?;
-    config.write_all(b"debug = false\n")?;
+    let deadline = Instant::now() + limit;
     let mut command = Command::new(binary);
     #[cfg(unix)]
     {
@@ -60,6 +70,7 @@ fn rpc(
         // Runs only in the child, leaving engine priority unchanged.
         unsafe {
             command.pre_exec(|| {
+                crate::lifetime::limit_processor_time(crate::lifetime::PROCESSOR_SECONDS);
                 if libc::setpriority(libc::PRIO_PROCESS, 0, 10) == 0 {
                     Ok(())
                 } else {
@@ -75,17 +86,22 @@ fn rpc(
         // window opened for a helper could be closed, which would end it.
         command.creation_flags(0x0800_0000);
     }
+    // Never inherit a developer's debug logging configuration. With nothing
+    // set the analyzer keeps no log, and no file of ours is left behind by a
+    // process that is ended.
     let mut child = command
-        .arg("--config")
-        .arg(config.path())
-        .arg("session")
+        .args(["--config", NO_CONFIGURATION, "session"])
         .env("RAYON_NUM_THREADS", "2")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()?;
+        .spawn()
+        .context(Failure::from(FailureKind::AnalyzerUnavailable))?;
     #[cfg(all(test, unix))]
     tests::RPC_COUNT.set(tests::RPC_COUNT.get() + 1);
+    // Before the analyzer is sent anything to work on.
+    #[cfg(windows)]
+    let job = crate::lifetime::Job::around(&child);
     let mut stdin = child.stdin.take().context("missing analysis input")?;
     let stdout = child.stdout.take().context("missing analysis output")?;
     let (tx, rx) = mpsc::sync_channel(1);
@@ -95,7 +111,7 @@ fn rpc(
             // A full pipe must not hide cancellation or the exchange deadline.
             writeln!(stdin, "{request}")?;
             drop(stdin);
-            stdout.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+            stdout.take(MAX_ANSWER + 1).read_to_end(&mut bytes)?;
             Ok(())
         })();
         let _ = tx.send((result, bytes));
@@ -120,18 +136,25 @@ fn rpc(
         std::thread::sleep(Duration::from_millis(10));
     }
     let status = child.wait()?;
+    // Ends what the analyzer itself may have started. The reader waits for
+    // everybody who holds the other end of its pipe.
+    #[cfg(windows)]
+    drop(job);
     let _ = reader.join();
-    let (result, bytes) = response.context("analysis deadline exceeded")?;
-    result?;
+    let (result, bytes) = response.context(Failure::from(FailureKind::AnalysisTimedOut))?;
+    // An answer lists what it found, so it is the project that is too large.
+    // The analyzer then fails as well, since nobody reads the rest.
     ensure!(
-        status.success() && bytes.len() <= 8 * 1024 * 1024,
-        "analysis failed or exceeded output limit"
+        bytes.len() as u64 <= MAX_ANSWER,
+        Failure::from(FailureKind::AnalysisLimitExceeded)
     );
-    let response: serde_json::Value = serde_json::from_slice(&bytes)?;
-    ensure!(
-        response.get("error").is_none(),
-        "analysis request was rejected"
-    );
+    result.context(Failure::from(FailureKind::AnalyzerFailed))?;
+    ensure!(status.success(), Failure::from(FailureKind::AnalyzerFailed));
+    let response: serde_json::Value =
+        serde_json::from_slice(&bytes).context(Failure::from(FailureKind::AnalyzerFailed))?;
+    if let Some(error) = response.get("error") {
+        return Err(Failure::refused(error).into());
+    }
     Ok(response.get("data").cloned().unwrap_or(response))
 }
 pub(crate) enum Update {
@@ -233,19 +256,8 @@ fn index_inner(
         expected.is_none_or(|expected| expected == project),
         "project approval changed"
     );
-    let root = project.root.canonicalize()?;
-    let identity = RootIdentity::capture(&root)?;
-    ensure!(
-        project
-            .directory_binding
-            .as_ref()
-            .is_none_or(|binding| identity.matches_saved(binding)),
-        "approved directory changed"
-    );
-    ensure!(
-        root == project.root && root.is_dir(),
-        "approved root has moved or became a symbolic link"
-    );
+    let root = &project.root;
+    let identity = RootIdentity::approved(root, project.directory_binding.as_deref())?;
     let folder = data.join(id);
     let previous = read_json::<u64>(&folder.join("current.json")).unwrap_or(0);
     let readings_digest = readings_digest(project)?;
@@ -255,7 +267,7 @@ fn index_inner(
         matching_generation(&folder, previous, project.approval, readings_digest)
     };
     let monitored = matches!(update, Update::Monitored { .. });
-    let changed = update.sources(&root, base.as_ref());
+    let changed = update.sources(root, base.as_ref());
     let report = rpc(
         binary,
         serde_json::json!({"command":"scan_symbols", "dir":root, "source_files":changed}),
@@ -263,7 +275,7 @@ fn index_inner(
     )?;
     ensure!(
         report["complete"] == true,
-        "analysis was incomplete; existing generation retained"
+        Failure::incomplete(&report["diagnostics"])
     );
     let mut generation = if changed.is_some() {
         base.context("missing incremental base")?
@@ -305,7 +317,10 @@ fn index_inner(
         .take(MAX_IDENTIFIERS + 1)
         .map(str::to_owned)
         .collect();
-    ensure!(names.len() <= MAX_IDENTIFIERS, "too many identifiers");
+    ensure!(
+        names.len() <= MAX_IDENTIFIERS,
+        Failure::from(FailureKind::TooManyIdentifiers)
+    );
     let parts = rpc(
         binary,
         serde_json::json!({"command":"split_identifier", "names":names}),
@@ -377,7 +392,10 @@ fn publish_controlled(
     control: Option<&crate::workflow::Control>,
 ) -> Result<PublishedIndex> {
     let count = indexed.snapshot.files.values().map(Vec::len).sum();
-    ensure!(count <= MAX_IDENTIFIERS, "too many identifiers");
+    ensure!(
+        count <= MAX_IDENTIFIERS,
+        Failure::from(FailureKind::TooManyIdentifiers)
+    );
     // Recheck the stored generation after analysis, even for incremental scans.
     // The per-project lock is held. Keep the read outside the shared registry lock.
     let folder = data.join(&project.id);
@@ -511,7 +529,10 @@ fn pronounce(word: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workflow::{ApprovalRequest, Control, approve_project};
+    use crate::{
+        stand_in::StandIn,
+        workflow::{ApprovalRequest, Control, approve_project},
+    };
 
     fn approved_sample(temp: &Path) -> (PathBuf, Registry) {
         let data = temp.join("data");
@@ -937,6 +958,46 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "cancellation waited for blocked input"
         );
+    }
+    /// The kind of failure of one exchange, and how long it took.
+    fn exchange(limit: Duration, analyzer: &StandIn) -> (Option<FailureKind>, Duration) {
+        let started = Instant::now();
+        let request = serde_json::json!({"command": "scan_symbols"});
+        let result = rpc_within(limit, &analyzer.program(), request, None);
+        let kind = result
+            .err()
+            .map(|error| error.downcast_ref::<Failure>().expect("a cause").kind());
+        (kind, started.elapsed())
+    }
+    #[test]
+    fn an_analyzer_gets_no_configuration_and_ends_at_its_deadline() {
+        let temp = tempfile::tempdir().unwrap();
+        let analyzer = StandIn::new(temp.path());
+        // The same with an analyzer that could not be put into a job.
+        for refused in [false, true] {
+            #[cfg(windows)]
+            crate::lifetime::tests::WITHOUT_JOB.set(refused);
+            let (failure, _) = exchange(ANALYSIS_LIMIT, &analyzer);
+            assert_eq!(failure, None, "refused={refused}");
+            let arguments = analyzer.arguments().unwrap();
+            assert_eq!(arguments, format!("--config {NO_CONFIGURATION} session"));
+            #[cfg(unix)]
+            assert_eq!(analyzer.processor_limit(), "120");
+            analyzer.hold();
+            let limit = Duration::from_millis(500);
+            let (failure, took) = exchange(limit, &analyzer);
+            assert_eq!(failure, Some(FailureKind::AnalysisTimedOut));
+            assert!(took >= limit && took < ANALYSIS_LIMIT, "{took:?}");
+            analyzer.release();
+        }
+    }
+    #[test]
+    fn an_answer_beyond_the_limit_is_told_from_an_analyzer_that_failed() {
+        let temp = tempfile::tempdir().unwrap();
+        let analyzer = StandIn::new(temp.path());
+        analyzer.answer(&"x".repeat(MAX_ANSWER as usize + 1));
+        let (failure, _) = exchange(ANALYSIS_LIMIT, &analyzer);
+        assert_eq!(failure, Some(FailureKind::AnalysisLimitExceeded));
     }
     #[test]
     fn manual_publication_checks_the_whole_generation_and_retains_the_previous_one() {

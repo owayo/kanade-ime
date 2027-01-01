@@ -63,7 +63,13 @@ fn main() -> Result<()> {
                 }
                 // The file is saved by now. The worker may take the input
                 // settings later than that.
-                match kanade_ui::save_document(serde_json::from_slice(&bytes)?)? {
+                let saved = kanade_ui::save_document(serde_json::from_slice(&bytes)?)?;
+                if saved.loading_projects {
+                    eprintln!(
+                        "Saved. The engine is still looking at the approved folders. Project terms appear once it has finished."
+                    );
+                }
+                match saved.reach {
                     kanade_ui::Reach::Applied => {}
                     kanade_ui::Reach::Deferred => eprintln!(
                         "Saved. Input and suggestion settings take effect when the current composition ends."
@@ -227,8 +233,13 @@ fn learning_request(args: &[&str]) -> Result<Manage> {
 }
 
 fn check_project_reload(reply: &serde_json::Value) -> Result<()> {
+    projects::readable(reply.clone())?;
     match reply["reloaded"].as_bool() {
         Some(true) => Ok(()),
+        // The engine goes on with it by itself.
+        Some(false) if reply["reason"] == "loading" => bail!(
+            "The engine is still looking at the approved folders. Their dictionaries take effect once it has finished. Run `kanade-ui reload-projects` again to confirm."
+        ),
         Some(false) => bail!(
             "The engine could not load all project dictionaries. Run `kanade-ui reload-projects` again when the files are readable."
         ),
@@ -242,6 +253,13 @@ fn project_reload_requires_confirmation_and_explains_how_to_retry() {
     check_project_reload(&json!({"reloaded": true})).unwrap();
     let error = check_project_reload(&json!({"reloaded": false})).unwrap_err();
     assert!(error.to_string().contains("kanade-ui reload-projects"));
+    let loading = json!({"reloaded": false, "reason": "loading"});
+    let error = check_project_reload(&loading).unwrap_err().to_string();
+    assert!(error.contains("still looking") && error.contains("kanade-ui reload-projects"));
+    let unreadable =
+        json!({"reloaded": false, "reason": "approvals_unreadable", "file": "example.json"});
+    let error = check_project_reload(&unreadable).unwrap_err().to_string();
+    assert!(error.contains("example.json") && error.contains("approve the projects again"));
     assert!(check_project_reload(&json!({})).is_err());
     assert!(check_project_reload(&json!({"reloaded": "true"})).is_err());
 }

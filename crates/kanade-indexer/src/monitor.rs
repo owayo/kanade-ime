@@ -2,9 +2,10 @@
 //! Relative paths are bounded, kept in memory, and never exposed in status or logs.
 use crate::{
     Project, Registry,
+    failure::FailureKind,
     management::ScopeQuery,
     scan::Update,
-    workflow::{Service, Stage},
+    workflow::{Background, Service, Stage},
 };
 use anyhow::Result;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher, event::ModifyKind};
@@ -204,18 +205,34 @@ impl Track {
         self.state = State::Indexing;
     }
 
-    fn finished(&mut self, stage: Option<Stage>, generation: Option<u64>, now: Instant) {
+    /// Takes in how the active job ended. `None` if its status was lost.
+    fn finished(&mut self, job: Option<Background>, now: Instant) {
         let (_, started) = self.active.take().expect("active index job");
+        let stage = job.as_ref().map(|job| job.stage);
+        // The same files would fail in the same way. What ends that is an
+        // edit, which is notified, so no scan is due before one.
+        let lasting = job
+            .as_ref()
+            .and_then(|job| job.failure)
+            .is_some_and(FailureKind::lasts_until_an_edit);
         // Saves during analysis belong to the next batch, including a second
         // save of the same file. A failed publication invalidates both batches.
         if stage == Some(Stage::Ready) {
-            self.generation = generation;
+            self.generation = job.and_then(|job| job.generation);
         } else {
             self.generation = None;
-            self.changed(Batch::Full);
+            if lasting {
+                self.pending = Batch::Full;
+            } else {
+                self.changed(Batch::Full);
+            }
         }
-        if matches!(stage, Some(Stage::Ready | Stage::Cancelled)) {
-            self.state = State::Watching;
+        if lasting || matches!(stage, Some(Stage::Ready | Stage::Cancelled)) {
+            self.state = if lasting {
+                State::Backoff
+            } else {
+                State::Watching
+            };
             self.backoff = Duration::from_secs(5);
             self.not_before = now + (started.elapsed() * 4).max(Duration::from_secs(2));
         } else {
@@ -470,11 +487,8 @@ fn run(
             }
             if let Some((id, _)) = track.active {
                 match service.background_status(id) {
-                    Some((job, generation)) if job.finished() => {
-                        track.finished(Some(job.state), generation, now)
-                    }
-                    None => track.finished(None, None, now),
-                    _ => {}
+                    Some(job) if !job.stage.finished() => {}
+                    ended => track.finished(ended, now),
                 }
             }
         }
@@ -621,6 +635,19 @@ mod tests {
         Track::new(project)
     }
 
+    /// How a job ended. Without a stage its status was lost.
+    fn ended(
+        stage: Option<Stage>,
+        generation: u64,
+        failure: Option<FailureKind>,
+    ) -> Option<Background> {
+        stage.map(|stage| Background {
+            stage,
+            generation: Some(generation),
+            failure,
+        })
+    }
+
     fn edit(path: &str) -> Batch {
         let root = Path::new("source");
         let kind = EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content));
@@ -684,14 +711,14 @@ mod tests {
             assert!(matches!(track.update(), Update::Full));
             track.submitted(1, now);
             track.changed(edit("one.rs"));
-            track.finished(Some(Stage::Ready), Some(5), now);
+            track.finished(ended(Some(Stage::Ready), 5, None), now);
             assert!(
                 matches!(track.update(), Update::Monitored { generation: 5, paths } if paths == ["one.rs"])
             );
             track.submitted(2, now);
             track.changed(edit("one.rs"));
             track.changed(edit("two.rs"));
-            track.finished(stage, Some(6), now);
+            track.finished(ended(stage, 6, None), now);
             assert!(track.dirty.is_some());
             assert!(track.deadline().is_some_and(|deadline| deadline > now));
             if stage == Some(Stage::Ready) {
@@ -701,6 +728,57 @@ mod tests {
             } else {
                 assert!(matches!(track.update(), Update::Full));
             }
+        }
+    }
+
+    #[test]
+    fn a_failure_that_only_an_edit_ends_is_not_scanned_again_before_one() {
+        use FailureKind::{
+            AnalysisLimitExceeded, AnalysisTimedOut, OversizedSources, SyntaxErrors,
+            TooManyIdentifiers, UnreadableEntries,
+        };
+        let now = Instant::now();
+        let hour = now + Duration::from_secs(3600);
+        for (failure, lasting) in [
+            (Some(SyntaxErrors), true),
+            (Some(OversizedSources), true),
+            (Some(TooManyIdentifiers), true),
+            // These can pass by themselves, and so can what has no name.
+            (Some(AnalysisTimedOut), false),
+            (Some(AnalysisLimitExceeded), false),
+            (Some(UnreadableEntries), false),
+            (None, false),
+        ] {
+            let mut tracks = BTreeMap::from([("sample".into(), track("sample"))]);
+            let fail = |tracks: &mut BTreeMap<String, Track>| {
+                let track = tracks.get_mut("sample").unwrap();
+                track.submitted(1, now);
+                track.finished(ended(Some(Stage::Failed), 0, failure), now);
+            };
+            for _ in 0..3 {
+                fail(&mut tracks);
+                let due = next_project(&tracks, hour).is_some();
+                assert_eq!(due, !lasting, "{failure:?}");
+                // It still shows as one that failed.
+                assert!(tracks["sample"].state == State::Backoff);
+            }
+            if !lasting {
+                continue;
+            }
+            assert_eq!(next_check(&tracks, hour, now), hour);
+            // An edit is scanned soon, whatever failed before, and wholly.
+            let edited = tracks.get_mut("sample").unwrap();
+            edited.changed(edit("one.rs"));
+            assert!(matches!(edited.update(), Update::Full));
+            let soon = Instant::now() + Duration::from_secs(5);
+            assert!(next_project(&tracks, soon).is_some());
+            // So is one that was saved while the scan that failed ran.
+            let edited = tracks.get_mut("sample").unwrap();
+            edited.submitted(2, now);
+            edited.changed(edit("one.rs"));
+            edited.finished(ended(Some(Stage::Failed), 0, failure), now);
+            assert!(matches!(edited.update(), Update::Full));
+            assert!(next_project(&tracks, soon).is_some());
         }
     }
 

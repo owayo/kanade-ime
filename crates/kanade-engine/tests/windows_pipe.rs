@@ -15,7 +15,7 @@ use kanade_ipc::{
 };
 use std::{
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Barrier},
     time::{Duration, Instant},
 };
@@ -1098,6 +1098,155 @@ fn an_engine_whose_files_are_all_read_only_converts_and_records_it_elsewhere() {
     assert_eq!(engine.log(), before);
     for file in &written {
         set_read_only(file, false);
+    }
+}
+
+/// Approves a folder for each name. Each has a dictionary that offers its name
+/// for one reading.
+fn approve_projects(data: &Path, sources: &Path, names: &[&str]) {
+    use kanade_indexer::{Generation, Project, Registry, Term, directory_binding, write_json};
+    let projects = data.join("kanade/projects");
+    let mut registry = Registry::default();
+    for (approval, name) in (1..).zip(names) {
+        let root = sources.join(name);
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        registry.projects.push(Project {
+            id: (*name).into(),
+            approval,
+            directory_binding: Some(directory_binding(&root).unwrap()),
+            root,
+            monitoring: false,
+            apps: vec!["com.example.Editor".into()],
+            enabled: true,
+            readings: Default::default(),
+        });
+        let term = Term {
+            reading: "カナデ".into(),
+            value: (*name).into(),
+        };
+        let generation = Generation {
+            generation: 1,
+            approval,
+            files: [("source.rs".into(), vec![term])].into(),
+        };
+        let folder = projects.join(name);
+        write_json(&folder.join("generation-1.json"), &generation).unwrap();
+        write_json(&folder.join("current.json"), &1u64).unwrap();
+    }
+    registry.save(&projects).unwrap();
+    let settings = data.join("kanade/settings.toml");
+    std::fs::write(settings, "project_dictionary = true\n").unwrap();
+}
+/// The project terms that the first conversion of a new frontend offers.
+fn offered(engine: &Engine) -> Vec<String> {
+    let mut client = engine.client().unwrap();
+    let mut editor = Editor::default();
+    let context = Context {
+        privacy: Privacy::Normal as i32,
+        app: "com.example.Editor".into(),
+        ..Default::default()
+    };
+    let space = Key {
+        special: SpecialKey::Space as i32,
+        ..Default::default()
+    };
+    let letters = "kanade".chars().map(|letter| Key {
+        text: letter.into(),
+        ..Default::default()
+    });
+    for key in letters.chain(Some(space)) {
+        assert!(client.key(key, context.clone(), false, &mut editor));
+    }
+    let page = editor.page.expect("a conversion");
+    page.items
+        .into_iter()
+        .filter(|item| item.source == CandidateSource::Project as i32)
+        .map(|item| item.value)
+        .collect()
+}
+/// Waits for the project dictionaries' part of the log, which has a thread of
+/// its own.
+fn records(engine: &Engine, expected: &[&str]) -> bool {
+    wait_until(Duration::from_secs(30), || {
+        let mut events = engine.events();
+        events.retain(|event| event.starts_with("project-"));
+        events == expected
+    })
+}
+
+#[test]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn an_approved_folder_that_does_not_answer_holds_up_neither_the_start_nor_input() {
+    let sources = tempfile::tempdir().unwrap();
+    let mut held = None;
+    let mut engine = Engine::start_prepared(
+        "folder-held",
+        |data| {
+            approve_projects(data, sources.path(), &["far", "near"]);
+            held = Some(kanade_indexer::fault::hold(&sources.path().join("far")));
+        },
+        |_| {},
+    );
+    // It serves, although one look has not come to an end yet.
+    assert!(fresh_frontend_converts(&engine));
+    assert!(offered(&engine).is_empty());
+    drop(held);
+    assert!(wait_until(Duration::from_secs(30), || {
+        offered(&engine) == ["far", "near"]
+    }));
+    // An ordinary start leaves nothing in the log either.
+    engine.restart();
+    assert!(wait_until(Duration::from_secs(30), || {
+        offered(&engine) == ["far", "near"]
+    }));
+    assert!(records(&engine, &[]));
+}
+
+#[test]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn project_dictionaries_that_cannot_be_read_are_recorded_and_looked_for_again() {
+    let sources = tempfile::tempdir().unwrap();
+    let (root, away) = (sources.path().join("lost"), sources.path().join("away"));
+    let mut engine = Engine::start_prepared(
+        "projects-unreadable",
+        |data| {
+            approve_projects(data, sources.path(), &["kept", "lost"]);
+            std::fs::rename(&root, &away).unwrap();
+        },
+        |_| {},
+    );
+    assert!(fresh_frontend_converts(&engine));
+    assert!(wait_until(Duration::from_secs(30), || {
+        offered(&engine) == ["kept"]
+    }));
+    let left_out = "project-dictionaries-left-out count=1";
+    assert!(records(&engine, &[left_out]));
+    // Nobody asks for a reload after the volume has come back.
+    std::fs::rename(&away, &root).unwrap();
+    assert!(wait_until(Duration::from_secs(60), || {
+        offered(&engine) == ["kept", "lost"]
+    }));
+    let complete = "project-dictionaries-left-out count=0";
+    assert!(records(&engine, &[left_out, complete]));
+    // Approvals that end in the middle of one tell of no project at all.
+    let registry = engine.data().join("kanade/projects/registry.json");
+    let saved = std::fs::read(&registry).unwrap();
+    std::fs::write(&registry, &saved[..saved.len() / 2]).unwrap();
+    engine.restart();
+    let unreadable = "project-approvals-unreadable";
+    assert!(records(&engine, &[left_out, complete, unreadable]));
+    assert!(fresh_frontend_converts(&engine));
+    assert!(offered(&engine).is_empty());
+    let events = engine.events();
+    assert!(
+        !events.iter().any(|event| event.starts_with("fatal-")),
+        "{events:?}"
+    );
+    engine.stop();
+    assert_eq!(std::fs::read(&registry).unwrap(), saved[..saved.len() / 2]);
+    for private in ["lost", "kept", "away", "Editor", "registry"] {
+        assert!(!engine.log().contains(private), "{private}");
     }
 }
 

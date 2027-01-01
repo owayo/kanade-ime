@@ -9,9 +9,9 @@ rust-version.workspace = true
 default-run = "kanade-engine"
 
 [features]
-# エンジンの障害やワーカーの応答遅延を再現する。下の開発用依存で
+# エンジンの障害とフォルダーの応答遅延を再現する。下の開発用依存で
 # テスト時だけ有効にし、配布用ビルドには含めない。
-fault-injection = []
+fault-injection = ["kanade-indexer/fault-injection"]
 
 # テスト時に別プロセスでフロントエンドの役割を担う。
 [[bin]]

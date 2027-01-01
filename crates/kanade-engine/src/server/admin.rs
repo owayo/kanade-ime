@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    projects::{Outcome, Projects, REQUEST_WAIT},
+    *,
+};
 use kanade_learn::service::{AdminAction, LearningService};
 use kanade_llm::manager::{Activation, ImportRequest, Started};
 use serde::Deserialize;
@@ -15,7 +18,7 @@ pub(super) struct Administration {
     /// Why the learning store could not be read. Held while it is read again.
     /// Without meaning once `learning` is filled.
     learning_unread: Mutex<Unread>,
-    project_reload: Arc<Mutex<ProjectReload>>,
+    project_catalog: Projects,
     project_jobs: OnceLock<io::Result<Arc<kanade_indexer::workflow::Service>>>,
     project_monitor: OnceLock<io::Result<kanade_indexer::monitor::Manager>>,
     dictionary: OnceLock<io::Result<dictionary::Service>>,
@@ -28,12 +31,13 @@ pub(super) struct Administration {
     llm: kanade_llm::Manager,
     /// How long a request waits for the engine to answer settings handed to it.
     patience: Duration,
+    /// How long it waits for the project dictionaries it asked to be loaded.
+    project_patience: Duration,
 }
-/// Reloaders take only this lock, never the settings lock. A settings
-/// change takes both in that order: settings first, then the catalogue.
-struct ProjectReload {
-    enabled: bool,
-    catalog: Arc<kanade_indexer::Catalog>,
+impl Drop for Administration {
+    fn drop(&mut self) {
+        self.project_catalog.stop();
+    }
 }
 /// What the engine answered for settings handed to it: how far the input
 /// settings among them have reached the worker. `None` when it did not answer
@@ -130,12 +134,9 @@ impl Administration {
         data: PathBuf,
         settings: Option<config::Config>,
         learning: Option<LearningService>,
-        projects: Arc<kanade_indexer::Catalog>,
+        project_catalog: Projects,
         llm: kanade_llm::Manager,
     ) -> Self {
-        let enabled = settings
-            .as_ref()
-            .is_some_and(|config| config.project_dictionary);
         let unread = |file| Unread {
             file,
             reason: Reason::InvalidContents,
@@ -148,10 +149,7 @@ impl Administration {
             }),
             learning: learning.map(OnceLock::from).unwrap_or_default(),
             learning_unread: Mutex::new(unread(StoredFile::Learning)),
-            project_reload: Arc::new(Mutex::new(ProjectReload {
-                enabled,
-                catalog: projects,
-            })),
+            project_catalog,
             project_jobs: OnceLock::new(),
             project_monitor: OnceLock::new(),
             dictionary: OnceLock::new(),
@@ -160,6 +158,7 @@ impl Administration {
             words_unread: Mutex::default(),
             llm,
             patience: Duration::from_secs(5),
+            project_patience: REQUEST_WAIT,
         }
     }
     /// Tells why the files could not be read that `new` was given nothing
@@ -233,7 +232,7 @@ impl Administration {
             }
             Action::ListProjectReadings => {
                 let query = serde_json::from_str(&request.json).map_err(|_| io::ErrorKind::InvalidInput)?;
-                serde_json::to_value(kanade_indexer::overrides::page(&self.data.join("kanade/projects"), query).map_err(|_| io::ErrorKind::InvalidData)?)?
+                serde_json::to_value(kanade_indexer::overrides::page(self.project_catalog.folder(), query).map_err(|_| io::ErrorKind::InvalidData)?)?
             }
             Action::PrepareProject => {
                 let request = serde_json::from_str(&request.json).map_err(|_| io::ErrorKind::InvalidInput)?;
@@ -252,39 +251,59 @@ impl Administration {
                 }
             }
             Action::ListProjects => {
-                let registry = kanade_indexer::Registry::load(&self.data.join("kanade/projects"))
-                    .map_err(|_| io::ErrorKind::InvalidData)?;
-                if request.json.trim().is_empty() || request.json.trim() == "null" {
-                    project_summary(registry)
-                } else {
-                    let query = serde_json::from_str(&request.json)
-                        .map_err(|_| io::ErrorKind::InvalidInput)?;
-                    serde_json::to_value(kanade_indexer::management::app_scope(&registry, &query)
-                        .map_err(|_| io::ErrorKind::InvalidData)?)?
+                let folder = self.project_catalog.folder();
+                match kanade_indexer::Registry::load(folder) {
+                    // The program that asked cannot know which file it is.
+                    Err(_) => self.unreadable_approvals(),
+                    // Management lists metadata only; large reading overrides
+                    // stay on disk.
+                    Ok(registry) if matches!(request.json.trim(), "" | "null") => {
+                        serde_json::to_value(kanade_indexer::management::Listing::of(folder, &registry))?
+                    }
+                    Ok(registry) => {
+                        let query = serde_json::from_str(&request.json)
+                            .map_err(|_| io::ErrorKind::InvalidInput)?;
+                        serde_json::to_value(kanade_indexer::management::app_scope(&registry, &query)
+                            .map_err(|_| io::ErrorKind::InvalidData)?)?
+                    }
                 }
             }
             Action::EditProject => {
                 use kanade_indexer::management::{EditError, EditState, Listing, Reply};
                 let edit = serde_json::from_str(&request.json).map_err(|_| io::ErrorKind::InvalidInput)?;
-                let data = self.data.join("kanade/projects");
-                let reply = match kanade_indexer::management::apply(&data, edit) {
+                let data = self.project_catalog.folder();
+                // What is taken back ends here, before anything looks at a folder.
+                let saved = || self.project_catalog.request(tx);
+                let reply = match kanade_indexer::management::apply_with(data, edit, saved) {
                     Ok(outcome) => Reply {
                         result: EditState::Applied,
                         listing: Some(outcome.listing),
                         cleanup_complete: outcome.cleanup_complete,
-                        reloaded: self.reload_projects(tx).is_ok_and(|retry| !retry),
+                        reloaded: self
+                            .project_catalog
+                            .settled(self.project_patience)
+                            .is_some_and(Outcome::reloaded),
                     },
                     Err(error) => Reply {
                         result: match error { EditError::Stale => EditState::Stale, EditError::NotFound => EditState::NotFound, EditError::Busy => EditState::Busy, EditError::Invalid => EditState::Invalid, EditError::Unavailable => EditState::Unavailable },
-                        listing: kanade_indexer::Registry::load(&data).ok().map(|r| Listing::from(&r)),
+                        listing: kanade_indexer::Registry::load(data).ok().map(|r| Listing::of(data, &r)),
                         cleanup_complete: false, reloaded: false,
                     },
                 };
                 serde_json::to_value(reply)?
             }
             Action::ReloadProjects => {
-                let retry = self.reload_projects(tx)?;
-                serde_json::json!({"reloaded": !retry})
+                let outcome = self.project_catalog.reload(tx, self.project_patience);
+                let mut reply = if outcome == Some(Outcome::ApprovalsUnreadable) {
+                    self.unreadable_approvals()
+                } else {
+                    serde_json::json!({})
+                };
+                reply["reloaded"] = outcome.is_some_and(Outcome::reloaded).into();
+                if let Some(reason) = Outcome::reason(outcome) {
+                    reply["reason"] = reason.into();
+                }
+                reply
             }
             Action::GetSettings => {
                 let query: Option<config::SettingsQuery> = if request.json.is_empty() {
@@ -326,8 +345,16 @@ impl Administration {
                 }
                 // The file is saved from here on. Whether the worker types
                 // by it already is a separate answer, which the reply names.
+                let switched_on =
+                    settings.project_dictionary && !current.config.project_dictionary;
                 let reach = self.apply_settings(&mut current, settings, tx)?;
-                serde_json::json!({"saved":true,"input":reach_name(reach)})
+                // No other request waits for a look at the approved folders.
+                drop(current);
+                let mut reply = serde_json::json!({"saved":true,"input":reach_name(reach)});
+                if switched_on && self.project_catalog.settled(self.project_patience).is_none() {
+                    reply["projects"] = "loading".into();
+                }
+                reply
             }
             #[allow(deprecated)]
             Action::SetLearningApps => return Err(io::ErrorKind::Unsupported.into()),
@@ -538,9 +565,13 @@ impl Administration {
             Ok(())
         }))))
     }
-    /// Returns whether any dictionary still needs a retry after publication.
-    pub(super) fn reload_projects(&self, tx: &SyncSender<Work>) -> io::Result<bool> {
-        reload_catalog(&self.data, &self.project_reload, tx)
+    /// Answers a request that needs approvals which cannot be read.
+    fn unreadable_approvals(&self) -> serde_json::Value {
+        let file = kanade_indexer::Registry::file(self.project_catalog.folder());
+        serde_json::json!({
+            "reason": Outcome::reason(Some(Outcome::ApprovalsUnreadable)),
+            "file": file.to_string_lossy(),
+        })
     }
     pub(super) fn start_projects(&self, tx: &SyncSender<Work>) {
         let _ = self.projects(tx);
@@ -551,21 +582,12 @@ impl Administration {
     ) -> io::Result<&Arc<kanade_indexer::workflow::Service>> {
         self.project_jobs
             .get_or_init(|| {
-                let data = self.data.clone();
-                let reload = self.project_reload.clone();
-                let engine = tx.clone();
-                let service = Arc::new(
-                    kanade_indexer::workflow::Service::start(
-                        self.data.join("kanade/projects"),
-                        kanade_indexer::workflow::analyzer_path()
-                            .map_err(|_| io::ErrorKind::NotFound)?,
-                        move || reload_catalog(&data, &reload, &engine).is_ok_and(|retry| !retry),
-                    )
-                    .map_err(|_| io::Error::from(io::ErrorKind::Other))?,
-                );
+                let analyzer = kanade_indexer::workflow::analyzer_path()
+                    .map_err(|_| io::ErrorKind::NotFound)?;
+                let service = Arc::new(self.project_catalog.jobs(analyzer, tx)?);
                 let _ = self.project_monitor.get_or_init(|| {
                     kanade_indexer::monitor::Manager::start(
-                        self.data.join("kanade/projects"),
+                        self.project_catalog.folder().to_owned(),
                         service.clone(),
                     )
                     .map_err(|_| io::ErrorKind::Other.into())
@@ -747,41 +769,31 @@ impl Administration {
         settings: config::Config,
         tx: &SyncSender<Work>,
     ) -> io::Result<Reach> {
-        // Serialize toggles with file notifications and scan completion. Send
-        // the freshly read (or empty) catalogue in the same turn as the flag.
-        let enabled = settings.project_dictionary;
-        let change = if enabled != current.config.project_dictionary {
-            let slot = self
-                .project_reload
-                .lock()
-                .map_err(|_| io::ErrorKind::Other)?;
-            let catalog = if enabled {
-                load_projects(&self.data)
-            } else {
-                Arc::default()
-            };
-            Some((slot, catalog))
-        } else {
-            None
-        };
         let (ack, done) = mpsc::sync_channel(1);
-        let projects = change.as_ref().map(|(_, catalog)| catalog.clone());
-        tx.send(Work::Configure(
-            settings.clone().follow_links(),
-            projects,
-            ack,
-        ))
-        .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        let configure = |projects| {
+            tx.send(Work::Configure(
+                settings.clone().follow_links(),
+                projects,
+                ack,
+            ))
+            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+        };
+        let enabled = settings.project_dictionary;
+        let replaced = if enabled == current.config.project_dictionary {
+            configure(None)?;
+            None
+        } else {
+            // Nobody waits here for what switching on has to load.
+            Some(self.project_catalog.switch(enabled, tx, configure)?)
+        };
         self.llm.set_enabled(settings.llm);
         *current = Settings {
             config: settings,
             unreadable: None,
         };
         let reach = done.recv_timeout(self.patience).ok();
-        if let Some((mut slot, catalog)) = change {
-            // Even a late turn will precede subsequent reloads in the queue.
-            *slot = ProjectReload { enabled, catalog };
-        }
+        // The engine has let go of it now, or will in its turn.
+        drop(replaced);
         Ok(reach)
     }
     /// Shortens the wait for the engine's answer, for a test of an engine
@@ -790,6 +802,17 @@ impl Administration {
     pub(super) fn with_patience(mut self, patience: Duration) -> Self {
         self.patience = patience;
         self
+    }
+    /// Changes the wait for project dictionaries, for a test of folders that
+    /// do not answer.
+    #[cfg(test)]
+    pub(super) fn with_project_patience(mut self, patience: Duration) -> Self {
+        self.project_patience = patience;
+        self
+    }
+    #[cfg(test)]
+    pub(super) fn project_catalog(&self) -> &Projects {
+        &self.project_catalog
     }
     fn learner(&self) -> io::Result<&LearningService> {
         self.learning.get().ok_or(io::ErrorKind::Unsupported.into())
@@ -802,42 +825,6 @@ impl Administration {
             .as_ref()
             .map_err(|_| io::ErrorKind::Other.into())
     }
-}
-
-fn reload_catalog(
-    data: &std::path::Path,
-    reload: &Mutex<ProjectReload>,
-    tx: &SyncSender<Work>,
-) -> io::Result<bool> {
-    // Serialize explicit and notification reloads through publication, so an older
-    // disk snapshot cannot overtake a newer one in the engine queue.
-    let mut current = reload.lock().map_err(|_| io::ErrorKind::Other)?;
-    // With candidates disabled there is nothing to publish or retry. An
-    // explicit reload succeeds without reading even a damaged generation.
-    if !current.enabled {
-        return Ok(false);
-    }
-    let catalog = kanade_indexer::Catalog::refresh(&data.join("kanade/projects"), &current.catalog);
-    let invalid = catalog.is_err();
-    let (catalog, retry) = catalog.unwrap_or_default();
-    let catalog = Arc::new(catalog);
-    let (ack, done) = mpsc::sync_channel(1);
-    tx.send(Work::Projects(catalog.clone(), ack))
-        .map_err(|_| io::ErrorKind::BrokenPipe)?;
-    done.recv_timeout(Duration::from_secs(5))
-        .map_err(|_| io::ErrorKind::TimedOut)?;
-    // Retain the old Arc until publication, then release it off the key thread.
-    current.catalog = catalog;
-    // Unreadable approvals fail closed instead of retaining revoked vocabulary.
-    if invalid {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(retry)
-}
-
-fn project_summary(registry: kanade_indexer::Registry) -> serde_json::Value {
-    // Management lists metadata only; large reading overrides stay on disk.
-    serde_json::json!(kanade_indexer::management::Listing::from(&registry))
 }
 
 #[test]
@@ -858,7 +845,7 @@ fn learning_exclusion_pages_and_edits_do_not_enqueue_input_work() {
         data.path().to_owned(),
         Some(config::Config::default()),
         Some(learning),
-        Arc::default(),
+        Projects::new(data.path(), false),
         kanade_llm::Manager::open(
             data.path().join("kanade/llm"),
             data.path().join("no-worker"),
@@ -955,7 +942,7 @@ fn listing_dictionary_pages_does_not_enqueue_input_work() {
         data.path().to_owned(),
         Some(config::Config::default()),
         None,
-        Arc::default(),
+        Projects::new(data.path(), false),
         llm,
     ));
     let (tx, rx) = mpsc::sync_channel(2);

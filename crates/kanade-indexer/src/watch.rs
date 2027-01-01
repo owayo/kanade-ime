@@ -1,5 +1,5 @@
 //! OS notifications are coalesced off the input path. Event payloads are never logged.
-use crate::{Registry, scan, storage_lock};
+use crate::{Registry, failure::Failure, scan, storage_lock};
 use anyhow::{Context, Result, ensure};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
@@ -164,9 +164,22 @@ pub fn run(data: &Path, id: &str, analyzer: &Path) -> Result<()> {
                         Instant::now() + (started.elapsed() * 4).max(Duration::from_secs(2));
                     println!("project dictionary updated");
                 }
-                Err(_) => {
-                    not_before = Instant::now() + backoff;
-                    backoff = (backoff * 2).min(Duration::from_secs(300));
+                Err(error) => {
+                    // What only an edit ends waits for the next notification.
+                    pending = !error
+                        .downcast_ref::<Failure>()
+                        .is_some_and(|failure| failure.kind().lasts_until_an_edit());
+                    let pause = if pending {
+                        backoff
+                    } else {
+                        (started.elapsed() * 4).max(Duration::from_secs(2))
+                    };
+                    not_before = Instant::now() + pause;
+                    backoff = if pending {
+                        (backoff * 2).min(Duration::from_secs(300))
+                    } else {
+                        Duration::from_secs(5)
+                    };
                     eprintln!("project update failed; previous generation retained");
                 }
             }

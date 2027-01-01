@@ -234,6 +234,22 @@ impl Reach {
         }
     }
 }
+/// What the engine answered to settings that it saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Saved {
+    pub reach: Reach,
+    /// Project candidates were switched on, and the engine has not finished
+    /// looking at the approved folders. Their terms follow by themselves.
+    pub loading_projects: bool,
+}
+impl Saved {
+    fn of(reply: &serde_json::Value) -> Self {
+        Self {
+            reach: Reach::of(reply),
+            loading_projects: reply["projects"] == "loading",
+        }
+    }
+}
 pub fn save(settings: &Config) -> Result<Reach> {
     settings.validate()?;
     let (_, stores) = settings_with_stores()?;
@@ -241,11 +257,11 @@ pub fn save(settings: &Config) -> Result<Reach> {
     let mut fields = settings.fields()?;
     // Typed callers have no way to distinguish absent fields from defaults.
     fields.retain(|key, value| stores.supports_setting(key) || defaults.get(key) != Some(value));
-    save_fields(fields, &stores)
+    Ok(save_fields(fields, &stores)?.reach)
 }
 /// A settings JSON file must contain every field returned by `settings`.
 /// Validate a copy so Config's defaults cannot hide omissions in the original.
-pub fn save_document(fields: SettingsFields) -> Result<Reach> {
+pub fn save_document(fields: SettingsFields) -> Result<Saved> {
     let requested: Config = serde_json::from_value(serde_json::Value::Object(fields.clone()))?;
     requested.validate()?;
     let (_, stores) = settings_with_stores()?;
@@ -274,9 +290,9 @@ fn replacement_request(fields: SettingsFields, stores: &Stores) -> Result<Manage
         ..Default::default()
     })
 }
-fn save_fields(fields: SettingsFields, stores: &Stores) -> Result<Reach> {
+fn save_fields(fields: SettingsFields, stores: &Stores) -> Result<Saved> {
     let reply = manage(replacement_request(fields, stores)?)?;
-    Ok(Reach::of(&reply))
+    Ok(Saved::of(&reply))
 }
 /// The settings whose value differs, by the name the engine knows them by. A
 /// value changed back to its default is among them: every setting is always
@@ -482,6 +498,20 @@ mod tests {
             Reach::of(&json!({ "saved": true, "input": "pending" })),
             Reach::Unconfirmed
         );
+        // Project dictionaries that are still loading change nothing of that.
+        for (reply, loading_projects) in [
+            (json!({ "saved": true, "input": "applied" }), false),
+            (
+                json!({ "saved": true, "input": "applied", "projects": "loading" }),
+                true,
+            ),
+        ] {
+            let saved = Saved {
+                reach: Reach::Applied,
+                loading_projects,
+            };
+            assert_eq!(Saved::of(&reply), saved);
+        }
     }
     #[test]
     fn editing_a_suggestion_setting_sends_only_that_setting_including_its_default() {

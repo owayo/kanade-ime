@@ -1,6 +1,7 @@
 //! Explicit project approval and indexing jobs. Status retains metadata only.
 use crate::{
     Project, Registry, directory_binding,
+    failure::{Failure, FailureKind},
     management::{ScopeQuery, valid_apps},
     scan, valid_id,
 };
@@ -83,11 +84,20 @@ pub struct Status {
     pub saved_revision: Option<String>,
     pub terms: Option<usize>,
     pub reloaded: bool,
+    /// A fixed name. That of a failure tells its cause where one is known.
     pub reason: Option<String>,
+    /// How many files are at fault, for a failure that is one of files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<usize>,
+}
+impl Stage {
+    pub(crate) fn finished(self) -> bool {
+        matches!(self, Self::Ready | Self::Failed | Self::Cancelled)
+    }
 }
 impl Status {
     pub fn finished(&self) -> bool {
-        matches!(self.state, Stage::Ready | Stage::Failed | Stage::Cancelled)
+        self.state.finished()
     }
 }
 struct Plan {
@@ -131,24 +141,69 @@ pub fn approve_project(data: &Path, request: ApprovalRequest) -> Result<()> {
 struct Slot {
     status: Status,
     generation: Option<u64>,
+    failure: Option<FailureKind>,
     control: Arc<Control>,
     background: bool,
+}
+/// What a monitor learns of a job it submitted.
+pub(crate) struct Background {
+    pub(crate) stage: Stage,
+    pub(crate) generation: Option<u64>,
+    pub(crate) failure: Option<FailureKind>,
+}
+/// Why a job failed, for a log that keeps fixed names and numbers only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Failed {
+    /// The cause, if it has a name.
+    pub kind: Option<FailureKind>,
+    pub files: Option<usize>,
+    /// The approval or the reading was saved before the job failed.
+    pub saved: bool,
+}
+impl Failed {
+    fn reason(&self) -> &'static str {
+        match self.kind {
+            Some(kind) => kind.code(),
+            None if self.saved => "index_failed",
+            None => "approval_or_index_failed",
+        }
+    }
 }
 struct State {
     next: u64,
     plans: BTreeMap<u64, Plan>,
     jobs: BTreeMap<u64, Slot>,
 }
+impl State {
+    /// A number above every earlier one, for a preview or an accepted job.
+    fn number(&mut self) -> Result<u64> {
+        self.next = self
+            .next
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("project identity exhausted"))?;
+        Ok(self.next)
+    }
+}
 enum Input {
     Approve(Plan),
     Index(Project),
     Reading(crate::overrides::Edit),
+}
+impl Input {
+    fn project(&self) -> &str {
+        match self {
+            Self::Approve(plan) => &plan.request.id,
+            Self::Index(project) => &project.id,
+            Self::Reading(edit) => &edit.query.id,
+        }
+    }
 }
 struct Job {
     id: u64,
     input: Input,
     update: scan::Update,
     control: Arc<Control>,
+    background: bool,
 }
 pub struct Service {
     data: PathBuf,
@@ -202,6 +257,16 @@ impl Service {
         analyzer: PathBuf,
         notify: impl Fn() -> bool + Send + 'static,
     ) -> Result<Self> {
+        Self::start_reporting(data, analyzer, notify, |_| {})
+    }
+    /// Starts a service that also tells `report` why a job failed. An
+    /// automatic job that keeps failing in the same way is reported once.
+    pub fn start_reporting(
+        data: PathBuf,
+        analyzer: PathBuf,
+        notify: impl Fn() -> bool + Send + 'static,
+        report: impl Fn(Failed) + Send + 'static,
+    ) -> Result<Self> {
         drop(crate::storage_lock(&data, "registry")?);
         let state = Arc::new(Mutex::new(State {
             next: identity().max(1),
@@ -214,8 +279,20 @@ impl Service {
         std::thread::Builder::new()
             .name("kanade-project-jobs".into())
             .spawn(move || {
+                // How the last job of a project failed. Projects are few.
+                let mut failing = BTreeMap::new();
                 while let Ok(job) = rx.recv() {
-                    run(job, &folder, &analyzer, &shared, &notify);
+                    let project = job.input.project().to_owned();
+                    let background = job.background;
+                    let stage = run(job, &folder, &analyzer, &shared, &notify, |failed| {
+                        let before = failing.insert(project.clone(), failed);
+                        if !background || before != Some(failed) {
+                            report(failed);
+                        }
+                    });
+                    if stage == Stage::Ready {
+                        failing.remove(&project);
+                    }
                 }
             })?;
         Ok(Self { data, state, tx })
@@ -232,11 +309,7 @@ impl Service {
         while state.plans.len() >= 4 {
             state.plans.pop_first();
         }
-        state.next = state
-            .next
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!("project identity exhausted"))?;
-        let id = state.next;
+        let id = state.number()?;
         let request = &plan.request;
         let preview = Preview {
             token: id.to_string(),
@@ -275,36 +348,26 @@ impl Service {
                 .any(|slot| !slot.status.finished() && (background || !slot.background)),
             "project job already running"
         );
-        let (id, input) = match request {
+        let input = match request {
             Request::Approve { token } => {
-                let id = token.parse::<u64>()?;
+                // The token only finds the preview. Jobs accepted since then
+                // have higher numbers, and the lowest number is forgotten
+                // first.
                 let plan = state
                     .plans
-                    .remove(&id)
+                    .remove(&token.parse::<u64>()?)
                     .ok_or_else(|| anyhow::anyhow!("approval preview unavailable"))?;
                 ensure!(plan.expires > Instant::now(), "approval preview expired");
-                (id, Input::Approve(plan))
+                Input::Approve(plan)
             }
-            Request::Index { .. } => {
-                state.next = state
-                    .next
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow::anyhow!("project identity exhausted"))?;
-                (
-                    state.next,
-                    Input::Index(indexed.expect("checked index request")),
-                )
-            }
+            Request::Index { .. } => Input::Index(indexed.expect("checked index request")),
             Request::Reading { edit } => {
                 ensure!(edit.valid(), "invalid reading edit");
                 registry_project(&self.data, &edit.query)?;
-                state.next = state
-                    .next
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow::anyhow!("project identity exhausted"))?;
-                (state.next, Input::Reading(edit))
+                Input::Reading(edit)
             }
         };
+        let id = state.number()?;
         if !background {
             for slot in state
                 .jobs
@@ -321,6 +384,7 @@ impl Service {
             terms: None,
             reloaded: false,
             reason: None,
+            files: None,
         };
         let control = Arc::new(Control::new());
         self.tx
@@ -329,6 +393,7 @@ impl Service {
                 input,
                 update: update.unwrap_or(scan::Update::Full),
                 control: control.clone(),
+                background,
             })
             .map_err(|_| anyhow::anyhow!("project service unavailable"))?;
         state.jobs.insert(
@@ -336,6 +401,7 @@ impl Service {
             Slot {
                 status: status.clone(),
                 generation: None,
+                failure: None,
                 control,
                 background,
             },
@@ -345,10 +411,14 @@ impl Service {
         }
         Ok(status)
     }
-    pub(crate) fn background_status(&self, id: u64) -> Option<(Status, Option<u64>)> {
+    pub(crate) fn background_status(&self, id: u64) -> Option<Background> {
         let state = self.state.lock().ok()?;
         let slot = state.jobs.get(&id)?;
-        Some((slot.status.clone(), slot.generation))
+        Some(Background {
+            stage: slot.status.state,
+            generation: slot.generation,
+            failure: slot.failure,
+        })
     }
     pub fn status(&self, id: u64) -> Result<Vec<Status>> {
         let state = self
@@ -402,10 +472,7 @@ fn approve(data: &Path, plan: Plan) -> Result<(Project, u64)> {
         registry.revision == preview.revision && registry.can_approve(data, &preview.id)?,
         "approval changed"
     );
-    ensure!(
-        directory_binding(&preview.root)? == plan.binding,
-        "approved directory changed"
-    );
+    crate::RootIdentity::approved(&preview.root, Some(&plan.binding))?;
     let approval = identity().max(
         registry
             .projects
@@ -430,27 +497,36 @@ fn approve(data: &Path, plan: Plan) -> Result<(Project, u64)> {
     registry.save(data)?;
     Ok((project, registry.revision))
 }
-fn run(job: Job, data: &Path, analyzer: &Path, state: &Mutex<State>, notify: &impl Fn() -> bool) {
+/// Runs one job and returns how it ended. A failure is reported before its
+/// status shows it.
+fn run(
+    job: Job,
+    data: &Path,
+    analyzer: &Path,
+    state: &Mutex<State>,
+    notify: &impl Fn() -> bool,
+    report: impl FnOnce(Failed),
+) -> Stage {
+    let mut saved = None;
     update(state, job.id, |slot| slot.status.state = Stage::Preparing);
     let outcome = (|| -> Result<scan::PublishedIndex> {
         ensure!(!job.control.cancelled(), "index cancelled");
         let project = match job.input {
             Input::Approve(plan) => {
                 let (project, revision) = approve(data, plan)?;
-                update(state, job.id, |slot| {
-                    slot.status.saved_revision = Some(revision.to_string())
-                });
+                saved = Some(revision);
                 project
             }
             Input::Index(project) => project,
             Input::Reading(edit) => {
                 let (project, revision) = crate::overrides::apply(data, edit)?;
-                update(state, job.id, |slot| {
-                    slot.status.saved_revision = Some(revision.to_string())
-                });
+                saved = Some(revision);
                 project
             }
         };
+        update(state, job.id, |slot| {
+            slot.status.saved_revision = saved.map(|revision| revision.to_string());
+        });
         ensure!(!job.control.cancelled(), "index cancelled");
         update(state, job.id, |slot| slot.status.state = Stage::Indexing);
         scan::index_bound(data, &project, analyzer, Some(&job.control), job.update)
@@ -469,25 +545,32 @@ fn run(job: Job, data: &Path, analyzer: &Path, state: &Mutex<State>, notify: &im
                 status.reloaded = reloaded;
                 status.reason = (!published.cleanup_complete).then(|| "cleanup_incomplete".into());
             });
+            Stage::Ready
         }
-        Err(_) => update(state, job.id, |slot| {
-            let status = &mut slot.status;
-            status.state = if job.control.cancelled() {
-                Stage::Cancelled
-            } else {
-                Stage::Failed
+        Err(_) if job.control.cancelled() => {
+            update(state, job.id, |slot| {
+                slot.status.state = Stage::Cancelled;
+                slot.status.reason = Some("cancelled".into());
+            });
+            Stage::Cancelled
+        }
+        Err(error) => {
+            // The error itself can name files. Only its kind leaves here.
+            let cause = error.downcast_ref::<Failure>();
+            let failed = Failed {
+                kind: cause.map(Failure::kind),
+                files: cause.and_then(Failure::files),
+                saved: saved.is_some(),
             };
-            status.reason = Some(
-                if job.control.cancelled() {
-                    "cancelled"
-                } else if status.saved_revision.is_some() {
-                    "index_failed"
-                } else {
-                    "approval_or_index_failed"
-                }
-                .into(),
-            );
-        }),
+            report(failed);
+            update(state, job.id, |slot| {
+                slot.failure = failed.kind;
+                slot.status.state = Stage::Failed;
+                slot.status.reason = Some(failed.reason().into());
+                slot.status.files = failed.files;
+            });
+            Stage::Failed
+        }
     }
 }
 
@@ -511,6 +594,7 @@ pub fn analyzer_path() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stand_in::StandIn;
     fn fixture() -> (tempfile::TempDir, Service, ApprovalRequest) {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("source");
@@ -529,8 +613,29 @@ mod tests {
         };
         (temp, service, request)
     }
+    /// A second project, approved before the one of the fixture.
+    fn approve_another(temp: &tempfile::TempDir, service: &Service) -> ScopeQuery {
+        let root = temp.path().join("other");
+        std::fs::create_dir(&root).unwrap();
+        approve_project(
+            &service.data,
+            ApprovalRequest {
+                revision: 0,
+                id: "other".into(),
+                root,
+                apps: vec!["com.example.Editor".into()],
+            },
+        )
+        .unwrap();
+        let registry = Registry::load(&service.data).unwrap();
+        ScopeQuery {
+            revision: registry.revision,
+            id: "other".into(),
+            approval: registry.projects[0].approval,
+        }
+    }
     fn finished(service: &Service, id: &str) -> Status {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let status = service.status(id.parse().unwrap()).unwrap().remove(0);
             if status.finished() {
@@ -598,6 +703,298 @@ mod tests {
         );
         assert_eq!(service.state.lock().unwrap().plans.len(), 4);
         assert!(Registry::load(&service.data).unwrap().projects.is_empty());
+    }
+    #[test]
+    fn an_approval_keeps_its_status_after_sixteen_jobs_since_its_preview() {
+        let (temp, service, request) = fixture();
+        let query = approve_another(&temp, &service);
+        let preview = service
+            .prepare(ApprovalRequest {
+                revision: query.revision,
+                ..request
+            })
+            .unwrap();
+        let index = || {
+            let request = Request::Index {
+                query: query.clone(),
+            };
+            finished(&service, &service.submit(request).unwrap().id)
+        };
+        for _ in 0..16 {
+            index();
+        }
+        let job = service
+            .submit(Request::Approve {
+                token: preview.token,
+            })
+            .unwrap();
+        // An accepted job can be asked about until it has ended, and then for
+        // as long as any other: until sixteen newer ones were accepted.
+        let status = finished(&service, &job.id);
+        assert!(status.saved_revision.is_some());
+        let registry = Registry::load(&service.data).unwrap();
+        let known = || {
+            let jobs = service.status(0).unwrap();
+            assert!(jobs.len() <= 16);
+            jobs.iter().any(|status| status.id == job.id)
+        };
+        let query = ScopeQuery {
+            revision: registry.revision,
+            ..query
+        };
+        for newer in 1..=16 {
+            assert!(known(), "forgotten after {newer} newer jobs");
+            let request = Request::Index {
+                query: query.clone(),
+            };
+            finished(&service, &service.submit(request).unwrap().id);
+        }
+        assert!(!known());
+    }
+    #[test]
+    fn a_running_approval_can_be_cancelled_and_excludes_other_manual_jobs() {
+        let (temp, service, request) = fixture();
+        let query = approve_another(&temp, &service);
+        let analyzer = StandIn::new(temp.path());
+        let service = Service::start(service.data.clone(), analyzer.program(), || true).unwrap();
+        let preview = service
+            .prepare(ApprovalRequest {
+                revision: query.revision,
+                ..request
+            })
+            .unwrap();
+        for _ in 0..16 {
+            let request = Request::Index {
+                query: query.clone(),
+            };
+            let job = service.submit(request).unwrap();
+            assert_eq!(finished(&service, &job.id).state, Stage::Ready);
+        }
+        analyzer.hold();
+        let job = service
+            .submit(Request::Approve {
+                token: preview.token,
+            })
+            .unwrap();
+        let id = job.id.parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while service.status(id).unwrap()[0].state != Stage::Indexing {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let registry = Registry::load(&service.data).unwrap();
+        let other = service.submit(Request::Index {
+            query: ScopeQuery {
+                revision: registry.revision,
+                ..query
+            },
+        });
+        let refused = other.err().expect("another manual job was accepted");
+        assert_eq!(refused.to_string(), "project job already running");
+        let asked = service.cancel(id).unwrap();
+        assert_eq!(asked.reason.as_deref(), Some("cancellation_requested"));
+        let status = finished(&service, &job.id);
+        assert_eq!(status.state, Stage::Cancelled);
+        assert_eq!(status.reason.as_deref(), Some("cancelled"));
+        // The approval itself was saved before the scan began.
+        assert!(status.saved_revision.is_some());
+    }
+    #[test]
+    fn a_failed_scan_is_named_by_its_cause_and_nothing_else() {
+        let (temp, without_analyzer, request) = fixture();
+        let data = without_analyzer.data.clone();
+        let source = request.root.clone();
+        approve_project(&data, request).unwrap();
+        let analyzer = StandIn::new(temp.path());
+        let service = Service::start(data.clone(), analyzer.program(), || true).unwrap();
+        let registry = Registry::load(&data).unwrap();
+        let index = |service: &Service| {
+            let request = Request::Index {
+                query: ScopeQuery {
+                    revision: registry.revision,
+                    id: "sample".into(),
+                    approval: registry.projects[0].approval,
+                },
+            };
+            finished(service, &service.submit(request).unwrap().id)
+        };
+        assert_eq!(index(&service).state, Stage::Ready);
+        let pointer = data.join("sample/current.json");
+        let before = std::fs::read(&pointer).unwrap();
+        let check = |status: Status, reason: &str, files: Option<usize>| {
+            assert_eq!(status.state, Stage::Failed, "{reason}");
+            let text = serde_json::to_string(&status).unwrap();
+            let status: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(status["reason"], reason);
+            assert_eq!(status["files"], serde_json::json!(files), "{reason}");
+            for private in ["secret", "Item", "com.example", "source\"", "os error"] {
+                assert!(!text.contains(private), "{text}");
+            }
+            assert!(!text.contains(temp.path().to_str().unwrap()));
+            assert_eq!(std::fs::read(&pointer).unwrap(), before, "{reason}");
+        };
+
+        let many: Vec<_> = (0..10_001)
+            .map(|n| serde_json::json!({"name": format!("Item{n}")}))
+            .collect();
+        let many = serde_json::json!({
+            "complete": true, "files": [{"path": "secret/many.rs", "symbols": many}]
+        });
+        let incomplete = |lines: &str| {
+            format!(r#"{{"complete":false,"diagnostics":[{lines}],"files":[],"removed":[]}}"#)
+        };
+        let refused =
+            |code: &str| format!(r#"{{"error":{{"code":"{code}","message":"secret detail"}}}}"#);
+        let syntax = r#""parse diagnostics: secret/one.rs""#;
+        let large = r#""oversized source: secret/two.rs""#;
+        for (answer, reason, files) in [
+            (incomplete(syntax), "syntax_errors", Some(1)),
+            (
+                incomplete(&format!("{large},{syntax},{large}")),
+                "oversized_sources",
+                Some(2),
+            ),
+            (
+                incomplete(r#""unreadable project entry""#),
+                "unreadable_entries",
+                Some(1),
+            ),
+            (
+                incomplete(r#""analysis limit exceeded""#),
+                "analysis_limit_exceeded",
+                None,
+            ),
+            (
+                incomplete(r#""attributes unavailable: secret/three.rs""#),
+                "analysis_incomplete",
+                Some(1),
+            ),
+            (refused("IO_ERROR"), "unreadable_entries", None),
+            (refused("PATH_OUT_OF_BOUNDS"), "analysis_rejected", None),
+            ("secret, not JSON".into(), "analyzer_failed", None),
+            (many.to_string(), "too_many_identifiers", None),
+        ] {
+            analyzer.answer(&answer);
+            check(index(&service), reason, files);
+        }
+        check(index(&without_analyzer), "analyzer_unavailable", None);
+        let moved = temp.path().join("secret");
+        std::fs::rename(&source, &moved).unwrap();
+        check(index(&service), "directory_unavailable", None);
+        std::fs::create_dir(&source).unwrap();
+        check(index(&service), "directory_changed", None);
+        // A later success says nothing of the failures before it.
+        std::fs::remove_dir(&source).unwrap();
+        std::fs::rename(&moved, &source).unwrap();
+        analyzer.answer(r#"{"complete":true,"files":[]}"#);
+        let status = index(&service);
+        assert_eq!(status.state, Stage::Ready);
+        assert!(status.reason.is_none() && status.files.is_none());
+    }
+    #[test]
+    fn a_failure_is_reported_once_for_automatic_jobs_and_always_for_manual_ones() {
+        let (temp, service, request) = fixture();
+        let data = service.data.clone();
+        approve_project(&data, request).unwrap();
+        let analyzer = StandIn::new(temp.path());
+        let (told, failures) = mpsc::channel();
+        let report = move |failed| told.send(failed).unwrap();
+        let service =
+            Service::start_reporting(data.clone(), analyzer.program(), || true, report).unwrap();
+        let registry = Registry::load(&data).unwrap();
+        let query = ScopeQuery {
+            revision: registry.revision,
+            id: "sample".into(),
+            approval: registry.projects[0].approval,
+        };
+        let scan = |automatic: bool| {
+            let job = if automatic {
+                service.submit_background(query.clone(), scan::Update::Full)
+            } else {
+                service.submit(Request::Index {
+                    query: query.clone(),
+                })
+            };
+            finished(&service, &job.unwrap().id);
+            failures.try_iter().collect::<Vec<_>>()
+        };
+        let failed = |kind, files| Failed {
+            kind: Some(kind),
+            files,
+            saved: false,
+        };
+        let syntax = failed(FailureKind::SyntaxErrors, Some(1));
+        analyzer.answer(r#"{"complete":false,"diagnostics":["parse diagnostics: a.rs"]}"#);
+        assert_eq!(scan(true), [syntax]);
+        // The same again after every pause would fill the log.
+        assert_eq!(scan(true), []);
+        assert_eq!(scan(false), [syntax]);
+        assert_eq!(scan(true), []);
+        analyzer.answer("none");
+        assert_eq!(scan(true), [failed(FailureKind::AnalyzerFailed, None)]);
+        analyzer.answer(r#"{"complete":true,"files":[]}"#);
+        assert_eq!(scan(true), []);
+        analyzer.answer("none");
+        assert_eq!(scan(true), [failed(FailureKind::AnalyzerFailed, None)]);
+        // An edit that was saved and not indexed is told apart.
+        let (broken, reported) = mpsc::channel();
+        let service = Service::start_reporting(
+            data,
+            temp.path().join("missing"),
+            || true,
+            move |failed| broken.send(failed).unwrap(),
+        )
+        .unwrap();
+        let edit = crate::overrides::Edit {
+            query,
+            identifier: "CacheRequest".into(),
+            reading: Some("キャッシュ".into()),
+        };
+        let job = service.submit(Request::Reading { edit }).unwrap();
+        finished(&service, &job.id);
+        let failed = reported.try_recv().unwrap();
+        assert!(failed.saved);
+        assert_eq!(failed.kind, Some(FailureKind::AnalyzerUnavailable));
+    }
+    #[test]
+    #[ignore = "requires the pinned analyzer; set KANADE_ASTRO_SIGHT"]
+    fn the_pinned_analyzer_tells_apart_what_keeps_a_scan_from_completing() {
+        let analyzer = PathBuf::from(std::env::var_os("KANADE_ASTRO_SIGHT").expect("set analyzer"));
+        let broken = "pub struct Broken {\n".to_owned();
+        let large = format!("// {}\npub struct Large;\n", "x".repeat(1024 * 1024));
+        let many: String = (0..10_001)
+            .map(|n| format!("pub struct Item{n};\n"))
+            .collect();
+        for (sources, reason, files) in [
+            (vec![&broken], "syntax_errors", Some(1)),
+            (vec![&broken, &broken], "syntax_errors", Some(2)),
+            (vec![&large, &broken], "oversized_sources", Some(1)),
+            (vec![&many], "too_many_identifiers", None),
+        ] {
+            let (_temp, service, request) = fixture();
+            let data = service.data.clone();
+            let source = request.root.clone();
+            std::fs::write(source.join("one.rs"), "pub struct CacheRequest;\n").unwrap();
+            for (n, text) in sources.into_iter().enumerate() {
+                std::fs::write(source.join(format!("other{n}.rs")), text).unwrap();
+            }
+            approve_project(&data, request).unwrap();
+            let service = Service::start(data.clone(), analyzer.clone(), || true).unwrap();
+            let registry = Registry::load(&data).unwrap();
+            let job = service
+                .submit(Request::Index {
+                    query: ScopeQuery {
+                        revision: registry.revision,
+                        id: "sample".into(),
+                        approval: registry.projects[0].approval,
+                    },
+                })
+                .unwrap();
+            let status = serde_json::to_value(finished(&service, &job.id)).unwrap();
+            assert_eq!(status["state"], "failed");
+            assert_eq!(status["reason"], reason);
+            assert_eq!(status["files"], serde_json::json!(files), "{reason}");
+        }
     }
     #[test]
     fn publication_and_cancellation_are_exclusive() {

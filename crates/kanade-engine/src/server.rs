@@ -1,6 +1,7 @@
 use crate::{Engine, InputChange, Origin, config, rust_backend::RustBackend};
 mod admin;
 mod dictionary;
+mod projects;
 #[cfg(unix)]
 use kanade_ipc::unix::{Listener, Refusal, secure_directory, verify_peer};
 #[cfg(windows)]
@@ -13,6 +14,7 @@ use kanade_ipc::{
 pub use kanade_learn::block_reading_key;
 use kanade_learn::{Store, service::LearningService};
 use kanade_session::ConversionEngine;
+use projects::Projects;
 #[cfg(unix)]
 use std::fs;
 #[cfg(unix)]
@@ -208,9 +210,6 @@ fn start_learning(data: &Path, store: Store) -> io::Result<LearningService> {
         bundled_dictionary(),
     )
 }
-fn load_projects(data: &Path) -> Arc<kanade_indexer::Catalog> {
-    Arc::new(kanade_indexer::Catalog::load(&data.join("kanade/projects")).unwrap_or_default())
-}
 /// Only failure to spawn should run the loader on this thread. A panic
 /// in a loader that did start must propagate as it would on the caller.
 fn finish_load<T>(
@@ -224,25 +223,35 @@ fn finish_load<T>(
         Err(_) => load(),
     }
 }
-/// The worker needs settings at start. All other data need only be ready
-/// when the engine accepts its first connection.
-fn start_with_data<B, L: Send, P: Send + Default>(
+/// Starts the backend while the learning store is read. The store takes part
+/// from the first key, so the start waits for it.
+fn start_with_data<B, L: Send>(
     learning: impl Fn() -> L + Sync,
-    projects: Option<impl Fn() -> P + Sync>,
     start: impl FnOnce() -> B,
-) -> (B, L, P) {
+) -> (B, L) {
     std::thread::scope(|scope| {
         let learner = std::thread::Builder::new().spawn_scoped(scope, &learning);
-        let index = projects
-            .as_ref()
-            .map(|load| (std::thread::Builder::new().spawn_scoped(scope, load), load));
         let backend = start();
-        let learning = finish_load(learner, &learning);
-        let projects = index
-            .map(|(task, load)| finish_load(task, load))
-            .unwrap_or_default();
-        (backend, learning, projects)
+        (backend, finish_load(learner, &learning))
     })
+}
+/// Everything the engine needs before it accepts its first connection, and
+/// the project dictionaries on their way to it. A look at an approved folder
+/// can take as long as its volume does, which would keep every application
+/// from connecting. So the dictionaries come through the queue: ahead of the
+/// first connection if they were read while the backend started, as they
+/// usually are, and behind it otherwise.
+fn prepare<B>(
+    data: &Path,
+    settings: &config::Config,
+    until: Instant,
+    tx: &SyncSender<Work>,
+    start: impl FnOnce() -> B,
+) -> (B, anyhow::Result<Result<LearningService, Unread>>, Projects) {
+    let projects = Projects::new(data, settings.project_dictionary);
+    projects.request(tx);
+    let (backend, learning) = start_with_data(|| open_learning(data, until), start);
+    (backend, learning, projects)
 }
 /// Keep the usual interval even when there was no input to flush. Otherwise
 /// the first composition after a long idle period would immediately reach
@@ -538,13 +547,8 @@ fn serve_backend(
         .clone()
         .unwrap_or_else(|_| config::Config::unreadable());
     let project_changes = kanade_indexer::watch::catalog_changes(&data.join("kanade/projects"));
-    let (backend, learning, projects) = start_with_data(
-        || open_learning(data, until),
-        in_force
-            .project_dictionary
-            .then_some(|| load_projects(data)),
-        start,
-    );
+    let (tx, rx) = mpsc::sync_channel::<Work>(64);
+    let (backend, learning, projects) = prepare(data, &in_force, until, &tx, start);
     let learning = learning?;
     let mut backend = backend.inspect_err(|_| record(Event::RustDictionaryRejected))?;
     backend.set_input(in_force.input())?;
@@ -580,7 +584,6 @@ fn serve_backend(
     engine.set_reranker(Some(Box::new(llm.service())));
     engine.set_calendar(crate::dates::Calendar::local());
     engine.configure(in_force.follow_links());
-    engine.set_projects(projects);
     #[cfg(unix)]
     let mut listener = fatal(Event::FatalListener, Listener::bind(path))?;
     // The pipe admits packaged applications, and a frontend connects only
@@ -605,7 +608,6 @@ fn serve_backend(
         }
         Err(error) => return fatal(Event::FatalListener, Err(error)),
     };
-    let (tx, rx) = mpsc::sync_channel::<Work>(64);
     {
         let administration = administration.clone();
         let tx = tx.clone();
@@ -635,32 +637,14 @@ fn serve_backend(
     }
     match project_changes {
         Ok(changes) => {
-            let administration = administration.clone();
             let tx = tx.clone();
             std::thread::Builder::new()
                 .name("kanade-project-reload".into())
                 .spawn(move || {
-                    let mut retry: Option<Duration> = None;
-                    while let Ok(changed) = changes.wait(retry.unwrap_or(Duration::from_secs(3600)))
-                    {
-                        if !changed && retry.is_none() {
-                            continue;
-                        }
-                        match administration.reload_projects(&tx) {
-                            Ok(false) => retry = None,
-                            outcome => {
-                                #[allow(
-                                    clippy::print_stderr,
-                                    reason = "fixed message without project data"
-                                )]
-                                if outcome.is_err() {
-                                    eprintln!("project reload failed; vocabulary disabled");
-                                }
-                                retry = Some(
-                                    (retry.unwrap_or(Duration::from_millis(2500)) * 2)
-                                        .min(Duration::from_secs(300)),
-                                );
-                            }
+                    // What a load leaves out is looked for again by itself.
+                    while let Ok(changed) = changes.wait(Duration::from_secs(3600)) {
+                        if changed {
+                            projects.request(&tx);
                         }
                     }
                 })
@@ -1196,32 +1180,96 @@ mod tests {
         assert!(sync_due(&mut last, at(601), false, at(635)));
     }
     #[test]
-    fn startup_loads_both_stores_during_worker_start_and_skips_disabled_projects() {
-        for enabled in [false, true] {
-            let (entered, wait) = mpsc::channel();
-            let (backend, learning, projects) = start_with_data(
-                || {
-                    entered.send(1).unwrap();
-                    42
-                },
-                enabled.then_some(|| {
-                    entered.send(2).unwrap();
-                    91
-                }),
-                || {
-                    let mut started = 0;
-                    for _ in 0..if enabled { 2 } else { 1 } {
-                        started += wait.recv_timeout(Duration::from_secs(5)).unwrap();
-                    }
-                    assert_eq!(started, if enabled { 3 } else { 1 });
-                    Err::<(), _>(io::ErrorKind::InvalidData)
-                },
+    fn startup_loads_the_learning_store_during_worker_start() {
+        let (entered, wait) = mpsc::channel();
+        let (backend, learning) = start_with_data(
+            || {
+                entered.send(()).unwrap();
+                42
+            },
+            || {
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                Err::<(), _>(io::ErrorKind::InvalidData)
+            },
+        );
+        assert_eq!(backend, Err(io::ErrorKind::InvalidData));
+        assert_eq!(learning, 42);
+        assert!(wait.try_recv().is_err());
+    }
+    #[test]
+    fn startup_queues_project_terms_ahead_of_the_first_connection() {
+        let managed = Managed::new(&[]);
+        let folder = managed.approve_project();
+        write_generation(&folder, 1, "First");
+        kanade_indexer::write_json(&folder.join("current.json"), &1u64).unwrap();
+        let settings = config::Config {
+            project_dictionary: true,
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::sync_channel(4);
+        // Connections enter the same queue, and only once this has returned.
+        let start = || {
+            let work = rx.recv_timeout(Duration::from_secs(60));
+            let Ok(Work::Projects(catalog, ack)) = work else {
+                panic!("the dictionary was not read during the start");
+            };
+            ack.send(()).unwrap();
+            catalog
+        };
+        let data = managed.data.path();
+        let (catalog, _, projects) = prepare(data, &settings, Instant::now(), &tx, start);
+        assert_eq!(catalog.lookup("com.example.Editor", "サンプル"), ["First"]);
+        let settled = projects.settled(Duration::from_secs(60));
+        assert_eq!(settled, Some(projects::Outcome::Loaded));
+    }
+    #[test]
+    fn startup_goes_on_while_an_approved_folder_does_not_answer() {
+        let managed = Managed::new(&[]);
+        let data = managed.data.path();
+        let folder = managed.approve_project();
+        write_generation(&folder, 1, "First");
+        kanade_indexer::write_json(&folder.join("current.json"), &1u64).unwrap();
+        std::thread::scope(|scope| {
+            let held = kanade_indexer::fault::hold(&data.join("source"));
+            let started = |enabled| {
+                let settings = config::Config {
+                    project_dictionary: enabled,
+                    ..Default::default()
+                };
+                let (tx, rx) = mpsc::sync_channel(4);
+                let (done, prepared) = mpsc::channel();
+                let until = Instant::now();
+                scope.spawn(move || {
+                    done.send(prepare(data, &settings, until, &tx, || 42))
+                        .unwrap();
+                });
+                let (backend, learning, projects) = prepared
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("the start waits for a folder");
+                assert_eq!(backend, 42);
+                assert!(learning.unwrap().is_ok());
+                assert!(rx.try_recv().is_err());
+                (projects, rx)
+            };
+            // With the setting off there is nothing to wait for later either.
+            let (projects, _rx) = started(false);
+            assert_eq!(
+                projects.settled(Duration::ZERO),
+                Some(projects::Outcome::Off)
             );
-            assert_eq!(backend, Err(io::ErrorKind::InvalidData));
-            assert_eq!(learning, 42);
-            assert_eq!(projects, if enabled { 91 } else { 0 });
-            assert!(wait.try_recv().is_err());
-        }
+            // With it on, connections can be accepted before the folder
+            // answers. The dictionary follows once it does.
+            let (projects, rx) = started(true);
+            assert_eq!(projects.settled(Duration::ZERO), None);
+            drop(held);
+            let Ok(Work::Projects(catalog, ack)) = rx.recv_timeout(Duration::from_secs(60)) else {
+                panic!("the dictionary did not follow");
+            };
+            assert_eq!(catalog.lookup("com.example.Editor", "サンプル"), ["First"]);
+            ack.send(()).unwrap();
+            let settled = projects.settled(Duration::from_secs(60));
+            assert_eq!(settled, Some(projects::Outcome::Loaded));
+        });
     }
     #[test]
     fn a_failed_loader_thread_reads_the_store_on_the_caller() {
@@ -1421,7 +1469,7 @@ mod tests {
                 data.path().to_owned(),
                 settings.clone().ok(),
                 learning.clone().ok(),
-                Arc::default(),
+                Projects::new(data.path(), false),
                 kanade_llm::Manager::open(folder.join("llm"), data.path().join("no-worker"), false),
             );
             admin.note_unread(settings.err(), learning.err(), words);
@@ -1744,7 +1792,7 @@ mod tests {
             data.path().to_owned(),
             None,
             None,
-            Arc::default(),
+            Projects::new(data.path(), false),
             llm,
         ));
         // Applies configuration as the engine thread does.
@@ -1840,6 +1888,10 @@ mod tests {
     }
     impl Managed {
         fn new(answers: &[InputChange]) -> Self {
+            Self::waiting(answers, Duration::from_secs(60))
+        }
+        /// The same with a limit on the wait for project dictionaries.
+        fn waiting(answers: &[InputChange], patience: Duration) -> Self {
             let data = tempfile::tempdir().unwrap();
             let llm = kanade_llm::Manager::open(
                 data.path().join("kanade/llm"),
@@ -1852,10 +1904,12 @@ mod tests {
                 data.path().to_owned(),
                 settings,
                 None,
-                Arc::default(),
+                // No load comes between those that a test asks for.
+                Projects::at_pace(data.path(), false, projects::Pace::NEVER),
                 llm,
-            );
-            let admin = Arc::new(admin.with_patience(Duration::from_millis(100)));
+            )
+            .with_patience(Duration::from_millis(100));
+            let admin = Arc::new(admin.with_project_patience(patience));
             let (tx, rx) = mpsc::sync_channel::<Work>(4);
             let (published, projects) = mpsc::channel();
             let mut answers = VecDeque::from(answers.to_vec());
@@ -1865,7 +1919,7 @@ mod tests {
                 while let Ok(work) = rx.recv() {
                     if let Work::Projects(catalog, ack) = work {
                         published.send(catalog).unwrap();
-                        ack.send(()).unwrap();
+                        let _ = ack.send(());
                     } else if let Work::Configure(settings, catalog, ack) = work {
                         if let Some(catalog) = catalog {
                             published.send(catalog).unwrap();
@@ -1928,8 +1982,23 @@ mod tests {
         }
         /// Ends the engine thread and returns what it was handed.
         fn configured(self) -> Vec<config::Config> {
+            // The thread that loads project dictionaries can hand work over.
+            drop(self.admin);
             drop(self.tx);
             self.engine.join().unwrap()
+        }
+        /// The same as `ask`, for other threads than the test's own.
+        fn asker(&self) -> impl Fn(manage::Action, serde_json::Value) -> serde_json::Value + Copy {
+            let (admin, tx) = (&self.admin, &self.tx);
+            move |action, json| {
+                let request = Manage {
+                    action: action as i32,
+                    json: json.to_string(),
+                    ..Default::default()
+                };
+                let reply = admin.handle(&request, tx).unwrap();
+                serde_json::from_str(&reply.json).unwrap()
+            }
         }
         fn with_projects() -> Self {
             let managed = Self::new(&[InputChange::Applied]);
@@ -2001,7 +2070,12 @@ mod tests {
         };
         // No readable generation yet. Both a notification and an explicit
         // reload are complete without retry or publication while disabled.
-        assert!(!managed.admin.reload_projects(&managed.tx).unwrap());
+        let catalog = managed.admin.project_catalog();
+        catalog.request(&managed.tx);
+        assert_eq!(
+            catalog.settled(Duration::ZERO),
+            Some(projects::Outcome::Off)
+        );
         reload();
         write_generation(&folder, 1, "First");
         write_json(&current, &1u64).unwrap();
@@ -2011,6 +2085,116 @@ mod tests {
         write_json(&current, &2u64).unwrap();
         reload();
         assert_eq!(set(true), ["Second"]);
+    }
+    #[test]
+    fn switching_projects_on_holds_no_settings_while_a_folder_does_not_answer() {
+        use serde_json::json;
+        let managed = Managed::new(&[InputChange::Applied]);
+        let folder = managed.approve_project();
+        write_generation(&folder, 1, "First");
+        kanade_indexer::write_json(&folder.join("current.json"), &1u64).unwrap();
+        let root = managed.data.path().join("source");
+        let ask = managed.asker();
+        std::thread::scope(|scope| {
+            let held = kanade_indexer::fault::hold(&root);
+            let on = json!({"changes": {"project_dictionary": true}});
+            let switch = scope.spawn(move || ask(manage::Action::SetSettings, on));
+            // That request waits for the folder. Others get their answers.
+            let (read, answered) = mpsc::channel();
+            scope.spawn(move || {
+                let query = json!({"fields": []});
+                while ask(manage::Action::GetSettings, query.clone())["project_dictionary"] != true
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                read.send(()).unwrap();
+            });
+            answered
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the settings are held");
+            assert!(!switch.is_finished());
+            drop(held);
+            // A load that ends in time is answered for as ever.
+            let reply = switch.join().unwrap();
+            assert!(reply["saved"] == true && reply.get("projects").is_none());
+        });
+        let catalog = managed.projects.try_recv().unwrap();
+        assert_eq!(catalog.lookup("com.example.Editor", "サンプル"), ["First"]);
+    }
+    #[test]
+    fn requests_tell_that_project_dictionaries_are_still_loading() {
+        use manage::Action::{EditProject, ListProjects, ReloadProjects};
+        use serde_json::{Value, json};
+        let managed = Managed::waiting(&[InputChange::Applied; 2], Duration::from_millis(50));
+        let folder = managed.approve_project();
+        write_generation(&folder, 1, "First");
+        kanade_indexer::write_json(&folder.join("current.json"), &1u64).unwrap();
+        let held = kanade_indexer::fault::hold(&managed.data.path().join("source"));
+        let reply = managed.change(json!({"project_dictionary": true})).unwrap();
+        assert!(reply["saved"] == true && reply["projects"] == "loading");
+        assert!(
+            config::Config::load(&managed.file())
+                .unwrap()
+                .project_dictionary
+        );
+        // No other setting waits for it.
+        let reply = managed.change(json!({"font_size": 20.0})).unwrap();
+        assert!(reply.get("projects").is_none());
+        let reply = managed.ask(ReloadProjects, Value::Null).unwrap();
+        assert_eq!(reply, json!({"reloaded": false, "reason": "loading"}));
+        let listing = managed.ask(ListProjects, Value::Null).unwrap();
+        let edit = json!({
+            "revision": listing["revision"], "id": "sample", "approval": 91,
+            "operation": {"kind": "set_apps", "apps": ["com.example.Other"]}
+        });
+        let saved = managed.ask(EditProject, edit).unwrap();
+        assert_eq!(saved["result"], "applied");
+        assert_eq!(saved["reloaded"], false);
+        assert!(managed.projects.try_recv().is_err());
+        drop(held);
+        let settled = managed
+            .admin
+            .project_catalog()
+            .settled(Duration::from_secs(60));
+        assert_eq!(settled, Some(projects::Outcome::Loaded));
+        // No catalogue from before the edit came first.
+        for catalog in managed.projects.try_iter() {
+            assert!(catalog.lookup("com.example.Editor", "サンプル").is_empty());
+            assert_eq!(catalog.lookup("com.example.Other", "サンプル"), ["First"]);
+        }
+    }
+    #[test]
+    fn approvals_that_cannot_be_read_are_named_to_whoever_asks() {
+        use manage::Action::{ListProjects, ReloadProjects};
+        use serde_json::{Value, json};
+        let managed = Managed::with_projects();
+        let folder = managed.approve_project();
+        let file = folder.with_file_name("registry.json");
+        let saved = std::fs::read(&file).unwrap();
+        let damaged = &saved[..saved.len() / 2];
+        std::fs::write(&file, damaged).unwrap();
+        // As the system writes it, for whoever looks for the file.
+        let data = managed.data.path();
+        let name = data.join("kanade").join("projects").join("registry.json");
+        let name = name.to_string_lossy();
+        let listing = managed.ask(ListProjects, Value::Null).unwrap();
+        assert_eq!(
+            listing,
+            json!({"reason": "approvals_unreadable", "file": name})
+        );
+        // An older program must not take this for an empty list.
+        assert!(serde_json::from_value::<kanade_indexer::management::Listing>(listing).is_err());
+        assert_eq!(
+            managed.ask(ReloadProjects, Value::Null).unwrap(),
+            json!({"reloaded": false, "reason": "approvals_unreadable", "file": name})
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), damaged);
+        std::fs::write(&file, saved).unwrap();
+        kanade_indexer::write_json(&folder.join("current.json"), &1u64).unwrap();
+        assert_eq!(
+            managed.ask(ReloadProjects, Value::Null).unwrap(),
+            json!({"reloaded": false, "reason": "dictionaries_unreadable"})
+        );
     }
     #[test]
     fn project_reload_reports_when_the_engine_keeps_the_previous_generation() {
@@ -2037,6 +2221,156 @@ mod tests {
         reload(false, "Other");
         write_generation(&folder, 2, "Second");
         reload(true, "Second");
+    }
+    #[test]
+    fn an_approval_without_a_generation_leaves_reloads_and_edits_confirmed() {
+        use kanade_indexer::{Registry, write_json};
+        use manage::Action::{EditProject, ListProjects, ReloadProjects};
+        use serde_json::{Value, json};
+        let managed = Managed::with_projects();
+        let folder = managed.approve_project();
+        let data = folder.parent().unwrap();
+        // The first scan of this one failed: it is saved, and there is no
+        // generation of it.
+        let mut registry = Registry::load(data).unwrap();
+        let mut pending = registry.projects[0].clone();
+        pending.id = "pending".into();
+        pending.approval = 92;
+        registry.projects.push(pending);
+        registry.save(data).unwrap();
+        write_generation(&folder, 1, "First");
+        write_json(&folder.join("current.json"), &1u64).unwrap();
+        // An edit can first hand over what it leaves of the terms in use.
+        let offered = |app: &str| {
+            let catalog = managed.projects.try_iter().last().unwrap();
+            catalog.lookup(app, "サンプル")
+        };
+        let reply = managed.ask(ReloadProjects, Value::Null).unwrap();
+        assert_eq!(offered("com.example.Editor"), ["First"]);
+        assert_eq!(reply["reloaded"], true);
+        // So is an edit of the project that works.
+        let listing = managed.ask(ListProjects, Value::Null).unwrap();
+        let edit = json!({
+            "revision": listing["revision"], "id": "sample", "approval": 91,
+            "operation": {"kind": "set_apps", "apps": ["com.example.Other"]}
+        });
+        let saved = managed.ask(EditProject, edit).unwrap();
+        assert_eq!(saved["result"], "applied");
+        assert_eq!(offered("com.example.Other"), ["First"]);
+        assert_eq!(saved["reloaded"], true);
+        // The list tells which one has no dictionary yet.
+        for listing in [&listing, &saved["listing"]] {
+            let indexed = |index: usize| listing["projects"][index]["indexed"].clone();
+            assert_eq!([indexed(0), indexed(1)], [true, false]);
+        }
+    }
+    #[test]
+    fn a_folder_that_is_away_leaves_the_other_projects_confirmed() {
+        use kanade_indexer::{Registry, directory_binding, write_json};
+        use manage::Action::{EditProject, ListProjects, ReloadProjects};
+        use serde_json::{Value, json};
+        let managed = Managed::with_projects();
+        let folder = managed.approve_project();
+        let data = folder.parent().unwrap();
+        write_generation(&folder, 1, "First");
+        write_json(&folder.join("current.json"), &1u64).unwrap();
+        // This one has a dictionary as well, on a volume that is then gone.
+        let root = managed.data.path().join("external");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let mut registry = Registry::load(data).unwrap();
+        let mut external = registry.projects[0].clone();
+        external.id = "external".into();
+        external.directory_binding = Some(directory_binding(&root).unwrap());
+        external.root = root.clone();
+        registry.projects.push(external);
+        registry.save(data).unwrap();
+        let other = folder.with_file_name("external");
+        write_generation(&other, 1, "Second");
+        write_json(&other.join("current.json"), &1u64).unwrap();
+        // An edit can first hand over what it leaves of the terms in use.
+        let offered = |app: &str| {
+            let catalog = managed.projects.try_iter().last().unwrap();
+            catalog.lookup(app, "サンプル")
+        };
+        let reply = managed.ask(ReloadProjects, Value::Null).unwrap();
+        assert_eq!(reply, json!({"reloaded": true}));
+        assert_eq!(offered("com.example.Editor"), ["First", "Second"]);
+        std::fs::rename(&root, managed.data.path().join("away")).unwrap();
+        let reply = managed.ask(ReloadProjects, Value::Null).unwrap();
+        assert_eq!(reply, json!({"reloaded": true}));
+        assert_eq!(offered("com.example.Editor"), ["First"]);
+        let listing = managed.ask(ListProjects, Value::Null).unwrap();
+        let edit = json!({
+            "revision": listing["revision"], "id": "sample", "approval": 91,
+            "operation": {"kind": "set_apps", "apps": ["com.example.Other"]}
+        });
+        let saved = managed.ask(EditProject, edit).unwrap();
+        assert_eq!(saved["result"], "applied");
+        assert_eq!(saved["reloaded"], true);
+        assert_eq!(offered("com.example.Other"), ["First"]);
+    }
+    #[test]
+    fn taking_an_approval_back_does_not_wait_for_another_folder() {
+        use kanade_indexer::{Registry, fault, write_json};
+        use manage::Action::EditProject;
+        use serde_json::json;
+        for operation in [
+            json!({"kind": "set_enabled", "enabled": false}),
+            json!({"kind": "set_apps", "apps": ["com.example.Other"]}),
+            // Its cleanup looks at the folders of all other approvals.
+            json!({"kind": "revoke"}),
+        ] {
+            let managed = Managed::with_projects();
+            let folder = managed.approve_project();
+            let data = folder.parent().unwrap();
+            let root = managed.data.path().join("far");
+            std::fs::create_dir(&root).unwrap();
+            let mut registry = Registry::load(data).unwrap();
+            let mut far = registry.projects[0].clone();
+            far.id = "far".into();
+            far.root = root.canonicalize().unwrap();
+            registry.projects.push(far);
+            registry.save(data).unwrap();
+            for (id, value) in [("sample", "First"), ("far", "Second")] {
+                write_generation(&data.join(id), 1, value);
+                write_json(&data.join(id).join("current.json"), &1u64).unwrap();
+            }
+            let terms = |catalog: &kanade_indexer::Catalog| {
+                ["com.example.Editor", "com.example.Other"]
+                    .map(|app| catalog.lookup(app, "サンプル").join(" "))
+            };
+            let ask = managed.asker();
+            ask(manage::Action::ReloadProjects, json!(null));
+            let catalog = managed.projects.try_recv().unwrap();
+            assert_eq!(terms(&catalog), ["First Second", ""]);
+
+            let held = fault::hold(&registry.projects[1].root);
+            let edit = json!({
+                "revision": registry.revision, "id": "sample", "approval": 91,
+                "operation": operation
+            });
+            std::thread::scope(|scope| {
+                let edit = scope.spawn(move || ask(EditProject, edit));
+                let catalog = managed.projects.recv_timeout(Duration::from_secs(30));
+                let catalog = catalog.expect("the terms stay until the folder answers");
+                assert_eq!(terms(&catalog), ["Second", ""], "{operation}");
+                assert!(!edit.is_finished());
+                drop(held);
+                let reply = edit.join().unwrap();
+                assert_eq!(reply["result"], "applied");
+                assert_eq!(reply["reloaded"], true);
+                let revoked = operation["kind"] == "revoke";
+                assert_eq!(reply["cleanup_complete"], true);
+                assert_eq!(folder.exists(), !revoked);
+            });
+            let catalog = managed.projects.try_iter().last().unwrap();
+            let moved = operation["kind"] == "set_apps";
+            assert_eq!(
+                terms(&catalog),
+                ["Second", if moved { "First" } else { "" }]
+            );
+        }
     }
     #[test]
     fn project_monitoring_edit_keeps_candidates_until_a_successful_reload() {
