@@ -283,16 +283,108 @@ fn exclusions_stop_a_stale_client_and_allow_learning_again_after_removal() {
         learning_excluded_apps: vec![editor.app.clone()],
         ..Default::default()
     });
+    // The original choice stays private even if the exclusion is removed
+    // before the document acknowledges the edit.
+    editor.engine.configure(Default::default());
     editor.acknowledge(true);
     learning.flush().unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(0));
     // The frontend is still claiming Normal on the original connection.
+    editor.engine.configure(kanade_engine::config::Config {
+        learning_excluded_apps: vec![editor.app.clone()],
+        ..Default::default()
+    });
     editor.convert();
     editor.choose_third();
     editor.acknowledge(true);
     learning.flush().unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(0));
     editor.engine.configure(Default::default());
+    editor.convert();
+    editor.choose_third();
+    editor.acknowledge(true);
+    learning.flush().unwrap();
+    assert_eq!(learning.read(|s| s.records().count()), Some(1));
+}
+
+#[test]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
+fn learning_requires_a_known_normal_field_for_the_whole_reading() {
+    for privacy in [Privacy::Private, Privacy::Unknown] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut editor, learning) = suggestions_editor(temp.path(), CURRENT_VERSION);
+        editor.privacy = privacy;
+        editor.key("k", SpecialKey::None);
+        editor.privacy = Privacy::Normal;
+        editor.convert_reading("ousei");
+        editor.choose_third();
+        editor.acknowledge(true);
+        learning.flush().unwrap();
+        assert_eq!(learning.read(|s| s.records().count()), Some(0));
+
+        editor.convert();
+        editor.choose_third();
+        editor.acknowledge(true);
+        learning.flush().unwrap();
+        assert_eq!(learning.read(|s| s.records().count()), Some(1));
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
+fn the_key_committing_one_word_can_start_another_in_a_new_field() {
+    for (first, next) in [
+        (Privacy::Private, Privacy::Normal),
+        (Privacy::Normal, Privacy::Private),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut editor, learning) = suggestions_editor(temp.path(), CURRENT_VERSION);
+        editor.privacy = first;
+        editor.convert();
+        editor.key("", SpecialKey::Down);
+        editor.privacy = next;
+        editor.key("k", SpecialKey::None);
+        assert!(editor.last.commit.is_some());
+        learning.flush().unwrap();
+        assert_eq!(learning.read(|s| s.records().count()), Some(0));
+
+        editor.convert_reading("ousei");
+        editor.choose_third();
+        editor.acknowledge(true);
+        learning.flush().unwrap();
+        assert_eq!(
+            learning.read(|s| s.records().count()),
+            Some(usize::from(next == Privacy::Normal))
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
+fn a_restored_reading_has_no_evidence_of_the_original_field() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut editor, learning) = suggestions_editor(temp.path(), CURRENT_VERSION);
+    editor.seq += 1;
+    editor.response(Request {
+        body: Some(request::Body::Restore(RestoreRequest {
+            revision: Some(editor.revision),
+            event_seq: editor.seq,
+            reading: "こうせい".into(),
+            context: Some(Context {
+                privacy: Privacy::Normal as i32,
+                app: editor.app.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    });
+    editor.acknowledge(true);
+    editor.key("", SpecialKey::Space);
+    editor.choose_third();
+    editor.acknowledge(true);
+    learning.flush().unwrap();
+    assert_eq!(learning.read(|s| s.records().count()), Some(0));
+
     editor.convert();
     editor.choose_third();
     editor.acknowledge(true);

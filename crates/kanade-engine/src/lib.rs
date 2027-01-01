@@ -150,6 +150,10 @@ struct Session {
     detector: Detector,
     visible: Option<VisibleCommit>,
     privacy: Privacy,
+    /// The strictest field that any key of the present reading was typed in.
+    /// The field can change before the reading is committed. What was typed
+    /// outside an ordinary field is not learned, whichever key commits it.
+    typed_in: Privacy,
     choices: Vec<candidates::Choice>,
     app: String,
     selected_choice: usize,
@@ -311,6 +315,12 @@ impl<C: ConversionEngine> Engine<C> {
                 session.detector.cancel();
                 session.visible = None;
                 session.preceding.clear();
+                // It can be lifted again before the reading is committed or
+                // its edit acknowledged. Neither is learned even then.
+                session.typed_in = session.typed_in.stricter(Privacy::Unknown);
+                if let Some(pending) = &mut session.pending {
+                    pending.privacy = pending.privacy.stricter(Privacy::Unknown);
+                }
                 refine::cancel(self.llm.as_deref(), session);
             }
         }
@@ -450,6 +460,7 @@ impl<C: ConversionEngine> Engine<C> {
                 detector: Detector::default(),
                 visible: None,
                 privacy: Privacy::Unknown,
+                typed_in: Privacy::Unknown,
                 choices: vec![],
                 app: String::new(),
                 selected_choice: 0,
@@ -638,6 +649,7 @@ impl<C: ConversionEngine> Engine<C> {
             session.detector.cancel();
             session.visible = None;
             session.frozen = None;
+            session.typed_in = privacy;
             return Err(Code::Privacy);
         }
         self.last_activity = Instant::now();
@@ -660,6 +672,10 @@ impl<C: ConversionEngine> Engine<C> {
             session.frozen = None;
         }
         if !same_context {
+            // The last commit is in the document of another application or in
+            // a field of another kind. Editing this one says nothing about it.
+            session.detector.cancel();
+            session.visible = None;
             session.literal_spelling = None;
             if session.snapshot.suggesting {
                 session.choices.clear();
@@ -667,6 +683,11 @@ impl<C: ConversionEngine> Engine<C> {
             }
         }
         session.privacy = privacy;
+        session.typed_in = if session.snapshot.preedit.segments.is_empty() {
+            privacy
+        } else {
+            session.typed_in.stricter(privacy)
+        };
         app.clone_into(&mut session.app);
         session.preceding = if privacy == Privacy::Normal {
             context.preceding_text.clone()
@@ -696,6 +717,7 @@ impl<C: ConversionEngine> Engine<C> {
             privacy = privacy.stricter(Privacy::Unknown);
         }
         session.privacy = session.privacy.stricter(privacy);
+        session.typed_in = session.typed_in.stricter(privacy);
         if session.privacy != Privacy::Normal {
             session.selection_intents.clear();
             session.frozen = None;
@@ -779,6 +801,9 @@ impl<C: ConversionEngine> Engine<C> {
             return Err(Code::Invalid);
         }
         self.begin_input(session, context)?;
+        // Restore carries the current field, not the one the reading came
+        // from. Do not persist this reading, even if the new field is normal.
+        session.typed_in = session.typed_in.stricter(Privacy::Unknown);
         session.literal_spelling = None;
         let cursor = restore
             .cursor_utf16
@@ -992,7 +1017,7 @@ impl<C: ConversionEngine> Engine<C> {
                 String::new()
             },
             commit: snapshot.commit,
-            privacy: session.privacy,
+            privacy: session.typed_in,
             automatic,
             selections,
         });

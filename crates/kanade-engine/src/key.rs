@@ -135,6 +135,10 @@ impl<C: ConversionEngine> Engine<C> {
             && !snapshot.synthetic_preview
             && snapshot.commit.is_none();
         let mut reply = self.reply(session, key.event_seq, snapshot, session.automatic)?;
+        if reply.commit.is_some() && !input.text.is_empty() {
+            // A reading left by typing on starts with this key.
+            session.typed_in = session.privacy;
+        }
         live::schedule(
             &self.settings,
             session,
