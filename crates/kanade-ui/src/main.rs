@@ -117,6 +117,21 @@ fn main() -> Result<()> {
             if result.get("cleared") == Some(&serde_json::Value::Bool(false)) {
                 bail!("learning could not be cleared: {}", result["reason"]);
             }
+            if stores.learning_save_failed {
+                eprintln!(
+                    "The latest change to the learning records could not be saved and was dropped. Check the free space of the disk and whether another program keeps learning.json open."
+                );
+            }
+            if stores.learning_journal_skipped {
+                eprintln!(
+                    "Some of what was learned last was not read, because learning.json has another modification time than learning.json.journal names. Copy both files again in a way that keeps their times. What was not read is not removed: the next change keeps it as learning.json.journal.skipped."
+                );
+            }
+            if let Some(limit) = kanade_ui::learning::full(&result) {
+                eprintln!(
+                    "The learning store is full. It holds at most {limit} records and 4 MiB. New records replace those chosen least often, the oldest first."
+                );
+            }
             println!("{}", serde_json::to_string_pretty(&result)?);
             Ok(())
         }

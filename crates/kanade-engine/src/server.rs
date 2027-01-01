@@ -1051,6 +1051,11 @@ fn serve_management(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How long a test waits for the learning thread when it is not about that
+    /// wait. Beside many other writers a synced write can outlast the five
+    /// seconds of a request.
+    const PATIENT: std::time::Duration = std::time::Duration::from_secs(60);
     #[test]
     fn unreadable_settings_do_not_bypass_dictionary_verification() {
         let data = tempfile::tempdir().unwrap();
@@ -1359,7 +1364,7 @@ mod tests {
         std::fs::write(&path, expected.to_string()).unwrap();
         let learning = open_learning(data.path(), Instant::now()).unwrap();
         let learning = learning.unwrap();
-        learning.flush().unwrap();
+        learning.flush_with_timeout(PATIENT).unwrap();
         drop(learning);
 
         expected["blocked"] = serde_json::json!([]);
@@ -1908,7 +1913,7 @@ mod tests {
                 Projects::at_pace(data.path(), false, projects::Pace::NEVER),
                 llm,
             )
-            .with_patience(Duration::from_millis(100));
+            .with_patience(Duration::from_secs(60));
             let admin = Arc::new(admin.with_project_patience(patience));
             let (tx, rx) = mpsc::sync_channel::<Work>(4);
             let (published, projects) = mpsc::channel();
@@ -1940,6 +1945,17 @@ mod tests {
                 tx,
                 projects,
                 engine,
+            }
+        }
+        /// From here on the engine gives no answer, and the wait for it is
+        /// short. Any other answer is waited for, however slow the machine is.
+        fn without_answers(self) -> Self {
+            let Some(admin) = Arc::into_inner(self.admin) else {
+                panic!("somebody else holds the administration");
+            };
+            Self {
+                admin: Arc::new(admin.with_patience(Duration::from_millis(100))),
+                ..self
             }
         }
         fn ask(
@@ -2608,7 +2624,7 @@ mod tests {
     }
     #[test]
     fn saving_settings_names_how_far_the_input_settings_reached_the_worker() {
-        let managed = Managed::new(&[InputChange::Applied, InputChange::Failed]);
+        let mut managed = Managed::new(&[InputChange::Applied, InputChange::Failed]);
         let mut spaces = vec![];
         for (space, reach) in [
             ("full_width", "applied"),
@@ -2616,6 +2632,9 @@ mod tests {
             // The engine does not answer within the wait.
             ("full_width", "unconfirmed"),
         ] {
+            if reach == "unconfirmed" {
+                managed = managed.without_answers();
+            }
             let reply = managed
                 .change(serde_json::json!({ "space_character_form": space }))
                 .unwrap();

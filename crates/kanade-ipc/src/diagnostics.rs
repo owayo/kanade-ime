@@ -169,6 +169,21 @@ pub enum Event {
     /// The file these records belong in does not take them. This one and
     /// those after it are in another folder. Carries why.
     LogUnwritable,
+    /// A step of saving the learning store failed. Carries the step. A
+    /// change that could not be appended is written with a whole snapshot
+    /// instead; one that no step could write is dropped, and the store that
+    /// conversion reads stays as it was.
+    LearningSaveFailed,
+    /// The journal beside the learning store was written for the very bytes
+    /// of that store, which have another time now than the journal names.
+    /// Its jobs were not applied, and the file is kept under another name.
+    LearningJournalSkipped,
+    /// The learning store was full and gave up old records for new ones.
+    /// Recorded when that begins, not for every record.
+    LearningStoreTrimmed,
+    /// A choice or a correction was not recorded: the learning store was
+    /// full, and no record in it could give way.
+    LearningStoreFull,
     FatalAlreadyRunning,
     /// Carries why the folder of the socket, or its lock, cannot be used.
     FatalSocketDirectory,
@@ -263,6 +278,10 @@ impl Event {
             Self::ProjectDictionariesLeftOut => "project-dictionaries-left-out",
             Self::ProjectIndexFailed => "project-index-failed",
             Self::LogUnwritable => "log-unwritable",
+            Self::LearningSaveFailed => "learning-save-failed",
+            Self::LearningJournalSkipped => "learning-journal-skipped",
+            Self::LearningStoreTrimmed => "learning-store-trimmed",
+            Self::LearningStoreFull => "learning-store-full",
             Self::FatalAlreadyRunning => "fatal-already-running",
             Self::FatalSocketDirectory => "fatal-socket-directory",
             Self::FatalConfiguration => "fatal-configuration",
@@ -402,6 +421,27 @@ fn source_name(path: &str) -> ([u8; SITE_BYTES], u8) {
         length += 1;
     }
     (name, length as u8)
+}
+
+/// A step of saving the learning store.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SaveStep {
+    /// Adding the change to the journal.
+    Append,
+    /// Replacing the whole snapshot.
+    Snapshot,
+    /// Keeping a journal that was not applied under another name, or
+    /// removing that copy, before the store is written.
+    SetAside,
+}
+impl SaveStep {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Append => "append",
+            Self::Snapshot => "snapshot",
+            Self::SetAside => "set-aside",
+        }
+    }
 }
 
 /// A call to the conversion worker, or a step of starting it. Each has a
@@ -785,6 +825,8 @@ pub enum Detail {
         own_ms: Option<(u32, u32, u32)>,
         attempt: Option<u32>,
     },
+    /// The step of saving the learning store that failed.
+    Save(SaveStep),
 }
 impl Detail {
     pub fn call(step: Step, outcome: Outcome, elapsed: Duration, budget: Duration) -> Self {
@@ -1243,6 +1285,7 @@ impl Line {
                 }
                 attempt.map_or(Ok(()), |attempt| write!(line, " attempt={attempt}"))
             }
+            Detail::Save(step) => write!(line, " stage={}", step.code()),
         };
         if self.repeated != 0 {
             let _ = write!(line, " repeated={}", self.repeated);
@@ -1779,6 +1822,25 @@ mod tests {
                 "1 pid={pid} fatal-worker-restart\n2 pid={pid} fatal-worker-restart repeated=1\n"
             )
         );
+    }
+    #[test]
+    fn a_learning_store_that_was_not_saved_is_written_with_the_step() {
+        for (step, name) in [
+            (SaveStep::Append, "append"),
+            (SaveStep::Snapshot, "snapshot"),
+            (SaveStep::SetAside, "set-aside"),
+        ] {
+            let line = Line {
+                at: 7,
+                event: Event::LearningSaveFailed,
+                detail: Detail::Save(step),
+                repeated: 0,
+            };
+            assert_eq!(
+                line.format(42),
+                format!("7 pid=42 learning-save-failed stage={name}\n")
+            );
+        }
     }
     #[test]
     fn exit_gives_up_when_a_full_queue_stays_full() {

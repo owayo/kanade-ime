@@ -10,10 +10,12 @@
 )]
 //! 訂正の判定材料は一時的に保持し、学習記録には個々の語だけを残す。
 mod journal;
+mod room;
 pub mod service;
 use hasami::{Analyzer, ime::TermShape, kana::reading_key};
 use journal::{Delta, Journal};
 use kanade_ipc::{Commit, Privacy, Word, diagnostics::StoredFile, utf16_len};
+use room::{Limits, Room};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -28,7 +30,9 @@ const IDLE_MS: u64 = 15_000;
 const TOTAL_MS: u64 = 60_000;
 const MAX_STORE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BLOCKED_READINGS: usize = 4096;
-const MAX_RECORDS: usize = 10_000;
+/// How many records a store holds. In a full one an old record gives way to
+/// each new one.
+pub const MAX_RECORDS: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Evidence {
@@ -281,9 +285,12 @@ impl Record {
                     && valid_selection(&self.correction.reading, &self.correction.accepted)))
     }
 }
+fn digits(number: u64) -> usize {
+    number.checked_ilog10().map_or(1, |tens| tens as usize + 1)
+}
 // Quoted decimal key, colon, record, and a comma (except for the first entry).
 fn record_bytes(record: &Record) -> io::Result<usize> {
-    Ok(record.id.to_string().len() + 4 + serde_json::to_vec(record)?.len())
+    Ok(digits(record.id) + 4 + serde_json::to_vec(record)?.len())
 }
 struct SelectionUndo {
     id: u64,
@@ -293,6 +300,19 @@ struct SelectionUndo {
 enum Change {
     Correction(u64),
     Selection(SelectionUndo),
+}
+/// The batches that can still be undone, by their source.
+type Receipts = BTreeMap<u64, Vec<Change>>;
+/// What one acknowledged batch did to the store.
+#[derive(Default)]
+struct Learned {
+    /// What undoing the batch takes back.
+    changes: Vec<Change>,
+    /// Records that gave way to it. Undoing the batch does not bring them
+    /// back: they went for want of room and not by what the user did.
+    evicted: Vec<u64>,
+    /// A choice or a correction was left out: no record could give way.
+    dropped: bool,
 }
 impl SelectionUndo {
     /// Remove an earlier contribution from a later rollback snapshot too.
@@ -325,6 +345,15 @@ pub struct Store {
     // disk position so a modified or relocated store starts with a snapshot.
     #[serde(skip)]
     journal: Option<Journal>,
+    // The snapshot this store was read from, when the journal beside it was
+    // skipped: it holds jobs for the very bytes of that snapshot, which has
+    // another time than the journal names. Whoever writes there next keeps
+    // that journal under another name first, or removes it together with
+    // what the user removes. Reading changes no file.
+    #[serde(skip)]
+    skipped_journal: Option<PathBuf>,
+    #[serde(skip)]
+    limits: Limits,
     #[cfg(test)]
     #[serde(skip)]
     rebuilds: usize,
@@ -458,20 +487,42 @@ impl Store {
         self.records.values()
     }
     pub fn apply(&mut self, correction: Correction, time: u64, vocabulary: bool) -> Option<u64> {
-        match self
-            .learn(vec![], [(correction, vocabulary)], time, None)
-            .pop()?
-        {
+        let learned = self.learn_for_good(vec![], [(correction, vocabulary)], time, None);
+        match learned.changes.into_iter().next_back()? {
             Change::Correction(id) => Some(id),
             Change::Selection(_) => unreachable!(),
         }
     }
+    /// Learns a batch that nothing will undo, in a store without others.
+    fn learn_for_good(
+        &mut self,
+        selections: Vec<Word>,
+        corrections: impl IntoIterator<Item = (Correction, bool)>,
+        time: u64,
+        bytes: Option<usize>,
+    ) -> Learned {
+        let receipts = Receipts::new();
+        let mut ranks = None;
+        let mut room = Room::new(bytes, &mut ranks, &receipts);
+        self.learn(selections, corrections, time, &mut room)
+    }
     #[cfg(test)]
     fn record_selection(&mut self, word: Word, time: u64) -> Option<SelectionUndo> {
-        match self.learn(vec![word], [], time, None).pop()? {
+        match self.batch(vec![word], [], time, None).pop()? {
             Change::Selection(undo) => Some(undo),
             Change::Correction(_) => unreachable!(),
         }
+    }
+    #[cfg(test)]
+    fn batch(
+        &mut self,
+        selections: Vec<Word>,
+        corrections: impl IntoIterator<Item = (Correction, bool)>,
+        time: u64,
+        bytes: Option<usize>,
+    ) -> Vec<Change> {
+        self.learn_for_good(selections, corrections, time, bytes)
+            .changes
     }
     fn selection_ids(&self, reading: &str) -> BTreeMap<String, u64> {
         let mut ids = BTreeMap::new();
@@ -485,39 +536,48 @@ impl Store {
         }
         ids
     }
+    /// Records one acknowledged batch. In a full store the records that matter
+    /// least give way to new ones; see `room`.
     fn learn(
         &mut self,
         selections: Vec<Word>,
         corrections: impl IntoIterator<Item = (Correction, bool)>,
         time: u64,
-        mut bytes: Option<usize>,
-    ) -> Vec<Change> {
+        room: &mut Room<'_>,
+    ) -> Learned {
         self.journal = None;
-        let mut changes = vec![];
+        let mut learned = Learned::default();
         let mut touched = BTreeMap::new();
-        for word in selections {
-            let reading = reading_key(&word.reading);
-            if !valid_selection(&reading, &word.value) || self.blocked.contains(&reading) {
-                continue;
-            }
-            // Look at the existing records for each reading just once, including
-            // choices outside its top 32. Repeated words see earlier changes.
+        let selections: Vec<(String, String)> = selections
+            .into_iter()
+            .map(|word| (reading_key(&word.reading), word.value))
+            .filter(|(reading, value)| {
+                valid_selection(reading, value) && !self.blocked.contains(reading)
+            })
+            .collect();
+        // Look at the existing records for each reading just once, including
+        // choices outside its top 32. All that the batch selects again are
+        // found before any record gives way, and none of them does.
+        for (reading, value) in &selections {
             let ids = touched
                 .entry(reading.clone())
-                .or_insert_with(|| self.selection_ids(&reading));
-            let previous = ids.get(&word.value).map(|id| &self.records[id]);
-            if previous.is_none() && self.records.len() >= MAX_RECORDS {
-                continue;
-            }
-            let Some(version) = self.next_id.checked_add(1) else {
+                .or_insert_with(|| self.selection_ids(reading));
+            room.own.extend(ids.get(value));
+        }
+        for (reading, value) in selections {
+            let (Some(version), Some(ids)) =
+                (self.next_id.checked_add(1), touched.get_mut(&reading))
+            else {
                 break;
             };
+            // Repeated words see earlier changes.
+            let previous = ids.get(&value).map(|id| &self.records[id]);
             let id = previous.map_or(version, |r| r.id);
             let record = Record {
                 id,
                 correction: Correction {
                     reading,
-                    accepted: word.value.clone(),
+                    accepted: value.clone(),
                     rejected: None,
                     evidence: Evidence::Weak,
                 },
@@ -526,19 +586,21 @@ impl Store {
                 selection_count: previous.map_or(1, |r| r.selection_count.saturating_add(1)),
                 last_selected: version,
             };
-            if let Ok(previous) = self.insert_record(record, version, &mut bytes) {
-                ids.insert(word.value, id);
-                changes.push(Change::Selection(SelectionUndo {
-                    id,
-                    version,
-                    previous,
-                }));
+            match self.insert_record(record, version, room) {
+                Ok(previous) => {
+                    ids.insert(value, id);
+                    learned.changes.push(Change::Selection(SelectionUndo {
+                        id,
+                        version,
+                        previous,
+                    }));
+                }
+                Err(_) => learned.dropped = true,
             }
         }
         for (mut correction, vocabulary) in corrections {
             correction.reading = reading_key(&correction.reading);
-            if self.records.len() >= MAX_RECORDS
-                || self.blocked.contains(&correction.reading)
+            if self.blocked.contains(&correction.reading)
                 || correction.reading.len() > 256
                 || correction.accepted.len() > 256
                 || correction.accepted.is_empty()
@@ -559,74 +621,108 @@ impl Store {
                 selection_count: 0,
                 last_selected: 0,
             };
-            if self.insert_record(record, id, &mut bytes).is_ok() {
-                touched.entry(reading).or_default();
-                changes.push(Change::Correction(id));
+            match self.insert_record(record, id, room) {
+                Ok(_) => {
+                    touched.entry(reading).or_default();
+                    learned.changes.push(Change::Correction(id));
+                }
+                Err(_) => learned.dropped = true,
             }
         }
-        if changes.is_empty() {
-            return changes;
+        learned.evicted = std::mem::take(&mut room.evicted);
+        if learned.changes.is_empty() {
+            return learned;
         }
         for reading in touched.keys() {
             if let Some(entry) = self.index.get_mut(reading) {
                 Arc::make_mut(entry).refresh(&self.records);
             }
         }
-        changes
+        learned
     }
+    /// Puts in what a batch selected or added. When no others can make room
+    /// for it, the records stay as they were.
     fn insert_record(
         &mut self,
         record: Record,
         version: u64,
-        bytes: &mut Option<usize>,
+        room: &mut Room<'_>,
     ) -> io::Result<Option<Record>> {
-        // Measure legacy data in canonical form only on the first attempted
-        // insertion. A batch of invalid or blocked words needs no encoding.
-        let bytes = match bytes {
-            Some(len) => len,
-            None => bytes.insert(serde_json::to_vec(self)?.len()),
-        };
-        // Even a choice rejected for size consumes its sequence number.
-        *bytes += version.to_string().len() - self.next_id.to_string().len();
-        self.next_id = version;
-        let mut next = *bytes + record_bytes(&record)?;
-        if let Some(old) = self.records.get(&record.id) {
-            next -= record_bytes(old)?;
-        } else if self.records.is_empty() {
-            next -= 1;
-        }
-        if next > MAX_STORE_BYTES {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        *bytes = next;
+        let bytes = room.measure(self)?;
+        let used = std::mem::replace(&mut self.next_id, version);
+        room.bytes = Some(bytes + digits(version) - digits(used));
         let id = record.id;
-        let previous = self.records.insert(id, record);
+        let previous = self.put(record, room)?;
         if previous.is_none() {
-            let key = self.records[&id].correction.reading.clone();
-            Arc::make_mut(self.index.entry(key).or_default())
-                .ids
-                .push(id);
+            room.own.push(id);
         }
-        Ok(previous)
-    }
-    fn undo_selection(&mut self, undo: &SelectionUndo) {
-        let Some(current) = self.records.get_mut(&undo.id) else {
-            return;
-        };
-        if current.last_selected < undo.version {
-            return;
+        if self.give_way(room)? {
+            return Ok(previous);
         }
-        if current.last_selected > undo.version {
-            current.selection_count = current.selection_count.saturating_sub(1);
-        } else {
-            self.records.remove(&undo.id);
-            if let Some(record) = &undo.previous {
-                self.records.insert(record.id, record.clone());
+        match previous {
+            Some(previous) => drop(self.put(previous, room)?),
+            None => {
+                room.own.pop();
+                self.take(id, room)?;
             }
         }
+        // Even a choice rejected for size consumes its sequence number. One
+        // with another digit may not fit either. It is not used up then: the
+        // store could not be saved, and what the batch put in before this
+        // would be lost too.
+        if room.measure(self)? > self.limits.bytes {
+            self.next_id = used;
+            room.bytes = Some(bytes);
+        }
+        Err(io::ErrorKind::StorageFull.into())
     }
-    // 取り消しでは既存 ID の復元と削除だけが起こる。全変更を反映してから
-    // 読みごとに一度、残った ID から順位・語彙・却下した表記を計算し直す。
+    /// Takes back what a batch did, its latest change first, and returns the
+    /// IDs of all records that changed. A record can be longer as it was
+    /// before than it is now, so that others have to give way for it too.
+    fn undo_batch(&mut self, changes: &[Change], room: &mut Room<'_>) -> io::Result<Vec<u64>> {
+        // Measured while the records are still what was saved.
+        room.measure(self)?;
+        let mut ids: Vec<u64> = changes.iter().map(Change::id).collect();
+        room.own.extend(&ids);
+        let mut touched = std::collections::BTreeSet::new();
+        for change in changes.iter().rev() {
+            if let Some(record) = self.records.get(&change.id()) {
+                touched.insert(reading_key(&record.correction.reading));
+            }
+            match change {
+                Change::Correction(id) => self.take(*id, room)?,
+                Change::Selection(undo) => self.undo_selection(undo, room)?,
+            }
+        }
+        if !self.give_way(room)? {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        // What a reading prefers follows from the records that are left.
+        for key in touched {
+            self.refresh_after_removal(&key);
+        }
+        ids.append(&mut room.evicted);
+        Ok(ids)
+    }
+    fn undo_selection(&mut self, undo: &SelectionUndo, room: &mut Room<'_>) -> io::Result<()> {
+        let Some(current) = self.records.get(&undo.id) else {
+            return Ok(());
+        };
+        if current.last_selected < undo.version {
+            return Ok(());
+        }
+        if current.last_selected > undo.version {
+            let mut record = current.clone();
+            record.selection_count = record.selection_count.saturating_sub(1);
+            self.put(record, room)?;
+        } else if let Some(record) = &undo.previous {
+            self.put(record.clone(), room)?;
+        } else {
+            self.take(undo.id, room)?;
+        }
+        Ok(())
+    }
+    // 残った ID から、その読みの順位・語彙・却下した表記を計算し直す。
     fn refresh_after_removal(&mut self, key: &str) {
         let Some(entry) = self.index.get_mut(key) else {
             return;
@@ -721,13 +817,19 @@ impl Store {
     }
     fn encode(&self) -> io::Result<Vec<u8>> {
         let data = serde_json::to_vec(self)?;
-        if data.len() > MAX_STORE_BYTES {
+        if data.len() > self.limits.bytes {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(data)
     }
+    /// Replaces the snapshot at `path` and removes its journal. For tools and
+    /// tests: the engine saves through `service::LearningService`.
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        Journal::checkpoint(self, path).map(|_| ())
+        let bytes = self.encode()?;
+        if self.skipped_journal.as_deref() == Some(path) {
+            Journal::keep_skipped(path)?;
+        }
+        Journal::replace(path, &bytes).map(|_| ())
     }
 }
 /// 除外と解除は、候補選択を記録するときと同じかなの読みで照合する。
@@ -818,7 +920,7 @@ mod tests {
         let padding = MAX_STORE_BYTES - target.encode().unwrap().len();
         store.blocked[0] = "x".repeat(padding);
         let saved_len = store.encode().unwrap().len();
-        let changes = store.learn(
+        let changes = store.batch(
             vec![selected("長い語"), selected("語\""), selected("校正")],
             [],
             1,
@@ -836,14 +938,14 @@ mod tests {
         let mut store = Store::default();
         let first = store.record_selection(selected("校正"), 0).unwrap();
         let words = (0..32).map(|i| selected(&format!("語{i}"))).collect();
-        store.learn(words, [], 0, None);
+        store.batch(words, [], 0, None);
         assert!(
             !store
                 .preferences("こうせい")
                 .iter()
                 .any(|value| value == "校正")
         );
-        let changes = store.learn(vec![selected("校正"), selected("校正")], [], 1, None);
+        let changes = store.batch(vec![selected("校正"), selected("校正")], [], 1, None);
         assert_eq!(changes.len(), 2);
         assert_eq!(store.records.len(), 33);
         assert_eq!(store.records[&first.id].selection_count, 3);
@@ -859,7 +961,7 @@ mod tests {
         target.record_selection(selected("校正"), 0).unwrap();
         target.record_selection(selected("構成"), 0).unwrap();
         store.blocked[0] = "x".repeat(MAX_STORE_BYTES - target.encode().unwrap().len());
-        let changes = store.learn(
+        let changes = store.batch(
             vec![selected("更生"), selected("校正"), selected("構成")],
             [],
             0,
@@ -885,7 +987,7 @@ mod tests {
             rejected: Some("更生".into()),
             evidence: Evidence::Strong,
         };
-        let changes = store.learn(
+        let changes = store.batch(
             vec![selected("校正"), selected("構成"), selected("構成")],
             [(correction, true)],
             2,

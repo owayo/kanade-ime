@@ -5,6 +5,11 @@ use kanade_learn::{Correction, Evidence, Store, service::LearningService};
 use kanade_session::{ConversionEngine, Error, FocusCandidate, Result, SessionId, Snapshot};
 use std::{cell::Cell, rc::Rc};
 
+/// How long a test waits for the learning thread when it is not about that
+/// wait. Beside many other writers a synced write can outlast the five
+/// seconds of a request.
+const PATIENT: std::time::Duration = std::time::Duration::from_secs(60);
+
 struct Backend {
     learning: LearningService,
     history_calls: Rc<Cell<usize>>,
@@ -106,7 +111,7 @@ impl ConversionEngine for Backend {
                 }],
                 0
             ));
-            self.learning.flush().unwrap();
+            self.learning.flush_with_timeout(PATIENT).unwrap();
         }
         Ok(self.snapshot())
     }
@@ -385,7 +390,7 @@ fn a_store_that_is_read_later_counts_from_the_next_acknowledgement_and_conversio
     .unwrap();
     // How often 校正 was chosen, as far as the store knows.
     let chosen = || {
-        learning.flush().unwrap();
+        learning.flush_with_timeout(PATIENT).unwrap();
         let count = |store: &Store| {
             let mut records = store.records();
             let record = records.find(|record| record.correction.accepted == "校正");
@@ -701,10 +706,10 @@ fn shift_space_replaces_the_previous_choice_only_after_commit_ack() {
     editor.ack(true).unwrap();
     let commit = editor.send("", SpecialKey::Enter, "").commit.unwrap();
     assert_eq!(commit.value, "校正");
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(0));
     editor.ack(true).unwrap();
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(
         learning.read(|s| s.preferences("こうせい")),
         Some(vec!["校正".into()])
@@ -727,10 +732,10 @@ fn selection_uses_the_segment_reading_and_all_its_committed_words() {
     editor.press("", SpecialKey::Down, "");
     let commit = editor.send("", SpecialKey::Enter, "").commit.unwrap();
     assert_eq!(commit.words.len(), 2);
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(0));
     editor.ack(true).unwrap();
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(1));
     assert_eq!(
         learning.read(|s| s.preferences("かんじを")),
@@ -761,7 +766,7 @@ fn one_key_uses_one_preference_snapshot_for_selection_and_order() {
         }],
         0,
     );
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     let mut editor = editor(&learning, true, "こうせい");
     for (i, (text, key)) in [
         ("a", SpecialKey::None),
@@ -795,7 +800,7 @@ fn check_backspaces(anchor: &str, documents: &[&str], undone: bool) {
     editor.press("", SpecialKey::Space, anchor);
     let reply = editor.press("2", SpecialKey::None, anchor);
     assert_eq!(reply.commit.unwrap().value, "校正");
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(1));
 
     let (after, before) = documents.split_last().unwrap();
@@ -803,7 +808,7 @@ fn check_backspaces(anchor: &str, documents: &[&str], undone: bool) {
         assert!(!editor.press("", SpecialKey::Backspace, document).consumed);
     }
     editor.press("a", SpecialKey::None, after);
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(
         learning.read(|s| s.records().count()),
         Some(usize::from(!undone))

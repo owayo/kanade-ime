@@ -7,6 +7,11 @@ use kanade_ipc::*;
 use kanade_learn::service::LearningService;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
+/// How long a test waits for the learning thread when it is not about that
+/// wait. Beside many other writers a synced write can outlast the five
+/// seconds of a request.
+const PATIENT: std::time::Duration = std::time::Duration::from_secs(60);
+
 const APP: &str = "editor";
 
 struct Frontend {
@@ -131,7 +136,7 @@ fn an_unknown_program_learns_only_where_nothing_is_excluded() {
         let offered = values(&frontend.keys(&mut engine, "kami "));
         let commit = frontend.keys(&mut engine, "3").commit.unwrap();
         assert_eq!(commit.value, offered[2]);
-        learning.flush().unwrap();
+        learning.flush_with_timeout(PATIENT).unwrap();
         assert_eq!(
             learning.read(|store| store.records().count()),
             Some(learned)
@@ -149,7 +154,7 @@ fn a_sandboxed_session_neither_gets_nor_adds_what_the_user_typed_elsewhere() {
     )
     .unwrap();
     let recorded = || {
-        learning.flush().unwrap();
+        learning.flush_with_timeout(PATIENT).unwrap();
         let records =
             learning.read(|store| serde_json::to_value(store.records().collect::<Vec<_>>()));
         records.unwrap().unwrap()

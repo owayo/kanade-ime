@@ -536,6 +536,8 @@ pub mod failure {
 /// `settings_file` and `learning_file` name, as the engine opened it, a file it could not read and are empty otherwise. The learning store has two files.
 /// `correction_dictionary` is independent of the learning store. Unspecified while loading, without a store, or on an older engine.
 /// `settings_problem` and `learning_problem` tell why such a file could not be read. Unspecified: it was read, or the engine is from before these fields.
+/// `learning_save_failed`: the latest change to the learning store could not be saved and was dropped. The next one that is saved ends this. Never set by an older engine.
+/// `learning_journal_skipped`: what was learned last was not read, because `learning.json` has another modification time than the journal beside it names. That journal is kept under another name. Never set by an older engine.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Management {
@@ -558,6 +560,12 @@ pub struct Management {
     #[prost(enumeration = "StoreProblem", tag = "8")]
     #[serde(default)]
     pub learning_problem: i32,
+    #[prost(bool, tag = "9")]
+    #[serde(default)]
+    pub learning_save_failed: bool,
+    #[prost(bool, tag = "10")]
+    #[serde(default)]
+    pub learning_journal_skipped: bool,
 }
 /// Replaces the displayed page only. Never carries a commit or a preedit change; the selected surface is unchanged.
 #[derive(serde::Serialize, serde::Deserialize)]

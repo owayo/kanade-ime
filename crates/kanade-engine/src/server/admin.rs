@@ -2,7 +2,7 @@ use super::{
     projects::{Outcome, Projects, REQUEST_WAIT},
     *,
 };
-use kanade_learn::service::{AdminAction, LearningService};
+use kanade_learn::service::{AdminAction, LearningService, Managed};
 use kanade_llm::manager::{Activation, ImportRequest, Started};
 use serde::Deserialize;
 use std::{
@@ -29,7 +29,8 @@ pub(super) struct Administration {
     /// read again. Without meaning once `words` is set.
     words_unread: Mutex<Option<Unread>>,
     llm: kanade_llm::Manager,
-    /// How long a request waits for the engine to answer settings handed to it.
+    /// How long a request waits for the engine to answer settings handed to
+    /// it, or for a change to the learning store to be saved.
     patience: Duration,
     /// How long it waits for the project dictionaries it asked to be loaded.
     project_patience: Duration,
@@ -188,6 +189,7 @@ impl Administration {
     }
     /// A missing record or exclusion is a rejected edit. Report it explicitly
     /// so the client can distinguish it from a lost reply after a save.
+    /// Every other learning edit that fails has changed nothing either.
     pub(super) fn response(
         self: &Arc<Self>,
         request: &Manage,
@@ -206,6 +208,19 @@ impl Administration {
             {
                 Ok(response::Body::Failure(Failure {
                     code: failure::Code::Stale as i32,
+                }))
+            }
+            Err(_)
+                if matches!(
+                    request.action(),
+                    Action::DeleteLearning
+                        | Action::ClearLearning
+                        | Action::BlockReading
+                        | Action::UnblockReading
+                ) =>
+            {
+                Ok(response::Body::Failure(Failure {
+                    code: failure::Code::Unavailable as i32,
                 }))
             }
             Err(error) => Err(error),
@@ -402,20 +417,26 @@ impl Administration {
                 }
                 serde_json::json!({"result": result})
             }
-            Action::ListLearning => self.learning.get().and_then(|learning| learning.read(|store| {
-                serde_json::json!({
-                    "records":store.records().skip(request.offset as usize).take(50).cloned().collect::<Vec<_>>(),
-                    "total":store.records().count(), "offset":request.offset
+            // Without a store there is nothing to list, and the reply says so.
+            Action::ListLearning => self.learner().ok().map(|learning| {
+                let full = learning.health().full;
+                self.read_learning(|store| {
+                    let total = store.records().count();
+                    serde_json::json!({
+                        "records":store.records().skip(request.offset as usize).take(50).cloned().collect::<Vec<_>>(),
+                        "total":total, "offset":request.offset, "limit":kanade_learn::MAX_RECORDS,
+                        "full":full || total >= kanade_learn::MAX_RECORDS
+                    })
                 })
-            })).unwrap_or_else(|| serde_json::json!({"records":[],"total":0,"offset":0})),
-            Action::ListBlockedReadings => self.learner()?.read(|store| {
+            }).transpose()?.unwrap_or_else(|| serde_json::json!({"records":[],"total":0,"offset":0})),
+            Action::ListBlockedReadings => self.read_learning(|store| {
                 let readings = store.blocked_readings();
                 let start = (request.offset as usize).min(readings.len());
                 let end = (start + 50).min(readings.len());
                 serde_json::json!({
                     "blocked": &readings[start..end], "total": readings.len(), "offset": request.offset
                 })
-            }).ok_or(io::ErrorKind::WouldBlock)?,
+            })?,
             Action::ListMozcDictionary => {
                 let page = self.dictionary_pages.read(&self.data.join("mozc"), request.offset)
                     .map_err(|_| io::ErrorKind::InvalidData)?;
@@ -455,10 +476,10 @@ impl Administration {
                 }
                 let proposal: Promotion = serde_json::from_str(&request.json)
                     .map_err(|_| io::ErrorKind::InvalidInput)?;
-                let correction = self.learner()?.read(|store| {
+                let correction = self.read_learning(|store| {
                     store.records().find(|r| r.id == request.record_id)
                         .map(|r| r.correction.clone())
-                }).flatten().ok_or(io::ErrorKind::NotFound)?;
+                })?.ok_or(io::ErrorKind::NotFound)?;
                 let edit = kanade_session::dictionary::Edit::Upsert {
                     revision: proposal.revision,
                     dictionary_index: proposal.dictionary_index,
@@ -473,12 +494,10 @@ impl Administration {
                 serde_json::to_value(self.dictionary(tx)?.submit(edit)?)?
             }
             Action::DeleteLearning => {
-                self.learner()?.manage(AdminAction::Delete(request.record_id))?;
-                serde_json::json!({"deleted":true})
+                self.edit_learning(AdminAction::Delete(request.record_id), "deleted")?
             }
             Action::ClearLearning => {
-                self.learner()?.manage(AdminAction::Clear)?;
-                serde_json::json!({"cleared":true})
+                self.edit_learning(AdminAction::Clear, "cleared")?
             }
             Action::BlockReading | Action::UnblockReading => {
                 let reading: String = serde_json::from_str(&request.json)
@@ -487,11 +506,9 @@ impl Administration {
                     return Err(io::ErrorKind::InvalidInput.into());
                 }
                 if action == Action::BlockReading {
-                    self.learner()?.manage(AdminAction::Block(reading))?;
-                    serde_json::json!({"blocked":true})
+                    self.edit_learning(AdminAction::Block(reading), "blocked")?
                 } else {
-                    self.learner()?.manage(AdminAction::Unblock(reading))?;
-                    serde_json::json!({"unblocked":true})
+                    self.edit_learning(AdminAction::Unblock(reading), "unblocked")?
                 }
             }
             Action::ClearMozcConversion | Action::ClearMozcPrediction => {
@@ -499,6 +516,8 @@ impl Administration {
                 return Err(io::ErrorKind::Unsupported.into());
             }
         };
+        let health = self.learner().map(LearningService::health);
+        let health = health.unwrap_or_default();
         let settings = settings_state.or_else(|| {
             let current = self.settings.lock().ok()?;
             Some(current.unreadable)
@@ -536,6 +555,8 @@ impl Administration {
             learning_file: named(learning.flatten()),
             settings_problem: problem(settings.flatten()),
             learning_problem: problem(learning.flatten()),
+            learning_save_failed: health.save_failed,
+            learning_journal_skipped: health.journal_skipped,
         })
     }
     fn start_activating(
@@ -814,6 +835,30 @@ impl Administration {
     pub(super) fn project_catalog(&self) -> &Projects {
         &self.project_catalog
     }
+    /// A change that takes longer to save than the request waits is not
+    /// called off: the learning thread finishes it. The reply tells that its
+    /// outcome is not known yet, instead of reporting a failure.
+    fn edit_learning(&self, action: AdminAction, done: &str) -> io::Result<serde_json::Value> {
+        let managed = self.learner()?.manage_with_timeout(action, self.patience)?;
+        Ok(match managed {
+            Managed::Saved => serde_json::json!({ done: true }),
+            Managed::Unconfirmed => serde_json::json!({ done: false, "reason": "unconfirmed" }),
+        })
+    }
+    /// Reads the learning store. The learning thread keeps readers out for
+    /// the instant in which it publishes a change, and the request waits that
+    /// out on the thread of its connection. One that cannot read even then
+    /// says so, and never that the store is empty.
+    fn read_learning<T>(&self, read: impl Fn(&kanade_learn::Store) -> T) -> io::Result<T> {
+        let learning = self.learner()?;
+        for _ in 0..20 {
+            if let Some(value) = learning.read(&read) {
+                return Ok(value);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        learning.read(&read).ok_or(io::ErrorKind::WouldBlock.into())
+    }
     fn learner(&self) -> io::Result<&LearningService> {
         self.learning.get().ok_or(io::ErrorKind::Unsupported.into())
     }
@@ -928,6 +973,248 @@ fn learning_exclusion_pages_and_edits_do_not_enqueue_input_work() {
     );
     assert!(!admin.settings_file().exists());
     assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+}
+
+#[cfg(test)]
+mod learning_tests {
+    use super::*;
+    use manage::Action;
+    use serde_json::json;
+
+    /// How long a test waits for the learning thread.
+    const PATIENT: Duration = Duration::from_secs(60);
+
+    struct Data {
+        folder: tempfile::TempDir,
+        learning: LearningService,
+    }
+    impl Data {
+        fn path(&self) -> PathBuf {
+            super::super::learning_file(self.folder.path())
+        }
+        /// A store with the given number of choices and one excluded reading.
+        fn new(choices: u64) -> Self {
+            let folder = tempfile::tempdir().unwrap();
+            let mut store = kanade_learn::Store::default();
+            store.block_reading("べつ").unwrap();
+            let data = Self {
+                learning: LearningService::with_store(
+                    store,
+                    super::super::learning_file(folder.path()),
+                    folder.path().join("absent.hsd"),
+                )
+                .unwrap(),
+                folder,
+            };
+            for id in 1..=choices {
+                data.learn(id);
+            }
+            data.learning.flush_with_timeout(PATIENT).unwrap();
+            data
+        }
+        fn learn(&self, id: u64) {
+            let word = Word {
+                reading: "こうせい".into(),
+                value: format!("候補{id}"),
+            };
+            assert!(self.learning.learned(id, vec![], vec![word], 1));
+        }
+        fn admin(&self, patience: Duration) -> Arc<Administration> {
+            administration(self.folder.path(), Some(self.learning.clone()), patience)
+        }
+        /// Keeps the learning thread from publishing what it saves, and with
+        /// that from answering, until the returned value is dropped.
+        fn hold(&self) -> Held {
+            let (release, released) = mpsc::channel::<()>();
+            let (ready, held) = mpsc::channel();
+            let learning = self.learning.clone();
+            let reader = std::thread::spawn(move || {
+                learning.read(|_| {
+                    ready.send(()).unwrap();
+                    let _ = released.recv();
+                });
+            });
+            held.recv().unwrap();
+            Held {
+                release: Some(release),
+                reader: Some(reader),
+            }
+        }
+    }
+    struct Held {
+        release: Option<mpsc::Sender<()>>,
+        reader: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.release.take();
+            let _ = self.reader.take().map(std::thread::JoinHandle::join);
+        }
+    }
+    fn administration(
+        folder: &std::path::Path,
+        learning: Option<LearningService>,
+        patience: Duration,
+    ) -> Arc<Administration> {
+        let llm =
+            kanade_llm::Manager::open(folder.join("kanade/llm"), folder.join("no-worker"), false);
+        let settings = Some(config::Config::default());
+        let projects = Projects::new(folder, false);
+        let admin = Administration::new(folder.to_owned(), settings, learning, projects, llm);
+        Arc::new(admin.with_patience(patience))
+    }
+    fn ask(admin: &Arc<Administration>, action: Action, json: &str) -> io::Result<response::Body> {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let request = Manage {
+            action: action as i32,
+            json: json.into(),
+            record_id: 1,
+            offset: if action == Action::ListLearning {
+                50
+            } else {
+                0
+            },
+            ..Default::default()
+        };
+        admin.response(&request, &tx)
+    }
+    fn value(reply: io::Result<response::Body>) -> (serde_json::Value, Management) {
+        let Ok(response::Body::Management(reply)) = reply else {
+            panic!("no reply with a result");
+        };
+        (serde_json::from_str(&reply.json).unwrap(), reply)
+    }
+    fn refusal(reply: io::Result<response::Body>) -> failure::Code {
+        let Ok(response::Body::Failure(failure)) = reply else {
+            panic!("not refused");
+        };
+        failure.code()
+    }
+
+    #[test]
+    fn an_edit_that_is_not_saved_in_time_is_unconfirmed_and_still_made() {
+        for (action, json, done, again) in [
+            (Action::DeleteLearning, "", "deleted", false),
+            (Action::ClearLearning, "", "cleared", true),
+            (Action::BlockReading, r#""こうせい""#, "blocked", true),
+            (Action::UnblockReading, r#""べつ""#, "unblocked", false),
+        ] {
+            let data = Data::new(1);
+            let state = || {
+                let read = |store: &kanade_learn::Store| {
+                    (store.records().count(), store.blocked_readings().len())
+                };
+                data.learning.read(read).unwrap()
+            };
+            let held = data.hold();
+            let hasty = data.admin(Duration::from_millis(20));
+            let (reply, _) = value(ask(&hasty, action, json));
+            assert_eq!(reply, json!({ done: false, "reason": "unconfirmed" }));
+            drop(held);
+            data.learning.flush_with_timeout(PATIENT).unwrap();
+            assert_ne!(state(), (1, 1), "{action:?} is carried out");
+
+            // Within the wait the answer comes after the change. What is gone
+            // already is reported as such.
+            let admin = data.admin(PATIENT);
+            let reply = ask(&admin, action, json);
+            if again {
+                assert_eq!(value(reply).0, json!({ done: true }));
+            } else {
+                assert_eq!(refusal(reply), failure::Code::Stale);
+            }
+        }
+    }
+
+    #[test]
+    fn a_store_that_is_being_published_is_never_listed_as_empty() {
+        let data = Data::new(60);
+        let admin = data.admin(PATIENT);
+        let page = |total: u64| {
+            let (page, reply) = value(ask(&admin, Action::ListLearning, ""));
+            assert_eq!(reply.learning(), StoreState::Read);
+            assert_eq!(page["total"], total);
+            assert_eq!(page["records"].as_array().unwrap().len() as u64, total - 50);
+            assert_eq!(page["offset"], 50);
+            assert_eq!(page["limit"], 10_000);
+            assert_eq!(page["full"], false);
+        };
+        page(60);
+        let held = data.hold();
+        data.learn(61);
+        // Once the learning thread waits to publish this, no reader gets in.
+        let deadline = Instant::now() + PATIENT;
+        while data.learning.read(|_| ()).is_some() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for (action, json) in [
+            (Action::ListLearning, ""),
+            (Action::ListBlockedReadings, ""),
+            (Action::PromoteLearning, r#"{"revision":""}"#),
+        ] {
+            let error = ask(&admin, action, json).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{action:?}");
+        }
+        drop(held);
+        data.learning.flush_with_timeout(PATIENT).unwrap();
+        page(61);
+
+        // Only a store that could not be read has an empty page.
+        let admin = administration(data.folder.path(), None, PATIENT);
+        let (page, reply) = value(ask(&admin, Action::ListLearning, ""));
+        assert_eq!(page, json!({"records":[],"total":0,"offset":0}));
+        assert_eq!(reply.learning(), StoreState::Unreadable);
+    }
+
+    #[test]
+    fn what_keeps_the_store_from_being_saved_or_read_is_in_every_reply() {
+        let data = Data::new(2);
+        let admin = data.admin(PATIENT);
+        let health = |admin: &Arc<Administration>| {
+            let (_, reply) = value(ask(admin, Action::ListBlockedReadings, ""));
+            (reply.learning_save_failed, reply.learning_journal_skipped)
+        };
+        assert_eq!(health(&admin), (false, false));
+        // The snapshot cannot be written while a directory has the name of
+        // its temporary file. An edit changes nothing then, and says so.
+        let temporary = data.path().with_extension("next");
+        std::fs::create_dir(&temporary).unwrap();
+        for (action, json) in [
+            (Action::DeleteLearning, ""),
+            (Action::ClearLearning, ""),
+            (Action::BlockReading, r#""こうせい""#),
+            (Action::UnblockReading, r#""べつ""#),
+        ] {
+            let refused = refusal(ask(&admin, action, json));
+            assert_eq!(refused, failure::Code::Unavailable, "{action:?}");
+        }
+        let count = |learning: &LearningService| learning.read(|s| s.records().count());
+        assert_eq!(count(&data.learning), Some(2));
+        assert_eq!(health(&admin), (true, false));
+        std::fs::remove_dir(&temporary).unwrap();
+        let (_, reply) = value(ask(&admin, Action::UnblockReading, r#""べつ""#));
+        assert!(!reply.learning_save_failed);
+
+        // The next choice goes to the journal. Then the snapshot is copied
+        // without its time.
+        data.learn(3);
+        data.learning.flush_with_timeout(PATIENT).unwrap();
+        drop(admin);
+        let Data { folder, learning } = data;
+        drop(learning);
+        let path = super::super::learning_file(folder.path());
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() + PATIENT)
+            .unwrap();
+        drop(file);
+        let learning = LearningService::start(path, folder.path().join("absent.hsd")).unwrap();
+        assert_eq!(count(&learning), Some(2));
+        let admin = administration(folder.path(), Some(learning), PATIENT);
+        assert_eq!(health(&admin), (false, true));
+        let (_, reply) = value(ask(&admin, Action::ClearLearning, ""));
+        assert!(!reply.learning_journal_skipped);
+    }
 }
 
 #[test]

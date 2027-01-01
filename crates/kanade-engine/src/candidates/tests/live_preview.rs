@@ -4,6 +4,11 @@ use super::*;
 use kanade_learn::{Correction, Store};
 use kanade_session::{Error, Result};
 
+/// How long a test waits for the learning thread when it is not about that
+/// wait. Beside many other writers a synced write can outlast the five
+/// seconds of a request.
+const PATIENT: std::time::Duration = std::time::Duration::from_secs(60);
+
 const APP: &str = "com.example.Editor";
 
 #[derive(Default)]
@@ -214,7 +219,7 @@ impl LiveEditor {
             }],
             0
         ));
-        learning.flush().unwrap();
+        learning.flush_with_timeout(PATIENT).unwrap();
     }
 }
 

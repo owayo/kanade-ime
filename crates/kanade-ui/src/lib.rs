@@ -8,6 +8,7 @@ pub mod chosen_program;
 #[cfg(any(test, all(feature = "native", any(windows, target_os = "macos"))))]
 mod edit_buffer;
 pub mod failures;
+pub mod learning;
 pub mod models;
 #[cfg(any(test, all(feature = "native", any(windows, target_os = "macos"))))]
 mod notices;
@@ -35,6 +36,10 @@ pub struct Stores {
     pub learning_problem: StoreProblem,
     /// Fields actually returned by the settings engine, including defaults.
     settings_fields: Vec<String>,
+    /// The latest change to the learning store could not be saved.
+    pub learning_save_failed: bool,
+    /// What was learned last was not read when the engine started.
+    pub learning_journal_skipped: bool,
 }
 impl Stores {
     pub const UNKNOWN: Self = Self {
@@ -46,6 +51,8 @@ impl Stores {
         settings_problem: StoreProblem::Unspecified,
         learning_problem: StoreProblem::Unspecified,
         settings_fields: Vec::new(),
+        learning_save_failed: false,
+        learning_journal_skipped: false,
     };
     pub fn supports_setting(&self, name: &str) -> bool {
         self.settings_fields.iter().any(|field| field == name)
@@ -56,8 +63,10 @@ pub fn manage(request: Manage) -> Result<serde_json::Value> {
 }
 /// Like `manage`, also reporting what the engine could read.
 pub fn manage_with_stores(request: Manage) -> Result<(serde_json::Value, Stores)> {
+    let action = request.action();
     let (stream, close) = connect_management(request.action)?;
-    send_management(stream, close, request)?.context("engine rejected the management request")
+    learning::outcome(action, send_management(stream, close, request))?
+        .context("engine rejected the management request")
 }
 /// Failures up to and including the handshake leave the request unsent.
 fn connect_management(action: i32) -> Result<(Stream, bool)> {
@@ -68,6 +77,8 @@ fn connect_management(action: i32) -> Result<(Stream, bool)> {
         // The server waits up to five seconds after saving. Allow the file
         // write and delivery of the answer on either side of that wait.
         Ok(Action::SetSettings | Action::SetLearningExclusions) => 10,
+        // It waits as long for the learning store to be saved.
+        Ok(action) if learning::edits(action) => 10,
         _ => 5,
     });
     #[cfg(unix)]
@@ -171,6 +182,8 @@ fn receive_management(
         settings_file: result.settings_file,
         learning_file: result.learning_file,
         settings_fields: Vec::new(),
+        learning_save_failed: result.learning_save_failed,
+        learning_journal_skipped: result.learning_journal_skipped,
     };
     Ok(Some((serde_json::from_str(&result.json)?, stores)))
 }

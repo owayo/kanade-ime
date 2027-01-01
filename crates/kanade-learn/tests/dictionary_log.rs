@@ -2,6 +2,9 @@ use kanade_ipc::diagnostics::{self, Component};
 use kanade_learn::{Correction, Evidence, service::LearningService};
 use std::time::Duration;
 
+/// Beside many other writers a synced write can outlast the wait of a request.
+const PATIENT: Duration = Duration::from_secs(60);
+
 // The diagnostics queue belongs to the process. This test runs on its own.
 #[test]
 fn the_dictionary_failure_is_logged_once_without_paths_or_input() {
@@ -21,7 +24,7 @@ fn the_dictionary_failure_is_logged_once_without_paths_or_input() {
         };
         assert!(learning.corrections(id, vec![correction], id));
     }
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     diagnostics::flush(Duration::from_secs(5));
     let log = std::fs::read_to_string(temp.path().join("engine-events.log")).unwrap();
     let (time, event) = log.split_once(' ').unwrap();

@@ -144,6 +144,14 @@ fn generate(root: &Path, output: &Path) -> Result<()> {
             "kanade.CandidateUpdate.refinement_outcome",
             "#[serde(default)]",
         )
+        .field_attribute(
+            "kanade.Management.learning_save_failed",
+            "#[serde(default)]",
+        )
+        .field_attribute(
+            "kanade.Management.learning_journal_skipped",
+            "#[serde(default)]",
+        )
         .compile_protos(&[root.join("proto/kanade.proto")], &[root.join("proto")])?;
     Ok(())
 }

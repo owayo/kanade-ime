@@ -10,6 +10,11 @@ use kanade_session::{
 };
 use std::sync::{Arc, Mutex};
 
+/// How long a test waits for the learning thread when it is not about that
+/// wait. Beside many other writers a synced write can outlast the five
+/// seconds of a request.
+const PATIENT: std::time::Duration = std::time::Duration::from_secs(60);
+
 const APP: &str = "com.apple.TextEdit";
 const CONTEXT: &str = "明日は市民ホールで";
 const DIGIT_CONTEXT: &str = "昨日は2匹。";
@@ -2067,7 +2072,7 @@ fn a_learned_spelling_survives_scoring_even_when_mozc_already_put_it_first() {
         }],
         0,
     ));
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
 
     for history_first in [Some("後援"), None] {
         let backend = Backend {
@@ -2723,7 +2728,7 @@ fn a_sentence_keeps_only_its_learned_or_registered_segments_fixed() {
         }],
         0,
     ));
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     for (learned, registered_last, displayed, corrected, steps) in [
         (false, None, "公園を聞く", "講演を聞く", [1, 0]),
         (true, None, "公演を聞く", "公演を効く", [0, 1]),
@@ -2800,7 +2805,7 @@ fn a_search_keeps_the_learned_spelling_of_a_name_without_a_dot() {
         }],
         0,
     ));
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     let mut f = fixture_with_backend(settings(true), Backend::default(), Some(learning));
     f.engine.set_preview(SEARCHED);
     let initial = f.convert("じょんすみすのうた");
@@ -2845,7 +2850,7 @@ fn a_search_without_context_keeps_the_learned_first_segment() {
         }],
         0,
     ));
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     for history_first in [Some("講演を"), None] {
         let backend = Backend {
             history_first,

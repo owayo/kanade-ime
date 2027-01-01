@@ -65,7 +65,9 @@ enum StoreProblem { STORE_PROBLEM_UNSPECIFIED = 0; STORE_PROBLEM_UNAVAILABLE = 1
 // `settings_file` and `learning_file` name, as the engine opened it, a file it could not read and are empty otherwise. The learning store has two files.
 // `correction_dictionary` is independent of the learning store. Unspecified while loading, without a store, or on an older engine.
 // `settings_problem` and `learning_problem` tell why such a file could not be read. Unspecified: it was read, or the engine is from before these fields.
-message Management { string json = 1; StoreState settings = 2; StoreState learning = 3; string settings_file = 4; string learning_file = 5; StoreState correction_dictionary = 6; StoreProblem settings_problem = 7; StoreProblem learning_problem = 8; }
+// `learning_save_failed`: the latest change to the learning store could not be saved and was dropped. The next one that is saved ends this. Never set by an older engine.
+// `learning_journal_skipped`: what was learned last was not read, because `learning.json` has another modification time than the journal beside it names. That journal is kept under another name. Never set by an older engine.
+message Management { string json = 1; StoreState settings = 2; StoreState learning = 3; string settings_file = 4; string learning_file = 5; StoreState correction_dictionary = 6; StoreProblem settings_problem = 7; StoreProblem learning_problem = 8; bool learning_save_failed = 9; bool learning_journal_skipped = 10; }
 // Replaces the displayed page only. Never carries a commit or a preedit change; the selected surface is unchanged.
 message CandidateUpdate { Revision revision = 1; CandidatePage candidates = 2; bool pending = 3; RefinementOutcome refinement_outcome = 4; }
 message Response { oneof body { Welcome welcome = 1; KeyReply key = 2; bool ack = 3; Failure failure = 4; Management management = 5; CandidateUpdate candidates = 6; RuntimeStatus runtime_status = 7; } }
