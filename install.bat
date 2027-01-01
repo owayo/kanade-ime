@@ -31,19 +31,33 @@ powershell.exe -NoLogo -NoProfile -ExecutionPolicy RemoteSigned -File "%~dp0pack
 set "status=%errorlevel%"
 if "%status%"=="3010" echo Kanade is installed. Restart Windows to finish.
 if not "%status%"=="0" if not "%status%"=="3010" exit /b %status%
+rem Every stage runs whatever became of the others. The last lines name what is left to do.
+set "profileFailed="
+set "engineFailed="
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy RemoteSigned -File "%ProgramW6432%\Kanade\enable-profile.ps1"
-if errorlevel 1 exit /b 1
+if errorlevel 1 set "profileFailed=1"
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy RemoteSigned -File "%ProgramW6432%\Kanade\start-engine.ps1"
-if errorlevel 1 exit /b 1
-if "%status%"=="3010" exit /b 3010
-echo Kanade IME is installed. Restart apps that were open during the update.
-echo For apps in the system tray, choose Quit before reopening them.
-echo Select Kanade in the Japanese input methods.
-if /i not "%~1"=="--accept-tsumugi-terms" exit /b 0
-set "model=%ProgramW6432%\Kanade\models\tsumugi.gguf"
-if not exist "%model%" (
-    echo Bundled Tsumugi model is missing. Repair the installation.
-    exit /b 2
+if errorlevel 1 set "engineFailed=1"
+set "model="
+if "%status%"=="0" (
+    echo Kanade IME is installed. Restart apps that were open during the update.
+    echo For apps in the system tray, choose Quit before reopening them.
+    echo Select Kanade in the Japanese input methods.
+    if /i "%~1"=="--accept-tsumugi-terms" set "model=%ProgramW6432%\Kanade\models\tsumugi.gguf"
 )
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy RemoteSigned -File "%ProgramW6432%\Kanade\enable-tsumugi.ps1" -Model "%model%"
-exit /b %errorlevel%
+if defined model if exist "%model%" (
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy RemoteSigned -File "%ProgramW6432%\Kanade\enable-tsumugi.ps1" -Model "%model%"
+    if errorlevel 1 set "status=1"
+) else (
+    echo Bundled Tsumugi model is missing. Repair the installation.
+    set "status=2"
+)
+if defined profileFailed (
+    echo Kanade was not added to your input methods. Add it to the Japanese keyboards in the Windows language settings.
+    set "status=1"
+)
+if defined engineFailed (
+    echo The installed conversion engine was not started. Sign out of Windows and sign in again.
+    set "status=1"
+)
+exit /b %status%

@@ -26,6 +26,8 @@ pub mod rust_backend;
 mod sentence;
 #[cfg(any(unix, windows))]
 pub mod server;
+#[cfg(windows)]
+pub mod setup;
 mod suggestions;
 #[cfg(windows)]
 pub mod supervisor;

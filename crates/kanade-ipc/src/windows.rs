@@ -474,7 +474,7 @@ pub(crate) fn own_program() -> &'static str {
 
 /// Whether two paths name the same file as Windows compares file names:
 /// ordinally, ignoring case. A leading `\\?\` is not part of the name.
-fn same_file_name(first: &str, second: &str) -> bool {
+pub fn same_file_name(first: &str, second: &str) -> bool {
     let first: Vec<u16> = first.trim_start_matches("\\\\?\\").encode_utf16().collect();
     let second: Vec<u16> = second
         .trim_start_matches("\\\\?\\")

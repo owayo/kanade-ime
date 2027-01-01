@@ -51,7 +51,7 @@ jobs:
         run: ./.github/scripts/test-windows-registration.ps1
   windows-authoring:
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
       MISE_DISABLE_TOOLS: rust,cargo:owayo/astro-sight
     steps:
@@ -68,9 +68,9 @@ jobs:
       - name: Compile the Windows installer definitions
         shell: pwsh
         run: ./.github/scripts/test-windows-authoring.ps1
-      - name: Verify the Windows engine launcher
+      - name: Verify the Windows setup scripts with stand-ins
         shell: pwsh
-        run: ./.github/scripts/test-windows-engine-recovery.ps1
+        run: ./.github/scripts/test-windows-setup-scripts.ps1
       - name: Test model publishing without network access
         run: python .github/scripts/test_publish_tsumugi.py
       - name: Test installation from the checked-out commit
@@ -167,6 +167,10 @@ jobs:
       - name: Build the Windows native frontends
         if: runner.os == 'Windows'
         run: cargo build --release --locked --target ${{ matrix.target }} -p kanade-engine -p kanade-ui -p kanade-tip -p kanade-llm -p kanade-indexer --features kanade-ui/native,kanade-llm/llama
+      - name: Verify the Windows engine launcher from both PowerShells
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./.github/scripts/test-windows-engine-recovery.ps1 -Engine target/${{ matrix.target }}/release/kanade-engine.exe
       - name: Build and verify the macOS installer with a temporary CI identity
         if: runner.os == 'macOS'
         run: bash .github/scripts/test-macos-package.sh

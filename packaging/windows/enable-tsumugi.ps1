@@ -1,4 +1,6 @@
-param([Parameter(Mandatory)][string]$Model)
+# StartupSeconds is ENGINE_STARTUP_TIMEOUT of kanade-ipc, which `models activate`
+# waits for too. Only a test passes less.
+param([Parameter(Mandatory)][string]$Model, [ValidateRange(1, 90)][int]$StartupSeconds = 90)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $location = Join-Path $env:ProgramW6432 'Kanade'
@@ -13,13 +15,18 @@ function Get-State {
     if ($LASTEXITCODE -eq 0) { return ($json | Out-String | ConvertFrom-Json) }
 }
 
-& (Join-Path $PSScriptRoot 'start-engine.ps1')
-$deadline = [DateTime]::UtcNow.AddSeconds(40)
+# An engine of the previous version that could not be stopped still takes the model.
+try { & (Join-Path $PSScriptRoot 'start-engine.ps1') } catch { Write-Warning $_ }
+# The engine answers only once its dictionaries are verified and loaded.
+$deadline = [DateTime]::UtcNow.AddSeconds($StartupSeconds)
 do {
     $state = Get-State
     if ($state -and $state.state -ne 'loading') { break }
     Start-Sleep -Milliseconds 400
 } while ([DateTime]::UtcNow -lt $deadline)
+if (-not $state) {
+    throw "The installed engine did not answer within $StartupSeconds seconds. AI conversion is not enabled. Run this again, or enable it in the Kanade settings."
+}
 if (@($state.catalog).Count -ne 1 -or $state.catalog[0].id -ne 'tsumugi-s-f16') {
     throw 'The installed engine did not report the fixed Tsumugi model.'
 }

@@ -8,7 +8,7 @@
           LicenseUrl="https://github.com/owayo/kanade-ime/blob/main/LICENSE"
           ThemeFile="packaging/windows/InstallerTheme.xml"
           LocalizationFile="packaging/windows/Installer.ja-jp.wxl"
-          LaunchTarget="[SystemFolder]WindowsPowerShell\v1.0\powershell.exe"
+          LaunchTarget="[System64Folder]WindowsPowerShell\v1.0\powershell.exe"
           LaunchArguments="-NoLogo -NoProfile -STA -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File &quot;[ProgramFiles64Folder]Kanade\setup-user.ps1&quot; -UseModel [UseTsumugi] -AcceptedTerms [ModelTermsDigest]"
           SuppressOptionsUI="yes" ShowVersion="yes" />
     </BootstrapperApplication>

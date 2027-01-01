@@ -14,7 +14,7 @@
 | 0010 | [文書の反映を確認したら全文探索と採点を続けて進める](0010-ack-sentence-search.md) | 採用 |
 | 0011 | [全文探索用の Mozc を休止時に解放する](0011-probe-lifetime.md) | 採用 |
 | 0012 | [PKG の導入を署名に使っていない Mac で検証する](0012-pkg-install-runner.md) | 採用 |
-| 0013 | [Windows の更新時に実行中のエンジンが使うファイルを照合する](0013-windows-engine-image.md) | 採用 |
+| 0013 | [Windows の更新時に実行中のエンジンが使うファイルを照合する](0013-windows-engine-image.md) | 照合の方法を [0043](0043-windows-setup-commands.md) で変更 |
 | 0014 | [導入時の初回接続を両 OS で最大90秒待つ](0014-engine-startup.md) | 採用 |
 | 0015 | [macOS の更新はエンジンの応答を確認するまで復元可能にする](0015-macos-update.md) | 採用 |
 | 0016 | [プロジェクト辞書の自動反映と管理操作を CLI から使えるようにする](0016-project-cli.md) | 採用 |
@@ -44,3 +44,4 @@
 | 0040 | [診断ログを書けないときの置き場を決める](0040-log-places.md) | 採用 |
 | 0041 | [macOS で接続できなくなったエンジンを終了させる](0041-unix-listener.md) | 採用 |
 | 0042 | [設定とユーザー辞書の変更を、ほかの入力欄を待たずに反映する](0042-no-wait-for-other-input.md) | 採用 |
+| 0043 | [Windows の利用者ごとの準備をエンジンの実行ファイルで行う](0043-windows-setup-commands.md) | 採用 |

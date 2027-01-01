@@ -49,6 +49,20 @@ Changing the Windows default to Microsoft IME and returning to Input and convers
 
 End-to-end inference latency including native painting still needs measurements on both desktop platforms.
 
+## Windows setup scripts
+
+This section describes the current engine, unlike the results around it. It covers [#331](https://github.com/owayo/kanade-ime/issues/331), [#332](https://github.com/owayo/kanade-ime/issues/332) and [#333](https://github.com/owayo/kanade-ime/issues/333). The checks ran on Windows 11 x64 with ANSI code page 932, on copies and stand-ins in temporary folders.
+
+| Check | Result |
+| --- | --- |
+| Update from v26.12.109 | Isolated copies of its supervisor, engine and conversion worker ran while their files were moved aside, as Windows Installer does, and the new engine took their place. `setup-user.ps1` ended all three and started the new engine, from the 32-bit and from the 64-bit Windows PowerShell. |
+| Launcher | From both shells a current supervisor stays, a previous one is replaced whatever the build time of the new file, and one in another folder is left alone. `TEMP` had letters that no ANSI code page has together. The launcher of v26.12.109 failed from the 32-bit shell, and with that `TEMP` from the 64-bit one too. |
+| Finish button and `install.bat` | Stand-ins failed the stages one by one and in pairs. Every stage still ran once, and the message box or the console named the ones that had failed. Without a failure the finish button opened the settings and showed no message. The boxes were read on a desktop that is never shown. |
+| Waiting for the engine | `enable-tsumugi.ps1` enabled the model once when the engine answered after 5 and after 50 seconds. When it took 95 seconds the script stopped after 90, said that the engine did not answer and enabled nothing. |
+| Shell of the finish button | A bundle built with the same Burn version, 4.0.6, and laid out without installing anything reported `System64Folder` as `C:\WINDOWS\system32\` and `SystemFolder` as `C:\WINDOWS\SysWOW64\`. |
+
+Not verified: the finish button of a real setup, an uninstallation followed by an installation in the same session, whether the message stays in front of the settings window on a real desktop, and a user folder with Japanese letters on a Windows with an English locale. `--enable-profile` was only checked as far as finding the Windows function, because it changes the input methods of the user. The installer rehearsal in CI runs it on a disposable machine.
+
 ## Measured locally
 
 Every result in this section comes from a release that converted with Mozc, or from a development build of one.

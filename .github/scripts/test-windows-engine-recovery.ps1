@@ -1,85 +1,139 @@
-# Exercise the setup launcher with a disposable image in this test's own
-# directory. The supervisor itself is tested with the real engine by
-# `cargo test -p kanade-engine --test windows_supervisor`.
+# Exercise the setup launcher with disposable copies of a built engine, from
+# both Windows PowerShells: setup starts the 64-bit one, and install.bat the one
+# of its parent. The engines have an endpoint and a data directory of their own.
+# More of how a previous image is told apart is tested by `cargo test -p
+# kanade-engine --test windows_setup`, the supervisor by `windows_supervisor`.
+#
+# The copies have a file name of their own. The engine looks only at processes
+# with its own file name, so a defect in what it compares cannot end the engine
+# of whoever runs this.
+param([string]$Engine = (Join-Path $PSScriptRoot '../../target/debug/kanade-engine.exe'))
 $ErrorActionPreference = 'Stop'
+$Engine = (Resolve-Path -LiteralPath $Engine).Path
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('kanade-recovery-' + [Guid]::NewGuid().ToString('N'))
-$launcher = Join-Path $scratch 'start-engine.ps1'
-$image = Join-Path $scratch 'kanade-engine.exe'
-$cs = Join-Path $scratch 'Fixture.cs'
-$shell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
-function Get-Fixture {
-    @(Get-CimInstance Win32_Process -Filter "Name='kanade-engine.exe'" | Where-Object { $_.ExecutablePath -eq $image })
+$file = "engine-of-recovery-$PID.exe"
+# A 32-bit host is given the 32-bit programs under the name of System32.
+$system = if ([Environment]::Is64BitProcess) { 'System32' } else { 'Sysnative' }
+# No ANSI code page has all of these letters. Windows PowerShell compiles no C#
+# when TEMP is in such a folder, as it is under some user names.
+$temp = Join-Path $scratch "Zo$([char]0xEB) $([char]0xD55C)$([char]0xAE00) $([char]0x304B)"
+$variables = 'TEMP', 'TMP', 'KANADE_INSTANCE', 'KANADE_DATA_DIR', 'KANADE_RUST_DICTIONARY'
+$saved = @{}
+foreach ($name in $variables) { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
+
+function Get-Supervisor([string]$Image) {
+    # Its engine finds no dictionary, ends and is started again all the time.
+    @(Get-CimInstance Win32_Process -Filter "Name='$file'" | Where-Object {
+        $_.ExecutablePath -eq $Image -and $_.CommandLine -match '--supervise\s*$'
+    })
 }
-function Invoke-Launcher {
-    $run = Start-Process -FilePath $shell -WindowStyle Hidden -PassThru -ArgumentList (
-        '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "{0}"' -f $launcher
+function Wait-Supervisor([string]$Image) {
+    # A second supervisor of one endpoint is there for a moment, and exits.
+    $deadline = [DateTime]::UtcNow.AddSeconds(60)
+    do {
+        $found = @(Get-Supervisor $Image)
+        if ($found.Count -eq 1) { return $found[0].ProcessId }
+        Start-Sleep -Milliseconds 100
+    } until ([DateTime]::UtcNow -gt $deadline)
+    throw "Expected one supervisor of $Image, found $($found.Count)."
+}
+function Invoke-Launcher([string]$Shell, [string]$Folder) {
+    $run = Start-Process -FilePath $Shell -WindowStyle Hidden -PassThru -ArgumentList (
+        '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "{0}" -Engine "{1}"' -f (Join-Path $Folder 'start-engine.ps1'), (Join-Path $Folder $file)
     )
     # Not -Wait: that also waits for the supervisor the launcher leaves running.
-    if (-not $run.WaitForExit(30000)) {
+    if (-not $run.WaitForExit(200000)) {
         $run.Kill()
         throw 'The launcher did not return.'
     }
     if ($run.ExitCode -ne 0) { throw "The launcher failed ($($run.ExitCode))." }
 }
-function Wait-Fixture([int]$Count) {
-    $deadline = [DateTime]::UtcNow.AddSeconds(15)
-    do {
-        # A single CIM instance has no Count in Windows PowerShell 5.1.
-        $found = @(Get-Fixture)
-        if ($found.Count -eq $Count) { return $found }
+function Invoke-Patiently([scriptblock]$Action) {
+    # A scanner can hold a program for a moment after it was written.
+    $deadline = [DateTime]::UtcNow.AddSeconds(20)
+    while ($true) {
+        try { return & $Action } catch { if ([DateTime]::UtcNow -gt $deadline) { throw } }
         Start-Sleep -Milliseconds 100
-    } until ([DateTime]::UtcNow -gt $deadline)
-    throw "Expected $Count processes of the fixture, found $($found.Count)."
-}
-New-Item -ItemType Directory -Path $scratch | Out-Null
-try {
-    Copy-Item (Join-Path $PSScriptRoot '../../packaging/windows/start-engine.ps1') $launcher
-    # Without an image there is nothing to start, and that is not an error.
-    Invoke-Launcher
-    if (@(Get-Fixture).Count) { throw 'Something was started without an image.' }
-
-    # Compile the fixture with Windows PowerShell's .NET Framework compiler.
-    Set-Content -LiteralPath $cs -Value 'class Fixture { static void Main() { System.Threading.Thread.Sleep(-1); } }'
-    $compiler = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
-    if (-not (Test-Path $compiler)) {
-        $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
     }
-    & $compiler /nologo /target:winexe "/out:$image" $cs
-    if ($LASTEXITCODE) { throw 'Could not compile the recovery fixture.' }
+}
+function New-Installation([string]$Folder) {
+    New-Item -ItemType Directory -Path $Folder | Out-Null
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../../packaging/windows/start-engine.ps1') -Destination $Folder
+}
+function Update-Image([string]$Image, [string]$Moved, [int]$Minutes) {
+    # Windows Installer moves a file in use and puts the new one in its place.
+    # A supervisor that finds no file there stops by itself, so be quick.
+    $new = Join-Path $rollback "$Moved.new"
+    Copy-Item -LiteralPath $Engine -Destination $new
+    Invoke-Patiently { (Get-Item -LiteralPath $new).LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes($Minutes) }
+    Invoke-Patiently { Move-Item -LiteralPath $Image -Destination (Join-Path $rollback $Moved) }
+    Invoke-Patiently { Move-Item -LiteralPath $new -Destination $Image }
+}
+function Test-Launcher([string]$Name, [string]$Shell) {
+    $folder = Join-Path $scratch "$Name\Kanade"
+    $image = Join-Path $folder $file
+    New-Installation $folder
+    $env:KANADE_INSTANCE = "recovery-$PID-$Name"
 
-    # The launcher starts the engine's own supervisor, not a script.
-    Invoke-Launcher
-    $first = Wait-Fixture 1
-    if ($first[0].CommandLine -notmatch '--supervise\s*$') { throw 'The engine was not started as its supervisor.' }
+    # Without an image there is nothing to start, and that is not an error.
+    Invoke-Launcher $Shell $folder
+    if (@(Get-Supervisor $image).Count) { throw 'Something was started without an image.' }
 
-    # A current engine is left alone. Another supervisor is offered; the real
-    # one exits by itself when it finds the first.
-    Invoke-Launcher
-    $both = Wait-Fixture 2
-    if ($first[0].ProcessId -notin $both.ProcessId) { throw 'A current engine was stopped.' }
+    Copy-Item -LiteralPath $Engine -Destination $image
+    Invoke-Launcher $Shell $folder
+    $current = Wait-Supervisor $image
+    # A current engine is left alone.
+    Invoke-Launcher $Shell $folder
+    if ((Wait-Supervisor $image) -ne $current) { throw 'A current engine was stopped.' }
 
-    # MSI can install a build made before the user signed in. Replace the
-    # file while the previous image remains mapped, in both timestamp orders.
-    $previous = $both
+    # Setup can install a build made before the user signed in, or one that
+    # seems to be made later. Replace the image in both timestamp orders.
     foreach ($minutes in -60, 5) {
-        $oldName = "previous-$minutes.exe"
-        Rename-Item -LiteralPath $image -NewName $oldName
-        Copy-Item -LiteralPath (Join-Path $scratch $oldName) -Destination $image
-        (Get-Item -LiteralPath $image).LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes($minutes)
-        Invoke-Launcher
-        $next = Wait-Fixture 1
-        if ($next[0].ProcessId -in $previous.ProcessId) { throw 'An engine of the previous image kept running.' }
-        if ($next[0].CommandLine -notmatch '--supervise\s*$') { throw 'The updated engine was not started as its supervisor.' }
-        $previous = $next
+        $previous = $current
+        Update-Image $image "$Name$minutes.rbf" $minutes
+        if ((Wait-Supervisor $image) -ne $previous) { throw 'The previous supervisor did not wait for the launcher.' }
+        Invoke-Launcher $Shell $folder
+        $current = Wait-Supervisor $image
+        if ($current -eq $previous) { throw 'An engine of the previous image kept running.' }
     }
     # Even a future build timestamp must not force a second restart.
-    Invoke-Launcher
-    $current = Wait-Fixture 2
-    if ($previous[0].ProcessId -notin $current.ProcessId) { throw 'The updated engine was stopped on relaunch.' }
-    Write-Output 'Kept the current supervisor and replaced previous images regardless of build time.'
+    Invoke-Launcher $Shell $folder
+    if ((Wait-Supervisor $image) -ne $current) { throw 'The updated engine was stopped on relaunch.' }
+    Write-Output "${Name}: kept the current supervisor and replaced previous images regardless of build time."
+}
+
+$rollback = Join-Path $scratch 'Config.Msi'
+New-Item -ItemType Directory -Path $scratch, $temp, $rollback | Out-Null
+try {
+    $env:TEMP = $env:TMP = $temp
+    $env:KANADE_DATA_DIR = Join-Path $scratch 'data'
+    $env:KANADE_RUST_DICTIONARY = Join-Path $scratch 'no-such-dictionary.knd'
+    # Another installation with a previous image is none of the launcher's business.
+    $other = Join-Path $scratch 'other\Kanade'
+    $otherImage = Join-Path $other $file
+    New-Installation $other
+    Copy-Item -LiteralPath $Engine -Destination $otherImage
+    $env:KANADE_INSTANCE = "recovery-$PID-other"
+    Start-Process -FilePath $otherImage -ArgumentList '--supervise'
+    $elsewhere = Wait-Supervisor $otherImage
+    Update-Image $otherImage 'other.rbf' 0
+
+    Test-Launcher '64-bit' (Join-Path $env:SystemRoot "$system\WindowsPowerShell\v1.0\powershell.exe")
+    Test-Launcher '32-bit' (Join-Path $env:SystemRoot 'SysWOW64\WindowsPowerShell\v1.0\powershell.exe')
+    if ((Wait-Supervisor $otherImage) -ne $elsewhere) { throw 'An engine of another installation was stopped.' }
 } finally {
-    foreach ($process in Get-Fixture) { Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue }
-    $deadline = [DateTime]::UtcNow.AddSeconds(10)
-    while (@(Get-Fixture).Count -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
-    Remove-Item -LiteralPath $scratch -Recurse -Force
+    foreach ($name in $variables) {
+        if ($null -eq $saved[$name]) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }
+        else { Set-Item -LiteralPath "Env:$name" -Value $saved[$name] }
+    }
+    $deadline = [DateTime]::UtcNow.AddSeconds(20)
+    do {
+        # The supervisors first, or they would start their engines again.
+        Get-CimInstance Win32_Process -Filter "Name='$file'" |
+            Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith("$scratch\") } |
+            Sort-Object { $_.CommandLine -notmatch '--supervise' } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        Start-Sleep -Milliseconds 100
+        Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
+    } while ((Test-Path -LiteralPath $scratch) -and [DateTime]::UtcNow -lt $deadline)
 }
