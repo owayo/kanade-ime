@@ -57,7 +57,7 @@ pub(super) struct Administration {
     dictionary: OnceStarted<dictionary::Service>,
     dictionary_pages: kanade_session::dictionary::PageCache,
     /// Whether the registered words in use are those of the file.
-    words: dictionary::Loaded,
+    words: dictionary::Words,
     /// Why they are not, as far as that was recorded. Held while the file is
     /// read again. Without meaning once `words` is set.
     words_unread: Mutex<Option<Unread>>,
@@ -185,7 +185,7 @@ impl Administration {
             cleanups: Arc::default(),
             dictionary: OnceStarted::new(),
             dictionary_pages: Default::default(),
-            words: dictionary::Loaded::new(true),
+            words: dictionary::Words::new(true, false),
             words_unread: Mutex::default(),
             llm,
             patience: Duration::from_secs(5),
@@ -195,13 +195,13 @@ impl Administration {
         }
     }
     /// Tells why the files could not be read that `new` was given nothing
-    /// for. Without this their contents are taken to be at fault, and the
-    /// registered words to be in use.
+    /// for. Without this their contents are taken to be at fault. Tells as well
+    /// whether registered words are stored and in use, or why they are not.
     pub(super) fn note_unread(
         &mut self,
         settings: Option<Unread>,
         learning: Option<Unread>,
-        words: Option<Unread>,
+        words: Result<bool, Unread>,
     ) {
         if let (Some(unread), Ok(current)) = (settings, self.settings.get_mut()) {
             current.unreadable = Some(unread);
@@ -209,8 +209,11 @@ impl Administration {
         if let (Some(unread), Ok(current)) = (learning, self.learning_unread.get_mut()) {
             *current = unread;
         }
-        if let (Some(unread), Ok(recorded)) = (words, self.words_unread.get_mut()) {
-            self.words = dictionary::Loaded::new(false);
+        self.words = match words {
+            Ok(stored) => dictionary::Words::new(true, stored),
+            Err(_) => dictionary::Words::new(false, true),
+        };
+        if let (Err(unread), Ok(recorded)) = (words, self.words_unread.get_mut()) {
             // The start did not wait for a file in use. `read_words_soon` does,
             // and records it if that takes too long.
             if unread.reason != Reason::InUse {
@@ -478,8 +481,15 @@ impl Administration {
                 })
             })?,
             Action::ListMozcDictionary => {
-                let page = self.dictionary_pages.read(&self.data.join("mozc"), request.offset)
-                    .map_err(|_| io::ErrorKind::InvalidData)?;
+                use kanade_session::dictionary::EMPTY_REVISION;
+                let read = || self.dictionary_pages.read(&self.data.join("mozc"), request.offset);
+                let held = |page: &Result<kanade_session::dictionary::Page, _>| {
+                    page.as_ref().map_or(true, |page| page.revision != EMPTY_REVISION)
+                };
+                let page = self.words.noting(read, held).map_err(|_| io::ErrorKind::InvalidData)?;
+                if self.words.to_come(&page.revision) {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
                 // Whoever repaired the file looks here, and the words that
                 // can be listed are to be offered as well.
                 self.read_words_again(tx, true);
@@ -702,7 +712,7 @@ impl Administration {
             .settings
             .lock()
             .is_ok_and(|current| current.unreadable.is_some_and(Unread::may_pass));
-        let words = !self.words.get()
+        let words = !self.words.loaded()
             && self
                 .words_unread
                 .lock()
@@ -728,9 +738,9 @@ impl Administration {
         let Ok(mut recorded) = self.words_unread.lock() else {
             return;
         };
-        if !self.words.get() && recorded.is_none() {
+        if !self.words.loaded() && recorded.is_none() {
             let until = Instant::now() + BUSY_FILES;
-            let read = once_free(until, |_| dictionary::read_again(&self.data));
+            let read = || once_free(until, |_| dictionary::read_again(&self.data));
             self.use_words(read, &mut recorded, tx);
         }
     }
@@ -742,16 +752,20 @@ impl Administration {
         let Ok(mut recorded) = self.words_unread.try_lock() else {
             return;
         };
-        if !self.words.get() && (asked || recorded.is_none_or(Unread::may_pass)) {
-            self.use_words(dictionary::read_again(&self.data), &mut recorded, tx);
+        if !self.words.loaded() && (asked || recorded.is_none_or(Unread::may_pass)) {
+            self.use_words(|| dictionary::read_again(&self.data), &mut recorded, tx);
         }
     }
     fn use_words(
         &self,
-        read: Result<kanade_session::dictionary::PersonalDictionary, Unread>,
+        read: impl FnOnce() -> Result<kanade_session::dictionary::PersonalDictionary, Unread>,
         recorded: &mut Option<Unread>,
         tx: &SyncSender<Work>,
     ) {
+        let read = self.words.noting(
+            read,
+            |read| !matches!(read, Err(found) if found.reason == Reason::NotFound),
+        );
         match (read, recorded) {
             (Ok(words), _) => self.words.hand_over(words, tx, self.patience),
             (Err(found), Some(known)) => known.change(found),

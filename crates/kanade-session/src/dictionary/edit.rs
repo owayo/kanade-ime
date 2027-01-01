@@ -63,6 +63,8 @@ impl Edit {
 pub struct Prepared {
     personal: PersonalDictionary,
     target: PathBuf,
+    /// The revision that the edit was made from, or `None` without a file.
+    base: Option<String>,
     staged: PathBuf,
     revision: String,
     published: bool,
@@ -77,10 +79,10 @@ impl Drop for WriterLock {
     }
 }
 impl Prepared {
-    /// Exchange indexes after the rename. Drop the old one on the management thread.
-    pub fn exchange(&mut self, live: &mut PersonalDictionary) {
+    /// The index of the saved words, to be used after the rename.
+    pub fn take_index(&mut self) -> PersonalDictionary {
         assert!(self.published);
-        std::mem::swap(&mut self.personal, live);
+        std::mem::take(&mut self.personal)
     }
 
     pub fn revision(&self) -> &str {
@@ -89,10 +91,25 @@ impl Prepared {
     pub fn published(&self) -> bool {
         self.published
     }
-    /// Only call after the engine admits publication. This performs one atomic rename;
-    /// parsing, validation, hashing and file synchronization have already completed.
+    /// Replaces the file in one atomic rename. Everything else that can fail has
+    /// already been done.
+    ///
+    /// The writer lock keeps out other edits of Kanade, and no other program.
+    /// One that restores the file can have put it back meanwhile, or can have
+    /// another one in its place. Such a file is not written over: `Conflict`.
+    /// Reading it again keeps the time short in which that goes unnoticed.
     pub fn publish(&mut self) -> Result<(), Error> {
         if !self.published {
+            let profile = self.target.parent().ok_or(Error::Invalid)?;
+            let now = match read_file(profile) {
+                Ok(bytes) => bytes.as_deref().map(revision),
+                // Whatever this is, it is not what was read.
+                Err(Error::Invalid) => return Err(Error::Conflict),
+                Err(error) => return Err(error),
+            };
+            if now != self.base {
+                return Err(Error::Conflict);
+            }
             std::fs::rename(&self.staged, &self.target)?;
             self.published = true;
         }
@@ -114,6 +131,15 @@ impl Drop for Prepared {
 }
 
 pub fn prepare(profile: &Path, edit: Edit) -> Result<Prepared, Error> {
+    prepare_if(profile, edit, |_| true)
+}
+/// The same, unless `usable` refuses what is stored now, of which it gets the
+/// revision. Nothing was written then.
+pub fn prepare_if(
+    profile: &Path,
+    edit: Edit,
+    usable: impl FnOnce(&str) -> bool,
+) -> Result<Prepared, Error> {
     std::fs::create_dir_all(profile)?;
     #[cfg(unix)]
     {
@@ -127,8 +153,15 @@ pub fn prepare(profile: &Path, edit: Edit) -> Result<Prepared, Error> {
         Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
     }
     let lock = WriterLock(lock);
-    let (bytes, mut storage) = load(profile)?;
-    if edit.revision() != revision(&bytes) {
+    let stored = read_file(profile)?;
+    let found = stored.is_some();
+    let bytes = stored.unwrap_or_default();
+    let now = revision(&bytes);
+    if !usable(&now) {
+        return Err(io::Error::from(io::ErrorKind::NotFound).into());
+    }
+    let mut storage = decode(&bytes)?;
+    if edit.revision() != now {
         return Err(Error::Conflict);
     }
     // prost cannot preserve unknown fields. Never silently discard an extension or
@@ -168,6 +201,7 @@ pub fn prepare(profile: &Path, edit: Edit) -> Result<Prepared, Error> {
     let prepared = Prepared {
         personal: PersonalDictionary::index(storage),
         target: profile.join("user_dictionary.db"),
+        base: found.then_some(now),
         staged,
         revision: revision(&bytes),
         published: false,
@@ -591,6 +625,63 @@ mod tests {
         let repeated = commit(profile.path(), upsert(after.revision.clone()));
         assert_eq!(repeated.total, 1);
         assert_eq!(repeated.revision, after.revision);
+    }
+    #[test]
+    fn an_edit_never_takes_the_place_of_a_file_that_came_after_it_was_prepared() {
+        let folder = tempfile::tempdir().unwrap();
+        let profile = folder.path();
+        let path = profile.join("user_dictionary.db");
+        let aside = profile.join("aside");
+        let page = commit(profile, upsert(read(profile, 0).unwrap().revision));
+        let original = std::fs::read(&path).unwrap();
+        let refused = |mut pending: Prepared| {
+            let now = std::fs::read(&path).ok();
+            assert!(matches!(pending.publish(), Err(Error::Conflict)));
+            assert!(!pending.published());
+            let staged = pending.staged.clone();
+            assert!(staged.exists());
+            drop(pending);
+            assert!(!staged.exists());
+            assert_eq!(std::fs::read(&path).ok(), now);
+        };
+        // Whoever replaces the file has taken it away, and brings it back.
+        std::fs::rename(&path, &aside).unwrap();
+        let pending = prepare(profile, upsert(EMPTY_REVISION.into())).unwrap();
+        std::fs::rename(&aside, &path).unwrap();
+        refused(pending);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        // Another file is in its place, or none yet.
+        let other = word(&page, Some(0), "かなで", "other");
+        let pending = prepare(profile, other.clone()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        refused(pending);
+        std::fs::write(&path, &original).unwrap();
+        let pending = prepare(profile, other.clone()).unwrap();
+        let (_, mut storage) = load(profile).unwrap();
+        // As long as the one before, and as old.
+        let kept = std::fs::metadata(&path).unwrap().modified().unwrap();
+        storage.dictionaries[0].entries[0].value = Some("KanadeFixturE".into());
+        let replacement = storage.encode_to_vec();
+        assert_eq!(replacement.len(), original.len());
+        std::fs::write(&path, replacement).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(kept).unwrap();
+        refused(pending);
+        // What is there is no dictionary at all.
+        std::fs::write(&path, &original).unwrap();
+        let pending = prepare(profile, other.clone()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        refused(pending);
+        std::fs::remove_dir(&path).unwrap();
+        // A file that stays as it was is replaced, whatever else is done in
+        // its folder.
+        std::fs::write(&path, &original).unwrap();
+        let mut pending = prepare(profile, other).unwrap();
+        std::fs::write(&aside, "").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        pending.publish().unwrap();
+        assert_eq!(read(profile, 0).unwrap().entries[0].comment, "other");
     }
     /// The attribute can come with a copy of the profile. Nothing is written to
     /// the lock, so it neither stops an edit nor lets a second one in.

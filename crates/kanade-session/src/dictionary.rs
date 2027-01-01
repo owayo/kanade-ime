@@ -13,8 +13,11 @@ use std::{
 
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 const PAGE_SIZE: usize = 50;
+/// The revision of a dictionary that holds nothing. Where there is no file it
+/// has this one as well.
+pub const EMPTY_REVISION: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 mod edit;
-pub use edit::{Edit, NewEntry, Prepared, prepare};
+pub use edit::{Edit, NewEntry, Prepared, prepare, prepare_if};
 
 /// Explicit registrations are separate from learned history and never reach private sessions.
 #[derive(Default)]
@@ -28,8 +31,11 @@ struct Registered {
 }
 
 impl PersonalDictionary {
-    pub fn open(profile: &Path) -> Result<Self, Error> {
-        load(profile).map(|(_, storage)| Self::index(storage))
+    /// Reads the registered words. `None` where nothing is stored: there is no
+    /// file, or an empty one.
+    pub fn open(profile: &Path) -> Result<Option<Self>, Error> {
+        let (bytes, storage) = load(profile)?;
+        Ok((!bytes.is_empty()).then(|| Self::index(storage)))
     }
 
     fn index(storage: pb::UserDictionaryStorage) -> Self {
@@ -120,7 +126,8 @@ pub struct Page {
     pub offset: u32,
     pub total: u32,
 }
-fn read_bytes(profile: &Path) -> Result<Vec<u8>, Error> {
+/// The contents of the file, or `None` if there is none.
+fn read_file(profile: &Path) -> Result<Option<Vec<u8>>, Error> {
     let path = profile.join("user_dictionary.db");
     let mut bytes = vec![];
     match std::fs::symlink_metadata(&path) {
@@ -135,18 +142,24 @@ fn read_bytes(profile: &Path) -> Result<Vec<u8>, Error> {
             if bytes.len() as u64 > MAX_BYTES {
                 return Err(Error::Invalid);
             }
+            Ok(Some(bytes))
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
     }
-    Ok(bytes)
+}
+fn read_bytes(profile: &Path) -> Result<Vec<u8>, Error> {
+    read_file(profile).map(Option::unwrap_or_default)
+}
+/// The revision of what is stored, whether or not it can be used.
+pub fn stored_revision(profile: &Path) -> Result<String, Error> {
+    read_bytes(profile).map(|bytes| revision(&bytes))
 }
 fn decode(bytes: &[u8]) -> Result<pb::UserDictionaryStorage, Error> {
     let storage = pb::UserDictionaryStorage::decode(bytes).map_err(|_| Error::Invalid)?;
     validate_storage(&storage)?;
     Ok(storage)
 }
-// Edits always read and validate the file under the writer lock.
 fn load(profile: &Path) -> Result<(Vec<u8>, pb::UserDictionaryStorage), Error> {
     let bytes = read_bytes(profile)?;
     let storage = decode(&bytes)?;
@@ -335,6 +348,7 @@ mod tests {
         let profile = tempfile::tempdir().unwrap();
         let empty = read(profile.path(), 0).unwrap();
         assert_eq!(empty.total, 0);
+        assert_eq!(empty.revision, EMPTY_REVISION);
 
         let storage = pb::UserDictionaryStorage {
             dictionaries: vec![dictionary("First", 1), dictionary("Second", 50)],

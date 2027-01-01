@@ -8,6 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Beside many other writers a synced write can outlast the wait of a request.
+const PATIENT: Duration = Duration::from_secs(60);
+
 struct Server {
     child: Child,
     temp: tempfile::TempDir,
@@ -194,6 +197,7 @@ impl Server {
         record_id: u64,
     ) -> io::Result<Management> {
         let mut input = Input::connect(&self.socket());
+        input.stream.begin(PATIENT);
         send(
             &mut input.stream,
             &Request {
@@ -385,10 +389,25 @@ fn check_project_access_revocation(operation: Value) {
         },
     )
     .unwrap();
+    // The word was on display. It reaches the document no more, and the
+    // connection goes on with what else there is to choose.
     let response: Response = receive(&mut input.stream).unwrap();
+    let Some(response::Body::Key(kept)) = response.body else {
+        panic!("expected a key reply");
+    };
+    assert!(kept.consumed && kept.commit.is_none());
+    let listed = &kept.candidates.as_ref().unwrap().items;
+    assert!(!listed.is_empty());
     assert!(
-        matches!(response.body, Some(response::Body::Failure(Failure {code})) if code == failure::Code::Stale as i32)
+        listed
+            .iter()
+            .all(|c| c.source != CandidateSource::Project as i32)
     );
+    input.revision = kept.revision.unwrap();
+    input.ack();
+    let committed = input.key("", SpecialKey::Enter, Privacy::Private);
+    input.ack();
+    assert_eq!(committed.commit.unwrap().value, listed[0].value);
     let mut fresh = Input::connect(&server.socket());
     for ch in "gakushuu".chars() {
         fresh.key(&ch.to_string(), SpecialKey::None, Privacy::Private);
@@ -770,7 +789,7 @@ fn temp() -> tempfile::TempDir {
 
 #[test]
 #[ignore = "requires the pinned dictionary; cargo xtask contract"]
-fn editing_waits_for_a_pause_in_typing_but_not_for_a_stopped_application() {
+fn editing_waits_neither_for_a_pause_in_typing_nor_for_a_stopped_application() {
     let server = Server::start(temp());
     let original = kanade_session::dictionary::read(&server.profile(), 0).unwrap();
     assert_eq!(
@@ -782,46 +801,24 @@ fn editing_waits_for_a_pause_in_typing_but_not_for_a_stopped_application() {
     let mut input = Input::connect(&server.socket());
     input.key("a", SpecialKey::None, Privacy::Private);
     input.ack();
-    let first = server.submit(fixture(&original.revision));
-    // Keys that follow each other closely: while the edit is made, which a busy
-    // disk can hold up for longer than the pause, and then for longer than it.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let mut waiting = 0;
-    while waiting < 12 {
-        assert!(Instant::now() < deadline, "{}", server.status(first));
-        std::thread::sleep(Duration::from_millis(200));
-        input.key("a", SpecialKey::None, Privacy::Private);
-        input.ack();
-        if server.status(first)["state"] == "waiting_for_idle" {
-            waiting += 1;
-        }
-    }
-    assert_eq!(server.status(first)["state"], "waiting_for_idle");
-    for _ in 0..2 {
-        server
-            .manage(manage::Action::CancelDictionaryJob, Value::Null, first, 0)
-            .unwrap();
-    }
-    assert_eq!(server.wait(first, "cancelled")["reason"], Value::Null);
-    assert_eq!(
-        kanade_session::dictionary::read(&server.profile(), 0).unwrap(),
-        original
-    );
     // The application stops here. Its composition stays on display, and it
     // never says what became of the last edit.
     let displayed = input.key("a", SpecialKey::None, Privacy::Private);
-    let second = server.submit(fixture(&original.revision));
-    assert!(
-        server
-            .manage(
-                manage::Action::EditMozcDictionary,
-                fixture(&original.revision),
-                0,
-                0
-            )
-            .is_err()
-    );
-    let ready = server.wait(second, "ready");
+    // Somebody types elsewhere, one key right after the other, until the edit
+    // is made.
+    let mut typing = Input::connect(&server.socket());
+    let mut type_on = || {
+        typing.key("a", SpecialKey::None, Privacy::Private);
+        typing.ack();
+    };
+    type_on();
+    let first = server.submit(fixture(&original.revision));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while server.status(first)["state"] != "ready" {
+        assert!(Instant::now() < deadline, "{}", server.status(first));
+        type_on();
+    }
+    let ready = server.wait(first, "ready");
     let saved = kanade_session::dictionary::read(&server.profile(), 0).unwrap();
     assert_eq!(saved.total, 1);
     assert_eq!(ready["saved_revision"], saved.revision);

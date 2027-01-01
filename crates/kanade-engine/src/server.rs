@@ -103,9 +103,9 @@ pub mod fault {
 
 enum Work {
     Date(Option<crate::dates::Calendar>),
-    Dictionary(Box<dictionary::Command>),
-    /// Registered words that could not be read when the engine started.
-    Words(Box<dictionary::Late>),
+    /// Registered words that were edited, or that could not be read when the
+    /// engine started.
+    Words(Box<dictionary::Exchange>),
     Projects(Arc<kanade_indexer::Catalog>, SyncSender<()>),
     /// A learning store that could not be read when the engine started.
     Learning(LearningService),
@@ -642,7 +642,11 @@ fn serve_backend(
     backend.set_input(in_force.input())?;
     // Keep existing profiles in place. Registered words that cannot be read
     // must neither disable input nor hold it up.
-    let words = dictionary::read(data).map(|words| backend.personal = words);
+    let words = dictionary::read(data).map(|words| {
+        let stored = words.is_some();
+        backend.personal = words.unwrap_or_default();
+        stored
+    });
     record(Event::RustCoreStarted);
     // Model records are read and the worker is started on background threads.
     let llm = kanade_llm::Manager::open(
@@ -657,11 +661,7 @@ fn serve_backend(
         projects.clone(),
         llm.clone(),
     );
-    administration.note_unread(
-        settings.err(),
-        learning.as_ref().err().copied(),
-        words.err(),
-    );
+    administration.note_unread(settings.err(), learning.as_ref().err().copied(), words);
     let administration = Arc::new(administration);
     let mut engine = Engine::new(backend, learning.ok());
     engine.progress = progress;
@@ -853,7 +853,6 @@ fn turn(
     let input = engine.input;
     match work {
         Ok(Work::Date(date)) => engine.set_calendar(date),
-        Ok(Work::Dictionary(command)) => command.execute(engine),
         Ok(Work::Words(words)) => words.execute(engine),
         Ok(Work::Projects(projects, ack)) => {
             engine.set_projects(projects);
@@ -1721,7 +1720,7 @@ mod tests {
             populate(&folder);
             let settings = load_settings(data.path(), Instant::now());
             let learning = open_learning(data.path(), Instant::now()).unwrap();
-            let words = dictionary::read(data.path()).err();
+            let words = dictionary::read(data.path()).map(|words| words.is_some());
             let mut admin = admin::Administration::new(
                 data.path().to_owned(),
                 settings.clone().ok(),
@@ -1936,15 +1935,11 @@ mod tests {
         for words_first in [false, true] {
             let data = tempfile::tempdir().unwrap();
             register(data.path(), "相");
-            let read = dictionary::read(data.path()).unwrap();
-            let loaded = dictionary::Loaded::new(false);
+            let read = dictionary::read_again(data.path()).unwrap();
+            let words = dictionary::Words::new(false, true);
             let (tx, rx) = mpsc::sync_channel::<Work>(4);
             let mut engine = small_engine();
             let mut take = |work: Work| {
-                // Edits wait for a pause in the input. There was none.
-                engine.last_activity = Instant::now()
-                    .checked_sub(Duration::from_secs(5))
-                    .unwrap_or_else(Instant::now);
                 turn(
                     &mut engine,
                     Ok(work),
@@ -1955,17 +1950,17 @@ mod tests {
                 registered(&engine)
             };
             let service =
-                dictionary::Service::start(data.path().join("mozc"), tx.clone(), loaded.clone())
+                dictionary::Service::start(data.path().join("mozc"), tx.clone(), words.clone())
                     .unwrap();
             let edit = |service: &dictionary::Service| {
                 service.submit(word_edit(data.path(), "藍")).unwrap();
             };
             let hand_over = |read| {
-                let (loaded, tx) = (loaded.clone(), tx.clone());
-                std::thread::spawn(move || loaded.hand_over(read, &tx, Duration::from_secs(30)))
+                let (words, tx) = (words.clone(), tx.clone());
+                std::thread::spawn(move || words.hand_over(read, &tx, Duration::from_secs(30)))
             };
             let next = || rx.recv_timeout(Duration::from_secs(30)).unwrap();
-            let words = if words_first {
+            let used = if words_first {
                 let handing = hand_over(read);
                 assert_eq!(take(next()), ["相"]);
                 handing.join().unwrap();
@@ -1975,12 +1970,12 @@ mod tests {
                 edit(&service);
                 assert_eq!(take(next()), ["藍"]);
                 let handing = hand_over(read);
-                let words = take(next());
+                let used = take(next());
                 handing.join().unwrap();
-                words
+                used
             };
-            assert_eq!(words, ["藍"]);
-            assert!(loaded.get());
+            assert_eq!(used, ["藍"]);
+            assert!(words.loaded());
         }
     }
     /// An application that stopped with a composition on display, or before it
@@ -1989,7 +1984,7 @@ mod tests {
     fn registered_words_read_late_are_taken_beside_a_composition() {
         let data = tempfile::tempdir().unwrap();
         register(data.path(), "相");
-        let loaded = dictionary::Loaded::new(false);
+        let known = dictionary::Words::new(false, true);
         let mut driven = Driven::start(small_engine());
         let waiting = driven.send(Key {
             text: "a".into(),
@@ -1997,12 +1992,12 @@ mod tests {
         });
         assert!(driven.engine.composing());
         let (tx, rx) = mpsc::sync_channel::<Work>(1);
-        let words = dictionary::read(data.path()).unwrap();
+        let words = dictionary::read_again(data.path()).unwrap();
         std::thread::scope(|scope| {
-            scope.spawn(|| loaded.hand_over(words, &tx, Duration::from_secs(30)));
+            scope.spawn(|| known.hand_over(words, &tx, Duration::from_secs(30)));
             driven.turn(rx.recv().unwrap());
         });
-        assert!(loaded.get());
+        assert!(known.loaded());
         assert_eq!(registered(&driven.engine), ["相"]);
         // That composition goes on where it was.
         driven.acknowledge(&waiting);
@@ -2028,7 +2023,7 @@ mod tests {
         // Without a file none are registered, which is no failure. But one
         // that was there may be about to come back.
         std::fs::remove_file(&file).unwrap();
-        assert!(dictionary::read(&data).is_ok());
+        assert!(matches!(dictionary::read(&data), Ok(None)));
         let unread = dictionary::read_again(&data).err().unwrap();
         assert_eq!(unread.reason, Reason::NotFound);
         register(&data, "藍");
@@ -2037,6 +2032,116 @@ mod tests {
         let shown = rereading.ask(ListMozcDictionary);
         assert!(shown.json.contains("藍"));
         assert_eq!(rereading.handed().words, ["藍"]);
+    }
+    #[test]
+    fn registered_words_that_are_being_replaced_are_neither_listed_as_none_nor_edited() {
+        use manage::Action::{DictionaryJobStatus, EditMozcDictionary, ListMozcDictionary};
+        // The engine read the file when it started, found it in use, or could
+        // not use its contents, which somebody has repaired since.
+        for reason in [None, Some(Reason::InUse), Some(Reason::InvalidContents)] {
+            let data = tempfile::tempdir().unwrap();
+            register(data.path(), "相");
+            let file = dictionary::file(data.path());
+            let aside = data.path().join("aside");
+            let mut admin = admin::Administration::new(
+                data.path().to_owned(),
+                Some(config::Config::default()),
+                None,
+                Projects::new(data.path(), false),
+                kanade_llm::Manager::open(data.path().join("llm"), data.path().join("none"), false),
+            );
+            let unread = reason.map(|reason| Unread {
+                file: StoredFile::UserDictionary,
+                reason,
+            });
+            admin.note_unread(None, None, unread.map_or(Ok(true), Err));
+            let admin = Arc::new(admin);
+            let (tx, rx) = mpsc::sync_channel::<Work>(4);
+            let engine = std::thread::spawn(move || {
+                let mut engine = small_engine();
+                while let Ok(Work::Words(words)) = rx.recv() {
+                    words.execute(&mut engine);
+                }
+                registered(&engine)
+            });
+            let ask = |action: manage::Action, json: String| {
+                let request = Manage {
+                    action: action as i32,
+                    json,
+                    ..Default::default()
+                };
+                admin.handle(&request, &tx)
+            };
+            let listed = || Ok::<_, io::Error>(ask(ListMozcDictionary, String::new())?.json);
+            let edited = |edit: kanade_session::dictionary::Edit| -> serde_json::Value {
+                let edit = serde_json::to_string(&edit).unwrap();
+                let job = ask(EditMozcDictionary, edit).unwrap().json;
+                let job: serde_json::Value = serde_json::from_str(&job).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(20);
+                loop {
+                    let jobs = ask(DictionaryJobStatus, String::new()).unwrap().json;
+                    let jobs: Vec<serde_json::Value> = serde_json::from_str(&jobs).unwrap();
+                    let now = jobs
+                        .into_iter()
+                        .find(|known| known["id"] == job["id"])
+                        .unwrap();
+                    if ["ready", "failed"]
+                        .iter()
+                        .any(|state| now["state"] == *state)
+                    {
+                        return now;
+                    }
+                    assert!(Instant::now() < deadline, "{now}");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            // Another program has taken the file away, or has begun to write a
+            // new one. What is made from that is not to be written over it.
+            std::fs::rename(&file, &aside).unwrap();
+            for begun in [false, true] {
+                if begun {
+                    std::fs::write(&file, "").unwrap();
+                }
+                assert!(listed().is_err());
+                let refused = edited(word_edit(data.path(), "藍"));
+                assert_eq!(refused["state"], "failed");
+                assert_eq!(refused["reason"], "storage_unavailable");
+                assert_eq!(std::fs::read(&file).ok(), begun.then(Vec::new));
+            }
+            // It is back. Both go on with what it holds, but not from a list
+            // that was empty.
+            let stale = word_edit(data.path(), "藍");
+            std::fs::rename(&aside, &file).unwrap();
+            let refused = edited(stale);
+            assert_eq!(refused["reason"], "revision_conflict");
+            assert!(listed().unwrap().contains("相"));
+            let saved = edited(word_edit(data.path(), "藍"));
+            assert_eq!(saved["state"], "ready", "{saved}");
+            assert!(listed().unwrap().contains("藍"));
+            // Contents that cannot be used can be half of a new file. Whoever
+            // writes it may begin once more.
+            for contents in [&[0xff][..], &[]] {
+                std::fs::write(&file, contents).unwrap();
+                assert!(listed().is_err());
+            }
+            let refused = edited(word_edit(data.path(), "愛"));
+            assert_eq!(refused["reason"], "storage_unavailable");
+            register(data.path(), "愛");
+            assert!(listed().unwrap().contains("愛"));
+            // A dictionary that the user deletes to the last of it stays empty.
+            let page = kanade_session::dictionary::read(&data.path().join("mozc"), 0).unwrap();
+            let saved = edited(kanade_session::dictionary::Edit::DeleteDictionary {
+                revision: page.revision,
+                dictionary_index: 0,
+            });
+            assert_eq!(saved["state"], "ready", "{saved}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"");
+            assert!(listed().unwrap().contains(r#""total":0"#));
+            let saved = edited(word_edit(data.path(), "会い"));
+            assert_eq!(saved["state"], "ready", "{saved}");
+            drop((admin, tx));
+            assert_eq!(engine.join().unwrap(), ["会い"]);
+        }
     }
     #[test]
     fn settings_that_cannot_be_read_are_never_saved_and_read_again_on_request() {

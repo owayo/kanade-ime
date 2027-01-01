@@ -163,7 +163,7 @@ impl Settings {
                     }
                     Err(_) => {
                         this.dictionary.page = None;
-                        this.dictionary.message = "辞書を取得できませんでした。「一覧・処理状況を更新」で確認してください。".into();
+                        this.dictionary.message = "辞書を取得できませんでした。少し待ってから「一覧・処理状況を更新」を押してください。続くときは、サインインし直してください。".into();
                     }
                 }
                 cx.notify();

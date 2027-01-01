@@ -659,11 +659,11 @@ mod tests {
         };
         assert_eq!(convert(&mut backend, Privacy::Normal), "奏");
         update.publish().unwrap();
-        update.exchange(&mut backend.personal);
+        backend.personal = update.take_index();
         assert_eq!(convert(&mut backend, Privacy::Normal), registered);
         assert_eq!(convert(&mut backend, Privacy::Private), "奏");
         assert_eq!(convert(&mut backend, Privacy::Unknown), "奏");
-        backend.personal = PersonalDictionary::open(profile).unwrap();
+        backend.personal = PersonalDictionary::open(profile).unwrap().unwrap();
         assert_eq!(convert(&mut backend, Privacy::Normal), registered);
     }
 }

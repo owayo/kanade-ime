@@ -1,12 +1,15 @@
 //! Explicit management work; no vocabulary is kept in job diagnostics.
+//!
+//! The file is read, compared and replaced on threads that answer no key. The
+//! engine's thread only takes the finished index in exchange for the old one.
 use super::*;
-use kanade_session::dictionary::{self as storage, Edit, PersonalDictionary, Prepared};
+use kanade_session::dictionary::{self as storage, EMPTY_REVISION, Edit, PersonalDictionary};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::{
-        Mutex,
+        Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU8},
     },
 };
@@ -15,9 +18,9 @@ use std::{
 pub(super) fn file(data: &Path) -> PathBuf {
     data.join("mozc").join("user_dictionary.db")
 }
-/// Reads the registered words and builds their index. Where there is no file,
-/// none are registered.
-pub(super) fn read(data: &Path) -> Result<PersonalDictionary, Unread> {
+/// Reads the registered words and builds their index. `None` where nothing is
+/// stored: there is no file, or an empty one.
+pub(super) fn read(data: &Path) -> Result<Option<PersonalDictionary>, Unread> {
     PersonalDictionary::open(&data.join("mozc")).map_err(|error| Unread {
         file: StoredFile::UserDictionary,
         reason: match error {
@@ -27,34 +30,98 @@ pub(super) fn read(data: &Path) -> Result<PersonalDictionary, Unread> {
     })
 }
 
-/// The same for a file that was there when the engine started. That none is
-/// there now does not mean that no words are registered any more: whoever
+/// The same for a file that was there when the engine started. That nothing is
+/// stored now does not mean that no words are registered any more: whoever
 /// replaces the file may not have finished.
 pub(super) fn read_again(data: &Path) -> Result<PersonalDictionary, Unread> {
-    file(data)
-        .symlink_metadata()
-        .map_err(|error| Unread::of(StoredFile::UserDictionary, &error))?;
-    read(data)
+    read(data)?
+        .ok_or_else(|| Unread::of(StoredFile::UserDictionary, &io::ErrorKind::NotFound.into()))
 }
 
-/// Whether the registered words in use are those of the file. They are not
-/// after a start at which it could not be read, until it was read after all or
-/// an edit, which reads it as well, was published. Only the engine's thread
-/// turns this on, in the same turn as it changes the words. What was read
-/// before an edit can therefore never take the place of that edit.
+/// What the engine knows of the file of the registered words.
 #[derive(Clone)]
-pub(super) struct Loaded(Arc<AtomicBool>);
-impl Loaded {
-    pub(super) fn new(loaded: bool) -> Self {
-        Self(Arc::new(AtomicBool::new(loaded)))
+pub(super) struct Words(Arc<Known>);
+struct Known {
+    /// The words in use are those of the file. They are not after a start at
+    /// which it could not be read, until it was read after all or an edit,
+    /// which reads it as well, was published. Only the engine's thread turns
+    /// this on, in the same turn as it changes the words. What was read before
+    /// an edit can therefore never take the place of that edit.
+    loaded: AtomicBool,
+    file: Mutex<Noted>,
+}
+struct Noted {
+    /// Something was in the file, whether or not it could be used. It is being
+    /// replaced then if nothing is stored at some moment.
+    held: bool,
+    /// How many edits were saved.
+    edits: u64,
+}
+impl Words {
+    pub(super) fn new(loaded: bool, held: bool) -> Self {
+        Self(Arc::new(Known {
+            loaded: loaded.into(),
+            file: Mutex::new(Noted { held, edits: 0 }),
+        }))
     }
-    pub(super) fn get(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+    fn file(&self) -> MutexGuard<'_, Noted> {
+        self.0.file.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    fn set(&self) {
-        if !self.0.swap(true, Ordering::AcqRel) {
+    pub(super) fn loaded(&self) -> bool {
+        self.0.loaded.load(Ordering::Acquire)
+    }
+    fn set_loaded(&self) {
+        if !self.0.loaded.swap(true, Ordering::AcqRel) {
             record(Event::UserDictionaryRecovered);
         }
+    }
+    /// Reads the file, and notes if `held` finds that something was there. It
+    /// stays so until an edit leaves nothing, or the engine starts again. That
+    /// nothing is found later says only that the file is being replaced, also
+    /// after contents that cannot be used: those can be half of a new one.
+    pub(super) fn noting<T>(&self, read: impl FnOnce() -> T, held: impl FnOnce(&T) -> bool) -> T {
+        let edits = self.file().edits;
+        let result = read();
+        if held(&result) {
+            let mut file = self.file();
+            // This may have been read before an edit that was saved meanwhile.
+            // Nothing would be listed any more if that removed the last word.
+            if file.edits == edits {
+                file.held = true;
+            }
+        }
+        result
+    }
+    /// Notes what an edit finds in the file, by its revision, and returns
+    /// whether the edit can be made from that.
+    fn usable(&self, revision: &str) -> bool {
+        if revision != EMPTY_REVISION {
+            self.file().held = true;
+        }
+        !self.to_come(revision)
+    }
+    /// Looks at the file after an edit that was not saved. It may have found
+    /// something there only after it was made, or more than can be read.
+    fn look(&self, profile: &Path) {
+        let _ = self.noting(
+            || storage::stored_revision(profile),
+            |now| now.as_ref().map_or(true, |now| now != EMPTY_REVISION),
+        );
+    }
+    /// Notes what the file holds after an edit: nothing at all once its last
+    /// dictionary was deleted.
+    fn saved(&self, held: bool) {
+        let mut file = self.file();
+        file.held = held;
+        file.edits += 1;
+    }
+    /// Whether `revision` is that of no words at all only because the file is
+    /// being replaced at this moment. Another program takes the old one away
+    /// before the new one is there, or is complete. Nothing that is made from
+    /// this revision is to be saved: it would be written over the words that
+    /// are on their way.
+    pub(super) fn to_come(&self, revision: &str) -> bool {
+        revision == EMPTY_REVISION && self.file().held
     }
     /// Hands the engine words that were read after its start. It takes them
     /// unless words of the file are in use by now.
@@ -64,36 +131,52 @@ impl Loaded {
         engine: &SyncSender<Work>,
         patience: Duration,
     ) {
-        let (reply, done) = mpsc::sync_channel(1);
-        let late = Late {
-            words,
-            loaded: self.clone(),
-            reply,
-        };
-        if engine.send(Work::Words(Box::new(late))).is_ok() {
+        if let Some(done) = self.exchange(words, false, engine) {
             // The index that is not needed is dropped here, off the key path.
             let _ = done.recv_timeout(patience);
         }
     }
+    /// Puts an index into the engine's queue. The one that it does not use any
+    /// more comes back. `None` if there is no engine.
+    fn exchange(
+        &self,
+        words: PersonalDictionary,
+        edited: bool,
+        engine: &SyncSender<Work>,
+    ) -> Option<mpsc::Receiver<PersonalDictionary>> {
+        let (reply, done) = mpsc::sync_channel(1);
+        let exchange = Exchange {
+            words,
+            edited,
+            known: self.clone(),
+            reply,
+        };
+        let sent = engine.send(Work::Words(Box::new(exchange)));
+        sent.is_ok().then_some(done)
+    }
 }
-/// Registered words that were read after the start.
-pub(super) struct Late {
+/// The index of an edit, or of words that were read after the start.
+pub(super) struct Exchange {
     words: PersonalDictionary,
-    loaded: Loaded,
+    edited: bool,
+    known: Words,
     reply: SyncSender<PersonalDictionary>,
 }
-impl Late {
-    /// Like an edit these are taken beside a composition on display. They need
-    /// no pause in the input either: no file is renamed on this thread.
+impl Exchange {
+    /// Takes them beside a composition on display and an edit that awaits its
+    /// acknowledgement, whose application may have stopped. Every displayed
+    /// list holds its own copies of the words it offers, and nothing here
+    /// keeps a key waiting.
     pub(super) fn execute(self, engine: &mut Engine<RustBackend>) {
         let Self {
             mut words,
-            loaded,
+            edited,
+            known,
             reply,
         } = self;
-        if !loaded.get() {
+        if edited || !known.loaded() {
             std::mem::swap(&mut words, &mut engine.backend.personal);
-            loaded.set();
+            known.set_loaded();
         }
         let _ = reply.send(words);
     }
@@ -102,18 +185,12 @@ impl Late {
 const CANCELLABLE: u8 = 0;
 const PUBLISHING: u8 = 1;
 const CANCELLED: u8 = 2;
-const POLL: Duration = Duration::from_millis(250);
-/// The rename waits for this long without a key, so that it delays none.
-const PAUSE: Duration = Duration::from_secs(2);
-/// An edit that finds no such pause within this time is not saved.
-const PATIENCE: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum Stage {
     Queued,
     Preparing,
-    WaitingForIdle,
     Loading,
     Ready,
     Failed,
@@ -152,15 +229,7 @@ impl Service {
     pub(super) fn start(
         profile: PathBuf,
         engine: SyncSender<Work>,
-        loaded: Loaded,
-    ) -> io::Result<Self> {
-        Self::start_with(profile, engine, loaded, PATIENCE)
-    }
-    fn start_with(
-        profile: PathBuf,
-        engine: SyncSender<Work>,
-        loaded: Loaded,
-        patience: Duration,
+        words: Words,
     ) -> io::Result<Self> {
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -176,7 +245,7 @@ impl Service {
             .name("kanade-dictionary".into())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    run(job, &profile, &engine, &shared, &loaded, patience);
+                    run(job, &profile, &engine, &shared, &words);
                 }
             })?;
         Ok(Self { state, tx })
@@ -254,51 +323,6 @@ impl Service {
     }
 }
 
-pub(super) enum Admission {
-    Busy,
-    Cancelled,
-    Published,
-    SaveFailed,
-}
-type Publication = (Prepared, Admission);
-pub(super) struct Command {
-    prepared: Prepared,
-    permit: Arc<AtomicU8>,
-    loaded: Loaded,
-    reply: SyncSender<Publication>,
-}
-
-impl Command {
-    /// A composition on display and an edit that awaits its acknowledgement
-    /// are not waited for, since their application may have stopped. Every
-    /// displayed list holds its own copies of the words it offers.
-    pub(super) fn execute(self, engine: &mut Engine<RustBackend>) {
-        let Self {
-            mut prepared,
-            permit,
-            loaded,
-            reply,
-        } = self;
-        let admission = if permit.load(Ordering::Acquire) == CANCELLED {
-            Admission::Cancelled
-        } else if engine.last_activity.elapsed() < PAUSE {
-            Admission::Busy
-        } else if permit
-            .compare_exchange(CANCELLABLE, PUBLISHING, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            Admission::Cancelled
-        } else if prepared.publish().is_err() {
-            Admission::SaveFailed
-        } else {
-            prepared.exchange(&mut engine.backend.personal);
-            loaded.set();
-            Admission::Published
-        };
-        let _ = reply.send((prepared, admission));
-    }
-}
-
 fn update(
     state: &Mutex<State>,
     id: u64,
@@ -316,109 +340,63 @@ fn update(
         slot.status.reason = reason;
     }
 }
-fn run(
-    job: Job,
-    profile: &Path,
-    engine: &SyncSender<Work>,
-    state: &Mutex<State>,
-    loaded: &Loaded,
-    patience: Duration,
-) {
+fn run(job: Job, profile: &Path, engine: &SyncSender<Work>, state: &Mutex<State>, words: &Words) {
     let Job { id, edit, permit } = job;
     update(state, id, Stage::Preparing, None, None);
-    let mut prepared = match storage::prepare(profile, edit) {
+    let prepared = storage::prepare_if(profile, edit, |now| words.usable(now));
+    let failed = |error| match error {
+        storage::Error::Conflict => "revision_conflict",
+        storage::Error::Unsupported => "unsupported_storage",
+        storage::Error::Invalid => "invalid_edit",
+        storage::Error::Busy => "writer_busy",
+        storage::Error::Io(_) => "storage_unavailable",
+    };
+    let mut prepared = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
-            let reason = match error {
-                storage::Error::Conflict => "revision_conflict",
-                storage::Error::Unsupported => "unsupported_storage",
-                storage::Error::Invalid => "invalid_edit",
-                storage::Error::Busy => "writer_busy",
-                storage::Error::Io(_) => "storage_unavailable",
-            };
-            update(state, id, Stage::Failed, None, Some(reason));
+            words.look(profile);
+            update(state, id, Stage::Failed, None, Some(failed(error)));
             return;
         }
     };
-    update(state, id, Stage::WaitingForIdle, None, None);
-    let deadline = Instant::now() + patience;
-    loop {
-        if permit.load(Ordering::Acquire) == CANCELLED || Instant::now() > deadline {
-            // Prevent a queued publication from winning cancellation after timeout.
-            let requested = permit.swap(CANCELLED, Ordering::AcqRel) == CANCELLED;
-            drop(prepared);
-            let reason = (!requested).then_some("wait_expired");
-            update(state, id, Stage::Cancelled, None, reason);
-            return;
-        }
-        let (reply, done) = mpsc::sync_channel(1);
-        let work = Work::Dictionary(Box::new(Command {
-            prepared,
-            permit: permit.clone(),
-            loaded: loaded.clone(),
-            reply,
-        }));
-        match engine.try_send(work) {
-            Ok(()) => {}
-            Err(mpsc::TrySendError::Full(Work::Dictionary(command))) => {
-                let Command {
-                    prepared: returned, ..
-                } = *command;
-                prepared = returned;
-                std::thread::sleep(POLL);
-                continue;
-            }
-            Err(_) => {
-                update(state, id, Stage::Failed, None, Some("engine_unavailable"));
-                return;
-            }
-        }
-        let Ok((returned, admission)) = done.recv() else {
-            update(state, id, Stage::Failed, None, Some("engine_unavailable"));
-            return;
-        };
-        prepared = returned;
-        match admission {
-            Admission::Busy => std::thread::sleep(POLL),
-            Admission::Cancelled => {
-                drop(prepared);
-                update(state, id, Stage::Cancelled, None, None);
-                return;
-            }
-            Admission::SaveFailed => {
-                drop(prepared);
-                update(state, id, Stage::Failed, None, Some("save_failed"));
-                return;
-            }
-            Admission::Published => break,
-        }
+    // From here on it cannot be called off.
+    let allowed =
+        permit.compare_exchange(CANCELLABLE, PUBLISHING, Ordering::AcqRel, Ordering::Acquire);
+    if allowed.is_err() {
+        // The staged file and the lock are gone before the job has ended.
+        drop(prepared);
+        update(state, id, Stage::Cancelled, None, None);
+        return;
     }
+    if let Err(error) = prepared.publish() {
+        drop(prepared);
+        words.look(profile);
+        let reason = match error {
+            storage::Error::Conflict => failed(error),
+            _ => "save_failed",
+        };
+        update(state, id, Stage::Failed, None, Some(reason));
+        return;
+    }
+    words.saved(prepared.revision() != EMPTY_REVISION);
     let durable = prepared.sync_directory().is_ok();
-    update(
-        state,
-        id,
-        Stage::Loading,
-        Some(prepared.revision().to_owned()),
-        None,
-    );
-    // Keep the writer lock until the load completes. Cleanup happens on this thread.
+    let revision = Some(prepared.revision().to_owned());
+    update(state, id, Stage::Loading, revision, None);
+    // The next conversion offers the saved words. The writer lock is kept until
+    // then, and the old index is dropped here.
+    let index = prepared.take_index();
+    let exchanged = words
+        .exchange(index, true, engine)
+        .is_some_and(|done| done.recv().is_ok());
     drop(prepared);
-    let reason = if !durable {
-        Some("directory_sync_failed")
+    let (stage, reason) = if !exchanged {
+        (Stage::Failed, Some("engine_unavailable"))
+    } else if !durable {
+        (Stage::Failed, Some("directory_sync_failed"))
     } else {
-        None
+        (Stage::Ready, None)
     };
-    update(
-        state,
-        id,
-        if reason.is_none() {
-            Stage::Ready
-        } else {
-            Stage::Failed
-        },
-        None,
-        reason,
-    );
+    update(state, id, stage, None, reason);
 }
 
 #[cfg(test)]
@@ -435,14 +413,13 @@ mod tests {
         profile: tempfile::TempDir,
     }
     impl Fixture {
-        fn new(patience: Duration) -> Self {
+        fn new() -> Self {
             let words = "かなで\t0\t0\t1\t奏\nかなで\t0\t0\t2\t奏で\n";
             let dictionary = kanade_converter::Dictionary::parse("1\n0\n", &[words]).unwrap();
             let profile = tempfile::tempdir().unwrap();
             let (tx, work) = mpsc::sync_channel(1);
-            let loaded = Loaded::new(true);
-            let profile_folder = profile.path().to_owned();
-            let service = Service::start_with(profile_folder, tx, loaded, patience).unwrap();
+            let words = Words::new(true, false);
+            let service = Service::start(profile.path().to_owned(), tx, words).unwrap();
             Self {
                 engine: Engine::new(RustBackend::new(dictionary), None),
                 work,
@@ -467,17 +444,16 @@ mod tests {
         fn saved(&self) -> storage::Page {
             storage::read(self.profile.path(), 0).unwrap()
         }
-        /// The next attempt to publish, which the test then carries out.
-        fn attempt(&mut self) -> Command {
+        /// The index that the engine is handed next. Its file is saved.
+        fn handed(&mut self) -> Exchange {
             let limit = Duration::from_secs(20);
-            let Ok(Work::Dictionary(command)) = self.work.recv_timeout(limit) else {
-                panic!("the service made no attempt");
+            let Ok(Work::Words(exchange)) = self.work.recv_timeout(limit) else {
+                panic!("the service saved nothing");
             };
-            *command
+            *exchange
         }
-        /// Waits for the edit to end. An attempt made meanwhile finds that a
-        /// key has just been pressed.
-        fn ended(&mut self, id: u64) -> Status {
+        /// Waits for an edit of which the engine has taken the index.
+        fn ended(&self, id: u64) -> Status {
             let deadline = Instant::now() + Duration::from_secs(20);
             loop {
                 let status = self.service.status(id).unwrap().remove(0);
@@ -485,10 +461,7 @@ mod tests {
                     return status;
                 }
                 assert!(Instant::now() < deadline);
-                if let Ok(Work::Dictionary(command)) = self.work.recv_timeout(POLL / 10) {
-                    self.engine.last_activity = Instant::now();
-                    command.execute(&mut self.engine);
-                }
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
     }
@@ -567,8 +540,57 @@ mod tests {
     }
 
     #[test]
+    fn what_was_read_before_an_edit_says_nothing_of_the_file_after_it() {
+        let words = Words::new(true, true);
+        // The last dictionary is deleted while somebody reads the list.
+        words.noting(|| words.saved(false), |()| true);
+        assert!(!words.to_come(EMPTY_REVISION));
+        words.noting(|| (), |()| false);
+        assert!(!words.to_come(EMPTY_REVISION));
+        words.noting(|| (), |()| true);
+        assert!(words.to_come(EMPTY_REVISION));
+        assert!(!words.to_come("something"));
+    }
+
+    #[test]
+    fn what_an_edit_finds_in_the_file_is_noted_whatever_becomes_of_the_edit() {
+        // A whole dictionary, and half of one.
+        for contents in [&[0x12, 0][..], &[0xff]] {
+            let profile = tempfile::tempdir().unwrap();
+            let edit = || Edit::CreateDictionary {
+                revision: EMPTY_REVISION.into(),
+                name: "Words".into(),
+            };
+            let words = Words::new(true, false);
+            let prepare = || storage::prepare_if(profile.path(), edit(), |now| words.usable(now));
+            drop(prepare().unwrap());
+            let file = profile.path().join("user_dictionary.db");
+            std::fs::write(&file, contents).unwrap();
+            assert!(prepare().is_err());
+            // Whoever writes the file begins once more.
+            std::fs::write(&file, "").unwrap();
+            assert!(words.to_come(EMPTY_REVISION));
+            assert!(matches!(prepare(), Err(storage::Error::Io(_))));
+            let left = std::fs::read_dir(profile.path()).unwrap();
+            let names = left.map(|file| file.unwrap().file_name().into_string().unwrap());
+            assert!(!names.into_iter().any(|name| name.ends_with(".next")));
+        }
+        // It came after the edit was made, or is more than an edit reads.
+        for length in [1, 9 * 1024 * 1024] {
+            let profile = tempfile::tempdir().unwrap();
+            let words = Words::new(true, false);
+            words.look(profile.path());
+            assert!(!words.to_come(EMPTY_REVISION));
+            let file = std::fs::File::create(profile.path().join("user_dictionary.db")).unwrap();
+            file.set_len(length).unwrap();
+            words.look(profile.path());
+            assert!(words.to_come(EMPTY_REVISION));
+        }
+    }
+
+    #[test]
     fn an_edit_is_saved_beside_a_displayed_list_and_an_unanswered_edit() {
-        let mut fixture = Fixture::new(PATIENCE);
+        let mut fixture = Fixture::new();
         // One application stopped with a candidate list on display, another
         // before it said whether its document took the text.
         let mut displayed = Peer::open(&mut fixture.engine);
@@ -585,12 +607,17 @@ mod tests {
         assert!(fixture.engine.composing());
 
         let id = fixture.register("Registered");
-        let attempt = fixture.attempt();
-        fixture.engine.last_activity = Instant::now() - PAUSE;
-        attempt.execute(&mut fixture.engine);
+        let handed = fixture.handed();
+        // Saved already, whatever the engine is on and however lately somebody
+        // typed. It can be taken back by another edit only.
+        assert_eq!(fixture.saved().total, 1);
+        let status = fixture.service.status(id).unwrap().remove(0);
+        assert!(status.state == Stage::Loading);
+        assert_eq!(status.saved_revision, Some(fixture.saved().revision));
+        assert!(fixture.service.cancel(id).is_err());
+        handed.execute(&mut fixture.engine);
         let status = fixture.ended(id);
         assert!(status.state == Stage::Ready && status.reason.is_none());
-        assert_eq!(fixture.saved().total, 1);
         // The next conversion offers the word, the displayed list keeps its
         // rows, and both applications go on where they were.
         let fresh = Peer::open(&mut fixture.engine).convert(&mut fixture.engine);
@@ -605,11 +632,9 @@ mod tests {
 
     #[test]
     fn a_word_that_was_removed_can_still_be_chosen_from_the_list_that_shows_it() {
-        let mut fixture = Fixture::new(PATIENCE);
+        let mut fixture = Fixture::new();
         let id = fixture.register("Registered");
-        let attempt = fixture.attempt();
-        fixture.engine.last_activity = Instant::now() - PAUSE;
-        attempt.execute(&mut fixture.engine);
+        fixture.handed().execute(&mut fixture.engine);
         assert!(fixture.ended(id).state == Stage::Ready);
         let mut displayed = Peer::open(&mut fixture.engine);
         assert_eq!(displayed.convert(&mut fixture.engine)[0], "Registered");
@@ -620,9 +645,7 @@ mod tests {
             entry_index: 0,
         };
         let id = fixture.service.submit(removal).unwrap().id.parse().unwrap();
-        let attempt = fixture.attempt();
-        fixture.engine.last_activity = Instant::now() - PAUSE;
-        attempt.execute(&mut fixture.engine);
+        fixture.handed().execute(&mut fixture.engine);
         assert!(fixture.ended(id).state == Stage::Ready);
         let chosen = displayed.special(&mut fixture.engine, SpecialKey::Enter);
         assert_eq!(chosen.commit.unwrap().value, "Registered");
@@ -630,24 +653,58 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_that_finds_no_pause_in_typing_is_told_from_a_cancelled_one() {
-        // Keys follow each other more closely than the pause all the time.
-        let mut fixture = Fixture::new(Duration::from_millis(300));
-        let id = fixture.register("Registered");
-        let expired = fixture.ended(id);
-        assert!(expired.state == Stage::Cancelled && expired.saved_revision.is_none());
-        assert_eq!(expired.reason, Some("wait_expired"));
-
-        let mut fixture = Fixture::new(PATIENCE);
-        let id = fixture.register("Registered");
-        let attempt = fixture.attempt();
-        let requested = fixture.service.cancel(id).unwrap();
-        assert_eq!(requested.reason, Some("cancellation_requested"));
-        // Cancelled before the engine looked at it, pause or not.
-        fixture.engine.last_activity = Instant::now() - PAUSE;
-        attempt.execute(&mut fixture.engine);
-        let cancelled = fixture.ended(id);
+    fn an_edit_that_is_called_off_or_finds_no_engine_says_what_was_saved() {
+        let fixture = Fixture::new();
+        let edit = |revision| Edit::CreateDictionary {
+            revision,
+            name: "Words".into(),
+        };
+        let run = |permit, engine: &SyncSender<Work>| {
+            let status = Status {
+                id: "1".into(),
+                state: Stage::Queued,
+                saved_revision: None,
+                reason: None,
+            };
+            let permit = Arc::new(AtomicU8::new(permit));
+            let state = Mutex::new(State {
+                next: 1,
+                jobs: [(
+                    1,
+                    Slot {
+                        status,
+                        permit: permit.clone(),
+                    },
+                )]
+                .into(),
+            });
+            let edit = edit(fixture.saved().revision);
+            let job = Job {
+                id: 1,
+                edit,
+                permit,
+            };
+            let words = Words::new(true, false);
+            super::run(job, fixture.profile.path(), engine, &state, &words);
+            state.into_inner().unwrap().jobs.remove(&1).unwrap().status
+        };
+        let (engine, work) = mpsc::sync_channel(1);
+        let cancelled = run(CANCELLED, &engine);
         assert!(cancelled.state == Stage::Cancelled && cancelled.reason.is_none());
-        assert_eq!(fixture.saved().total, 0);
+        assert!(cancelled.saved_revision.is_none());
+        let left = |suffix: &str| {
+            let files = std::fs::read_dir(fixture.profile.path()).unwrap();
+            let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+            names.filter(|name| name.ends_with(suffix)).count()
+        };
+        assert_eq!((left(".db"), left(".next")), (0, 0));
+        assert!(work.try_recv().is_err());
+        // The engine is gone. The words are in the file for the next one.
+        drop(work);
+        let saved = run(CANCELLABLE, &engine);
+        assert!(saved.state == Stage::Failed);
+        assert_eq!(saved.reason, Some("engine_unavailable"));
+        assert_eq!(saved.saved_revision, Some(fixture.saved().revision));
+        assert_eq!((left(".db"), left(".next")), (1, 0));
     }
 }
