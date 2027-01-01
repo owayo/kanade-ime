@@ -605,8 +605,22 @@ fn shortcuts_and_a_rejected_edit_elsewhere_do_not_end_other_compositions() {
     assert!(editor.preedit.is_empty());
     assert!(client.is_connected() && !client.is_held());
     assert!(fixture.engine_is_running());
-    let events = fixture.events();
-    assert!(!events.iter().any(|event| troubled(event)), "{events:?}");
+    // Only the other document rejected its edit. Its one-way ACK can
+    // finish after the last reply on this connection.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let failures: Vec<_> = fixture
+            .events()
+            .into_iter()
+            .filter(|e| troubled(e))
+            .collect();
+        if !failures.is_empty() {
+            assert_eq!(failures, ["request-rejected request=ack code=unavailable"]);
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing rejected ACK");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// No application or pinned dictionary is needed: a development build opens

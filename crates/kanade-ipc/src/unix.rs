@@ -94,30 +94,31 @@ pub fn read_idle_frame(stream: &UnixStream, limit: Duration) -> io::Result<Optio
                 }
                 None => None,
             };
-            if let Err(error) = self.stream.set_read_timeout(left) {
-                // On macOS a peer that closed just after sending its ACK can
-                // leave bytes to read but make SO_RCVTIMEO fail with EINVAL.
-                // Drain only bytes already available, never a blocking read
-                // with a stale timeout. A partial frame still ends in EOF.
-                #[cfg(target_os = "macos")]
-                if error.raw_os_error() == Some(libc::EINVAL) {
-                    // SAFETY: the stream and the entire writable slice stay
-                    // borrowed for the duration of this call.
-                    let read = unsafe {
-                        libc::recv(
-                            self.stream.as_raw_fd(),
-                            buffer.as_mut_ptr().cast(),
-                            buffer.len(),
-                            libc::MSG_DONTWAIT,
-                        )
-                    };
-                    if read >= 0 {
-                        return Ok(read as usize);
-                    }
-                    return Err(io::Error::last_os_error());
+            let timeout = self.stream.set_read_timeout(left);
+            // On macOS a peer that closed just after sending its ACK can
+            // leave bytes to read but make SO_RCVTIMEO fail with EINVAL.
+            // Drain only bytes already available, never a blocking read
+            // with a stale timeout. A partial frame still ends in EOF.
+            #[cfg(target_os = "macos")]
+            if let Err(error) = &timeout
+                && error.raw_os_error() == Some(libc::EINVAL)
+            {
+                // SAFETY: the stream and the entire writable slice stay
+                // borrowed for the duration of this call.
+                let read = unsafe {
+                    libc::recv(
+                        self.stream.as_raw_fd(),
+                        buffer.as_mut_ptr().cast(),
+                        buffer.len(),
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if read >= 0 {
+                    return Ok(read as usize);
                 }
-                return Err(error);
+                return Err(io::Error::last_os_error());
             }
+            timeout?;
             self.stream.read(buffer).map_err(|error| {
                 if error.kind() == io::ErrorKind::WouldBlock {
                     io::ErrorKind::TimedOut.into()
