@@ -21,11 +21,13 @@ $temp = Join-Path $scratch "Zo$([char]0xEB) $([char]0xD55C)$([char]0xAE00) $([ch
 $messages = @{
     Profile  = 'Windows の言語設定で、日本語のキーボードに Kanade を追加してください。'
     Engine   = 'インストールした版の変換エンジンを起動できませんでした。Windows にサインインし直してください。'
+    Silent   = '変換エンジンが応答しないため、日本語を変換できません。'
     Settings = 'スタートメニューの「Kanade の設定」から開いてください。'
     Model    = 'AI 変換の準備を確認できませんでした。'
     Ready    = 'AI 変換の準備ができました。'
 }
 $stages = 'kanade-engine --enable-profile', 'kanade-engine --stop-previous', 'kanade-engine --supervise'
+$awaited = 'kanade-engine --await-engine'
 
 function Add-Program([string]$Program, [string]$Path) {
     # A link, since a scanner would look at every new copy before it starts.
@@ -99,8 +101,11 @@ function Test-FinishButton([string]$Shell, [int]$UseModel, [string[]]$Answers, [
     $result = Invoke-FinishButton $Shell $case $UseModel
     $label += " [$($result.Output)]"
     if ($result.ExitCode -ne [int][bool]$Problems) { throw "${label}: exit code $($result.ExitCode). $($result.Boxes)" }
-    # Every stage runs once, whatever became of the others.
-    $last = if ($UseModel) { "kanade-ui models activate $($case.Model) --accept-terms $digest" } else { 'kanade-ui' }
+    # Every stage runs once, whatever became of the others. There is nothing to
+    # wait for after an engine that was not started, and no model for one that
+    # does not answer or is not there.
+    $last = @(if ('Engine' -notin $Problems) { $awaited })
+    if (-not $UseModel) { $last += 'kanade-ui' } elseif ('Silent' -notin $Problems -and 'kanade-engine.exe' -notin $Without) { $last += "kanade-ui models activate $($case.Model) --accept-terms $digest" }
     Assert-Calls $case (@($stages + $last) | Where-Object { "$(($_ -split ' ')[0]).exe" -notin $Without }) $label
     if (-not $UseModel -and -not $Problems) {
         if ($result.Boxes) { throw "${label}: a message was shown: $($result.Boxes)" }
@@ -135,13 +140,19 @@ try {
         Test-FinishButton '64-bit' $model @('kanade-engine --enable-profile=1') @('Profile')
         Test-FinishButton '64-bit' $model @('kanade-engine --stop-previous=1') @('Engine')
     }
+    Test-FinishButton '64-bit' 0 @('kanade-engine --await-engine=1') @('Silent')
+    Test-FinishButton '64-bit' 1 @('kanade-engine --await-engine=1') @('Silent', 'Model')
+    # Nothing at all can be done with an engine that is not there.
+    Test-FinishButton '64-bit' 0 @() @('Profile', 'Engine') @('kanade-engine.exe')
+    Test-FinishButton '64-bit' 1 @() @('Profile', 'Engine', 'Model') @('kanade-engine.exe')
     # The scripts do not depend on the shell that runs them.
     Test-FinishButton '32-bit' 0 @('kanade-engine --enable-profile=1') @('Profile')
     Test-FinishButton '32-bit' 1 @() @()
     Test-FinishButton '64-bit' 0 @('kanade-engine --enable-profile=1', 'kanade-engine --stop-previous=1') @('Profile', 'Engine')
     # The file of an older engine can stay in place until Windows restarts. It
-    # knows neither mode, and there is no newer engine to change to yet.
-    Test-FinishButton '64-bit' 0 @('kanade-engine --enable-profile=64', 'kanade-engine --stop-previous=64') @('Profile')
+    # knows none of the modes, and there is no newer engine to change to yet.
+    # Its own setup has enabled the profile.
+    Test-FinishButton '64-bit' 0 @('kanade-engine --enable-profile=64', 'kanade-engine --stop-previous=64', 'kanade-engine --await-engine=64') @()
     Test-FinishButton '64-bit' 1 @('kanade-ui models activate=1') @('Model')
     Test-FinishButton '64-bit' 1 @('kanade-ui models activate=1', 'kanade-engine --enable-profile=1') @('Model', 'Profile')
     Test-FinishButton '64-bit' 0 @() @('Settings') @('kanade-ui.exe')
@@ -166,25 +177,28 @@ try {
     Test-ModelScript @('kanade-engine --stop-previous=1') 0 $enabled 1
     Write-Output 'The model script waits for the engine and checks the model before it enables it.'
 
-    function Test-InstallBatch([int]$Setup, [string[]]$Answers, [int]$ExitCode, [string[]]$Hints, [switch]$Model, [switch]$WithoutFile) {
+    function Test-InstallBatch([int]$Setup, [string[]]$Answers, [int]$ExitCode, [string[]]$Hints, [switch]$Model, [switch]$WithoutFile, [switch]$WithoutEngine) {
         $case = New-Case $Answers
-        $label = "install.bat (setup $Setup, $Answers, model $Model, without its file $WithoutFile)"
+        $label = "install.bat (setup $Setup, $Answers, model $Model, without its file $WithoutFile, without the engine $WithoutEngine)"
         if ($WithoutFile) { Remove-Item -LiteralPath $case.Model }
+        if ($WithoutEngine) { Remove-Item -LiteralPath (Join-Path $case.Product 'kanade-engine.exe') }
         Copy-Item -LiteralPath (Join-Path $source 'install.bat') -Destination $case.Folder
         Add-Program $windowed (Join-Path $case.Folder 'kanade-ime-x86_64-pc-windows-msvc.exe')
         [IO.File]::WriteAllText((Join-Path $case.Folder 'answers.txt'), "kanade-ime=$Setup")
         $option = if ($Model) { ' --accept-tsumugi-terms' } else { '' }
         $run = Invoke-Program $case (Join-Path $env:SystemRoot "$system\cmd.exe") "/d /c `"`"$($case.Folder)\install.bat`"$option`""
         if ($run.ExitCode -ne $ExitCode) { throw "${label}: exit code $($run.ExitCode), $($run.Output)" }
-        foreach ($hint in $profileHint, $engineHint, $modelHint) {
+        foreach ($hint in $profileHint, $engineHint, $silentHint, $modelHint) {
             if ((Test-Said $run $hint) -ne ($hint -in $Hints)) { throw "${label}: $($run.Output)" }
         }
-        $expected = if ($Setup -notin 0, 3010) { @() } else { $stages }
-        if ($Model -and -not $WithoutFile -and -not $Setup) { $expected += $stages[1..2] + "kanade-ui models activate $($case.Model) --accept-terms $('a' * 64)" }
+        $expected = if ($Setup -notin 0, 3010 -or $WithoutEngine) { @() } else { $stages }
+        if (-not $Setup -and $engineHint -notin $Hints) { $expected += $awaited }
+        if ($Model -and -not $WithoutFile -and -not $WithoutEngine -and -not $Setup -and $silentHint -notin $Hints) { $expected += $stages[1..2] + "kanade-ui models activate $($case.Model) --accept-terms $('a' * 64)" }
         Assert-Calls $case $expected $label
     }
     $profileHint = 'Kanade was not added to your input methods.'
     $engineHint = 'The installed conversion engine was not started.'
+    $silentHint = 'The conversion engine does not answer'
     $modelHint = 'Bundled Tsumugi model is missing.'
     Test-InstallBatch 0 @() 0 @()
     Test-InstallBatch 3010 @() 3010 @() -Model
@@ -192,6 +206,14 @@ try {
     Test-InstallBatch 0 @('kanade-engine --enable-profile=1') 1 @($profileHint)
     Test-InstallBatch 3010 @('kanade-engine --enable-profile=1') 1 @($profileHint)
     Test-InstallBatch 0 @('kanade-engine --stop-previous=1') 1 @($engineHint)
+    Test-InstallBatch 0 @('kanade-engine --await-engine=1') 1 @($silentHint)
+    Test-InstallBatch 0 @('kanade-engine --await-engine=1') 1 @($silentHint) -Model
+    # Ended by somebody, which Windows tells with a large number.
+    Test-InstallBatch 0 @('kanade-engine --await-engine=1067') 1 @($silentHint)
+    Test-InstallBatch 0 @('kanade-engine --await-engine=-1073741819') 1 @($silentHint)
+    Test-InstallBatch 0 @('kanade-engine --await-engine=64') 0 @()
+    Test-InstallBatch 3010 @('kanade-engine --enable-profile=64', 'kanade-engine --stop-previous=64') 3010 @()
+    Test-InstallBatch 0 @() 1 @($profileHint, $engineHint) -Model -WithoutEngine
     Test-InstallBatch 0 @() 0 @() -Model
     Test-InstallBatch 0 @() 2 @($modelHint) -Model -WithoutFile
     Test-InstallBatch 0 @('kanade-engine --enable-profile=1', 'kanade-engine --stop-previous=1') 1 @($profileHint, $engineHint) -Model

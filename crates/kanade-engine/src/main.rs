@@ -89,10 +89,14 @@ fn main() -> ExitCode {
         Some(mode) if mode == "--enable-profile" => kanade_engine::setup::enable_profile(),
         #[cfg(windows)]
         Some(mode) if mode == "--stop-previous" => kanade_engine::setup::stop_previous(),
+        #[cfg(windows)]
+        Some(mode) if mode == "--await-engine" => kanade_engine::setup::await_engine(),
         Some(_) => {
             #[allow(clippy::print_stderr, reason = "fixed CLI usage without arguments")]
             {
-                eprintln!("usage: kanade-engine [--supervise|--enable-profile|--stop-previous]");
+                eprintln!(
+                    "usage: kanade-engine [--supervise|--enable-profile|--stop-previous|--await-engine]"
+                );
             }
             exit::USAGE
         }

@@ -38,6 +38,17 @@ powershell.exe -NoLogo -NoProfile -ExecutionPolicy RemoteSigned -File "%ProgramW
 if errorlevel 1 set "profileFailed=1"
 powershell.exe -NoLogo -NoProfile -ExecutionPolicy RemoteSigned -File "%ProgramW6432%\Kanade\start-engine.ps1"
 if errorlevel 1 set "engineFailed=1"
+rem The supervisor says nothing of an engine that fails to start. After 3010 the new
+rem one may not be in place yet, and 64 comes from an engine that is older than this.
+set "engineSilent="
+if "%status%"=="0" if not defined engineFailed (
+    echo Waiting for the conversion engine.
+    start "" /wait "%ProgramW6432%\Kanade\kanade-engine.exe" --await-engine
+    if errorlevel 1 if not errorlevel 64 set "engineSilent=1"
+    if errorlevel 65 set "engineSilent=1"
+    rem A crash has a negative code here.
+    if not errorlevel 0 set "engineSilent=1"
+)
 set "model="
 if "%status%"=="0" (
     echo Kanade IME is installed. Restart apps that were open during the update.
@@ -45,6 +56,9 @@ if "%status%"=="0" (
     echo Select Kanade in the Japanese input methods.
     if /i "%~1"=="--accept-tsumugi-terms" set "model=%ProgramW6432%\Kanade\models\tsumugi.gguf"
 )
+rem It would only wait once more for an engine that does not answer or is not there.
+if defined engineSilent set "model="
+if not exist "%ProgramW6432%\Kanade\kanade-engine.exe" set "model="
 if defined model if exist "%model%" (
     powershell.exe -NoLogo -NoProfile -ExecutionPolicy RemoteSigned -File "%ProgramW6432%\Kanade\enable-tsumugi.ps1" -Model "%model%"
     if errorlevel 1 set "status=1"
@@ -58,6 +72,11 @@ if defined profileFailed (
 )
 if defined engineFailed (
     echo The installed conversion engine was not started. Sign out of Windows and sign in again.
+    set "status=1"
+)
+if defined engineSilent (
+    echo The conversion engine does not answer, so nothing can be converted. Sign out of Windows and sign in again.
+    echo If that does not help, open the Kanade settings, which tell a reason they know of.
     set "status=1"
 )
 exit /b %status%

@@ -37,7 +37,7 @@ function Wait-Supervisor([string]$Image) {
     } until ([DateTime]::UtcNow -gt $deadline)
     throw "Expected one supervisor of $Image, found $($found.Count)."
 }
-function Invoke-Launcher([string]$Shell, [string]$Folder) {
+function Invoke-Launcher([string]$Shell, [string]$Folder, [int]$ExitCode = 0) {
     $run = Start-Process -FilePath $Shell -WindowStyle Hidden -PassThru -ArgumentList (
         '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "{0}" -Engine "{1}"' -f (Join-Path $Folder 'start-engine.ps1'), (Join-Path $Folder $file)
     )
@@ -46,7 +46,7 @@ function Invoke-Launcher([string]$Shell, [string]$Folder) {
         $run.Kill()
         throw 'The launcher did not return.'
     }
-    if ($run.ExitCode -ne 0) { throw "The launcher failed ($($run.ExitCode))." }
+    if ($run.ExitCode -ne $ExitCode) { throw "The launcher returned $($run.ExitCode) and not $ExitCode." }
 }
 function Invoke-Patiently([scriptblock]$Action) {
     # A scanner can hold a program for a moment after it was written.
@@ -75,8 +75,8 @@ function Test-Launcher([string]$Name, [string]$Shell) {
     New-Installation $folder
     $env:KANADE_INSTANCE = "recovery-$PID-$Name"
 
-    # Without an image there is nothing to start, and that is not an error.
-    Invoke-Launcher $Shell $folder
+    # Without an image there is nothing to start, and no engine to convert.
+    Invoke-Launcher $Shell $folder 1
     if (@(Get-Supervisor $image).Count) { throw 'Something was started without an image.' }
 
     Copy-Item -LiteralPath $Engine -Destination $image

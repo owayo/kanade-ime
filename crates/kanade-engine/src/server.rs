@@ -63,6 +63,9 @@ pub mod fault {
     /// from one heartbeat to the next. The limits counted in looks become
     /// shorter with it. The supervisor keeps its own interval.
     pub const WATCH_INTERVAL: &str = "KANADE_FAULT_WATCH_INTERVAL";
+    /// How many milliseconds `--await-engine` waits, in place of the time that
+    /// an engine may take to start.
+    pub const AWAIT_LIMIT: &str = "KANADE_FAULT_AWAIT_LIMIT";
     const SLOW_KEY: &str = "\u{1}slow:";
 
     /// The text of a key that is `text`, and keeps the thread that handles
@@ -92,6 +95,10 @@ pub mod fault {
     }
     pub(crate) fn watch_interval() -> Option<Duration> {
         planned(WATCH_INTERVAL)
+    }
+    #[cfg(windows)]
+    pub(crate) fn await_limit() -> Option<Duration> {
+        planned(AWAIT_LIMIT)
     }
     fn planned(name: &str) -> Option<Duration> {
         milliseconds(&std::env::var(name).ok()?)

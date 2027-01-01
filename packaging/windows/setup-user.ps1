@@ -11,6 +11,19 @@ $problems = @()
 function Test-Stage([scriptblock]$Stage) {
     try { & $Stage | Out-Null; $true } catch { Write-Warning $_; $false }
 }
+function Wait-Process($Process) {
+    try {
+        while (-not $Process.WaitForExit(100)) { if ($window) { [Windows.Forms.Application]::DoEvents() } }
+        $Process.ExitCode
+    } finally { $Process.Dispose() }
+}
+# The installed engine has been started, and that is all that is known of it.
+# It waits for itself here for as long as it may take to start.
+function Wait-Engine {
+    $code = Wait-Process (Start-Process -FilePath (Join-Path $PSScriptRoot 'kanade-engine.exe') -ArgumentList '--await-engine' -PassThru)
+    # 64 is the answer of an engine from before this mode, as in start-engine.ps1.
+    if ($code -notin 0, 64) { throw "The conversion engine does not answer (exit code $code)." }
+}
 
 $window = $null
 if ($UseModel) {
@@ -36,19 +49,24 @@ if ($UseModel) {
 if (-not (Test-Stage { & (Join-Path $PSScriptRoot 'enable-profile.ps1') })) {
     $problems += '日本語の入力方式に Kanade を追加できませんでした。Windows の言語設定で、日本語のキーボードに Kanade を追加してください。'
 }
-if (-not (Test-Stage { & (Join-Path $PSScriptRoot 'start-engine.ps1') })) {
+$started = Test-Stage { & (Join-Path $PSScriptRoot 'start-engine.ps1') }
+if (-not $started) {
     $problems += 'インストールした版の変換エンジンを起動できませんでした。Windows にサインインし直してください。'
 }
+$silent = '変換エンジンが応答しないため、日本語を変換できません。Windows にサインインし直してください。直らないときは、スタートメニューの「Kanade の設定」を開き、表示される理由を確認してください。'
 $text = 'Kanade はインストールされました。'
 if ($UseModel) {
-    $activated = Test-Stage {
+    # An engine of the previous version that could not be stopped still takes
+    # the model, and there is no new one to wait for. The activation waits for
+    # an engine as well, and would only wait once more for one that is silent,
+    # or in vain for one that is not there.
+    $served = if ($started) { Test-Stage { Wait-Engine } } else { Test-Path -LiteralPath (Join-Path $PSScriptRoot 'kanade-engine.exe') -PathType Leaf }
+    if ($started -and -not $served) { $problems += $silent }
+    $activated = $served -and (Test-Stage {
         $model = Join-Path $PSScriptRoot 'models\tsumugi.gguf'
         $process = Start-Process -FilePath $ui -ArgumentList "models activate `"$model`" --accept-terms $AcceptedTerms" -WindowStyle Hidden -PassThru
-        try {
-            while (-not $process.WaitForExit(100)) { [Windows.Forms.Application]::DoEvents() }
-            if ($process.ExitCode -ne 0) { throw 'Model activation failed' }
-        } finally { $process.Dispose() }
-    }
+        if ((Wait-Process $process) -ne 0) { throw 'Model activation failed' }
+    })
     if (-not $activated) {
         $problems += 'AI 変換の準備を確認できませんでした。Kanade の設定の「入力・変換」で状態を確認してください。'
     } elseif ($problems) {
@@ -60,6 +78,8 @@ if ($UseModel) {
     if (-not (Test-Stage { Start-Process -FilePath $ui })) {
         $problems += '設定画面を開けませんでした。スタートメニューの「Kanade の設定」から開いてください。'
     }
+    # The window does not wait for this. A slow disk can hold up the first start.
+    if ($started -and -not (Test-Stage { Wait-Engine })) { $problems += $silent }
     # The settings window says that setup is complete.
     if (-not $problems) { return }
     Add-Type -AssemblyName System.Windows.Forms

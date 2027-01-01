@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
-//! `kanade-engine.exe --stop-previous`, which setup runs after an update, with
-//! real processes. The image comparison test uses supervisors in folders of
-//! the test. Each has an endpoint that the test serves, so they start no
-//! engine. The access and worker tests use copies of this test program.
+//! `kanade-engine.exe --stop-previous` and `--await-engine`, which setup runs
+//! after an update, with real processes. The image comparison test uses
+//! supervisors in folders of the test. Each has an endpoint that the test
+//! serves, so they start no engine. The access and worker tests use copies of
+//! this test program.
 //!
 //! The programs of this test have a file name of their own. The engine looks
 //! only at processes with its own file name, so a defect in what it compares
@@ -13,7 +14,11 @@
 #![cfg(windows)]
 mod windows_support;
 
-use kanade_ipc::windows::{Listener, instance_endpoint};
+use kanade_ipc::{
+    Context, Key, KeyReply, Privacy,
+    frontend::{Client, Document},
+    windows::{Listener, Pipe, Program, instance_endpoint},
+};
 use std::{
     ffi::c_void,
     io::{self, BufRead, BufReader},
@@ -23,7 +28,7 @@ use std::{
     ptr::{null, null_mut},
     time::{Duration, Instant},
 };
-use windows_support::{engine_binary, label};
+use windows_support::{Small, engine_binary, exit_code, label};
 
 /// A scanner can hold a program for a moment after it was written.
 fn patiently<T>(mut attempt: impl FnMut() -> io::Result<T>) -> T {
@@ -53,9 +58,15 @@ impl Installation {
     /// Moves the image away and puts a new file in its place, as Windows
     /// Installer does with a file in use.
     fn update(&self, moved: &str) {
+        let [copy, new] =
+            ["copy", "new"].map(|end| self.0.with_file_name(format!("{moved}.{end}")));
+        patiently(|| std::fs::copy(engine_binary(), &copy));
+        // Once a scanner lets it be moved, nothing holds up the next move. A
+        // supervisor that finds no file in its place stops by itself.
+        patiently(|| std::fs::rename(&copy, &new));
         let moved = self.0.with_file_name(moved);
         patiently(|| std::fs::rename(self.image(), &moved));
-        patiently(|| std::fs::copy(engine_binary(), self.image()));
+        patiently(|| std::fs::rename(&new, self.image()));
     }
     fn stop_previous(&self) -> Option<i32> {
         let data = tempfile::tempdir().unwrap();
@@ -140,6 +151,90 @@ fn only_previous_images_of_this_installation_are_stopped() {
     // That one belongs to the other installation.
     assert_eq!(other.stop_previous(), Some(0));
     assert!(current.running() && !elsewhere.running());
+}
+
+/// A document that takes every edit.
+struct Taken;
+impl Document for Taken {
+    fn apply(&mut self, _: &KeyReply) -> bool {
+        true
+    }
+    fn finish_reading(&mut self, _: &str) -> bool {
+        true
+    }
+}
+
+#[test]
+fn only_an_engine_of_the_installed_file_that_handles_keys_ends_the_wait() {
+    use kanade_engine::server::fault;
+    let root = tempfile::tempdir().unwrap();
+    let installed = Installation::new(root.path().join("Zoë 한글 かな").join("Kanade"));
+    let other = Installation::new(root.path().join("other").join("Kanade"));
+    let small = Small::new();
+    let label = label("await");
+    let endpoint = instance_endpoint(&label).unwrap();
+    let start = |installation: &Installation, data: &Path, prepare: &dyn Fn(&mut Command)| {
+        let mut command = command(&installation.image(), &label, data);
+        small.given_to(&mut command);
+        prepare(&mut command);
+        Ended(patiently(|| command.spawn()))
+    };
+    // One that is to be found is waited for as long as in a release.
+    let served = |installation: &Installation, expected: bool| {
+        let data = tempfile::tempdir().unwrap();
+        let mut waiting = start(installation, data.path(), &|command| {
+            command.arg("--await-engine");
+            if !expected {
+                command.env(fault::AWAIT_LIMIT, "1500");
+            }
+        });
+        let code = exit_code(&mut waiting.0, Duration::from_secs(120));
+        // It is no engine, and the log of the installed one tells of engines.
+        assert!(!data.path().join("logs/engine-events.log").exists());
+        assert_eq!(code, Some(i32::from(!expected)));
+    };
+    // Nobody serves the pipe.
+    served(&installed, false);
+
+    // An engine that is slow to start is waited for.
+    let data = tempfile::tempdir().unwrap();
+    let mut waiting = start(&installed, data.path(), &|command| {
+        command.arg("--await-engine");
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(waiting.0.try_wait().unwrap().is_none());
+    let engine = start(&installed, data.path(), &|_| {});
+    let code = exit_code(&mut waiting.0, Duration::from_secs(120));
+    assert_eq!(code, Some(0));
+    served(&installed, true);
+    // It is none of another folder, and after an update it runs a file that
+    // is not the installed one any more.
+    served(&other, false);
+    installed.update("1a2b3c.rbf");
+    served(&installed, false);
+    drop(engine);
+
+    // An engine still accepts connections while the thread is stuck that
+    // handles the keys.
+    let data = tempfile::tempdir().unwrap();
+    let _engine = start(&installed, data.path(), &|_| {});
+    let image = Program::Win32(installed.image());
+    let mut client = patiently(|| Client::connect(Pipe::connect_to(&endpoint, &image)?));
+    let mut press = |text| {
+        let key = Key {
+            text,
+            ..Default::default()
+        };
+        let context = Context {
+            privacy: Privacy::Private as i32,
+            ..Default::default()
+        };
+        client.key(key, context, false, &mut Taken)
+    };
+    assert!(press("n".into()));
+    served(&installed, true);
+    assert!(press(fault::slow_key("i", Duration::from_secs(3600))));
+    served(&installed, false);
 }
 
 #[test]

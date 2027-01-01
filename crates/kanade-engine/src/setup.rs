@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: MIT
-//! Two steps of the Windows setup, each a short run of the installed engine:
-//! `--enable-profile` and `--stop-previous`. The scripts installed beside the
-//! engine start them as the signed-in user.
+//! Three steps of the Windows setup, each a short run of the installed engine:
+//! `--enable-profile`, `--stop-previous` and `--await-engine`. The scripts
+//! installed beside the engine start them as the signed-in user.
 //!
 //! A script cannot take these steps alone. Windows PowerShell would need C#
 //! for them and compiles it in TEMP, which fails when that path has a
 //! character outside the system's ANSI code page. A 32-bit shell is also told
 //! no image path of a 64-bit process, and would find no engine to compare.
 //!
-//! Neither step serves input, takes a lock of the engine, or needs more
-//! rights than the user has. The exit code says whether the step succeeded.
+//! No step serves input, takes a lock of the engine, or needs more rights than
+//! the user has. The exit code says whether the step succeeded.
 use crate::exit;
-use kanade_ipc::windows::same_file_name;
+use kanade_ipc::{
+    ENGINE_STARTUP_TIMEOUT, KEY_TIMEOUT, RuntimeStatus, wait_for_engine,
+    windows::{Pipe, Program, same_file_name},
+};
 use std::{
     ffi::{CStr, c_char, c_void},
     io,
@@ -66,6 +69,36 @@ fn code(done: io::Result<bool>) -> u8 {
     } else {
         exit::FAILED
     }
+}
+
+/// Waits until the engine of this installation handles keys, and returns the
+/// process exit code: success once it does, and a failure if it does not in
+/// the time that it may take to start.
+///
+/// The pipe has to be served by the installed file. An engine of another folder
+/// can hold it, and frontends of this installation refuse that one. An engine
+/// that still runs the image of a previous version is not the installed one
+/// either.
+pub fn await_engine() -> u8 {
+    let started = Instant::now();
+    let limit = ENGINE_STARTUP_TIMEOUT;
+    #[cfg(feature = "fault-injection")]
+    let limit = crate::server::fault::await_limit().unwrap_or(limit);
+    let passed = || ENGINE_STARTUP_TIMEOUT.saturating_sub(limit) + started.elapsed();
+    let served = |left: Duration| {
+        let until = Instant::now() + left;
+        let installed = Program::Win32(std::env::current_exe()?);
+        let mut pipe = Pipe::connect_to(&crate::config::endpoint()?, &installed)?;
+        let left = until.saturating_duration_since(Instant::now());
+        pipe.begin(left.min(KEY_TIMEOUT));
+        // A connection is served by a thread of its own. Only this tells that
+        // the thread gets on which handles every key.
+        match RuntimeStatus::query(&mut pipe)?.engine_running {
+            Some(true) => Ok(true),
+            _ => Err(io::ErrorKind::WouldBlock.into()),
+        }
+    };
+    code(wait_for_engine(passed, std::thread::sleep, served))
 }
 
 /// The Japanese input profile of the text service, as `input.dll` names it:
