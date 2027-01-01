@@ -1,12 +1,13 @@
 """Score the same readings on two executables without giving either the answer key."""
+
 import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import random
 import re
 import subprocess
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 BASELINE = ROOT / "paired-reference.json"
@@ -34,10 +35,15 @@ def upstream(selection):
         reading = None
         for file, line_number in group:
             key, target, command = sources[file][line_number - 1].split("\t")[1:4]
-            if reading not in (None, key) or command not in ("Conversion Match", "Conversion Expected"):
+            if reading not in (None, key) or command not in (
+                "Conversion Match",
+                "Conversion Expected",
+            ):
                 raise ValueError("Unexpected fixture selection")
             reading = key
-            targets.append(target if command == "Conversion Match" else re.escape(target))
+            targets.append(
+                target if command == "Conversion Match" else re.escape(target)
+            )
         yield reading, targets
 
 
@@ -60,7 +66,9 @@ def reference(executable, dataset):
         json.dumps({"id": str(i), "reading": key}, ensure_ascii=False) + "\n"
         for i, (key, _) in enumerate(dataset)
     )
-    header, *rows = run(executable, ["candidates", "--max-reading", "256", "--limit", "9"], queries)
+    header, *rows = run(
+        executable, ["candidates", "--max-reading", "256", "--limit", "9"], queries
+    )
     if header["mozc"]["commit"] != "0136c35782536cb43d710575c311cd4185982738":
         raise ValueError("Unexpected reference version")
     first = []
@@ -80,13 +88,27 @@ def interval(first, old, groups):
         by_source.setdefault(source, []).append(delta)
     randomizer = random.Random(302)
     samples = sorted(
-        sum(sum(randomizer.choices(values, k=len(values))) for values in by_source.values())
+        sum(
+            sum(randomizer.choices(values, k=len(values)))
+            for values in by_source.values()
+        )
         for _ in range(10000)
     )
     return [round(100 * samples[i] / len(groups), 2) for i in (249, 9749)]
 
 
-def measure(dataset, rows, old, groups, development=None):
+def measure(
+    dataset,
+    rows,
+    old,
+    groups,
+    development=None,
+    *,
+    confidence=interval,
+    previous_misses=None,
+):
+    if not dataset or len(groups) != len(dataset):
+        raise ValueError("Missing groups or empty dataset")
     first = set()
     top_nine = 0
     for i, ((_, accepted), result) in enumerate(zip(dataset, rows, strict=True)):
@@ -96,34 +118,72 @@ def measure(dataset, rows, old, groups, development=None):
         if matches(accepted, choices[0]["value"]):
             first.add(i)
         top_nine += any(matches(accepted, c["value"]) for c in choices[:9])
-    result = dict(cases=len(rows), reference=len(old), rust=len(first), rust_top9=top_nine,
-                improved=len(first - old), regressed=len(old - first),
-                delta_pp_95=interval(first, old, groups),
-                gained_rows=sorted(i + 1 for i in first - old),
-                lost_rows=sorted(i + 1 for i in old - first))
+    result = {
+        "cases": len(rows),
+        "reference": len(old),
+        "rust": len(first),
+        "rust_top9": top_nine,
+        "improved": len(first - old),
+        "regressed": len(old - first),
+        "delta_pp_95": confidence(first, old, groups),
+        "gained_rows": sorted(i + 1 for i in first - old),
+        "lost_rows": sorted(i + 1 for i in old - first),
+    }
 
+    if previous_misses is not None:
+        indices = set(range(1, len(dataset) + 1))
+        if previous_misses != sorted(set(previous_misses)) or not indices.issuperset(
+            previous_misses
+        ):
+            raise ValueError("Invalid Rust baseline rows")
+        # New wins cannot compensate for losing a previously correct first choice.
+        result["rust_lost_rows"] = sorted(
+            indices - set(previous_misses) - {i + 1 for i in first}
+        )
     if development is not None:
-        for key, ids in [("development", development), ("validation", set(range(len(rows))) - development)]:
-            result[key] = dict(cases=len(ids), reference=len(old & ids), rust=len(first & ids))
+        for key, ids in [
+            ("development", development),
+            ("validation", set(range(len(rows))) - development),
+        ]:
+            result[key] = {
+                "cases": len(ids),
+                "reference": len(old & ids),
+                "rust": len(first & ids),
+            }
     return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("evaluator", type=Path)
-    parser.add_argument("--reference", type=Path, help="Verify the recorded counts with the original executable")
-    parser.add_argument("--check", action="store_true", help="Require improvement on all collections")
+    parser.add_argument(
+        "--reference",
+        type=Path,
+        help="Verify the recorded counts with the original executable",
+    )
+    parser.add_argument(
+        "--check", action="store_true", help="Require improvement on all collections"
+    )
     args = parser.parse_args()
     # Cargo normally supplies this to the executable. Use the same release dictionary in CI.
     os.environ["KANADE_WORKSPACE_ROOT"] = str(ROOT.parent)
     os.environ.pop("KANADE_RUST_DICTIONARY", None)
-    selection = json.loads(subprocess.check_output(
-        [args.evaluator, "compare-core", "--upstream"], encoding="utf-8"
-    ))["selection"]
+    selection = json.loads(
+        subprocess.check_output(
+            [args.evaluator, "compare-core", "--upstream"], encoding="utf-8"
+        )
+    )["selection"]
     baseline = json.loads(BASELINE.read_text(encoding="utf-8"))
-    thresholds = {"upstream": (261, 332), "independent": (119, 130), "held_out": (97, 119)}
+    thresholds = {
+        "upstream": (263, 332),
+        "independent": (120, 130),
+        "held_out": (100, 119),
+    }
     datasets = {
-        "upstream": (list(upstream(selection)), [group[0][0] for group in selection["source_lines"]]),
+        "upstream": (
+            list(upstream(selection)),
+            [group[0][0] for group in selection["source_lines"]],
+        ),
         "independent": examples("independent-kana.jsonl"),
         "held_out": examples("held-out-kana.jsonl"),
     }
@@ -132,12 +192,16 @@ def main():
     # inspecting individual examples. Keep six of each domain for validation.
     development = set()
     for start in range(0, 132, 12):
-        if len(set(groups[start:start + 12])) != 1:
+        if len(set(groups[start : start + 12])) != 1:
             raise ValueError("Unexpected domain order")
-        development.update(random.Random(start + 304).sample(range(start, start + 12), 6))
+        development.update(
+            random.Random(start + 304).sample(range(start, start + 12), 6)
+        )
     regressions = []
     for name, (dataset, domains) in datasets.items():
-        digest = hashlib.sha256(json.dumps(dataset, ensure_ascii=False).encode()).hexdigest()
+        digest = hashlib.sha256(
+            json.dumps(dataset, ensure_ascii=False).encode()
+        ).hexdigest()
         if baseline[name]["sha256"] != digest:
             raise ValueError(f"Changed {name} dataset")
         old = baseline[name]["first"]
@@ -147,13 +211,27 @@ def main():
             raise ValueError("Unpaired groups")
         if args.reference and reference(args.reference, dataset) != old:
             raise ValueError(f"Reference output changed for {name}")
-        rows = run(args.evaluator, ["convert-core", "--kana", "--limit", "9"],
-                   "".join(key + "\n" for key, _ in dataset))
-        score = measure(dataset, rows, set(old), domains,
-                        development if name == "independent" else None)
+        rows = run(
+            args.evaluator,
+            ["convert-core", "--kana", "--limit", "9"],
+            "".join(key + "\n" for key, _ in dataset),
+        )
+        score = measure(
+            dataset,
+            rows,
+            set(old),
+            domains,
+            development if name == "independent" else None,
+            previous_misses=baseline[name]["rust_missed_rows"],
+        )
         print(json.dumps({name: score}))
         minimum, nine = thresholds[name]
-        if score["rust"] < minimum or score["rust"] <= len(old) or score["rust_top9"] < nine:
+        if (
+            score["rust_lost_rows"]
+            or score["rust"] < minimum
+            or score["rust"] <= len(old)
+            or score["rust_top9"] < nine
+        ):
             regressions.append(name)
     if args.check and regressions:
         raise SystemExit("Below paired baseline on " + ", ".join(regressions))

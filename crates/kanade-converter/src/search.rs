@@ -109,6 +109,28 @@ pub fn convert(
     reading: &str,
     limit: usize,
 ) -> Result<Conversion, SearchError> {
+    if !(1..=MAX_LIMIT).contains(&limit) {
+        return Err(SearchError::InvalidLimit);
+    }
+    convert_within(dictionary, reading, limit, &BUDGET)
+}
+
+/// Short readings often have several homophones on both sides of a particle.
+/// Give the ranker one extra page to find collocations across that boundary.
+/// The public exact search still accepts at most one page.
+pub(super) fn ranking_pool(
+    dictionary: &Dictionary,
+    reading: &str,
+) -> Result<Conversion, SearchError> {
+    // Only an interior character can connect two parts of a phrase.
+    let len = reading.chars().take(10).count();
+    let widen = (4..=9).contains(&len)
+        && reading
+            .chars()
+            .skip(1)
+            .take(len - 2)
+            .any(|c| matches!(c, 'を' | 'に' | 'で' | 'が'));
+    let limit = if widen { 2 * MAX_LIMIT } else { MAX_LIMIT };
     convert_within(dictionary, reading, limit, &BUDGET)
 }
 
@@ -118,7 +140,7 @@ fn convert_within(
     limit: usize,
     budget: &Budget,
 ) -> Result<Conversion, SearchError> {
-    if !(1..=MAX_LIMIT).contains(&limit) {
+    if !(1..=2 * MAX_LIMIT).contains(&limit) {
         return Err(SearchError::InvalidLimit);
     }
     if reading.is_empty() {

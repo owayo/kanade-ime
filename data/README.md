@@ -32,4 +32,4 @@ shasum -a 256 "$out/kanade.knd"
 | [collocation.txt](collocation.txt) | `45fe60749f79e44bd7255b771522e963fd9d2a54005e4b2cf19d5e8204253812` |
 | [aux_dictionary.tsv](aux_dictionary.tsv) | `8103d07c4eb18892282983299cbb20284a0f74bc596dda63831787b69aa7ce6c` |
 
-[phrases.txt](phrases.txt) は奏で作成した連語と複合語の表記集。職場・日常・家事などで使う語の組み合わせを、活用形に共通する部分まで記載した。用例を増やすときは同音の別表記を誤って優先しないか、両方の文脈で確かめる。
+[phrases.txt](phrases.txt) は奏で作成した連語と複合語の表記集。仕事、家事、天候や体調などについて、同音の動詞や名詞を使い分ける手掛かりとなる語の組み合わせを収めた。活用する語は語幹などの共通部分までを使う。複数の連語の扱いは[設計判断 0033](../docs/adr/0033-disjoint-phrases.md)に従う。用例を増やすときは同音の別表記を誤って優先しないか、両方の文脈で確かめる。
