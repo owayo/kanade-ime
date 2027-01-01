@@ -1,0 +1,16 @@
+packaging/macos/installer
+crates/kanade-composer
+crates/kanade-converter
+crates/kanade-emoji
+crates/kanade-engine
+crates/kanade-eval
+crates/kanade-imk
+crates/kanade-indexer
+crates/kanade-ipc
+crates/kanade-learn
+crates/kanade-llm
+crates/kanade-session
+crates/kanade-tip
+crates/kanade-ui
+crates/kanade-winres
+tools/xtask

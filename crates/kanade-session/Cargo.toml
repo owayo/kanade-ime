@@ -1,0 +1,24 @@
+[package]
+name = "kanade-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+kanade-converter = { path = "../kanade-converter" }
+prost.workspace = true
+thiserror.workspace = true
+kanade-ipc.workspace = true
+serde.workspace = true
+sha2.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

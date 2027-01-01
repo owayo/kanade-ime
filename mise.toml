@@ -1,0 +1,80 @@
+[settings]
+# Windows ARM64 には conda の Make がなく、ほかの環境でもロックを更新できない。
+lockfile_platforms = ["linux-x64", "macos-arm64", "macos-x64", "windows-x64"]
+
+[tools]
+rust = { version = "1.100.1", profile = "minimal", components = ["rustfmt", "clippy"] }
+# 依存の検査は Linux の CI と Windows の開発環境で行う。Intel Mac 用の配布物はない。
+cargo-deny = { version = "0.22.3", os = ["linux", "windows"] }
+python = "3.15.3"
+make = "4.4.1"
+cmake = "4.5.1"
+ninja = "1.13.2"
+# プロジェクト辞書で使う API はタグ付き配布版より新しい。
+"cargo:owayo/astro-sight" = { version = "rev:429f894188842b0ba183db766793d4aafca19e12", crate = "astro-sight", bin = "astro-sight", locked = true }
+
+[tasks.check]
+run = "cargo xtask check"
+
+[tasks.check-dependencies]
+run = "cargo deny --locked --workspace --all-features check advisories licenses sources"
+
+[tasks.version]
+run = "cargo xtask version"
+
+[tasks.bump-version]
+run = "cargo xtask bump-version"
+
+[tasks.prepare]
+run = "cargo xtask prepare"
+
+[tasks.fetch-dictionary]
+run = "cargo xtask fetch-dictionary"
+
+[tasks.llm-worker]
+run = "make llm-worker"
+
+[tasks.llm-contract]
+run = "make llm-contract"
+
+[tasks.generate]
+run = "cargo xtask generate"
+
+[tasks.emoji-data]
+run = "make emoji-data"
+
+[tasks.contract]
+run = "cargo xtask contract"
+
+[tasks.learning-contract]
+run = "make learning-contract"
+
+[tasks.evaluate]
+run = "cargo run -p kanade-eval -- evaluate"
+
+[tasks.input-regression]
+run = "cargo run --locked -p kanade-eval -- evaluate eval/input-regression.jsonl --baseline eval/input-regression-baseline.json"
+
+[tasks.project-contract]
+run = "make project-contract"
+
+[tasks.bench]
+run = "cargo run -p kanade-eval -- bench"
+
+[tasks.engine]
+run = "cargo run -p kanade-engine"
+
+[tasks.ui]
+run = "cargo run -p kanade-ui --features native"
+
+[tasks.bundle-macos]
+run = "cargo xtask bundle-macos"
+
+[tasks.install-macos]
+run = "cargo xtask install-macos"
+
+[tasks.depup]
+run = [
+  "depup --rust --swift --exclude hasami --exclude noslop --exclude gpui --exclude gpui_platform --exclude windows --exclude windows-core --exclude llama-cpp-sys-2 --install",
+  "depup --mise --age 14d --install",
+]

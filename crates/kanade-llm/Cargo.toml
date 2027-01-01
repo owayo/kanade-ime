@@ -1,0 +1,46 @@
+[package]
+name = "kanade-llm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+# 固定した llama.cpp を CMake でビルドする。既定では無効。
+llama = ["dep:llama-cpp-sys-2", "dep:base64", "dep:flate2"]
+# 契約テスト専用のプロファイルを加える。このワーカーは別のランタイムを
+# 名乗るため、通常のビルドでは受け付けない。
+fixture-profiles = []
+
+[dependencies]
+base64 = { version = "0.23.1", optional = true }
+flate2 = { version = "1.1.11", optional = true }
+kanade-ipc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+llama-cpp-sys-2 = { version = "=0.1.161", default-features = false, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[bin]]
+name = "kanade-llm-worker"
+path = "src/bin/worker.rs"
+required-features = ["llama"]
+
+# ワーカーと同じアロケーターを使い、各ケースを別プロセスで実行する。
+[[test]]
+name = "exhaustion"
+harness = false
+
+# 試験プログラムの写しが、CPU に対応しないワーカーの代役になる。
+[[test]]
+name = "unsupported"
+harness = false
+
+[lints]
+workspace = true

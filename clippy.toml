@@ -1,0 +1,7 @@
+# Local IPC uses named pipes or Unix domain sockets. Keep Internet sockets
+# out of the product, including code with no third-party transport dependency.
+disallowed-types = [
+    { path = "std::net::TcpStream", reason = "Kanade uses local IPC only" },
+    { path = "std::net::TcpListener", reason = "Kanade uses local IPC only" },
+    { path = "std::net::UdpSocket", reason = "Kanade uses local IPC only" },
+]
