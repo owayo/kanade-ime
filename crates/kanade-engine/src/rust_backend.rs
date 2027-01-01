@@ -79,6 +79,18 @@ impl RustBackend {
         self.check()?;
         self.sessions.get_mut(&id).ok_or(Error::Protocol)
     }
+
+    fn select_conversion(&mut self, id: SessionId, value: &str) -> Result<&Clauses> {
+        let clauses = self
+            .session(id)?
+            .conversion
+            .as_mut()
+            .ok_or(Error::StaleCandidate)?;
+        if !clauses.select(value) {
+            return Err(Error::StaleCandidate);
+        }
+        Ok(clauses)
+    }
 }
 
 impl RustBackend {
@@ -172,15 +184,19 @@ impl ConversionEngine for RustBackend {
     }
 
     fn select(&mut self, id: SessionId, value: &str) -> Result<Snapshot> {
-        let clauses = self
-            .session(id)?
-            .conversion
-            .as_mut()
-            .ok_or(Error::StaleCandidate)?;
-        if !clauses.select(value) {
-            return Err(Error::StaleCandidate);
-        }
-        Ok(clauses.snapshot())
+        Ok(self.select_conversion(id, value)?.snapshot())
+    }
+
+    fn submit_selected(
+        &mut self,
+        id: SessionId,
+        _displayed: &Snapshot,
+        value: &str,
+    ) -> Result<Snapshot> {
+        // Check the current focused clause even when a preview is displayed.
+        // The frontend will only use the commit, so skip the intermediate page.
+        self.select_conversion(id, value)?;
+        self.submit(id)
     }
 
     fn submit_suggestion(&mut self, id: SessionId, value: &str) -> Result<Snapshot> {
@@ -558,9 +574,48 @@ impl Session {
 }
 
 #[cfg(test)]
-mod personal_tests {
+mod tests {
     use super::*;
     use kanade_session::dictionary::{self, Edit, NewEntry, PersonalDictionary};
+
+    #[test]
+    fn submitting_a_choice_matches_select_then_submit_in_the_second_clause() {
+        let dict = Dictionary::parse(
+            "1\n0\n",
+            &["た\t0\t0\t1\t田\nか\t0\t0\t1\t可\nか\t0\t0\t2\t蚊\n"],
+        )
+        .unwrap();
+        let mut backend = RustBackend::new(dict);
+        backend.set_privacy(Privacy::Private).unwrap();
+        let id = backend.create_session().unwrap();
+        let prepare = |backend: &mut RustBackend| {
+            backend.restore(id, "たか").unwrap();
+            let mut press = |special: SpecialKey, modifiers| {
+                let key = Key {
+                    special: special as i32,
+                    modifiers,
+                    ..Default::default()
+                };
+                backend.key(id, &key, "").unwrap()
+            };
+            press(SpecialKey::Space, 0);
+            press(SpecialKey::Left, MOD_SHIFT);
+            press(SpecialKey::Right, 0)
+        };
+        let displayed = prepare(&mut backend);
+        assert_eq!(displayed.focused_segment, 1);
+        assert!(matches!(
+            backend.submit_selected(id, &displayed, "田"),
+            Err(Error::StaleCandidate)
+        ));
+        assert_eq!(backend.sessions[&id].snapshot(true), displayed);
+        let combined = backend.submit_selected(id, &displayed, "蚊").unwrap();
+        assert_eq!(combined.commit.as_ref().unwrap().value, "田蚊");
+        assert!(matches!(backend.submit(id), Err(Error::StaleCandidate)));
+        assert_eq!(prepare(&mut backend), displayed);
+        backend.select(id, "蚊").unwrap();
+        assert_eq!(combined, backend.submit(id).unwrap());
+    }
 
     #[test]
     fn only_a_published_registration_reaches_normal_sessions() {

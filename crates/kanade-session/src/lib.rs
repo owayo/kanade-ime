@@ -107,8 +107,8 @@ pub trait ConversionEngine {
         self.key(session, key, preceding)
     }
     fn select(&mut self, session: SessionId, value: &str) -> Result<Snapshot>;
-    /// Accept an ordinary conversion with Enter. Only a backend that can
-    /// verify the focused segment and candidate ID may omit the selection.
+    /// Commit a conversion with Enter or an explicit choice. Verify the value
+    /// against the current focused segment before submitting it.
     fn submit_selected(
         &mut self,
         session: SessionId,

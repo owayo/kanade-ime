@@ -3,6 +3,7 @@
 //! Every test starts its own engine on a private endpoint with a temporary
 //! data directory, so an installed engine is never reached.
 #![cfg(windows)]
+mod generated_edits;
 mod windows_support;
 
 use kanade_ipc::{

@@ -966,18 +966,14 @@ impl<C: ConversionEngine> Engine<C> {
             return Err(Code::Stale);
         }
         if choice.source == CandidateSource::Mozc {
-            let selected = self
-                .backend
-                .select(session.id, &choice.value)
-                .map_err(|_| Code::Unavailable)?;
             // 文節の比較が終わるまで元の構成を残す。reply で破棄する。
             return if submit {
                 self.backend
-                    .submit(session.id)
-                    .map_err(|_| Code::Unavailable)
+                    .submit_selected(session.id, &session.snapshot, &choice.value)
             } else {
-                Ok(selected)
-            };
+                self.backend.select(session.id, &choice.value)
+            }
+            .map_err(|_| Code::Unavailable);
         }
         let base = session.preview_base.as_ref().unwrap_or(&session.snapshot);
         let transient = matches!(

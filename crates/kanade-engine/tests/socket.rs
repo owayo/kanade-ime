@@ -1,4 +1,6 @@
 #![cfg(unix)]
+mod generated_edits;
+
 use kanade_ipc::{
     frontend::{Client, Document},
     unix::DeadlineStream,
@@ -695,12 +697,14 @@ fn rust_process_restores_the_last_acknowledged_cursor_without_replaying_a_key() 
 #[test]
 #[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
 fn simultaneous_connections_keep_edits_and_commits_separate() {
+    let events = std::env::var("KANADE_TEST_EVENTS_PER_LOAD")
+        .map_or(10_000, |s| s.parse::<usize>().unwrap().max(10_000));
     for count in [1usize, 8, 32] {
         let mut fixture = Fixture::start();
         let clients: Vec<_> = (0..count).map(|_| fixture.client()).collect();
         let barrier = std::sync::Barrier::new(count);
         // At least 10,000 key events per concurrency level, across clients.
-        let rounds = 10_000usize.div_ceil(8 * count);
+        let rounds = events.div_ceil(8 * count);
         std::thread::scope(|scope| {
             for (id, mut client) in clients.into_iter().enumerate() {
                 let ready = &barrier;
