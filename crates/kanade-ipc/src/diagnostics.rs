@@ -126,6 +126,10 @@ pub enum Event {
     /// The path of the socket no longer leads to this engine, so nobody can
     /// connect to it. Carries what was found there.
     SocketLost,
+    /// Nothing keeps a second engine from using the same data directory: no
+    /// file could be made there to lock, or its volume has no locks. Carries
+    /// why. The engine serves without that protection.
+    DataDirectoryUnlocked,
     /// The engine could not let sandboxed hosts identify it. They will not
     /// connect; every other host is unaffected.
     SandboxedHostsUnreachable,
@@ -274,6 +278,7 @@ impl Event {
             Self::ConnectionThreadFailed => "connection-thread-failed",
             Self::ListenerFailed => "listener-failed",
             Self::SocketLost => "socket-lost",
+            Self::DataDirectoryUnlocked => "data-directory-unlocked",
             Self::SandboxedHostsUnreachable => "sandboxed-hosts-unreachable",
             Self::WindowFailed => "window-failed",
             Self::Panicked => "panicked",

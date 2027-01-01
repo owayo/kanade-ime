@@ -736,7 +736,10 @@ impl Small {
         command
     }
     fn connect(&self) -> std::io::Result<Client<DeadlineStream>> {
-        let stream = std::os::unix::net::UnixStream::connect(self.path("kanade-ime/engine.sock"))?;
+        Self::connect_to(&self.path("kanade-ime/engine.sock"))
+    }
+    fn connect_to(socket: &std::path::Path) -> std::io::Result<Client<DeadlineStream>> {
+        let stream = std::os::unix::net::UnixStream::connect(socket)?;
         Client::connect(DeadlineStream::new(stream, KEY_TIMEOUT)?)
     }
     /// Starts it and waits until it takes connections.
@@ -939,6 +942,51 @@ fn a_read_only_lock_keeps_out_a_second_engine_and_not_the_first() {
     assert_eq!(events.iter().filter(refused).count(), 1, "{events:?}");
 }
 
+/// `TMPDIR` names the socket, and with it the engine that a frontend reaches.
+/// It says nothing about the data.
+#[cfg(debug_assertions)]
+#[test]
+fn a_second_engine_is_kept_out_of_the_data_wherever_its_socket_is() {
+    let small = Small::new();
+    let mut server = small.start();
+    let elsewhere = small.path("elsewhere");
+    let folder = elsewhere.join("kanade-ime");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    set_mode(&folder, 0o700);
+    // Another engine may come to serve this one. It is not for the second.
+    let socket = folder.join("engine.sock");
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    let second = |data: &std::path::Path| {
+        let mut command = small.command();
+        command
+            .env("TMPDIR", &elsewhere)
+            .env("KANADE_DATA_DIR", data);
+        Server(command.spawn().unwrap())
+    };
+    let refused = exit_code(&mut second(&small.path("data")), Duration::from_secs(15));
+    assert_eq!(refused, Some(2));
+    assert!(socket.exists());
+    assert!(server.0.try_wait().unwrap().is_none());
+    small.connect().unwrap();
+    // The data is free again once the first one has ended.
+    drop(server);
+    let serves = |mut server: Server| {
+        let served = wait_until(Duration::from_secs(30), || {
+            assert!(server.0.try_wait().unwrap().is_none());
+            Small::connect_to(&socket).is_ok()
+        });
+        assert!(served);
+    };
+    serves(second(&small.path("data")));
+    let events = small.events();
+    let refused = |event: &&String| *event == "fatal-already-running";
+    assert_eq!(events.iter().filter(refused).count(), 1, "{events:?}");
+
+    // The socket can lie in the data directory itself.
+    serves(second(&folder));
+}
+
 /// Records that the data directory does not take are kept for this user alone,
 /// in a place that tells which directory they belong to only by a hash.
 #[cfg(debug_assertions)]
@@ -954,6 +1002,10 @@ fn an_engine_that_cannot_write_its_data_directory_records_it_elsewhere() {
     let _server = small.start();
     let events = small.events();
     assert_eq!(events[0], "log-unwritable reason=permission-denied");
+    assert_eq!(
+        events[1],
+        "data-directory-unlocked reason=permission-denied"
+    );
     assert!(
         events.iter().any(|event| event == "engine-started"),
         "{events:?}"

@@ -576,6 +576,39 @@ fn contain(
     }
 }
 
+/// Keeps a second engine from the learning store and the settings of this data
+/// directory. `held`, the lock beside the socket, cannot: `TMPDIR` decides
+/// where that one is. Only an engine that holds the lock keeps another from
+/// starting. Where the directory takes no file, or its volume knows no locks,
+/// the engine serves as it always did, and records that.
+#[cfg(unix)]
+fn lock_data(data: &Path, held: &fs::File) -> anyhow::Result<Option<fs::File>> {
+    use std::os::unix::fs::MetadataExt;
+    let unlocked = |error: io::Error| {
+        record_with(
+            Event::DataDirectoryUnlocked,
+            Detail::Reason(Reason::of(&error)),
+        );
+        Ok(None)
+    };
+    let opened = fs::create_dir_all(data)
+        .and_then(|()| ipc::lock_file::open(&data.join("engine.lock")))
+        .and_then(|lock| Ok((lock.metadata()?, held.metadata()?, lock)));
+    let lock = match opened {
+        // The socket is in the data directory. One lock is enough.
+        Ok((of, socket, _)) if (of.dev(), of.ino()) == (socket.dev(), socket.ino()) => {
+            return Ok(None);
+        }
+        Ok((.., lock)) => lock,
+        Err(error) => return unlocked(error),
+    };
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(fs::TryLockError::WouldBlock) => fatal(Event::FatalAlreadyRunning, Err(AlreadyRunning)),
+        Err(fs::TryLockError::Error(error)) => unlocked(error),
+    }
+}
+
 /// `progress` shows what this thread, which becomes the engine's, is on.
 pub fn serve(path: &Path, data: &Path, progress: Arc<Progress>) -> anyhow::Result<()> {
     serve_backend(path, data, progress, || {
@@ -605,6 +638,8 @@ fn serve_backend(
             Event::FatalAlreadyRunning,
             lock.try_lock().map_err(|_| AlreadyRunning),
         )?;
+        // Before the socket goes: this engine may not be the one to serve it.
+        let data = lock_data(data, &lock)?;
         unusable(
             Event::FatalSocketDirectory,
             match fs::symlink_metadata(path) {
@@ -614,7 +649,7 @@ fn serve_backend(
                 Err(e) => Err(e),
             },
         )?;
-        lock
+        (lock, data)
     };
     // Two engines must not share a learning store and a conversion profile.
     // The pipe name cannot tell: an isolated instance has its own.
