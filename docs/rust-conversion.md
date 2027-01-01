@@ -280,36 +280,71 @@ mise exec -- python eval/corpus.py target/debug/kanade-eval "$out" --check
 
 Apple M2 上で各アプリの複製に同じ計測用クライアントを入れ、開発用に署名した。エンジンの実行ファイルは各版のものと一致する。非公開欄で `hashi kami ame hana ishi yama sora mizu mori kawa` を一語ずつ入力し、Space の後で候補ハンドルを指定して確定した。10 語ごとに第 2 候補と第 3 候補を交互に選び、確定結果を選択した表記と照合した。候補の順位は版ごとに異なり得る。
 
-各起動の先頭 100 回を除き、選択の要求から文書への反映を通知して戻るまでの 1 万回を測った。3 版を走らせる順番は全 6 通りを 3 巡した。表は各組の分位点の中央値で、単位は µs。各版 18 万回の選択で表記の不一致と切断はなかった。
+各起動の先頭 100 回を除き、選択の要求から文書への反映を通知して戻るまでの 1 万回を測った。以前の 18 組の比較では、`c7b8bac` の評価版を既定のまま起動していた。この条件で旧版に変換ワーカーが起動しないことを確認したため、[以前の報告](https://github.com/owayo/kanade-ime/issues/302#issuecomment-8272885368)の 46.48 µs は Mozc の値として使わない。通常打鍵・Space・Enter の試験では旧版に `--mozc` を指定している。
 
-| 版 | p50 | p95 | p99 |
+再測定では [paired_sessions.py](../eval/paired_sessions.py) で旧版の変換器を指定し、各回で計測クライアントの子プロセスとワーカーの親を調べた。旧版で同じアプリ内のワーカーが動作しない場合や、Rust 版にワーカーがあれば比較を中止する。2 版の起動順を交互に入れ替え、各版で 16 万回の確定結果を照合した。表記の不一致と切断はなかった。
+
+| エンジン | p50（µs） | p95（µs） | p99（µs） |
 |---|---:|---:|---:|
-| Mozc 3.35.6354 (`c7b8bac`) | 33.96 | 40.08 | 46.48 |
-| 変更前の Rust (`c73733f` と同じエンジン) | 34.77 | 40.48 | 46.71 |
-| 変更後の Rust | 33.92 | 39.79 | 46.23 |
+| Mozc 3.35.6354（`c7b8bac`） | 80.38 | 98.04 | 116.33 |
+| Rust（`757a40f`） | 32.75 | 38.71 | 48.48 |
 
-変更後の p99 は 18 組のうち 14 組で変更前を、12 組で旧 Mozc 版を下回った。旧 Mozc 版との差は中央値で 0.25 µs と小さい。マウス操作や候補画面の描画にかかる時間は含まない。
+表は 16 組の分位点の中央値。p99 は 15 組で Rust のほうが短く、6 組目は旧版 116.33 µs に対して Rust 139.33 µs だった。マウス操作や候補画面の描画にかかる時間は含まない。
 
-同じ条件の測定は `core-session --bench-selection` で再現できる。今の版は、アプリを作ってそのまま実行する。
+通常版だけで 1 万回照合するには、次のコマンドを実行する。
 
 ```sh
 make bundle
 artifacts/macos.noindex/Kanade.app/Contents/MacOS/kanade-eval core-session --bench-selection
 ```
 
-結果は JSON で 2 行出る。1 行目は接続までの時間（ms）、2 行目の `select_ns` は 1 万回の件数と p50、p95、p99（ns）。入力と候補の文字列は出力しない。確定した表記が選んだ候補と違うか、接続が切れると、何回目の選択かを示して失敗する。
+出力は接続までの時間（ms）と、選択の件数と分位点（ns）を示す JSON の 2 行。入力や候補の文字列は出力しない。
 
-旧版と比べるときは、旧版のアプリを複製し、計測用クライアントだけを今の版に差し替える。エンジンと同じ証明書で署名しないと、エンジンが接続を拒否する。
+### 旧版と比較する手順
+
+`RUST_APP` には通常版、`REFERENCE_APP` には `c7b8bac` で `make rust-core-bundle` を使って作った評価版を、それぞれ別の場所に複製して指定する。実際に使用中のアプリは変更しない。両エンジンの署名に使った同じ開発用証明書を `CODESIGN_IDENTITY` に指定する。以下はリポジトリのルートで実行する。
 
 ```sh
 mise exec -- cargo build --release --locked -p kanade-eval
-tool="$COPIED_APP/Contents/MacOS/kanade-eval"
-cp target/release/kanade-eval "$tool"
-codesign --force --options runtime --sign "$CODESIGN_IDENTITY" "$tool"
-"$tool" core-session --bench-selection
+target_dir=$(mise exec -- cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import sys,json;print(json.load(sys.stdin)["target_directory"])')
+tool="$RUST_APP/Contents/MacOS/kanade-eval"
+cp "$target_dir/release/kanade-eval" "$tool"
+codesign --force --options runtime --sign "$CODESIGN_IDENTITY" --timestamp=none "$tool"
+cp "$tool" "$REFERENCE_APP/Contents/MacOS/kanade-eval"
+for app in "$RUST_APP" "$REFERENCE_APP"; do
+    codesign --force --sign "$CODESIGN_IDENTITY" --timestamp=none "$app"
+    codesign --verify --deep --strict "$app"
+done
+mise exec -- python eval/paired_sessions.py selection "$RUST_APP" "$REFERENCE_APP" --pairs 16
+mise exec -- python eval/paired_sessions.py load "$RUST_APP" "$REFERENCE_APP" --pairs 5
 ```
 
-`c7b8bac` で `make rust-core-bundle` を使って作った検証版は、既定では Rust の変換器を使う。Mozc で測るには、最後の行の先頭に `KANADE_USE_MOZC=1` を付ける。版を比べるときは 1 つずつ起動し、順番を入れ替えて繰り返す。ほかのビルドが動いている間の値は比較に使わない。
+計測クライアントは署名後に複製する。ファイルの内容が 1 バイトでも違うと比較を中止する。出力は各組の測定値（ns）に続いて、条件ごとの分位点の中央値（µs）と Rust の p99 が短かった組数を示す。
+
+### 接続数と読みの長さを分けて測る
+
+Apple M2 で、上記の 2 版と同じ計測クライアントを使った。既存の 152 件からローマ字で 4〜9 文字と 20〜40 文字をそれぞれ先頭から 16 件選んだ。各接続で準備入力を 16 件行い、1 組の変換 10,240 件を接続数で等分した。どの接続も自分の直前の操作に応答があってから次を送る。学習しない非公開欄で画面描画を含めずに測った。別プロファイルで 2 本の長時間試験が間欠的に動作していた。
+
+| 接続数 | 入力 | 旧版の通常打鍵 | Rust の通常打鍵 | 旧版の Space | Rust の Space | 旧版の Enter | Rust の Enter |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 1 | 短文 | 71.12 | 46.17 | 334.00 | 88.17 | 79.04 | 46.50 |
+| 1 | 長文 | 74.50 | 48.29 | 1,297.00 | 133.29 | 93.33 | 52.75 |
+| 8 | 短文 | 839.00 | 231.71 | 1,026.00 | 267.25 | 848.17 | 228.71 |
+| 8 | 長文 | 1,553.17 | 267.46 | 2,303.50 | 339.54 | 1,551.08 | 272.33 |
+| 32 | 短文 | 2,749.08 | 899.54 | 3,812.08 | 920.62 | 3,587.04 | 910.25 |
+| 32 | 長文 | 4,483.46 | 804.29 | 8,929.83 | 840.42 | 8,258.25 | 807.92 |
+
+表は各組の p99 の中央値で、単位は µs。各版で準備入力を除いて計 5,337,600 操作、うち 307,200 件の変換を測った。6 条件とも、5 組すべてで通常打鍵・Space・Enter の p99 が Rust のほうが短かった。確定結果と表示の不一致、入力途中の確定、候補の欠落、切断、時間切れは両版とも検出されなかった。同じ例を繰り返すため、この測定での正答数は変換精度の評価には加えない。
+
+### 連続入力と文書反映の照合
+
+`757a40f` で合成した 100 万操作の後に、1・8・32 接続で計 30,000,128 操作を実行した。各接続で読みを入力し、1 文字を削除して打ち直し、変換を取り消してから確定した。読みの混入、意図しない確定、切断、障害記録はなかった。この負荷試験は約 20 分で、24 時間試験は別に実行する。
+
+```sh
+artifacts/macos.noindex/Kanade.app/Contents/MacOS/kanade-eval core-session --soak 86400
+```
+
+`--soak` は 1〜86,400 秒の範囲を指定できる。専用のエンジンに 8 接続する。各接続で短文と長文を確定した後、読みの途中を編集し、文節を変更して候補を選ぶ。続けて別の単語の第 2 または第 3 候補を選ぶ。ここまでを 1 周として 2 秒ずつ間を置いて繰り返す。`checked_rounds` は全接続で照合を終えた周回数。最後の編集通知の後も応答があり、エンジンが生きていることを確かめてから `passed` を出す。実際の入力ソースや個人の履歴は使わない。
 
 ### 即確定の変更後に打鍵から確定までを再測定
 

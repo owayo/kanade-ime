@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: MIT
+//! A closed-loop load test with separate clients and one private test engine.
+use super::*;
+use std::sync::mpsc;
+
+const CASES: usize = 16;
+const CONVERSIONS: usize = 10_240;
+
+#[derive(Default)]
+struct Samples {
+    typing: Vec<Duration>,
+    space: Vec<Duration>,
+    enter: Vec<Duration>,
+    first: usize,
+}
+
+fn cycle(
+    client: &mut Client<DeadlineStream>,
+    cases: &[crate::Case],
+    start: usize,
+    n: usize,
+) -> Result<Samples> {
+    let mut field = Field::default();
+    let mut samples = Samples::default();
+    for seq in 0..n {
+        let case = &cases[(start + seq) % cases.len()];
+        for ch in case.romaji.chars() {
+            samples.typing.push(field.send(client, key(ch))?);
+            ensure!(field.last()?.commit.is_none(), "unexpected early commit");
+        }
+        samples
+            .space
+            .push(field.send(client, special(SpecialKey::Space))?);
+        let reply = field.last()?;
+        let shown = surface(reply.preedit.as_ref().context("missing preedit")?);
+        ensure!(
+            reply.commit.is_none() && !shown.is_empty(),
+            "empty conversion"
+        );
+        ensure!(
+            reply
+                .candidates
+                .as_ref()
+                .is_some_and(|page| !page.suggestion && !page.items.is_empty()),
+            "missing choices"
+        );
+        samples.first += usize::from(case.accepted.contains(&shown));
+        samples
+            .enter
+            .push(field.send(client, special(SpecialKey::Enter))?);
+        let submitted = field.last()?;
+        ensure!(
+            submitted
+                .commit
+                .as_ref()
+                .is_some_and(|commit| commit.value == shown)
+                && submitted
+                    .preedit
+                    .as_ref()
+                    .is_none_or(|p| p.segments.is_empty()),
+            "display/commit mismatch"
+        );
+    }
+    Ok(samples)
+}
+
+fn cases(length: &str) -> Result<Vec<crate::Case>> {
+    let bounds = match length {
+        "short" => 4..=9,
+        "long" => 20..=40,
+        _ => anyhow::bail!("expected short or long"),
+    };
+    #[cfg(test)]
+    let base = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../eval/input-regression.jsonl"
+    );
+    #[cfg(not(test))]
+    let base = fixtures::BASE;
+    let rows: Vec<_> = fixtures::read(base)?
+        .0
+        .into_iter()
+        .filter(|c| bounds.contains(&c.romaji.chars().count()))
+        .take(CASES)
+        .collect();
+    ensure!(rows.len() == CASES, "not enough rows for length group");
+    Ok(rows)
+}
+
+type Pool = (
+    tempfile::TempDir,
+    EngineProcess,
+    Vec<Client<DeadlineStream>>,
+);
+
+fn start_clients(clients: usize) -> Result<Pool> {
+    let temp = tempfile::Builder::new()
+        .prefix("kanade-")
+        .tempdir_in("/tmp")?;
+    let (engine, stream) = start_engine(&temp)?;
+    let mut connected = vec![Client::connect(stream)?];
+    for _ in 1..clients {
+        let socket =
+            std::os::unix::net::UnixStream::connect(temp.path().join("kanade-ime/engine.sock"))?;
+        connected.push(Client::connect(DeadlineStream::new(socket, KEY_TIMEOUT)?)?);
+    }
+    Ok((temp, engine, connected))
+}
+
+pub(super) fn run(connections: &str, length: &str) -> Result<()> {
+    let clients: usize = connections.parse()?;
+    ensure!(matches!(clients, 1 | 8 | 32), "expected 1, 8 or 32 clients");
+    let cases = cases(length)?;
+    let (_temp, _engine, connected) = start_clients(clients)?;
+    let mut all = Samples::default();
+    let cases = cases.as_slice();
+    std::thread::scope(|scope| -> Result<()> {
+        // No fixed-size barrier: if a warmup exits early or a thread fails
+        // to start, dropping the channels releases all waiting clients.
+        let (ready, warmups) = mpsc::channel();
+        let mut workers = Vec::new();
+        for (index, mut client) in connected.into_iter().enumerate() {
+            let ready = ready.clone();
+            workers.push(scope.spawn(move || {
+                cycle(&mut client, cases, index, CASES)?;
+                let (start, signal) = mpsc::channel();
+                ready.send(start)?;
+                drop(ready);
+                signal.recv()?;
+                cycle(&mut client, cases, index, CONVERSIONS / clients)
+            }));
+        }
+        drop(ready);
+        let starts: Vec<_> = warmups.into_iter().collect();
+        ensure!(starts.len() == clients, "not all clients completed warmup");
+        for start in starts {
+            start.send(())?;
+        }
+        for worker in workers {
+            let samples = worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("load client failed"))??;
+            all.typing.extend(samples.typing);
+            all.space.extend(samples.space);
+            all.enter.extend(samples.enter);
+            all.first += samples.first;
+        }
+        Ok(())
+    })?;
+    ensure!(
+        all.enter.len() == CONVERSIONS && all.space.len() == CONVERSIONS,
+        "incomplete test"
+    );
+    println!(
+        "{}",
+        serde_json::json!({
+            "clients":clients, "length":length, "cases":fixtures::fingerprint(cases),
+            "conversions":CONVERSIONS, "display_correct":all.first,
+            "typing_ns":percentiles(&mut all.typing), "space_ns":percentiles(&mut all.space),
+            "enter_ns":percentiles(&mut all.enter)
+        })
+    );
+    Ok(())
+}
+
+// Long-running check on the release engine, with a separate profile and no
+// persistent learning. Bound the total lifetime and avoid a busy loop.
+pub(super) fn soak(seconds: &str) -> Result<()> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    const CLIENTS: usize = 8;
+    let seconds: u64 = seconds.parse()?;
+    ensure!(
+        (1..=86_400).contains(&seconds),
+        "expected 1 to 86400 seconds"
+    );
+    let (_temp, mut engine, clients) = start_clients(CLIENTS)?;
+    let short = cases("short")?;
+    let long = cases("long")?;
+    let short = short.as_slice();
+    let long = long.as_slice();
+    let started = Instant::now();
+    let target = Duration::from_secs(seconds);
+    let failure = &AtomicBool::new(false);
+    let completed = &AtomicUsize::new(0);
+    let report = |state: &str| {
+        println!(
+            "{}",
+            serde_json::json!({
+                "state":state, "clients":CLIENTS, "engine_pid":engine.0.id(),
+                "checked_rounds":completed.load(Ordering::Relaxed),
+                "elapsed_s":started.elapsed().as_secs(), "target_s":seconds
+            })
+        );
+    };
+    report("start");
+    std::thread::scope(|scope| -> Result<()> {
+        let mut threads = Vec::new();
+        for (id, mut client) in clients.into_iter().enumerate() {
+            let report = &report;
+            threads.push(scope.spawn(move || -> Result<()> {
+                struct Stop<'a>(&'a AtomicBool);
+                impl Drop for Stop<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Relaxed);
+                    }
+                }
+                let stop = Stop(failure);
+                let mut next = Duration::from_secs(5);
+                let mut i = id;
+                while started.elapsed() < target && !failure.load(Ordering::Relaxed) {
+                    cycle(&mut client, short, i, 1)?;
+                    cycle(&mut client, long, i, 1)?;
+                    edit_and_select(&mut client)?;
+                    let mut field = Field::default();
+                    for ch in WORDS[i % WORDS.len()].chars() {
+                        field.send(&mut client, key(ch))?;
+                    }
+                    field.send(&mut client, special(SpecialKey::Space))?;
+                    field.choose(&mut client, 1 + (i / WORDS.len()) % 2)?;
+                    completed.fetch_add(1, Ordering::Relaxed);
+                    i += 1;
+                    if id == 0 && started.elapsed() >= next {
+                        report("checking");
+                        next = started.elapsed() + Duration::from_secs(300);
+                    }
+                    std::thread::sleep(
+                        Duration::from_secs(2).min(target.saturating_sub(started.elapsed())),
+                    );
+                }
+                Field::default()
+                    .send(&mut client, key('a'))
+                    .context("final acknowledgement")?;
+                drop(stop);
+                Ok(())
+            }));
+        }
+        for worker in threads {
+            worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("soak client failed"))??;
+        }
+        Ok(())
+    })?;
+    ensure!(started.elapsed() >= target, "early stop");
+    ensure!(engine.0.try_wait()?.is_none(), "engine exited");
+    println!(
+        "{}",
+        serde_json::json!({
+            "state":"passed", "clients":CLIENTS, "checked_rounds":completed.load(Ordering::Relaxed),
+            "elapsed_s":started.elapsed().as_secs(), "target_s":seconds
+        })
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn groups_are_disjoint_and_balanced_at_all_loads() {
+        let short = cases("short").unwrap();
+        let long = cases("long").unwrap();
+        assert!(cases("invalid").is_err());
+        assert_eq!(short.len(), CASES);
+        assert_eq!(long.len(), CASES);
+        assert!(
+            short
+                .iter()
+                .all(|s| long.iter().all(|l| s.romaji != l.romaji))
+        );
+        for n in [1, 8, 32] {
+            assert_eq!(CONVERSIONS % (n * CASES), 0);
+        }
+    }
+}
