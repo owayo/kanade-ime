@@ -33,3 +33,5 @@ shasum -a 256 "$out/kanade.knd"
 | [aux_dictionary.tsv](aux_dictionary.tsv) | `8103d07c4eb18892282983299cbb20284a0f74bc596dda63831787b69aa7ce6c` |
 
 [phrases.txt](phrases.txt) は奏で作成した連語と複合語の表記集。仕事、家事、天候や体調などについて、同音の動詞や名詞を使い分ける手掛かりとなる語の組み合わせを収めた。活用する語は語幹などの共通部分までを使う。複数の連語の扱いは[設計判断 0033](../docs/adr/0033-disjoint-phrases.md)に従う。用例を増やすときは同音の別表記を誤って優先しないか、両方の文脈で確かめる。
+
+[supplementary-phrases.txt](supplementary-phrases.txt) は交通、暮らし、自然などの話題で使う補助の連語 1,179 件。AI で生成した表記から、既存の連語や補助表の短い表記を含むものを除いた。個人の入力履歴は使っていない。[設計判断 0036](../docs/adr/0036-supplementary-phrases.md) のとおり、候補のどれにも既存の連語がないときだけ使う。

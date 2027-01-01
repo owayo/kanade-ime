@@ -32,6 +32,11 @@ static SPELLINGS: LazyLock<AhoCorasick> = LazyLock::new(|| {
         .expect("embedded dictionary phrases")
 });
 
+static SUPPLEMENTARY: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    AhoCorasick::new(include_str!("../../../data/supplementary-phrases.txt").lines())
+        .expect("supplementary dictionary phrases")
+});
+
 fn score(candidate: &Candidate) -> i64 {
     let mut matches = SPELLINGS.find_iter(&candidate.surface);
     let Some(first) = matches.next() else {
@@ -53,7 +58,18 @@ pub fn ranked(dict: &Dictionary, reading: &str, limit: usize) -> Result<Conversi
         return Err(SearchError::InvalidLimit);
     }
     let mut result = ranking_pool(dict, reading)?;
-    result.candidates.sort_by_cached_key(score);
+    // Decide once for the entire pool, before truncating. An unrelated match
+    // shared by both spellings must not dilute the original preference.
+    let candidates = &mut result.candidates;
+    if candidates.len() > 1 {
+        if candidates.iter().any(|c| SPELLINGS.is_match(&c.surface)) {
+            candidates.sort_by_cached_key(score);
+        } else {
+            candidates.sort_by_cached_key(|c| {
+                c.cost - i64::from(SUPPLEMENTARY.is_match(&c.surface)) * PREFERENCE
+            });
+        }
+    }
     result.candidates.truncate(limit);
     Ok(result)
 }
@@ -62,6 +78,47 @@ pub fn ranked(dict: &Dictionary, reading: &str, limit: usize) -> Result<Conversi
 mod tests {
     use super::*;
     use crate::convert;
+
+    #[test]
+    fn supplementary_phrases_change_order_only_once_and_preserve_costs() {
+        let dict = Dictionary::parse(
+            "1\n0\n",
+            &["ひをよわめる\t0\t0\t1\t日を弱める\nひをよわめる\t0\t0\t451\t火を弱める\n"],
+        )
+        .unwrap();
+        for limit in [1, 9] {
+            let result = ranked(&dict, "ひをよわめる", limit).unwrap();
+            assert_eq!(result.candidates[0].surface, "火を弱める");
+            assert_eq!(result.candidates[0].cost, 451);
+        }
+        let dict = Dictionary::parse(
+            "1\n0\n",
+            &["ひをよわめる\t0\t0\t1\t日を弱める\nひをよわめる\t0\t0\t1501\t火を弱める\n"],
+        )
+        .unwrap();
+        let result = ranked(&dict, "ひをよわめるひをよわめる", 9).unwrap();
+        assert_ne!(result.candidates[0].surface, "火を弱める火を弱める");
+    }
+
+    #[test]
+    fn a_shared_or_overlapping_supplement_cannot_mask_a_primary_phrase() {
+        let dict = Dictionary::parse(
+            "1\n0\n",
+            &["おゆがわく\t0\t0\t1\tお湯が湧く\nおゆがわく\t0\t0\t901\tお湯が沸く\n\
+               ひをよわめる\t0\t0\t1\t火を弱める\n\
+               うすいこおりがはる\t0\t0\t1\t薄い氷が貼る\nうすいこおりがはる\t0\t0\t901\t薄い氷が張る\n"],
+        )
+        .unwrap();
+        for (reading, expected) in [
+            ("おゆがわくひをよわめる", "お湯が沸く火を弱める"),
+            ("うすいこおりがはる", "薄い氷が張る"),
+        ] {
+            assert_eq!(
+                ranked(&dict, reading, 1).unwrap().candidates[0].surface,
+                expected
+            );
+        }
+    }
 
     #[test]
     fn a_short_phrase_can_recover_a_spelling_beyond_the_first_page() {

@@ -178,11 +178,11 @@ def main():
     )["selection"]
     baseline = json.loads(BASELINE.read_text(encoding="utf-8"))
     thresholds = {
-        "upstream": (263, 332),
+        "upstream": (264, 332),
         "independent": (120, 130),
         "held_out": (100, 119),
-        "everyday": (472, 594),
-        "topics": (916, 1171),
+        "everyday": (479, 594),
+        "topics": (920, 1171),
     }
     datasets = {
         "upstream": (
