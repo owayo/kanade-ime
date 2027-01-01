@@ -11,7 +11,7 @@ use super::Case;
 use anyhow::{Context, Result, ensure};
 pub(super) use convert::run as convert_core;
 use kanade_composer::Composer;
-use kanade_converter::{Dictionary, convert};
+use kanade_converter::{Dictionary, ranked as convert};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},

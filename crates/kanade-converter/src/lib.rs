@@ -4,7 +4,9 @@
 
 mod dictionary;
 mod image;
+mod ranking;
 mod search;
 
 pub use dictionary::{Dictionary, DictionaryError, Word};
+pub use ranking::ranked;
 pub use search::{Candidate, Conversion, SearchError, Segment, convert};

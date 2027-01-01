@@ -4,7 +4,7 @@ use super::dictionary;
 use crate::romaji;
 use anyhow::Result;
 use kanade_composer::{Composer, InputError};
-use kanade_converter::{Dictionary, SearchError, convert};
+use kanade_converter::{Dictionary, SearchError, ranked as convert};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
 

@@ -7,7 +7,7 @@
 //!
 //! 一度の操作で変換するのは、注目文節の候補一覧と、隣に表示する先頭候補の二回まで。
 //! 入力の内容が診断出力に混じらないよう、どの型にも `Debug` を実装しない。
-use kanade_converter::{Candidate, Dictionary, convert};
+use kanade_converter::{Candidate, Dictionary, ranked as convert};
 use kanade_ipc::{Commit, Preedit, Segment, Word, utf16_len};
 use kanade_session::{FocusCandidate, Snapshot};
 
@@ -81,8 +81,9 @@ impl Clauses {
             }
         }
         let mut clause = Clause::unlisted(reading.to_owned(), choices);
-        clause.add_kana();
         clause.extend_homophones(dict, personal);
+        // Shift+Tab from the top wraps to a non-learning kana choice.
+        clause.add_kana();
         clause.listed = true;
         Some(Self {
             items: vec![clause],

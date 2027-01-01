@@ -20,3 +20,16 @@ shasum -a 256 "$out/kanade.knd"
 [評価例](../eval/upstream/)の 2 ファイルは同じ版の [quality_regression_test](https://github.com/google/mozc/tree/0136c35782536cb43d710575c311cd4185982738/src/data/test/quality_regression_test) から取得した。評価用にのみ使用する。既存の個人辞書を扱う [保存形式](../crates/kanade-session/src/storage.rs) は同じ版の user_dictionary_storage.proto をもとに生成した Rust の型を引き継いでいる。
 
 単漢字の追加候補は同じ版の [single_kanji.tsv](https://github.com/google/mozc/blob/0136c35782536cb43d710575c311cd4185982738/src/data/single_kanji/single_kanji.tsv) を使う。通常の語彙と重複する表記は候補に追加しない。
+
+## 予測索引と連語
+
+同じ生成コマンドで `kanade.idx` も作る。ファイルには辞書の SHA-256、各読みの親、予測候補の上位 9 語を範囲ごとに収める。辞書の再生成時は `cmp "$out/kanade.idx" data/kanade.idx` で比較する。配布物の展開時にも索引を再生成して照合する。索引は実行ファイルに埋め込む。
+
+上記の公開辞書から次の 2 ファイルを変更せずに収録した。`collocation.txt` は連語の表記に使う。`aux_dictionary.tsv` のうち、元の読みと同じで費用の補正値が負の行を優先する。補正値がゼロの行は順位に使わない。
+
+| ファイル | SHA-256 |
+|---|---|
+| [collocation.txt](collocation.txt) | `45fe60749f79e44bd7255b771522e963fd9d2a54005e4b2cf19d5e8204253812` |
+| [aux_dictionary.tsv](aux_dictionary.tsv) | `8103d07c4eb18892282983299cbb20284a0f74bc596dda63831787b69aa7ce6c` |
+
+[phrases.txt](phrases.txt) は奏で作成した連語と複合語の表記集。職場・日常・家事などで使う語の組み合わせを、活用形に共通する部分まで記載した。用例を増やすときは同音の別表記を誤って優先しないか、両方の文脈で確かめる。

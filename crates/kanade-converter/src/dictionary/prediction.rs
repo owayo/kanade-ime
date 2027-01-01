@@ -3,6 +3,8 @@
 //! Keep the nine cheapest distinct surfaces per block. A discarded spelling
 //! has at least nine better *distinct* spellings in its own block, so it
 //! cannot enter the top nine of any union of complete blocks.
+mod prebuilt;
+
 use super::{Dictionary, Word};
 use std::ops::Range;
 

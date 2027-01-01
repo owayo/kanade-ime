@@ -38,22 +38,38 @@ use std::{
 
 const DISTRIBUTION_HASH: &str = include_str!("../../../data/kanade.knd.sha256");
 
-fn read_image(reader: impl Read, pinned: bool) -> io::Result<Vec<u8>> {
+pub(crate) fn pinned(digest: &[u8]) -> bool {
+    digest
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
+        == DISTRIBUTION_HASH.trim()
+}
+
+fn read_image(reader: impl Read) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     reader
         .take(Dictionary::MAX_IMAGE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > Dictionary::MAX_IMAGE_BYTES
-        || (pinned
-            && Sha256::digest(&bytes)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-                != DISTRIBUTION_HASH.trim())
-    {
+    if bytes.len() > Dictionary::MAX_IMAGE_BYTES {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(bytes)
+}
+
+fn load_distribution(path: &Path) -> io::Result<Dictionary> {
+    let file = regular(path)?;
+    let size = file.metadata()?.len();
+    if size > Dictionary::MAX_IMAGE_BYTES as u64 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // Read one extra byte to reject growth without reallocation.
+    let mut bytes = Vec::with_capacity(size as usize + 1);
+    file.take(size + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != size {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Dictionary::open_indexed(&bytes)
 }
 
 fn regular(path: &Path) -> io::Result<File> {
@@ -71,13 +87,16 @@ impl Dictionary {
 
     /// Check both the release digest and the internal structure before publishing a file.
     pub fn unpack_distribution(archive: &Path) -> io::Result<Vec<u8>> {
-        let bytes = read_image(flate2::read::MultiGzDecoder::new(regular(archive)?), true)?;
-        Self::decode_image(&bytes)?;
+        let bytes = read_image(flate2::read::MultiGzDecoder::new(regular(archive)?))?;
+        if !pinned(&Sha256::digest(&bytes)) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Self::decode_image(&bytes)?.verify_index()?;
         Ok(bytes)
     }
 
     pub fn open(path: &Path) -> io::Result<Self> {
-        Self::decode_image(&read_image(regular(path)?, false)?)
+        Self::decode_image(&read_image(regular(path)?)?)
     }
 
     /// Installed engines use their own release's dictionary even if started from a checkout.
@@ -97,16 +116,15 @@ impl Dictionary {
                 let root = Path::new(&root);
                 let built = root.join("artifacts/dict/kanade.knd");
                 if built.try_exists()? {
-                    return Self::decode_image(&read_image(regular(&built)?, true)?);
+                    return load_distribution(&built);
                 }
                 let archive = regular(&root.join("data/kanade.knd.gz"))?;
-                return Self::decode_image(&read_image(
-                    flate2::read::MultiGzDecoder::new(archive),
-                    true,
-                )?);
+                return Self::open_indexed(&read_image(flate2::read::MultiGzDecoder::new(
+                    archive,
+                ))?);
             }
         }
-        Self::decode_image(&read_image(regular(&bundled)?, true)?)
+        load_distribution(&bundled)
     }
 }
 

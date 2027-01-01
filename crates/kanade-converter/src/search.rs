@@ -15,7 +15,7 @@ use std::fmt;
 use std::ops::Range;
 
 const MAX_READING_CHARS: usize = 256;
-const MAX_LIMIT: usize = 9;
+pub(crate) const MAX_LIMIT: usize = 9;
 /// The connection ID of both ends of the sentence. Unknown characters share it.
 const BOUNDARY_ID: u16 = 0;
 const UNKNOWN_COST: i16 = 30_000;

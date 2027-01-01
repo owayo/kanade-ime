@@ -492,7 +492,25 @@ fn project_approval_and_rebuild_do_not_end_an_active_composition() {
         project_input.key(&ch.to_string(), SpecialKey::None, Privacy::Private);
         project_input.ack();
     }
-    let reply = project_input.key("", SpecialKey::Space, Privacy::Private);
+    let whole = project_input.key("", SpecialKey::Space, Privacy::Private);
+    project_input.ack();
+    assert_eq!(whole.preedit.as_ref().unwrap().segments.len(), 1);
+    assert!(
+        whole
+            .candidates
+            .unwrap()
+            .items
+            .iter()
+            .any(
+                |candidate| candidate.source == CandidateSource::Project as i32
+                    && candidate.value == "CacheRequest"
+            )
+    );
+    // First move splits the sentence. The complete identifier must still
+    // be available when the focus returns to its first clause.
+    project_input.key("", SpecialKey::Right, Privacy::Private);
+    project_input.ack();
+    let reply = project_input.key("", SpecialKey::Left, Privacy::Private);
     project_input.ack();
     assert!(reply.preedit.as_ref().unwrap().segments.len() > 1);
     let candidate = reply

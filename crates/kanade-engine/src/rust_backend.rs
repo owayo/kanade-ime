@@ -7,7 +7,7 @@ mod editor;
 mod script;
 
 use self::{clauses::Clauses, editor::Editor};
-use kanade_converter::{Dictionary, convert};
+use kanade_converter::{Dictionary, ranked as convert};
 use kanade_ipc::{
     Commit, Key, MOD_SHIFT, Preedit, Privacy, Segment, SpecialKey, Word, frontend, utf16_len,
 };

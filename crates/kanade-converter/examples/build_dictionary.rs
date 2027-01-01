@@ -19,7 +19,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if Dictionary::from_image(&bytes)?.len() != dict.len() {
         return Err("dictionary verification failed".into());
     }
-    let mut output = fs::File::create_new(destination)?;
+    let destination = PathBuf::from(destination);
+    let mut output = fs::File::create_new(&destination)?;
+    let mut index = fs::File::create_new(destination.with_extension("idx"))?;
+    index.write_all(&dict.startup_index()?)?;
+    index.sync_all()?;
     output.write_all(&bytes)?;
     output.sync_all()?;
     Ok(())

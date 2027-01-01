@@ -7,3 +7,5 @@ eval/upstream/*.tsv text eol=lf
 data/*.gz binary
 data/*.sha256 text eol=lf
 data/*.tsv text eol=lf
+data/*.idx binary
+data/*.txt text eol=lf
