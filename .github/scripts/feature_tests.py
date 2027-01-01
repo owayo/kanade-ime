@@ -7,12 +7,19 @@ import sys
 import time
 
 SUITES = {
-    "settings": ["-p", "kanade-ui", "--features", "native", "--lib", "native::"],
+    "settings": [
+        "-p",
+        "kanade-ui",
+        "--features",
+        "window-tests",
+        "--lib",
+        "native::",
+    ],
     "windows-icon": [
         "-p",
         "kanade-ui",
         "--features",
-        "native",
+        "window-tests",
         "--test",
         "windows_icon",
     ],

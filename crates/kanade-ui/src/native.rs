@@ -21,6 +21,8 @@ mod learning_panel;
 mod macos;
 mod model_panel;
 mod records_panel;
+#[cfg(all(test, feature = "window-tests"))]
+mod testing;
 mod text_field;
 #[cfg(windows)]
 mod windows_input;
@@ -1046,17 +1048,24 @@ fn show_settings(cx: &mut App) {
                 cx.remove_global::<OpeningSettings>();
                 match result {
                     Ok(window) => activate_settings(window.into(), cx),
-                    Err(_) => {
-                        #[cfg(target_os = "macos")]
-                        settings_log(LogComponent::Settings, LogEvent::WindowFailed);
-                        eprintln!("kanade-ui: settings window could not open");
-                        cx.quit();
-                    }
+                    Err(_) => window_failed(),
                 }
             });
         })
         .detach();
     }
+}
+
+/// Without its window the program is of no use, and nobody who started it from
+/// a menu sees why it is gone. It ends as a failure here, because on macOS a
+/// program that GPUI quits has always succeeded.
+fn window_failed() -> ! {
+    #[cfg(target_os = "macos")]
+    settings_log(LogComponent::Settings, LogEvent::WindowFailed);
+    #[cfg(windows)]
+    crate::failures::window_failed();
+    eprintln!("kanade-ui: the window could not open");
+    std::process::exit(1)
 }
 
 fn activate_settings(window: gpui::AnyWindowHandle, cx: &mut App) {
@@ -1211,10 +1220,53 @@ pub fn review_window(findings: Vec<crate::writing::Finding>) -> Result<()> {
                 let result = opened.await;
                 cx.update(|cx| match result {
                     Ok(_) => cx.activate(true),
-                    Err(_) => cx.quit(),
+                    Err(_) => window_failed(),
                 });
             })
             .detach();
         });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The program whose window does not open is this test, started again.
+    #[test]
+    fn a_window_that_cannot_open_leaves_one_event_and_a_failure() {
+        const CHILD: &str = "KANADE_TEST_WINDOW_FAILED";
+        if std::env::var_os(CHILD).is_some() {
+            window_failed();
+        }
+        let program = std::env::current_exe().unwrap();
+        let folder = program.with_file_name(format!("window-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let data = folder.join("data");
+        let output = std::process::Command::new(&program)
+            .args([
+                "--exact",
+                "native::tests::a_window_that_cannot_open_leaves_one_event_and_a_failure",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("KANADE_DATA_DIR", &data)
+            .env("HOME", &folder)
+            .output()
+            .unwrap();
+        let log = std::fs::read_to_string(if cfg!(windows) {
+            data.join("logs/settings-events.log")
+        } else {
+            folder.join("Library/Logs/Kanade/settings-ui.log")
+        });
+        // On macOS the log of the window's lifecycle has it, and only that.
+        let recorded_beside_the_engine = data.exists();
+        std::fs::remove_dir_all(&folder).unwrap();
+        // A test ends with 0 when it passes and with 101 when it does not.
+        assert_eq!(output.status.code(), Some(1));
+        let log = log.unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.ends_with(" window-failed\n"), "{log}");
+        assert_eq!(recorded_beside_the_engine, cfg!(windows));
+    }
 }

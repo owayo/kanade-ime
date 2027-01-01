@@ -166,6 +166,19 @@ cargo test --locked -p kanade-tip --lib --target x86_64-pc-windows-msvc -- --ign
 
 Repeat each command with `--target i686-pc-windows-msvc`.
 
+## Settings application with the Rust engine
+
+These checks came after v26.12.109 and needed no engine. Buttons and text fields ran on GPUI's test platform, which shows no window and has no input method. The checks marked "real window" used GPUI's Windows backend on a Windows 11 x64 desktop that is never shown, with a composition set through IMM32.
+
+| Check | Result |
+|---|---|
+| Composition left in a text field ([#338](https://github.com/owayo/kanade-ime/issues/338)) | Real window: before the change, clicking another field left the first one composing, and committing the composition put its text into the second. After it, the composition had ended by the second sample of 20 ms, the first field kept the text it showed, and the second received only what was typed next. Clicking a control that takes no text ended the composition too. Test platform: the form can then be saved, one Backspace removes one character, and an inactive button leaves the focus and the composition alone. |
+| Click before the next paint ([#339](https://github.com/owayo/kanade-ime/issues/339)) | A click that followed a deletion or a replacement with no frame between them left the selection inside the text and between characters. Typing, Backspace, copying and cutting then worked. |
+| Setting the default input method ([#341](https://github.com/owayo/kanade-ime/issues/341)) | With a stand-in for Windows PowerShell, a program that did not end was stopped at the limit and counted as a failure. One that was still running when the settings closed went on to its end. |
+| Records of a failure ([#343](https://github.com/owayo/kanade-ime/issues/343)) | The built program left one line with the source position after a panic, and no file or folder after a run without one. Real window: a panic in the window procedure also left one line. When Windows could not create the window, the program recorded `window-failed` and ended with exit code 1. |
+
+Not verified: Kanade and Microsoft IME in the visible settings window, where a composition is followed by a click on Save, on another field and on an empty part of the window; Windows PowerShell itself and how long it takes; and any of this on macOS. A field there stays composing after the focus has left it, because GPUI does not have the input method end a composition.
+
 ## Remaining implementation
 
 These are not implemented or advertised as working:

@@ -15,6 +15,7 @@
 //! of the same user: why a process could not use its data directory is not to
 //! be lost with that directory.
 use std::{
+    cell::Cell,
     io,
     path::{Path, PathBuf},
     sync::{
@@ -28,6 +29,7 @@ use std::{
 pub enum Component {
     Engine,
     InputMethod,
+    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -127,6 +129,8 @@ pub enum Event {
     /// The engine could not let sandboxed hosts identify it. They will not
     /// connect; every other host is unaffected.
     SandboxedHostsUnreachable,
+    /// The settings program could not open its window.
+    WindowFailed,
     /// A thread panicked. Carries the thread and the source position.
     Panicked,
     /// The engine dropped every session after a panic and kept running.
@@ -235,6 +239,7 @@ impl Event {
             Self::ListenerFailed => "listener-failed",
             Self::SocketLost => "socket-lost",
             Self::SandboxedHostsUnreachable => "sandboxed-hosts-unreachable",
+            Self::WindowFailed => "window-failed",
             Self::Panicked => "panicked",
             Self::RecoveredFromPanic => "recovered-from-panic",
             Self::SettingsUnreadable => "settings-unreadable",
@@ -859,11 +864,51 @@ pub fn record(event: Event) {
 /// Queues an event with its number. Safe on a key-handling thread.
 pub fn record_with(event: Event, detail: Detail) {
     if let Some(queue) = QUEUE.get() {
-        let at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let _ = queue.try_send(Message::Event(event, detail, at));
+        let _ = queue.try_send(Message::Event(event, detail, now()));
+    }
+}
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+/// Writes one event into `directory` before it returns. Nothing has to have
+/// been started: the folder and the file are created for this record. Never
+/// call this while handling a key.
+pub fn record_now(component: Component, directory: &Path, event: Event) {
+    write_now(component, directory, event, Detail::None);
+}
+/// Writes the thread and the source position of a panic in the same way, for
+/// the panic hook of a program that ends with it. The message is not read.
+///
+/// Where a panic reaches a function that cannot unwind, such as a window
+/// procedure, the runtime reports a second one from its own source. So only
+/// the first of a thread is written: the one that began it.
+pub fn record_panic_now(
+    component: Component,
+    directory: &Path,
+    info: &std::panic::PanicHookInfo<'_>,
+) {
+    thread_local! {
+        static RECORDED: Cell<bool> = const { Cell::new(false) };
+    }
+    if let Some(location) = info.location()
+        && !RECORDED.replace(true)
+    {
+        let site = Site::new(Thread::current(), location);
+        write_now(component, directory, Event::Panicked, Detail::Site(site));
+    }
+}
+fn write_now(component: Component, directory: &Path, event: Event, detail: Detail) {
+    let line = Line {
+        at: now(),
+        event,
+        detail,
+        repeated: 0,
+    };
+    if let Some(path) = location(component, Some(directory)) {
+        Log::new(component, path).write(&line, std::process::id());
     }
 }
 /// Waits, up to `limit`, for queued events to reach the file. For process exit
@@ -919,6 +964,7 @@ impl Component {
         match self {
             Self::Engine => "engine-events.log",
             Self::InputMethod => "input-events.log",
+            Self::Settings => "settings-events.log",
         }
     }
 }

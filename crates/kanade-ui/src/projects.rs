@@ -46,6 +46,12 @@ fn applications(apps: &[&str]) -> Result<Vec<String>> {
 }
 
 fn execute(args: &[&str], mut send: impl FnMut(Manage) -> Result<Value>) -> Result<Value> {
+    // No project, application, identifier or reading is called this, and the
+    // checks of an application and an identifier would let it through.
+    ensure!(
+        !args.iter().any(|arg| matches!(*arg, "--help" | "-h")),
+        PROJECT_USAGE
+    );
     let mut query = |id: &str| -> Result<ScopeQuery> {
         ensure!(valid_id(id), "invalid project ID");
         let listing: Listing = serde_json::from_value(send(request(Action::ListProjects))?)?;
@@ -193,6 +199,54 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    /// An application, an identifier and a folder are free text, so the flag
+    /// would pass their checks. The engine is asked for nothing, not even for
+    /// the list that an edit reads first.
+    #[test]
+    fn help_is_never_taken_for_a_value() {
+        let mut ran = vec![];
+        for help in ["--help", "-h"] {
+            for args in [
+                &["apps", "sample", help][..],
+                &["apps", "sample", "editor", help],
+                &["apps", help, "editor"],
+                &["reading", "sample", help, "ネーム"],
+                &["reading", "sample", "Name", help],
+                &["clear-reading", "sample", help],
+                &["prepare", "sample", ".", help],
+                &["prepare", "sample", help, "editor"],
+                &["enable", "sample", help],
+                &["disable", "sample", help],
+                &["remove", "sample", help],
+                &["monitor", help],
+                &["monitor", "sample", help],
+                &["index", "sample", help],
+                &["readings", "sample", help],
+                &["scope", help],
+                &["approve", help],
+                &["cancel", help],
+                &["jobs", help],
+                &["list", help],
+                &[help],
+            ] {
+                let mut sent = false;
+                let result = execute(args, |request| {
+                    sent = true;
+                    Ok(match request.action() {
+                        Action::ListProjects => listing(),
+                        _ => json!({"result":"applied","listing":null,
+                            "cleanup_complete":true,"reloaded":true}),
+                    })
+                });
+                let usage = result.is_err_and(|error| error.to_string() == PROJECT_USAGE);
+                if sent || !usage {
+                    ran.push(args.join(" "));
+                }
+            }
+        }
+        assert!(ran.is_empty(), "{ran:#?}");
     }
 
     #[test]

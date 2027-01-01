@@ -296,6 +296,16 @@ Windows のストアアプリのように制限された環境で動くアプリ
 
 起動診断のログは `~/Library/Logs/Kanade/settings-imk.log` と `settings-ui.log` に保存します。時刻・プロセスIDと、メニュー操作の配送・起動・再表示・設定取得の状態、ウインドウが見えているかどうかだけを記録し、入力文字やキーは記録しません。各ファイルは64 KiBに達すると古い記録を消去します。
 
+設定プログラムが異常終了すると、エンジンのログと同じフォルダーの `logs/settings-events.log` に1行残ります。Windows では、ウインドウを開けなかったときもここに残ります。標準の場所は、Windows では `%LOCALAPPDATA%\kanade-ime\logs\settings-events.log`、macOS では `~/Library/Application Support/kanade-ime/logs/settings-events.log` です。どちらも起きなければ、このファイルは作りません。
+
+| 設定プログラムの出来事 | Windows での記録先 | macOS での記録先 |
+|---|---|---|
+| `panicked thread=… at=…`：異常終了した | `settings-events.log` | `settings-events.log` |
+| `window-failed`：ウインドウを開けなかった | `settings-events.log` | `settings-ui.log` |
+| 起動、再表示、設定の取得など | 記録しない | `settings-ui.log` |
+
+`panicked` の行に書くのは、原因になったソースのファイル名と行番号、スレッドの種類（`main` は画面を動かすスレッド）だけです。登録した語や入力した文字、エラーの文は書きません。設定のウインドウが突然消えたときは、この行を不具合の報告に添えてください。
+
 接続の切断・変換用の辞書の読み込み結果・エンジンの終了理由は、データディレクトリの `logs/engine-events.log` に保存します。標準のmacOSインストールでは `~/Library/Application Support/kanade-ime/logs/engine-events.log`、Windowsでは `%LOCALAPPDATA%\kanade-ime\logs\engine-events.log` です。両OSとも、エンジンが要求を拒否したときは `request-rejected` と決められた要求の種類・失敗コードを記録します。Windows の入力 DLL は専用のログファイルを作りません。macOS の入力側の復旧とライフサイクルは `~/Library/Logs/Kanade/input-events.log` に記録します。基本項目は時刻・プロセスID・あらかじめ決めた出来事の名前・同じ出来事が続いた回数です。入力文字、キー、アプリや文書の名前は記録しません。出来事によっては、終了コード、再起動の回数、panic が起きたスレッドの種類とソース上の位置が付きます。ローカルモデルの推論ワーカーの呼び出しと起動の記録には、あらかじめ決めた処理名・結果の名前と、ミリ秒単位の時間が付きます。macOS の入力プログラムは panic が発生した位置を入力側のログに記録します。panic のメッセージは入力中の文字を含むことがあるので記録しません。Windows の配布用入力 DLL は、自身の panic の本文を標準エラーに出しません。次の記録で 64 KiB を超えるときは、直近の記録を行単位で最大 32 KiB 残してから追記します。
 
 データディレクトリの `logs` に書けないときは、同じ記録を次の場所に書きます。1 にも書けなければ 2 を使います。
@@ -491,6 +501,8 @@ KANADE_UI="$HOME/Library/Input Methods/Kanade.app/Contents/Helpers/Settings.app/
 "$KANADE_UI" projects monitor sample on
 "$KANADE_UI" projects monitor
 ```
+
+どの操作でも、`--help` か `-h` を付けると使い方を表示して終わります。エンジンには何も送りません。
 
 | `kanade-ui projects` に続ける操作 | 内容 |
 | --- | --- |

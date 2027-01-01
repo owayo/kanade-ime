@@ -423,3 +423,36 @@ impl Settings {
         section("学習しないアプリ").child(body)
     }
 }
+
+#[cfg(all(test, windows, feature = "window-tests"))]
+mod tests {
+    use super::{
+        super::testing::{click, compose, open},
+        *,
+    };
+    use crate::no_engine::asked;
+    use gpui::TestAppContext;
+
+    /// An application is often typed with the input method still on.
+    #[gpui::test]
+    fn an_application_left_while_composing_can_be_reviewed(cx: &mut TestAppContext) {
+        let (settings, cx) = open(cx, SettingsPage::Learning);
+        click("edit-learning-apps", cx);
+        click("add-learning-app", cx);
+        let field = settings.read_with(cx, |this, _| {
+            this.learning_editor.as_ref().unwrap().fields[0].clone()
+        });
+        compose(&field, "memo.exe", cx);
+        let reviewed = |cx: &mut gpui::VisualTestContext| {
+            click("review-learning-apps", cx);
+            settings.read_with(cx, |this, _| {
+                this.learning_editor.as_ref().unwrap().reviewed.clone()
+            })
+        };
+        assert_eq!(reviewed(cx), None);
+        assert!(field.read_with(cx, |field, _| field.composing()));
+        cx.simulate_click(gpui::point(px(2.), px(2.)), gpui::Modifiers::none());
+        assert_eq!(reviewed(cx), Some(vec!["memo.exe".to_string()]));
+        assert_eq!(asked(), 0);
+    }
+}

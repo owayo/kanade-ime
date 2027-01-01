@@ -134,6 +134,7 @@ pub(super) fn scroll_end(handle: ScrollHandle) -> impl IntoElement {
 
 impl RenderOnce for Control {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let id = self.id.clone();
         let state = window.use_keyed_state(self.id, cx, |_, cx| FocusState {
             handle: cx.focus_handle().tab_index(0).tab_stop(true),
             focused: false,
@@ -145,6 +146,7 @@ impl RenderOnce for Control {
         let mut inner = self
             .inner
             .relative()
+            .debug_selector(move || id.to_string())
             .track_focus(&focus)
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 if !disabled.get() {
@@ -153,7 +155,11 @@ impl RenderOnce for Control {
             })
             .focus(|style| style.bg(rgb(0xe1eaff)).text_color(rgb(super::INK)));
         if self.disabled.get() {
+            // A press gives the focus to an element that tracks a focus
+            // handle, or to one around it. Here it does nothing, so the focus
+            // stays where it is, with the composition of a text field.
             inner = inner
+                .on_any_mouse_down(|_, window, _| window.prevent_default())
                 .aria_description("現在は操作できません。")
                 .text_color(rgb(0x657080))
                 .cursor_default();

@@ -24,7 +24,10 @@ fn release_own_console() {
 fn main() -> Result<()> {
     #[cfg(windows)]
     kanade_ipc::windows::leave_no_crash_record();
-    std::panic::set_hook(Box::new(|_| eprintln!("kanade-ui: interface failure")));
+    std::panic::set_hook(Box::new(|info| {
+        kanade_ui::failures::panicked(info);
+        eprintln!("kanade-ui: interface failure");
+    }));
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("assist") | Some("assist-json") => {
@@ -44,18 +47,13 @@ fn main() -> Result<()> {
         }
         Some("projects") => projects::run(&args[2..]),
         Some("reload-projects") => {
-            let reply = kanade_ui::manage(Manage {
-                action: Action::ReloadProjects as i32,
-                ..Default::default()
-            })?;
-            check_project_reload(&reply)
+            let parts: Vec<_> = args[2..].iter().map(String::as_str).collect();
+            check_project_reload(&kanade_ui::manage(reload_request(&parts)?)?)
         }
         Some("settings") => {
-            if args.get(2).map(String::as_str) == Some("set") {
+            let parts: Vec<_> = args[2..].iter().map(String::as_str).collect();
+            if let Some(path) = settings_file(&parts)? {
                 use std::io::Read;
-                let path = args
-                    .get(3)
-                    .ok_or_else(|| anyhow::anyhow!("settings JSON file required"))?;
                 let mut bytes = vec![];
                 std::fs::File::open(path)?
                     .take(65537)
@@ -128,9 +126,34 @@ fn main() -> Result<()> {
                 bail!("run the native settings window with mise run ui")
             }
         }
-        _ => bail!(
-            "usage: kanade-ui [settings|projects COMMAND|reload-projects|models COMMAND|dictionary [list|edit|status|cancel|promote]|{LEARNING_USAGE}]"
-        ),
+        _ => bail!(usage()),
+    }
+}
+
+fn usage() -> String {
+    format!(
+        "usage: kanade-ui [settings [set FILE]|projects COMMAND|reload-projects|models COMMAND|dictionary [list|edit|status|cancel|promote]|{LEARNING_USAGE}]"
+    )
+}
+
+/// An argument that is not used, such as `--help`, must not let the command
+/// run as if it had been left out.
+fn reload_request(args: &[&str]) -> Result<Manage> {
+    if !args.is_empty() {
+        bail!(usage());
+    }
+    Ok(Manage {
+        action: Action::ReloadProjects as i32,
+        ..Default::default()
+    })
+}
+
+/// The file that `settings set` saves. None shows the settings in force.
+fn settings_file<'a>(args: &[&'a str]) -> Result<Option<&'a str>> {
+    match args {
+        [] => Ok(None),
+        ["set", path] if !matches!(*path, "--help" | "-h") => Ok(Some(path)),
+        _ => bail!(usage()),
     }
 }
 
@@ -221,6 +244,37 @@ fn project_reload_requires_confirmation_and_explains_how_to_retry() {
     assert!(error.to_string().contains("kanade-ui reload-projects"));
     assert!(check_project_reload(&json!({})).is_err());
     assert!(check_project_reload(&json!({"reloaded": "true"})).is_err());
+}
+
+#[test]
+fn reloading_and_settings_refuse_arguments_they_do_not_use() {
+    assert_eq!(
+        reload_request(&[]).unwrap().action(),
+        Action::ReloadProjects
+    );
+    for args in [&["--help"][..], &["-h"], &["sample"]] {
+        let error = reload_request(args).unwrap_err();
+        assert!(error.to_string().starts_with("usage: kanade-ui"));
+    }
+    assert_eq!(settings_file(&[]).unwrap(), None);
+    assert_eq!(
+        settings_file(&["set", "settings.json"]).unwrap(),
+        Some("settings.json")
+    );
+    for args in [
+        &["--help"][..],
+        &["-h"],
+        &["show"],
+        &["set"],
+        &["set", "--help"],
+        &["set", "-h"],
+        // The file is not saved on the way to an argument that asks for help.
+        &["set", "settings.json", "--help"],
+        &["set", "settings.json", "extra"],
+    ] {
+        let error = settings_file(args).unwrap_err();
+        assert!(error.to_string().starts_with("usage: kanade-ui"));
+    }
 }
 
 #[test]

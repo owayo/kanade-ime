@@ -7,6 +7,7 @@ use std::time::Duration;
 pub mod chosen_program;
 #[cfg(any(test, all(feature = "native", any(windows, target_os = "macos"))))]
 mod edit_buffer;
+pub mod failures;
 pub mod models;
 #[cfg(any(test, all(feature = "native", any(windows, target_os = "macos"))))]
 mod notices;
@@ -60,6 +61,8 @@ pub fn manage_with_stores(request: Manage) -> Result<(serde_json::Value, Stores)
 }
 /// Failures up to and including the handshake leave the request unsent.
 fn connect_management(action: i32) -> Result<(Stream, bool)> {
+    #[cfg(test)]
+    no_engine::refuse()?;
     let timeout = Duration::from_secs(match Action::try_from(action) {
         Ok(Action::EditProject) => 15,
         // The server waits up to five seconds after saving. Allow the file
@@ -92,6 +95,26 @@ fn connect_management(action: i32) -> Result<(Stream, bool)> {
     };
     stream.begin(timeout);
     Ok((stream, welcome.connection != 0))
+}
+/// The unit tests press the same buttons as a user. The computer that runs
+/// them may have an engine installed, with the settings and the learning of
+/// its user, so they never look for one. What a test was about to ask is
+/// counted for its own thread.
+#[cfg(test)]
+mod no_engine {
+    use std::cell::Cell;
+    thread_local! {
+        static ASKED: Cell<usize> = const { Cell::new(0) };
+    }
+    pub(crate) fn refuse() -> anyhow::Result<()> {
+        ASKED.set(ASKED.get() + 1);
+        anyhow::bail!("a unit test has no engine")
+    }
+    /// How often the engine was wanted since the last call.
+    #[cfg(all(feature = "window-tests", any(windows, target_os = "macos")))]
+    pub(crate) fn asked() -> usize {
+        ASKED.take()
+    }
 }
 /// Once the write begins, even a failed flush can mean the request arrived.
 /// Only an explicit refusal is known to have left the settings unchanged.
