@@ -164,22 +164,24 @@ impl TextField {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
-            ));
-        }
+        self.copy_selection(cx);
     }
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
-            ));
+        if self.copy_selection(cx) {
             self.replace_text_in_range(None, "", window, cx)
         }
     }
+    fn copy_selection(&self, cx: &mut Context<Self>) -> bool {
+        let text = self.selected_text();
+        if text.is_empty() {
+            return false;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        true
+    }
 
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        let offset = self.clamp(offset);
         self.selected_range = offset..offset;
         self.selection_reversed = false;
         window.notify_text_selection_changed(&self.focus_handle);
@@ -213,6 +215,7 @@ impl TextField {
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        let offset = self.clamp(offset);
         if self.selection_reversed {
             self.selected_range.start = offset
         } else {
@@ -388,6 +391,44 @@ impl EntityInputHandler for TextField {
     }
 }
 
+/// Whether a composition ends when the focus leaves its field. On Windows
+/// GPUI has the input method end it once no field takes text, and the string
+/// that comes back finds no field. On macOS nobody tells the input method: it
+/// goes on with the composition when the field has the focus again, so the
+/// field keeps its mark for the next string to replace.
+const COMPOSITION_ENDS_WITH_FOCUS: bool = cfg!(windows);
+
+/// The windows whose input method still holds a composition that a field left
+/// behind. Windows hands the string of it to the next field that takes text.
+/// GPUI ends the composition after a frame in which no field does, and has no
+/// other call for it, so the fields of these windows wait for such a frame.
+#[derive(Default)]
+struct EndingCompositions(Vec<gpui::WindowId>);
+impl gpui::Global for EndingCompositions {}
+
+fn composition_is_ending(window: &Window, cx: &App) -> bool {
+    cx.try_global::<EndingCompositions>()
+        .is_some_and(|ending| ending.0.contains(&window.window_handle().window_id()))
+}
+fn end_composition(window: &Window, cx: &mut App) {
+    if composition_is_ending(window, cx) {
+        return;
+    }
+    let id = window.window_handle().window_id();
+    cx.default_global::<EndingCompositions>().0.push(id);
+    // A callback runs as a frame of the platform begins. GPUI also paints on
+    // its own before it handles a key, so only the second callback is sure to
+    // follow a whole frame.
+    window.on_next_frame(move |window, _| {
+        window.on_next_frame(move |window, cx| {
+            cx.default_global::<EndingCompositions>()
+                .0
+                .retain(|window| *window != id);
+            window.refresh();
+        });
+    });
+}
+
 struct TextElement {
     input: Entity<TextField>,
 }
@@ -433,14 +474,25 @@ impl Element for TextElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let newly_focused = self.input.update(cx, |input, _| {
-            let focused = input.enabled && input.focus_handle.is_focused(window);
+        let (newly_focused, left_composing) = self.input.update(cx, |input, _| {
+            let has_focus = input.focus_handle.is_focused(window);
+            let focused = input.enabled && has_focus;
             let newly_focused = focused && !input.was_focused;
             input.was_focused = focused;
-            newly_focused
+            // What the field shows is its text from now on.
+            let left_composing =
+                COMPOSITION_ENDS_WITH_FOCUS && !has_focus && input.marked_range.take().is_some();
+            (newly_focused, left_composing)
         });
         if newly_focused {
             window.request_autoscroll(bounds.dilate(px(6.)));
+        }
+        if left_composing {
+            end_composition(window, cx);
+            // This frame was laid out while the field counted as composing,
+            // and no entity can be notified before it is painted.
+            let input = self.input.clone();
+            window.defer(cx, move |_, cx| input.update(cx, |_, cx| cx.notify()));
         }
         let input = self.input.read(cx);
         let content = input.content.clone();
@@ -550,11 +602,13 @@ impl Element for TextElement {
         cx: &mut App,
     ) {
         let focus_handle = self.input.read(cx).focus_handle.clone();
-        window.handle_input(
-            &focus_handle,
-            ElementInputHandler::new(bounds, self.input.clone()),
-            cx,
-        );
+        if !composition_is_ending(window, cx) {
+            window.handle_input(
+                &focus_handle,
+                ElementInputHandler::new(bounds, self.input.clone()),
+                cx,
+            );
+        }
         if let Some(selection) = prepaint.selection.take() {
             window.paint_quad(selection)
         }
@@ -619,6 +673,10 @@ impl Render for TextField {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .debug_selector({
+                let label = self.placeholder.clone();
+                move || label.to_string()
+            })
             .bg(white())
             .focus(|style| style.border_color(rgb(0x315fcd)))
             .when(!self.enabled, |field| {
@@ -707,5 +765,141 @@ impl Deref for TextField {
 impl DerefMut for TextField {
     fn deref_mut(&mut self) -> &mut EditBuffer {
         &mut self.buffer
+    }
+}
+
+/// Windows asks for a frame only when no input message waits, so a key and a
+/// click that are queued together are handled with nothing painted between
+/// them. Handing both to the window inside one update gives that order; the
+/// test platform paints after the update.
+#[cfg(all(test, feature = "window-tests"))]
+mod tests {
+    use super::{
+        super::testing::{press, release},
+        *,
+    };
+    use gpui::{
+        KeyDownEvent, Keystroke, Modifiers, PlatformInput, TestAppContext, VisualTestContext,
+    };
+
+    struct Host {
+        field: Entity<TextField>,
+    }
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(320.)).child(self.field.clone())
+        }
+    }
+    fn open<'a>(
+        cx: &'a mut TestAppContext,
+        text: &str,
+    ) -> (Entity<TextField>, &'a mut VisualTestContext) {
+        cx.update(init);
+        let (host, cx) = cx.add_window_view(|_, cx| Host {
+            field: cx.new(|cx| TextField::new("field", text.into(), cx)),
+        });
+        (host.read_with(cx, |host, _| host.field.clone()), cx)
+    }
+    /// Where byte `index` is on the line as it was last painted.
+    fn painted(
+        field: &Entity<TextField>,
+        cx: &mut VisualTestContext,
+        index: usize,
+    ) -> Point<Pixels> {
+        field.read_with(cx, |field, _| {
+            let bounds = field.last_bounds.unwrap();
+            let x = field.last_layout.as_ref().unwrap().x_for_index(index);
+            point(bounds.left() + x - field.scroll_x, bounds.center().y)
+        })
+    }
+    fn key(name: &'static str) -> PlatformInput {
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: Keystroke::parse(name).unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        })
+    }
+    fn state(field: &Entity<TextField>, cx: &mut VisualTestContext) -> (String, Range<usize>) {
+        field.read_with(cx, |field, _| (field.text(), field.selected_range.clone()))
+    }
+
+    #[gpui::test]
+    fn a_click_before_the_next_paint_stays_inside_the_text(cx: &mut TestAppContext) {
+        let (field, cx) = open(cx, "かなもじ");
+        let end = painted(&field, cx, 12);
+        let delete_and_click = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                window.dispatch_event(key("backspace"), cx);
+                window.dispatch_event(press(end, Modifiers::none()), cx);
+                window.dispatch_event(release(end), cx);
+            });
+        };
+        cx.simulate_click(end, Modifiers::none());
+        assert_eq!(state(&field, cx), ("かなもじ".into(), 12..12));
+        delete_and_click(cx);
+        assert_eq!(state(&field, cx), ("かなも".into(), 9..9));
+        cx.simulate_input("x");
+        assert_eq!(state(&field, cx), ("かなもx".into(), 10..10));
+        // Backspace held down goes on deleting.
+        delete_and_click(cx);
+        delete_and_click(cx);
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(state(&field, cx), ("か".into(), 3..3));
+    }
+
+    #[gpui::test]
+    fn a_click_before_the_next_paint_lands_between_characters(cx: &mut TestAppContext) {
+        let (field, cx) = open(cx, "abcdefgh");
+        let end = painted(&field, cx, 8);
+        let fourth = painted(&field, cx, 4);
+        cx.simulate_click(end, Modifiers::none());
+        cx.update(|window, cx| {
+            window.dispatch_event(key("ctrl-a"), cx);
+            // The input method commits two characters of three bytes each.
+            field.update(cx, |field, cx| {
+                field.replace_text_in_range(None, "奏者", window, cx)
+            });
+            window.dispatch_event(press(fourth, Modifiers::none()), cx);
+            window.dispatch_event(release(fourth), cx);
+        });
+        assert_eq!(state(&field, cx), ("奏者".into(), 3..3));
+        cx.simulate_input("x");
+        assert_eq!(state(&field, cx), ("奏x者".into(), 4..4));
+    }
+
+    #[gpui::test]
+    fn a_selection_up_to_the_old_end_is_copied_and_cut(cx: &mut TestAppContext) {
+        let (field, cx) = open(cx, "かなもじ");
+        let end = painted(&field, cx, 12);
+        let second = painted(&field, cx, 3);
+        cx.simulate_click(second, Modifiers::none());
+        cx.update(|window, cx| {
+            window.dispatch_event(key("delete"), cx);
+            window.dispatch_event(press(end, Modifiers::shift()), cx);
+            window.dispatch_event(release(end), cx);
+        });
+        assert_eq!(state(&field, cx), ("かもじ".into(), 3..9));
+        for (keys, left) in [("ctrl-c", "かもじ"), ("ctrl-x", "か")] {
+            cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+            cx.simulate_keystrokes(keys);
+            let copied = cx.read_from_clipboard().and_then(|item| item.text());
+            assert_eq!(copied.as_deref(), Some("もじ"), "{keys}");
+            assert_eq!(state(&field, cx).0, left);
+        }
+    }
+
+    #[gpui::test]
+    fn a_click_after_a_paint_keeps_its_place(cx: &mut TestAppContext) {
+        let (field, cx) = open(cx, "かなもじ");
+        let (middle, end) = (painted(&field, cx, 6), painted(&field, cx, 12));
+        cx.simulate_click(middle, Modifiers::none());
+        assert_eq!(state(&field, cx), ("かなもじ".into(), 6..6));
+        cx.simulate_click(end, Modifiers::none());
+        cx.simulate_keystrokes("backspace");
+        cx.simulate_click(end, Modifiers::none());
+        assert_eq!(state(&field, cx), ("かなも".into(), 9..9));
+        cx.simulate_click(middle, Modifiers::none());
+        cx.simulate_input("x");
+        assert_eq!(state(&field, cx), ("かなxも".into(), 7..7));
     }
 }

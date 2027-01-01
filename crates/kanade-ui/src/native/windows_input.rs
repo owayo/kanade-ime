@@ -4,7 +4,8 @@ use super::*;
 use std::{
     os::windows::process::CommandExt,
     path::PathBuf,
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -80,27 +81,71 @@ fn read_default_input() -> DefaultInput {
     DefaultInput::from_registry(status, &data[..size as usize / 2])
 }
 
-// Only an explicit button press runs the International module to set and verify the override.
-fn set_default_input() -> Option<i32> {
+/// How long the program that changes the default may take. On a slow computer
+/// Windows PowerShell and its International module take seconds to load.
+const DEFAULT_INPUT_LIMIT: Duration = Duration::from_secs(30);
+
+/// Runs the International module to set the override and to check it. Only a
+/// press of the button starts it. A test build does not have it: it would
+/// change the default of whoever runs the tests.
+#[cfg(not(test))]
+fn default_input_program() -> Option<Command> {
     let executable = PathBuf::from(std::env::var_os("SystemRoot")?)
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     let script = include_str!("default_input.ps1");
     let command = format!("& {{ {script}\n}} '{KANADE_TIP}'");
-    Command::new(executable)
-        .args([
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &command,
-        ])
+    let mut program = Command::new(executable);
+    program.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        &command,
+    ]);
+    Some(program)
+}
+#[cfg(test)]
+use tests::default_input_program;
+
+fn set_default_input() -> Option<i32> {
+    finish(start(default_input_program()?)?, DEFAULT_INPUT_LIMIT)
+}
+
+fn start(mut program: Command) -> Option<Child> {
+    program
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .ok()?
-        .code()
+        .spawn()
+        .ok()
+}
+
+/// The exit code of the program, or none if it has not ended by `limit`. It is
+/// stopped then, and only then. Closing the settings leaves it to complete the
+/// change that the user asked for.
+fn finish(mut program: Child, limit: Duration) -> Option<i32> {
+    if let Some(status) = ended(&mut program, limit) {
+        return status.code();
+    }
+    let _ = program.kill();
+    // Windows may not be able to end it at once. That must not take the place
+    // of the wait that was given up.
+    ended(&mut program, Duration::from_secs(5));
+    None
+}
+
+fn ended(program: &mut Child, limit: Duration) -> Option<ExitStatus> {
+    let started = Instant::now();
+    loop {
+        match program.try_wait() {
+            Ok(None) if started.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(status) => return status,
+            Err(_) => return None,
+        }
+    }
 }
 
 impl Settings {
@@ -176,7 +221,171 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::{DefaultInput::*, *};
+    use std::{cell::RefCell, fs::File};
     use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    const STAND_IN: &str = "KANADE_TEST_DEFAULT_INPUT";
+    const CLOSED: &str = "KANADE_TEST_CLOSED_SETTINGS";
+    /// Long enough for a computer that is busy with other work.
+    const PATIENCE: Duration = Duration::from_secs(60);
+
+    thread_local! {
+        static PROGRAM: RefCell<Option<Command>> = const { RefCell::new(None) };
+    }
+    /// What a test starts in the place of Windows PowerShell, and nothing if
+    /// the test has not named a program.
+    pub(super) fn default_input_program() -> Option<Command> {
+        PROGRAM.take()
+    }
+
+    /// Not a test of its own. The tests below start this executable again to
+    /// run only this function. It changes nothing: it holds a lock for as
+    /// long as it runs and ends with the exit code that it is told. Left
+    /// alone it ends as well, after any test has lost its patience.
+    #[test]
+    fn stand_in() {
+        let Some(folder) = std::env::var_os(STAND_IN).map(PathBuf::from) else {
+            return;
+        };
+        let running = File::create(folder.join("running")).unwrap();
+        running.lock().unwrap();
+        std::fs::write(folder.join("started"), "").unwrap();
+        let started = Instant::now();
+        while started.elapsed() < 2 * PATIENCE {
+            let told = std::fs::read_to_string(folder.join("end")).unwrap_or_default();
+            if let Ok(code) = told.parse() {
+                std::process::exit(code);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The folder through which a test and its stand-in see each other.
+    struct StandIn(PathBuf);
+    impl StandIn {
+        /// Beside this program. Other work on the computer may clear the
+        /// shared folder for temporary files while the tests run.
+        fn new(name: &str) -> Self {
+            let folder = std::env::current_exe()
+                .unwrap()
+                .with_file_name(format!("{name}-{}", std::process::id()));
+            std::fs::create_dir(&folder).unwrap();
+            Self(folder)
+        }
+        fn command(&self) -> Command {
+            let mut command = this_test("stand_in");
+            command.env(STAND_IN, &self.0);
+            command
+        }
+        /// Starts the stand-in and returns once it runs.
+        fn start(&self) -> Child {
+            let mut program = start(self.command()).unwrap();
+            self.wait(|stand_in| {
+                let ended = program.try_wait().unwrap();
+                assert!(ended.is_none(), "the stand-in did not run: {ended:?}");
+                stand_in.started()
+            });
+            program
+        }
+        fn end_with(&self, code: i32) {
+            std::fs::write(self.0.join("end"), code.to_string()).unwrap();
+        }
+        fn started(&self) -> bool {
+            self.0.join("started").exists()
+        }
+        /// Windows gives the lock back when the process ends, in any way.
+        fn running(&self) -> bool {
+            File::open(self.0.join("running")).is_ok_and(|file| file.try_lock().is_err())
+        }
+        fn wait(&self, mut until: impl FnMut(&Self) -> bool) {
+            let started = Instant::now();
+            while !until(self) {
+                assert!(started.elapsed() < PATIENCE);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    impl Drop for StandIn {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn this_test(name: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            &format!("native::windows_input::tests::{name}"),
+            "--nocapture",
+        ]);
+        command
+    }
+
+    #[test]
+    fn a_program_that_does_not_end_is_stopped_at_the_limit() {
+        let stand_in = StandIn::new("limit");
+        let program = stand_in.start();
+        assert!(stand_in.running());
+        assert_eq!(finish(program, Duration::from_millis(100)), None);
+        stand_in.wait(|stand_in| !stand_in.running());
+    }
+
+    #[test]
+    fn a_program_that_ends_in_time_gives_its_exit_code() {
+        for code in [0, 3] {
+            let stand_in = StandIn::new("code");
+            stand_in.end_with(code);
+            let program = start(stand_in.command()).unwrap();
+            assert_eq!(finish(program, PATIENCE), Some(code));
+        }
+    }
+
+    /// The user has asked for the change, so it is completed even if the
+    /// settings are closed before it is.
+    #[test]
+    fn a_change_goes_on_after_the_settings_are_closed() {
+        if let Some(folder) = std::env::var_os(CLOSED) {
+            let stand_in = StandIn(folder.into());
+            let program = stand_in.start();
+            std::thread::spawn(move || finish(program, PATIENCE));
+            std::process::exit(0);
+        }
+        let stand_in = StandIn::new("closed");
+        let settings = this_test("a_change_goes_on_after_the_settings_are_closed")
+            .env(CLOSED, &stand_in.0)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(settings.success(), "{settings}");
+        assert!(stand_in.running());
+        stand_in.end_with(0);
+        stand_in.wait(|stand_in| !stand_in.running());
+    }
+
+    #[cfg(feature = "window-tests")]
+    #[gpui::test]
+    fn the_button_starts_one_program_and_shows_how_it_ended(cx: &mut gpui::TestAppContext) {
+        use super::testing::{click, click_only, open};
+        let (settings, cx) = open(cx, SettingsPage::Conversion);
+        let state =
+            |cx: &mut gpui::VisualTestContext| settings.read_with(cx, |this, _| this.default_input);
+        // No stand-in, no program.
+        click("default-input-kanade", cx);
+        assert_eq!(state(cx), Failed);
+        for (code, result) in [(3, Failed), (0, Kanade)] {
+            let stand_in = StandIn::new("button");
+            stand_in.end_with(code);
+            PROGRAM.set(Some(stand_in.command()));
+            click_only("default-input-kanade", cx);
+            assert_eq!(state(cx), Saving);
+            assert!(!stand_in.started(), "the click waited for the program");
+            // A second program would find no stand-in and end as a failure.
+            click_only("default-input-kanade", cx);
+            cx.run_until_parked();
+            assert!(stand_in.started());
+            assert_eq!(state(cx), result);
+        }
+    }
 
     fn override_value(value: &str) -> DefaultInput {
         let data: Vec<_> = value.encode_utf16().chain([0]).collect();

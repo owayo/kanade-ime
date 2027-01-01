@@ -1,15 +1,18 @@
-use crate::settings_save::{self, Edit, Outcome};
+use crate::{
+    notices,
+    settings_save::{self, Edit, Outcome},
+};
 use anyhow::Result;
 use gpui::{
     App, Bounds, Context, QuitMode, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
     prelude::*, px, rgb, size,
 };
 use kanade_engine::config::Config;
-use kanade_ipc::StoreState;
 #[cfg(target_os = "macos")]
 use kanade_ipc::settings_log::{
     Component as LogComponent, Event as LogEvent, record as settings_log,
 };
+use kanade_ipc::{StoreProblem, StoreState};
 mod control;
 mod dictionary_panel;
 mod icon;
@@ -18,6 +21,8 @@ mod learning_panel;
 mod macos;
 mod model_panel;
 mod records_panel;
+#[cfg(all(test, feature = "window-tests"))]
+mod testing;
 mod text_field;
 #[cfg(windows)]
 mod windows_input;
@@ -70,6 +75,8 @@ struct Settings {
     settings_loaded: bool,
     /// What the engine could read, as of the last refresh.
     stores: crate::Stores,
+    /// Why there may be no engine, as of a refresh that got no answer.
+    unwritable: Option<String>,
     loading: bool,
     records: records_panel::Records,
     status: String,
@@ -94,6 +101,7 @@ impl Settings {
             config: Config::default(),
             settings_loaded: false,
             stores: crate::Stores::UNKNOWN,
+            unwritable: None,
             loading: false,
             records: Default::default(),
             status: String::new(),
@@ -106,11 +114,17 @@ impl Settings {
         }
         self.loading = true;
         self.status = "設定を取得しています。".into();
-        let task = cx.background_spawn(async { settings_save::read(settings_save::exchange) });
+        let task = cx.background_spawn(async {
+            settings_save::read(settings_save::exchange).map_err(|_| {
+                let data = kanade_engine::config::data_directory().ok()?;
+                notices::unwritable(&data)
+            })
+        });
         cx.spawn(async move |view, cx| {
             let config = task.await;
             let _ = view.update(cx, |this, cx| {
                 this.loading = false;
+                this.unwritable = config.as_ref().err().cloned().flatten();
                 #[cfg(target_os = "macos")]
                 settings_log(
                     LogComponent::Settings,
@@ -354,24 +368,14 @@ impl Settings {
             && !self.learning_busy
             && self.stores.settings != StoreState::Unreadable
     }
-    /// Why the engine runs without its settings or its learning store, and
-    /// what brings them back. Shown until a refresh finds them readable.
+    /// What keeps the engine from its files, and what brings them back. Shown
+    /// until a refresh finds it gone.
     fn store_notice(&self) -> Option<gpui::Div> {
-        let settings = self.stores.settings == StoreState::Unreadable;
-        let learning = self.stores.learning == StoreState::Unreadable;
-        if !settings && !learning {
-            return None;
-        }
-        // The engine names the file it opened; this application may run with
-        // another data directory.
-        let file = |named: &str, name: &str| {
-            if named.is_empty() {
-                name.to_string()
-            } else {
-                named.to_string()
-            }
+        let notices = match &self.unwritable {
+            Some(notice) => vec![notice.clone()],
+            None => notices::unreadable(&self.stores),
         };
-        Some(
+        (!notices.is_empty()).then(|| {
             div()
                 .flex_none()
                 .flex()
@@ -379,20 +383,8 @@ impl Settings {
                 .gap_2()
                 .p_3()
                 .bg(rgb(0xffecee))
-                .when(settings, |notice| {
-                    notice.child(format!(
-                        "設定ファイル（{}）を読めないため、学習や Tsumugi などの機能を止めています。このファイルは書き換えません。直すか削除してから「更新」を押すと、読み直します。",
-                        file(&self.stores.settings_file, "settings.toml")
-                    ))
-                })
-                .when(learning, |notice| {
-                    notice.child(format!(
-                        "学習の記録（{}）を読めないため、Kanade の学習を止めています。このファイルは書き換えません。直すか削除してから{}し直すと、読み直します。",
-                        file(&self.stores.learning_file, "learning.json"),
-                        if cfg!(windows) { "サインイン" } else { "ログイン" }
-                    ))
-                }),
-        )
+                .children(notices)
+        })
     }
     fn toggle(
         &self,
@@ -900,7 +892,9 @@ impl Render for Settings {
                             .when(
                                 !self.loading
                                     && (!self.settings_loaded
-                                        || self.stores.settings == StoreState::Unreadable),
+                                        || self.stores.settings == StoreState::Unreadable
+                                        || self.stores.learning_problem
+                                            == StoreProblem::Unavailable),
                                 |row| {
                                     row.child(
                                         button("refresh-settings", "更新", "設定を読み直す")
@@ -1054,17 +1048,24 @@ fn show_settings(cx: &mut App) {
                 cx.remove_global::<OpeningSettings>();
                 match result {
                     Ok(window) => activate_settings(window.into(), cx),
-                    Err(_) => {
-                        #[cfg(target_os = "macos")]
-                        settings_log(LogComponent::Settings, LogEvent::WindowFailed);
-                        eprintln!("kanade-ui: settings window could not open");
-                        cx.quit();
-                    }
+                    Err(_) => window_failed(),
                 }
             });
         })
         .detach();
     }
+}
+
+/// Without its window the program is of no use, and nobody who started it from
+/// a menu sees why it is gone. It ends as a failure here, because on macOS a
+/// program that GPUI quits has always succeeded.
+fn window_failed() -> ! {
+    #[cfg(target_os = "macos")]
+    settings_log(LogComponent::Settings, LogEvent::WindowFailed);
+    #[cfg(windows)]
+    crate::failures::window_failed();
+    eprintln!("kanade-ui: the window could not open");
+    std::process::exit(1)
 }
 
 fn activate_settings(window: gpui::AnyWindowHandle, cx: &mut App) {
@@ -1219,10 +1220,53 @@ pub fn review_window(findings: Vec<crate::writing::Finding>) -> Result<()> {
                 let result = opened.await;
                 cx.update(|cx| match result {
                     Ok(_) => cx.activate(true),
-                    Err(_) => cx.quit(),
+                    Err(_) => window_failed(),
                 });
             })
             .detach();
         });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The program whose window does not open is this test, started again.
+    #[test]
+    fn a_window_that_cannot_open_leaves_one_event_and_a_failure() {
+        const CHILD: &str = "KANADE_TEST_WINDOW_FAILED";
+        if std::env::var_os(CHILD).is_some() {
+            window_failed();
+        }
+        let program = std::env::current_exe().unwrap();
+        let folder = program.with_file_name(format!("window-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let data = folder.join("data");
+        let output = std::process::Command::new(&program)
+            .args([
+                "--exact",
+                "native::tests::a_window_that_cannot_open_leaves_one_event_and_a_failure",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("KANADE_DATA_DIR", &data)
+            .env("HOME", &folder)
+            .output()
+            .unwrap();
+        let log = std::fs::read_to_string(if cfg!(windows) {
+            data.join("logs/settings-events.log")
+        } else {
+            folder.join("Library/Logs/Kanade/settings-ui.log")
+        });
+        // On macOS the log of the window's lifecycle has it, and only that.
+        let recorded_beside_the_engine = data.exists();
+        std::fs::remove_dir_all(&folder).unwrap();
+        // A test ends with 0 when it passes and with 101 when it does not.
+        assert_eq!(output.status.code(), Some(1));
+        let log = log.unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.ends_with(" window-failed\n"), "{log}");
+        assert_eq!(recorded_beside_the_engine, cfg!(windows));
+    }
 }

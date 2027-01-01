@@ -70,6 +70,7 @@ Kanade は Windows と macOS で使える日本語入力 IME です。自分で�
 ## 動作環境
 
 - **Windows x64** では、Microsoft Visual C++ 再頒布可能パッケージの x64 版と x86 版が必要です。32 ビットアプリ用の入力 DLL も同梱しています。
+- Windows で **AI 変換（Tsumugi）** を使うには、AVX2・FMA・F16C・BMI1・BMI2・LZCNT に対応した CPU が必要です。Intel は第4世代 Core 以降、AMD は Ryzen が目安です。Pentium・Celeron・Atom には対応していないものがあります。対応していない CPU でも、通常の変換は使えます。
 - **Apple Silicon 搭載の Mac** では macOS 14 以降が必要です。
 
 Linux、Intel Mac、Windows ARM64 向けの配布物はありません。配布版の実機での確認状況は[実装状況と残作業](docs/status.ja.md)にまとめています。

@@ -32,7 +32,28 @@ For ARM64 Windows, place the x64 and ARM64 implementations beside the forwarder 
 
 The MSI registers a Task Scheduler logon trigger named `Kanade IME`. It starts `kanade-engine.exe --supervise` directly in the signing-in user's session at normal priority, including on battery power. Parallel task instances allow concurrent user sessions. The supervisor's per-endpoint mutex handles duplicate starts within a session. The installer embeds the task registration helper so it can remove the task after removing the installed files. The Windows Installer upgrade removes the previous package's Run value.
 
-During setup, `start-engine.ps1` checks the engine processes launched from this installation in the current session. It compares the mapped image paths with the installed file's mapped path. If an update renamed the previous image, the launcher stops processes still using it, oldest first, before starting the supervisor. Running setup again with the same file leaves the current processes running.
+## Scripts for the signed-in user
+
+Setup registers the input method for every user. Four scripts beside the engine do the rest for the user who is signed in, without elevation:
+
+| Script | What it does |
+| --- | --- |
+| `setup-user.ps1` | Runs when the user presses the finish button: `enable-profile.ps1`, `start-engine.ps1`, then the activation of the bundled model or the settings window |
+| `enable-profile.ps1` | Adds the Kanade input profile to the input methods of the user, through `kanade-engine.exe --enable-profile` |
+| `start-engine.ps1` | Stops engines of a previous version through `kanade-engine.exe --stop-previous`, then starts the supervisor |
+| `enable-tsumugi.ps1` | Waits up to 90 seconds for the engine, compares the supplied GGUF with the model that the engine reports and enables it. Only `install.bat --accept-tsumugi-terms` uses it |
+
+`install.bat` calls the last three in turn. Both entry points run every stage whatever became of the others, and say which ones failed and what the user can do. `setup-user.ps1` shows a message box for that, because setup starts it without a window. When every stage succeeds it shows nothing but the settings window, or the message that the model is ready.
+
+The scripts compile nothing. Windows PowerShell compiles C# in `TEMP`, and that fails when the path of that folder has a character outside the system's ANSI code page. They also work from a 32-bit PowerShell, which cannot read the image path of the 64-bit engine. The finish button starts the 64-bit one. See [the design record](../../docs/adr/0043-windows-setup-commands.md).
+
+`--stop-previous` looks at the engine processes that were launched from its own path in the current session. Windows Installer renames an image in use, so a process whose file is now elsewhere runs a previous version. The mode ends those processes, oldest first. With each engine go the workers that it started from the same folder, such as the conversion worker of versions up to 26.12.109. Running setup again with the same file leaves the current processes running. A process that cannot be compared is left running too, and the exit code reports it.
+
+When setup cannot rename the old file, the previous engine stays in place until Windows restarts. That engine does not know the two modes. It returns 64 and changes nothing, which `start-engine.ps1` treats as nothing to replace.
+
+`.github/scripts/test-windows-setup-scripts.ps1` runs the scripts and `install.bat` against stand-ins for the installed programs and reads the message boxes on a desktop that is never shown. `.github/scripts/test-windows-engine-recovery.ps1` replaces the image of a real, isolated engine and runs the launcher from both Windows PowerShells. It takes the engine to test with `-Engine` and uses `target/debug` by default. `--stop-previous` looks only at processes with its own file name. The tests give their copies another one, so that a defect in the comparison cannot end an installed engine. Keep it that way.
+
+## Release gates
 
 Signed MSI generation and installer custom-action validation remain release gates. Do not distribute a folder of DLLs as an installed IME. Run the application and AppContainer test matrix in `docs/status.md` before distribution.
 

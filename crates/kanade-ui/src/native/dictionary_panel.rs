@@ -879,3 +879,158 @@ impl Settings {
         body
     }
 }
+
+#[cfg(all(test, feature = "window-tests"))]
+mod tests {
+    use super::{
+        super::testing::{click, commit, compose},
+        *,
+    };
+    use crate::no_engine::asked;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    /// The form for a new word, with the focus in its reading.
+    fn open_form(cx: &mut TestAppContext) -> (Entity<Settings>, &mut VisualTestContext) {
+        let (settings, cx) = testing::open(cx, SettingsPage::Dictionary);
+        cx.update(|window, cx| {
+            settings.update(cx, |this, cx| {
+                let page = Page {
+                    revision: "first".into(),
+                    dictionaries: vec![],
+                    entries: vec![],
+                    offset: 0,
+                    total: 0,
+                };
+                let draft = Draft::new(&page, None);
+                this.dictionary.page = Some(page);
+                this.edit_dictionary_draft(draft, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        (settings, cx)
+    }
+    fn field(
+        settings: &Entity<Settings>,
+        index: usize,
+        cx: &mut VisualTestContext,
+    ) -> Entity<TextField> {
+        settings.read_with(cx, |this, _| {
+            this.dictionary.editor.as_ref().unwrap().fields[index].clone()
+        })
+    }
+    /// The text of a field, and whether it counts as being composed.
+    fn state(field: &Entity<TextField>, cx: &mut VisualTestContext) -> (String, bool) {
+        field.read_with(cx, |field, _| (field.text(), field.composing()))
+    }
+    /// A form is frozen from the moment it is on its way to the engine.
+    fn sent(settings: &Entity<Settings>, cx: &mut VisualTestContext) -> bool {
+        settings.read_with(cx, |this, _| {
+            this.dictionary.editor.as_ref().unwrap().frozen
+        })
+    }
+    /// A form whose word is complete and whose reading is being composed.
+    fn compose_reading<'a>(
+        reading: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<Settings>,
+        [Entity<TextField>; 3],
+        &'a mut VisualTestContext,
+    ) {
+        let (settings, cx) = open_form(cx);
+        let fields = [0, 1, 2].map(|index| field(&settings, index, cx));
+        click("単語", cx);
+        commit(&fields[1], "仮名", cx);
+        click("読み", cx);
+        compose(&fields[0], reading, cx);
+        (settings, fields, cx)
+    }
+
+    #[gpui::test]
+    fn a_reading_is_committed_before_the_form_is_saved(cx: &mut TestAppContext) {
+        let (settings, [reading, ..], cx) = compose_reading("かな", cx);
+        // The button is inactive. A press leaves the focus in the field, and
+        // with it the composition, which is the user's to end.
+        click("dictionary-save", cx);
+        assert_eq!(state(&reading, cx), ("かな".into(), true));
+        commit(&reading, "かな", cx);
+        assert!(!sent(&settings, cx));
+        assert_eq!(asked(), 0);
+        click("dictionary-save", cx);
+        assert!(sent(&settings, cx));
+        assert_eq!(asked(), 1);
+    }
+
+    #[gpui::test]
+    fn an_inactive_button_leaves_the_focus_in_the_field(cx: &mut TestAppContext) {
+        let (settings, cx) = open_form(cx);
+        click("dictionary-save", cx);
+        cx.simulate_input("x");
+        let reading = field(&settings, 0, cx);
+        assert_eq!(state(&reading, cx), ("x".into(), false));
+        assert_eq!(asked(), 0);
+    }
+
+    #[cfg(windows)]
+    #[gpui::test]
+    fn a_field_left_while_composing_keeps_its_text_and_can_be_saved(cx: &mut TestAppContext) {
+        let (settings, [reading, ..], cx) = compose_reading("かな", cx);
+        click("コメント", cx);
+        assert_eq!(state(&reading, cx), ("かな".into(), false));
+        click("dictionary-save", cx);
+        assert!(sent(&settings, cx));
+        assert_eq!(asked(), 1);
+    }
+
+    #[cfg(windows)]
+    #[gpui::test]
+    fn leaving_for_an_empty_part_of_the_window_ends_a_composition(cx: &mut TestAppContext) {
+        let (_settings, [reading, ..], cx) = compose_reading("かな", cx);
+        cx.simulate_click(gpui::point(px(2.), px(2.)), gpui::Modifiers::none());
+        assert_eq!(state(&reading, cx), ("かな".into(), false));
+    }
+
+    /// The input method still holds the string of the composition, and the
+    /// platform hands it to the next field that takes text. Windows ends the
+    /// composition after a frame in which no field does.
+    #[cfg(windows)]
+    #[gpui::test]
+    fn the_next_field_takes_text_once_the_composition_has_ended(cx: &mut TestAppContext) {
+        let (_settings, [reading, _, comment], cx) = compose_reading("かな", cx);
+        click("コメント", cx);
+        for _ in 0..2 {
+            cx.simulate_input("x");
+            assert_eq!(state(&comment, cx).0, "");
+            // The platform begins a frame. What is painted in it follows.
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+        }
+        cx.simulate_input("x");
+        assert_eq!(state(&comment, cx).0, "x");
+        assert_eq!(state(&reading, cx).0, "かな");
+    }
+
+    #[cfg(windows)]
+    #[gpui::test]
+    fn a_backspace_after_coming_back_removes_one_character(cx: &mut TestAppContext) {
+        let (_settings, [reading, ..], cx) = compose_reading("かなもじ", cx);
+        click("コメント", cx);
+        click("読み", cx);
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(state(&reading, cx), ("かなも".into(), false));
+    }
+
+    /// The input method of macOS keeps its composition, and goes on with it
+    /// when the field has the focus again.
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn a_field_left_while_composing_goes_on_with_it(cx: &mut TestAppContext) {
+        let (_settings, [reading, _, comment], cx) = compose_reading("かな", cx);
+        click("コメント", cx);
+        assert_eq!(state(&reading, cx), ("かな".into(), true));
+        cx.simulate_input("x");
+        assert_eq!(state(&comment, cx).0, "x");
+        click("読み", cx);
+        compose(&reading, "かなも", cx);
+        assert_eq!(state(&reading, cx), ("かなも".into(), true));
+    }
+}

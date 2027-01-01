@@ -130,6 +130,8 @@ fn cancellation_requires_confirmation_for_the_requested_job() {
     for reply in [
         json!({"id":"7", "state":"waiting_for_idle", "reason":"cancellation_requested"}),
         json!({"id":"7", "state":"cancelled"}),
+        // The wait ended just before the request. Nothing was saved either.
+        json!({"id":"7", "state":"cancelled", "reason":"wait_expired"}),
     ] {
         execute(&["cancel", "7"], |request| {
             assert_eq!(request.action(), Action::CancelDictionaryJob);

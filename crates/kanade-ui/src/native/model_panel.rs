@@ -437,4 +437,25 @@ mod tests {
         assert!(matches!(model_choice(Some(&state), true), Unavailable));
         assert!(matches!(model_choice(Some(&state), false), Set(false)));
     }
+
+    #[test]
+    fn a_processor_that_cannot_run_the_model_offers_only_to_switch_it_off() {
+        let mut state = installed();
+        state.ready = false;
+        state.runtime = "unsupported".into();
+        state.reason = "runtime_unsupported".into();
+        // The reason is shown before anything was tried.
+        assert!(model_hint(&state, false).unwrap().contains("CPU"));
+        assert!(matches!(model_choice(Some(&state), true), Unavailable));
+        assert!(matches!(model_choice(Some(&state), false), Unchanged));
+        state.installed = None;
+        state.state = "not_installed".into();
+        assert!(model_hint(&state, false).unwrap().contains("CPU"));
+        assert!(matches!(model_choice(Some(&state), true), Unavailable));
+        // The setting that an earlier version saved can be switched off.
+        state.enabled = true;
+        assert!(model_selected(Some(&state), true));
+        assert!(matches!(model_choice(Some(&state), true), Unavailable));
+        assert!(matches!(model_choice(Some(&state), false), Set(false)));
+    }
 }

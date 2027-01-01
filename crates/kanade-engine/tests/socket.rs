@@ -411,34 +411,42 @@ impl Fixture {
             .prefix("kanade-keep-")
             .tempdir_in("/tmp")
             .unwrap();
+        let socket = temp.path().join("kanade-ime/engine.sock");
+        Self {
+            server: Self::serve(temp.path(), &socket),
+            _temp: temp,
+            socket,
+        }
+    }
+    fn serve(temp: &std::path::Path, socket: &std::path::Path) -> Server {
         let mut server = Server(
             Command::new(env!("CARGO_BIN_EXE_kanade-engine"))
-                .env("TMPDIR", temp.path())
-                .env("KANADE_DATA_DIR", temp.path().join("data"))
+                .env("TMPDIR", temp)
+                .env("KANADE_DATA_DIR", temp.join("data"))
                 .env("KANADE_ALLOW_UNSIGNED", "1")
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
                 .unwrap(),
         );
-        let socket = temp.path().join("kanade-ime/engine.sock");
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             assert!(
                 server.0.try_wait().unwrap().is_none(),
                 "engine exited before accepting connections"
             );
-            if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
-                break;
+            if std::os::unix::net::UnixStream::connect(socket).is_ok() {
+                break server;
             }
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
-        Self {
-            _temp: temp,
-            server,
-            socket,
-        }
+    }
+    /// Ends this engine and starts another on the same socket and data.
+    fn restart(&mut self) {
+        self.server.0.kill().unwrap();
+        self.server.0.wait().unwrap();
+        self.server = Self::serve(self._temp.path(), &self.socket);
     }
     fn stream(&self) -> std::io::Result<DeadlineStream> {
         DeadlineStream::new(
@@ -502,6 +510,71 @@ fn an_idle_connection_and_its_composition_stay_usable() {
     assert!(press(&mut client, &mut editor, SpecialKey::Enter));
     assert_eq!(editor.committed, "かな");
     assert!(client.is_connected());
+}
+
+#[test]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn readings_come_back_with_every_character_after_the_engine_is_replaced() {
+    // What is typed on the letter keys and then on the keypad, whether it is
+    // converted, and what the next key gives on a new connection.
+    let readings = [
+        ("kyou", "", true, "きょうあ"),
+        ("kan", "", true, "かんあ"),
+        ("2024nen", "", true, "2024ねんあ"),
+        ("100en", "", true, "100えんあ"),
+        ("3.14", "", true, "3。14あ"),
+        ("1,000", "", true, "1、000あ"),
+        ("nani?", "", true, "なに？あ"),
+        ("sugoi!", "", true, "すごい！あ"),
+        ("kan", "", false, "かな"),
+        ("2024nen", "", false, "２０２４ねな"),
+        ("a", "1", false, "あ1あ"),
+    ];
+    let western = [("kyou,", "", true, "きょう，あ")];
+    let mut fixture = Fixture::start();
+    let directory = fixture._temp.path().join("data/kanade");
+    std::fs::create_dir_all(&directory).unwrap();
+    for (settings, readings) in [
+        ("numpad_character_form = \"half_width\"\n", &readings[..]),
+        ("punctuation_method = \"comma_period\"\n", &western[..]),
+    ] {
+        std::fs::write(directory.join("settings.toml"), settings).unwrap();
+        fixture.restart();
+        let mut frontends: Vec<_> = readings
+            .iter()
+            .map(|&(keys, keypad, convert, _)| {
+                let mut client = fixture.client();
+                let mut editor = Editor::default();
+                typing(&mut client, &mut editor, keys);
+                for digit in keypad.chars() {
+                    let digit = Key {
+                        text: digit.into(),
+                        keypad: KeypadFallback::ToApplication as i32,
+                        ..Default::default()
+                    };
+                    assert!(client.key(digit, context(), false, &mut editor));
+                }
+                assert!(!convert || press(&mut client, &mut editor, SpecialKey::Space));
+                (client, editor)
+            })
+            .collect();
+        fixture.restart();
+        for ((client, editor), &(keys, _, _, expected)) in frontends.iter_mut().zip(readings) {
+            // The frontend keeps what it displays and asks the new session
+            // for the reading with the next key.
+            let displayed = editor.preedit.clone();
+            assert!(client.needs_transport() && client.is_held());
+            client.reattach(fixture.stream().unwrap()).unwrap();
+            assert_eq!(editor.preedit, displayed);
+            typing(client, editor, "a");
+            assert!(!client.is_held(), "{keys}: {:?}", fixture.events());
+            assert_eq!(editor.preedit, expected);
+            assert!(editor.committed.is_empty());
+        }
+        let events = fixture.events();
+        let refused = |event: &String| event.starts_with("request-rejected request=restore");
+        assert!(!events.iter().any(refused), "{events:?}");
+    }
 }
 
 #[test]
@@ -623,6 +696,364 @@ fn shortcuts_and_a_rejected_edit_elsewhere_do_not_end_other_compositions() {
     }
 }
 
+/// An engine that converts with a dictionary of two words. Everything it uses
+/// of the user's is in a folder of its own.
+#[cfg(debug_assertions)]
+struct Small {
+    root: tempfile::TempDir,
+}
+#[cfg(debug_assertions)]
+impl Small {
+    fn new() -> Self {
+        let root = tempfile::Builder::new()
+            .prefix("kanade-small-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let words = "あい\t0\t0\t2\t愛\nあい\t0\t0\t9\t藍\n";
+        let dictionary = kanade_converter::Dictionary::parse("1\n0\n", &[words]).unwrap();
+        std::fs::write(
+            root.path().join("dictionary.knd"),
+            dictionary.image().unwrap(),
+        )
+        .unwrap();
+        std::fs::create_dir(root.path().join("data")).unwrap();
+        Self { root }
+    }
+    fn path(&self, name: &str) -> std::path::PathBuf {
+        self.root.path().join(name)
+    }
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kanade-engine"));
+        command
+            .env("TMPDIR", self.root.path())
+            .env("HOME", self.root.path())
+            .env("KANADE_DATA_DIR", self.path("data"))
+            .env("KANADE_RUST_DICTIONARY", self.path("dictionary.knd"))
+            .env("KANADE_ALLOW_UNSIGNED", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+    fn connect(&self) -> std::io::Result<Client<DeadlineStream>> {
+        let stream = std::os::unix::net::UnixStream::connect(self.path("kanade-ime/engine.sock"))?;
+        Client::connect(DeadlineStream::new(stream, KEY_TIMEOUT)?)
+    }
+    /// Starts it and waits until it takes connections.
+    fn start(&self) -> Server {
+        let mut server = Server(self.command().spawn().unwrap());
+        let served = wait_until(Duration::from_secs(30), || {
+            assert!(
+                server.0.try_wait().unwrap().is_none(),
+                "{:?}",
+                self.events()
+            );
+            self.connect().is_ok()
+        });
+        assert!(served, "{:?}", self.events());
+        server
+    }
+    /// Every log it wrote, by its path from the root.
+    fn logs(&self) -> Vec<std::path::PathBuf> {
+        let mut found = vec![];
+        let mut folders = vec![self.root.path().to_owned()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.ends_with("engine-events.log") {
+                    found.push(path.strip_prefix(self.root.path()).unwrap().to_owned());
+                }
+            }
+        }
+        found
+    }
+    fn events(&self) -> Vec<String> {
+        self.logs()
+            .iter()
+            .flat_map(|log| {
+                let text = std::fs::read_to_string(self.root.path().join(log)).unwrap();
+                text.lines()
+                    .filter_map(|line| line.splitn(3, ' ').nth(2).map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+}
+#[cfg(debug_assertions)]
+fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
+    while !done() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+/// The code a process ends with by itself.
+#[cfg(debug_assertions)]
+fn exit_code(server: &mut Server, limit: Duration) -> Option<i32> {
+    let mut code = None;
+    wait_until(limit, || {
+        code = server.0.try_wait().unwrap().map(|status| status.code());
+        code.is_some()
+    });
+    code.flatten()
+}
+#[cfg(debug_assertions)]
+fn set_mode(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+/// Registers one word in a data directory that has none, as the settings
+/// application does.
+#[cfg(debug_assertions)]
+fn register(data: &std::path::Path, reading: &str, value: &str) -> std::path::PathBuf {
+    use kanade_session::dictionary::{Edit, NewEntry, prepare, read};
+    let profile = data.join("mozc");
+    let edit = Edit::Upsert {
+        revision: read(&profile, 0).unwrap().revision,
+        dictionary_index: None,
+        entry_index: None,
+        entry: NewEntry {
+            reading: reading.into(),
+            value: value.into(),
+            pos: "noun".into(),
+            comment: String::new(),
+        },
+    };
+    prepare(&profile, edit).unwrap().publish().unwrap();
+    profile.join("user_dictionary.db")
+}
+/// Nothing is denied to the administrator.
+#[cfg(debug_assertions)]
+fn everything_is_allowed() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+/// The socket lies among temporary files. A clean-up that removes it leaves an
+/// engine nobody can connect to, which the system does not tell the engine.
+#[cfg(debug_assertions)]
+#[test]
+fn an_engine_whose_socket_was_removed_ends_and_the_next_one_is_reached() {
+    let small = Small::new();
+    let mut server = small.start();
+    let mut client = small.connect().unwrap();
+    let mut editor = Editor::default();
+    // Longer than it takes to look at the path, with nobody connecting.
+    std::thread::sleep(Duration::from_secs(8));
+    assert!(server.0.try_wait().unwrap().is_none());
+    small.connect().unwrap();
+    std::fs::remove_file(small.path("kanade-ime/engine.sock")).unwrap();
+    // A connection that exists goes on. A new one fails.
+    typing(&mut client, &mut editor, "a");
+    assert_eq!(editor.preedit, "あ");
+    let refused = small.connect().err().unwrap();
+    assert_eq!(refused.kind(), std::io::ErrorKind::NotFound);
+    // A service manager starts an engine again that ends with a failure.
+    let code = exit_code(&mut server, Duration::from_secs(30));
+    let events = small.events();
+    assert_eq!(code, Some(1), "{events:?}");
+    let end = ["socket-lost reason=not-found", "fatal-listener-lost"];
+    assert!(events.ends_with(&end.map(str::to_owned)), "{events:?}");
+    let _next = small.start();
+    assert!(client.is_held() || client.needs_transport());
+    let stream = std::os::unix::net::UnixStream::connect(small.path("kanade-ime/engine.sock"));
+    let stream = DeadlineStream::new(stream.unwrap(), KEY_TIMEOUT).unwrap();
+    client.reattach(stream).unwrap();
+    typing(&mut client, &mut editor, "i");
+    assert_eq!(editor.preedit, "あい");
+}
+
+/// A process that may open no more files can take no connection. It says so,
+/// does not try without a pause, and ends if that goes on.
+#[cfg(all(debug_assertions, target_os = "linux"))]
+#[test]
+fn an_engine_that_can_take_no_connection_records_it_and_ends_after_a_while() {
+    let small = Small::new();
+    let mut server = small.start();
+    let id = server.0.id();
+    // Its lowest unused number. Those below are in use, by connections as
+    // well, and no other may be given out from here on.
+    let _clients: Vec<_> = (0..3).map(|_| small.connect().unwrap()).collect();
+    let open = |number: &u64| {
+        let path = format!("/proc/{id}/fd/{number}");
+        std::fs::symlink_metadata(path).is_ok()
+    };
+    let unused = (0..).find(|number| !open(number)).unwrap();
+    let limit = libc::rlimit {
+        rlim_cur: unused,
+        rlim_max: unused,
+    };
+    let set = unsafe {
+        libc::prlimit(
+            id as libc::pid_t,
+            libc::RLIMIT_NOFILE,
+            &limit,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(set, 0);
+    let started = Instant::now();
+    // The system keeps it waiting; the engine is never handed it.
+    let _waiting =
+        std::os::unix::net::UnixStream::connect(small.path("kanade-ime/engine.sock")).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            small
+                .events()
+                .iter()
+                .any(|event| event == "listener-failed")
+        }),
+        "{:?}",
+        small.events()
+    );
+    let code = exit_code(&mut server, Duration::from_secs(30));
+    let events = small.events();
+    assert_eq!(code, Some(1), "{events:?}");
+    // Ten attempts, each after a longer pause.
+    assert!(started.elapsed() >= Duration::from_secs(4));
+    let end = ["listener-failed repeated=9", "fatal-listener-lost"];
+    assert!(events.ends_with(&end.map(str::to_owned)), "{events:?}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_read_only_lock_keeps_out_a_second_engine_and_not_the_first() {
+    if everything_is_allowed() {
+        return;
+    }
+    let small = Small::new();
+    drop(small.start());
+    let lock = small.path("kanade-ime/engine.lock");
+    set_mode(&lock, 0o400);
+    let mut server = small.start();
+    let mut second = Server(small.command().spawn().unwrap());
+    assert_eq!(exit_code(&mut second, Duration::from_secs(30)), Some(2));
+    assert!(server.0.try_wait().unwrap().is_none());
+    small.connect().unwrap();
+    let events = small.events();
+    let refused = |event: &&String| *event == "fatal-already-running";
+    assert_eq!(events.iter().filter(refused).count(), 1, "{events:?}");
+}
+
+/// Records that the data directory does not take are kept for this user alone,
+/// in a place that tells which directory they belong to only by a hash.
+#[cfg(debug_assertions)]
+#[test]
+fn an_engine_that_cannot_write_its_data_directory_records_it_elsewhere() {
+    use std::os::unix::fs::PermissionsExt;
+    if everything_is_allowed() {
+        return;
+    }
+    let small = Small::new();
+    let data = small.path("data");
+    set_mode(&data, 0o500);
+    let _server = small.start();
+    let events = small.events();
+    assert_eq!(events[0], "log-unwritable reason=permission-denied");
+    assert!(
+        events.iter().any(|event| event == "engine-started"),
+        "{events:?}"
+    );
+    let [log] = &small.logs()[..] else {
+        panic!("{:?}", small.logs());
+    };
+    let folder = small.path(log.parent().unwrap().to_str().unwrap());
+    let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    if cfg!(target_os = "macos") {
+        assert!(log.starts_with("Library/Logs/Kanade"), "{log:?}");
+    } else {
+        let name = folder.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("kanade-ime-logs-"), "{log:?}");
+    }
+    set_mode(&data, 0o700);
+}
+
+/// The user was kept from these files when the engine started, and is given
+/// access while it runs.
+#[cfg(debug_assertions)]
+#[test]
+fn files_that_could_not_be_opened_at_start_are_read_while_nobody_types() {
+    if everything_is_allowed() {
+        return;
+    }
+    let small = Small::new();
+    let folder = small.path("data/kanade");
+    std::fs::create_dir(&folder).unwrap();
+    let settings = folder.join("settings.toml");
+    std::fs::write(&settings, "punctuation_method = \"comma_period\"\n").unwrap();
+    let learning = folder.join("learning.json");
+    let mut store = kanade_learn::Store::default();
+    let chosen = kanade_learn::Correction {
+        reading: "あい".into(),
+        accepted: "藍".into(),
+        rejected: None,
+        evidence: kanade_learn::Evidence::Weak,
+    };
+    store.apply(chosen, 1, false).unwrap();
+    store.save(&learning).unwrap();
+    let words = register(&small.path("data"), "ああ", "登録語");
+    for file in [&settings, &learning, &words] {
+        set_mode(file, 0o000);
+    }
+    let _server = small.start();
+    let converted = |second: &str| {
+        let mut client = small.connect().unwrap();
+        let mut editor = Editor::default();
+        let ordinary = || Context {
+            privacy: Privacy::Normal as i32,
+            app: "com.example.Editor".into(),
+            ..Default::default()
+        };
+        let keys = ["a", second].map(|text| Key {
+            text: text.into(),
+            ..Default::default()
+        });
+        let specials = [SpecialKey::Space, SpecialKey::Enter].map(|special| Key {
+            special: special as i32,
+            ..Default::default()
+        });
+        for key in keys.into_iter().chain(specials) {
+            assert!(client.key(key, ordinary(), false, &mut editor));
+        }
+        editor.committed
+    };
+    assert_eq!(converted("i"), "愛");
+    assert_ne!(converted("a"), "登録語");
+    let events = small.events();
+    for expected in [
+        "settings-unreadable file=settings reason=permission-denied",
+        "learning-store-unreadable file=learning reason=permission-denied",
+        "user-dictionary-unreadable file=user-dictionary reason=permission-denied",
+    ] {
+        assert!(events.iter().any(|event| event == expected), "{events:?}");
+    }
+    for file in [&settings, &learning, &words] {
+        set_mode(file, 0o600);
+    }
+    let recovered = || {
+        let events = small.events();
+        [
+            "settings-recovered",
+            "learning-store-recovered",
+            "user-dictionary-recovered",
+        ]
+        .iter()
+        .all(|name| events.iter().any(|event| event == name))
+    };
+    assert!(
+        wait_until(Duration::from_secs(30), recovered),
+        "{:?}",
+        small.events()
+    );
+    assert_eq!(converted("i"), "藍");
+    assert_eq!(converted("a"), "登録語");
+}
+
 /// No application or pinned dictionary is needed: a development build opens
 /// the dictionary that `KANADE_RUST_DICTIONARY` names.
 #[cfg(debug_assertions)]
@@ -738,4 +1169,108 @@ fn simultaneous_connections_keep_edits_and_commits_separate() {
         assert!(fixture.engine_is_running());
         assert!(!fixture.events().iter().any(|event| troubled(event)));
     }
+}
+
+/// An engine with a dictionary of one word and a command changed by `prepare`.
+#[cfg(all(debug_assertions, feature = "fault-injection"))]
+fn small_engine(dir: &std::path::Path, prepare: impl FnOnce(&mut Command)) -> Server {
+    let dictionary = dir.join("dictionary.knd");
+    let words = kanade_converter::Dictionary::parse("1\n0\n", &["あい\t0\t0\t2\t愛\n"]).unwrap();
+    std::fs::write(&dictionary, words.image().unwrap()).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kanade-engine"));
+    command
+        .env("TMPDIR", dir)
+        .env("KANADE_DATA_DIR", dir.join("data"))
+        .env("KANADE_RUST_DICTIONARY", &dictionary)
+        .env("KANADE_ALLOW_UNSIGNED", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    prepare(&mut command);
+    Server(command.spawn().unwrap())
+}
+
+/// macOS has no supervisor, and the LaunchAgent sees only how the engine ends.
+/// One that does not get on therefore ends itself, with a failure. Nothing of
+/// it is in the way of the next.
+#[cfg(all(debug_assertions, feature = "fault-injection"))]
+#[test]
+fn an_engine_that_does_not_get_on_ends_with_a_failure_and_says_where() {
+    use kanade_engine::server::fault;
+    let endless = Duration::from_secs(3600);
+    let directory = || {
+        tempfile::Builder::new()
+            .prefix("kanade-stuck-")
+            .tempdir_in("/tmp")
+            .unwrap()
+    };
+    let exit_code = |mut engine: Server| {
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(status) = engine.0.try_wait().unwrap() {
+                break status.code();
+            }
+            assert!(Instant::now() < until, "the engine did not end");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let stalled = |dir: &std::path::Path| -> Vec<String> {
+        std::fs::read_to_string(dir.join("data/logs/engine-events.log"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.splitn(3, ' ').nth(2).map(str::to_owned))
+            .filter(|event| event.starts_with("fatal-"))
+            .collect()
+    };
+    // Sixty looks at a start that does not end.
+    let dir = directory();
+    let engine = small_engine(dir.path(), |command| {
+        command
+            .env(fault::WATCH_INTERVAL, "50")
+            .env(fault::SLOW_START, endless.as_millis().to_string());
+    });
+    assert_eq!(exit_code(engine), Some(1));
+    assert_eq!(
+        stalled(dir.path()),
+        ["fatal-engine-stalled turn=start elapsed_ms=3000"]
+    );
+
+    // Twelve looks at a key whose conversion does not end.
+    let dir = directory();
+    let connect = |engine: &mut Server| {
+        let socket = dir.path().join("kanade-ime/engine.sock");
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Ok(stream) = std::os::unix::net::UnixStream::connect(&socket) {
+                break DeadlineStream::new(stream, KEY_TIMEOUT).unwrap();
+            }
+            assert!(engine.0.try_wait().unwrap().is_none() && Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let mut engine = small_engine(dir.path(), |command| {
+        command.env(fault::WATCH_INTERVAL, "250");
+    });
+    let mut client = Client::connect(connect(&mut engine)).unwrap();
+    let mut editor = Editor::default();
+    typing(&mut client, &mut editor, "a");
+    let stuck = Key {
+        text: fault::slow_key("u", endless),
+        ..Default::default()
+    };
+    assert!(client.key(stuck, context(), false, &mut editor));
+    assert!(client.is_held() && editor.preedit == "あ");
+    assert_eq!(exit_code(engine), Some(1));
+    assert_eq!(
+        stalled(dir.path()),
+        ["fatal-engine-stalled turn=key elapsed_ms=3000"]
+    );
+    // The next one takes the same socket and data directory. The key that was
+    // not answered is not typed again by anyone but the user.
+    let mut next = small_engine(dir.path(), |_| {});
+    client.reattach(connect(&mut next)).unwrap();
+    typing(&mut client, &mut editor, "i");
+    assert_eq!(editor.preedit, "あい");
+    assert!(press(&mut client, &mut editor, SpecialKey::Enter));
+    assert_eq!(editor.committed, "あい");
 }

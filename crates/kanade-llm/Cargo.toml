@@ -37,5 +37,10 @@ required-features = ["llama"]
 name = "exhaustion"
 harness = false
 
+# 試験プログラムの写しが、CPU に対応しないワーカーの代役になる。
+[[test]]
+name = "unsupported"
+harness = false
+
 [lints]
 workspace = true

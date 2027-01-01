@@ -20,6 +20,7 @@
 //! the one profile this build registers for it.
 use kanade_ipc::{Privacy, Revision};
 
+pub mod cpu;
 pub mod frame;
 pub mod manager;
 pub mod memory;

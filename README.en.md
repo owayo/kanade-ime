@@ -68,6 +68,7 @@ AI corrected 24 examples and introduced two errors, a net gain of 22 (6.51 perce
 ## Requirements
 
 - Windows x64 requires both x64 and x86 Microsoft Visual C++ Redistributables. The installer includes an input component for 32-bit applications.
+- On Windows, AI conversion with Tsumugi also needs a processor with AVX2, FMA, F16C, BMI1, BMI2 and LZCNT. As a guide, 4th-generation Intel Core and later and AMD Ryzen have them, while some Pentium, Celeron and Atom models do not. Regular conversion does not need them.
 - Apple Silicon Macs require macOS 14 or later.
 
 There are no installers for Intel Macs, Windows ARM64 or Linux. See [verification status](docs/status.md).

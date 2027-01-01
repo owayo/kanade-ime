@@ -1,4 +1,5 @@
 use super::*;
+use crate::learning::Notices;
 use kanade_ipc::{Manage, manage::Action};
 
 const PAGE_SIZE: u32 = 50;
@@ -10,7 +11,8 @@ pub(super) struct Records {
     offset: u32,
     loaded: bool,
     unreadable: bool,
-    dictionary_unreadable: bool,
+    problems: Vec<&'static str>,
+    full: Option<String>,
     loading: bool,
     notice: Option<&'static str>,
 }
@@ -31,13 +33,12 @@ impl Settings {
         self.records.loading = true;
         self.records.notice = None;
         let task = cx.background_spawn(async move {
-            let deletion_failed = delete.is_some_and(|record_id| {
+            let deletion = delete.map(|record_id| {
                 crate::manage(Manage {
                     action: Action::DeleteLearning as i32,
                     record_id,
                     ..Default::default()
                 })
-                .is_err()
             });
             let result = fetch(offset).and_then(|(value, stores)| {
                 let total = value["total"].as_u64().unwrap_or(0);
@@ -50,10 +51,10 @@ impl Settings {
                 }
                 Ok((value, stores))
             });
-            (result, deletion_failed)
+            (result, deletion)
         });
         cx.spawn(async move |view, cx| {
-            let (result, deletion_failed) = task.await;
+            let (result, deletion) = task.await;
             let _ = view.update(cx, |this, cx| {
                 let records = &mut this.records;
                 records.loading = false;
@@ -61,24 +62,19 @@ impl Settings {
                     Ok((value, stores)) => {
                         records.loaded = true;
                         records.unreadable = stores.learning == StoreState::Unreadable;
-                        records.dictionary_unreadable =
-                            stores.correction_dictionary == StoreState::Unreadable;
+                        let notices = Notices::of(&value, &stores);
+                        records.problems = notices.problems;
+                        records.full = notices.full;
                         records.entries = value["records"].as_array().cloned().unwrap_or_default();
                         records.total = value["total"].as_u64().unwrap_or(0);
                         records.offset = value["offset"].as_u64().unwrap_or(0) as u32;
-                        records.notice = if deletion_failed {
-                            Some("削除の完了を確認できませんでした。更新した一覧で確認してください。")
-                        } else if delete.is_some() {
-                            Some("記録を削除しました。")
-                        } else {
-                            None
-                        };
+                        records.notice = deletion.as_ref().map(Notices::deletion);
                         if this.page == SettingsPage::Records {
                             this.scroll.set_offset(gpui::point(px(0.), px(0.)));
                         }
                     }
                     Err(_) => {
-                        records.notice = Some("記録を取得できませんでした。「更新」を押してください。");
+                        records.notice = Some(Notices::without_list(deletion.as_ref()));
                     }
                 }
                 cx.notify();
@@ -150,11 +146,18 @@ impl Settings {
                     .child(div().text_sm().child(summary))
                     .child(actions.child(refresh)),
             )
-            .when(records.dictionary_unreadable, |toolbar| {
-                toolbar.child(div().text_sm().text_color(rgb(DANGER)).child(
-                    "辞書（IPAdic）を開けないため、訂正の学習を停止しています。候補の選択は学習できます。",
-                ))
-            })
+            .children(
+                records
+                    .problems
+                    .iter()
+                    .map(|problem| div().text_sm().text_color(rgb(DANGER)).child(*problem)),
+            )
+            .children(
+                records
+                    .full
+                    .iter()
+                    .map(|full| div().text_sm().text_color(rgb(MUTED)).child(full.clone())),
+            )
             .when_some(records.notice, |toolbar, notice| {
                 toolbar.child(div().text_sm().text_color(rgb(MUTED)).child(notice))
             })

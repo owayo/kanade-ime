@@ -24,6 +24,7 @@ struct SecurityAttributes {
 }
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn CreateDirectoryW(path: *const u16, security: *const SecurityAttributes) -> i32;
     fn CreateFileW(
         name: *const u16,
         access: u32,
@@ -156,6 +157,7 @@ unsafe extern "system" {
         dacl: *const c_void,
         sacl: *const c_void,
     ) -> u32;
+    fn GetAce(list: *const c_void, index: u32, entry: *mut *mut c_void) -> i32;
     fn SetEntriesInAclW(
         count: u32,
         entries: *const ExplicitAccess,
@@ -336,8 +338,12 @@ fn sid(process: Handle) -> io::Result<String> {
         return Err(io::Error::last_os_error());
     }
     let ptr = unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast::<*mut c_void>()) };
+    sid_text(ptr)
+}
+/// A SID that the system handed out, in its text form.
+fn sid_text(sid: *const c_void) -> io::Result<String> {
     let mut string = null_mut();
-    if unsafe { ConvertSidToStringSidW(ptr, &mut string) } == 0 {
+    if unsafe { ConvertSidToStringSidW(sid, &mut string) } == 0 {
         return Err(io::Error::last_os_error());
     }
     let mut size = 0;
@@ -370,7 +376,9 @@ pub enum Program {
     Native(PathBuf),
 }
 
-/// `PROCESS_NAME_NATIVE`.
+/// `PROCESS_NAME_NATIVE`. The system keeps this name from the start of the
+/// process. The Win32 path that it gives without the flag follows the file: an
+/// update that moves the image of a running program changes that one only.
 const NATIVE_NAME: u32 = 1;
 
 fn image_name(process: Handle, flags: u32) -> io::Result<String> {
@@ -382,14 +390,15 @@ fn image_name(process: Handle, flags: u32) -> io::Result<String> {
     String::from_utf16(&buffer[..len as usize]).map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
-/// The native path of this process's executable.
+/// The native path of this process's executable, as it was started.
 pub fn native_executable() -> io::Result<PathBuf> {
     image_name(unsafe { GetCurrentProcess() }, NATIVE_NAME).map(PathBuf::from)
 }
 
 /// The native path of the file mapped at `address` in this process, such as
 /// the base address of a loaded module. Reading it needs no drive letter. The
-/// address is only looked up, never read.
+/// address is only looked up, never read. The path is that of the file now:
+/// once an update has moved the file, it leads to where the file was moved.
 pub fn native_path_of(address: usize) -> io::Result<PathBuf> {
     let mut buffer = vec![0u16; 32768];
     let len = unsafe {
@@ -468,7 +477,7 @@ pub(crate) fn own_program() -> &'static str {
 
 /// Whether two paths name the same file as Windows compares file names:
 /// ordinally, ignoring case. A leading `\\?\` is not part of the name.
-fn same_file_name(first: &str, second: &str) -> bool {
+pub fn same_file_name(first: &str, second: &str) -> bool {
     let first: Vec<u16> = first.trim_start_matches("\\\\?\\").encode_utf16().collect();
     let second: Vec<u16> = second
         .trim_start_matches("\\\\?\\")
@@ -501,16 +510,133 @@ pub fn instance_endpoint(label: &str) -> io::Result<String> {
 }
 fn named(prefix: &str) -> io::Result<String> {
     let identity = sid(unsafe { GetCurrentProcess() })?;
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in identity.bytes() {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
+    let hash = crate::fingerprint(identity.as_bytes());
     Ok(format!(
         "\\\\.\\pipe\\{prefix}.{hash:016x}.{}.engine",
         session(unsafe { GetCurrentProcessId() })?
     ))
 }
+/// Creates an object with the access list that `sddl` describes.
+fn with_access<T>(sddl: &str, create: impl FnOnce(&SecurityAttributes) -> T) -> io::Result<T> {
+    let mut descriptor = null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide(sddl).as_ptr(),
+            1,
+            &mut descriptor,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let created = create(&SecurityAttributes {
+        length: std::mem::size_of::<SecurityAttributes>() as u32,
+        descriptor,
+        inherit: 0,
+    });
+    unsafe {
+        LocalFree(descriptor);
+    }
+    Ok(created)
+}
+
+/// The system and the administrators, who can use any file of this user.
+const SYSTEM: &str = "S-1-5-18";
+const ADMINISTRATORS: &str = "S-1-5-32-544";
+
+/// Creates a folder that only this user, the system and the administrators can
+/// use, or checks that the one there is such a folder. Refused are a folder
+/// that another user made or may use, a link, and any other folder that the
+/// system looks up elsewhere.
+pub(crate) fn private_directory(path: &Path) -> io::Result<()> {
+    use std::os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    };
+    let user = sid(unsafe { GetCurrentProcess() })?;
+    // What is made in the folder inherits the list.
+    let sddl =
+        format!("D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;{SYSTEM})(A;OICI;FA;;;{ADMINISTRATORS})");
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let created = with_access(&sddl, |attributes| {
+        match unsafe { CreateDirectoryW(name.as_ptr(), attributes) } {
+            0 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    })?;
+    match created {
+        // ERROR_ALREADY_EXISTS
+        Err(error) if error.raw_os_error() == Some(183) => {}
+        created => return created,
+    }
+    // READ_CONTROL and FILE_READ_ATTRIBUTES. FILE_FLAG_BACKUP_SEMANTICS opens
+    // a folder and FILE_FLAG_OPEN_REPARSE_POINT a link, not what it leads to.
+    let folder = std::fs::File::options()
+        .access_mode(0x0002_0000 | 0x0080)
+        .custom_flags(0x0200_0000 | 0x0020_0000)
+        .open(path)?;
+    // FILE_ATTRIBUTE_DIRECTORY without FILE_ATTRIBUTE_REPARSE_POINT
+    if folder.metadata()?.file_attributes() & (0x0010 | 0x0400) != 0x0010
+        || !private_to(folder.as_raw_handle(), &user)?
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+/// Whether nobody owns a file or folder, or is given access to it, but `user`,
+/// the system and the administrators.
+fn private_to(object: Handle, user: &str) -> io::Result<bool> {
+    let (mut owner, mut list, mut descriptor) = (null_mut(), null_mut(), null_mut());
+    // SE_FILE_OBJECT; OWNER_SECURITY_INFORMATION and DACL_SECURITY_INFORMATION.
+    let code = unsafe {
+        GetSecurityInfo(
+            object,
+            1,
+            1 | 4,
+            &mut owner,
+            null_mut(),
+            &mut list,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if code != 0 {
+        return Err(io::Error::from_raw_os_error(code as i32));
+    }
+    let trusted = |sid: *const c_void| {
+        sid_text(sid).map(|sid| sid == user || sid == SYSTEM || sid == ADMINISTRATORS)
+    };
+    let result = (|| {
+        // Without a list everyone may do everything.
+        if list.is_null() || !trusted(owner)? {
+            return Ok(false);
+        }
+        // ACL: the number of entries follows the revision and the size.
+        let entries = unsafe { *list.cast::<u16>().add(2) };
+        for index in 0..u32::from(entries) {
+            let mut entry = null_mut();
+            if unsafe { GetAce(list, index, &mut entry) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // An entry of type 0 allows and one of type 1 denies. In both the
+            // SID follows a header and a mask of four bytes each.
+            let private = match unsafe { *entry.cast::<u8>() } {
+                0 => trusted(unsafe { entry.cast::<u8>().add(8) }.cast())?,
+                kind => kind == 1,
+            };
+            if !private {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })();
+    unsafe {
+        LocalFree(descriptor);
+    }
+    result
+}
+
 /// The two groups every packaged application belongs to: the ordinary ones
 /// and those with fewer privileges. The pipe admits the same two.
 const PACKAGES: [&str; 2] = ["S-1-15-2-1", "S-1-15-2-2"];
@@ -627,6 +753,13 @@ pub fn identify_to_packages() -> io::Result<()> {
     grant_to_packages(token.0, 0x0008)
 }
 
+/// Whether connecting was refused because the program that serves the pipe is
+/// not the expected one. Trying again does not change that. A failure of the
+/// system, such as a missing pipe or a denied access, carries its own code.
+pub fn served_by_another_program(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied && error.raw_os_error().is_none()
+}
+
 /// Checks the process at the other end of `pipe` and returns a handle to it,
 /// so that whatever else is asked is asked of that very process.
 fn verify(pipe: Handle, server: bool, expected: Option<&Program>) -> io::Result<Owned> {
@@ -703,6 +836,9 @@ impl PipeDisconnect {
     }
 }
 
+/// How long opening a pipe waits while every instance is taken.
+const BUSY_LIMIT: Duration = Duration::from_millis(50);
+
 pub struct Pipe {
     handle: Owned,
     completion: Completion,
@@ -734,18 +870,23 @@ impl Pipe {
         Some(program_of(self.client.as_ref()?.0))
     }
 
-    /// Management is restricted to the installed settings executable. Input hosts
-    /// retain conversion access without gaining access to stored learning records.
-    /// The engine is never sandboxed, so the settings executable is named by
-    /// its Win32 path. A sandboxed program can start that executable as well,
-    /// and it then runs inside the same sandbox: it is refused there, as the
-    /// program that started it would be.
-    pub fn verify_management_peer(&self, expected_client: &Path) -> io::Result<()> {
-        let peer = verify(
-            self.handle.0,
-            false,
-            Some(&Program::Win32(expected_client.to_owned())),
-        )?;
+    /// Management is restricted to the installed settings executable, which is
+    /// `name` beside this program. Input hosts retain conversion access without
+    /// gaining access to stored learning records.
+    ///
+    /// Both programs are named by the path they were started from. An update
+    /// moves the files of running programs, and a settings window that stays
+    /// open is still the program that was installed. To be started from that
+    /// path a program has to be written there first, and who may write there
+    /// can replace the settings program itself. A program that was started
+    /// elsewhere is refused even if its file has been moved there since.
+    ///
+    /// A sandboxed program can start that executable as well, and it then runs
+    /// inside the same sandbox: it is refused there, as the program that
+    /// started it would be.
+    pub fn verify_management_peer(&self, name: &str) -> io::Result<()> {
+        let expected = Program::Native(native_executable()?.with_file_name(name));
+        let peer = verify(self.handle.0, false, Some(&expected))?;
         if sandboxed(peer.0)? {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -773,25 +914,38 @@ impl Pipe {
         absent: impl FnOnce(),
     ) -> io::Result<Self> {
         let name = wide(endpoint);
-        unsafe {
-            WaitNamedPipeW(name.as_ptr(), 50);
-        }
-        let handle = owned(unsafe {
-            CreateFileW(
-                name.as_ptr(),
-                0xc0000000,
-                0,
-                null(),
-                3,
-                0x40000000,
-                null_mut(),
-            )
-        })
-        .inspect_err(|error| {
-            if error.raw_os_error() == Some(2) {
-                absent();
+        // The listener offers one instance at a time. Opening reports
+        // ERROR_PIPE_BUSY until it offers the next one, and also to a peer
+        // that loses the same instance to another. The wait says only that
+        // an instance was free, so open again after each wait, for no longer
+        // than the limit. A missing pipe is reported at once.
+        let started = Instant::now();
+        let handle = loop {
+            let error = match owned(unsafe {
+                CreateFileW(
+                    name.as_ptr(),
+                    0xc0000000,
+                    0,
+                    null(),
+                    3,
+                    0x40000000,
+                    null_mut(),
+                )
+            }) {
+                Ok(handle) => break handle,
+                Err(error) => error,
+            };
+            let code = error.raw_os_error();
+            let left = BUSY_LIMIT.saturating_sub(started.elapsed());
+            if code != Some(231) || left.is_zero() {
+                if code == Some(2) {
+                    absent();
+                }
+                return Err(error);
             }
-        })?;
+            // Rounded up: zero would stand for the pipe's own default.
+            unsafe { WaitNamedPipeW(name.as_ptr(), left.as_millis() as u32 + 1) };
+        };
         verify(handle.0, true, Some(expected_server))?;
         Ok(Self {
             handle,
@@ -1026,27 +1180,10 @@ fn connect(pipe: Handle, event: &Owned) -> io::Result<()> {
 }
 fn instance(name: &[u16], first: bool) -> io::Result<Owned> {
     let user = sid(unsafe { GetCurrentProcess() })?;
-    let sddl = wide(&format!(
+    let sddl = format!(
         "D:(A;;GA;;;{user})(A;;0x0012019b;;;S-1-15-2-1)(A;;0x0012019b;;;S-1-15-2-2)S:(ML;;NW;;;LW)"
-    ));
-    let mut descriptor = null_mut();
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            1,
-            &mut descriptor,
-            null_mut(),
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let attributes = SecurityAttributes {
-        length: std::mem::size_of::<SecurityAttributes>() as u32,
-        descriptor,
-        inherit: 0,
-    };
-    let handle = unsafe {
+    );
+    let handle = with_access(&sddl, |attributes| unsafe {
         CreateNamedPipeW(
             name.as_ptr(),
             3 | 0x40000000 | if first { 0x00080000 } else { 0 },
@@ -1055,12 +1192,9 @@ fn instance(name: &[u16], first: bool) -> io::Result<Owned> {
             65536,
             65536,
             50,
-            &attributes,
+            attributes,
         )
-    };
-    unsafe {
-        LocalFree(descriptor);
-    }
+    })?;
     owned(handle)
 }
 
@@ -1418,10 +1552,11 @@ mod tests {
         let connect = |program: &Program| {
             Pipe::open_verified(&name, program, || starts.set(starts.get() + 1))
         };
-        assert_eq!(
-            connect(&this_process()).err().unwrap().raw_os_error(),
-            Some(2)
-        );
+        let missing = connect(&this_process()).err().unwrap();
+        assert_eq!(missing.raw_os_error(), Some(2));
+        assert!(!served_by_another_program(&missing));
+        // ERROR_ACCESS_DENIED is the system's refusal and tells no program.
+        assert!(!served_by_another_program(&io::Error::from_raw_os_error(5)));
         let mut listener = Listener::bind_to(&name).unwrap();
         let wrong = Program::Win32(std::env::current_exe().unwrap().with_file_name("other.exe"));
         assert_eq!(
@@ -1438,6 +1573,81 @@ mod tests {
         );
         assert_eq!(starts.get(), 1);
     }
+    #[test]
+    fn peers_that_open_the_pipe_at_the_same_moment_are_all_connected() {
+        use std::sync::{Arc, Barrier, Mutex};
+        const PEERS: usize = 4;
+        const ROUNDS: usize = 50;
+        let name = private_endpoint();
+        let mut listener = Listener::bind_to(&name).unwrap();
+        // Offers one instance at a time, as the engine does, and keeps what
+        // it accepted until the peers have checked it.
+        let accepted = Arc::new(Mutex::new(Vec::new()));
+        let kept = accepted.clone();
+        std::thread::spawn(move || {
+            loop {
+                if let Ok(pipe) = listener.accept() {
+                    kept.lock().unwrap().push(pipe);
+                }
+            }
+        });
+        // A loaded machine can leave the listener without a processor for
+        // the whole limit. Only then may a peer be refused and ask again.
+        let connect = |name: &str| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let started = Instant::now();
+                match Pipe::connect_to(name, &this_process()) {
+                    Ok(pipe) => break Ok(pipe),
+                    Err(error)
+                        if error.raw_os_error() == Some(231)
+                            && started.elapsed() >= BUSY_LIMIT
+                            && Instant::now() < deadline => {}
+                    Err(error) => break Err((error.raw_os_error(), started.elapsed())),
+                }
+            }
+        };
+        let mut refused = Vec::new();
+        for _ in 0..ROUNDS {
+            let barrier = Barrier::new(PEERS);
+            let opened: Vec<_> = std::thread::scope(|scope| {
+                let peers: Vec<_> = (0..PEERS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            connect(&name)
+                        })
+                    })
+                    .collect();
+                peers.into_iter().map(|peer| peer.join().unwrap()).collect()
+            });
+            refused.extend(
+                opened
+                    .iter()
+                    .filter_map(|pipe| pipe.as_ref().err().copied()),
+            );
+            drop(opened);
+            accepted.lock().unwrap().clear();
+        }
+        assert!(refused.is_empty(), "{} refused: {refused:?}", refused.len());
+    }
+    #[test]
+    fn a_pipe_that_stays_busy_is_given_up_after_the_same_limit_as_before() {
+        let name = private_endpoint();
+        let _listener = Listener::bind_to(&name).unwrap();
+        // The listener never accepts this peer, so it offers no instance.
+        let _first = Pipe::connect_to(&name, &this_process()).unwrap();
+        let started = Instant::now();
+        let busy = Pipe::connect_to(&name, &this_process()).err().unwrap();
+        let waited = started.elapsed();
+        assert_eq!(busy.raw_os_error(), Some(231));
+        // A key waits for this. The upper bound leaves room for a loaded
+        // machine and is far below the frontend's limit.
+        assert!(
+            (BUSY_LIMIT..crate::KEY_TIMEOUT / 2).contains(&waited),
+            "{waited:?}"
+        );
+    }
 
     #[test]
     fn a_peer_is_checked_against_the_expected_server_image() {
@@ -1450,6 +1660,7 @@ mod tests {
         );
         let refused = Pipe::connect_to(&name, &other).err().unwrap();
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert!(served_by_another_program(&refused));
         // The frontend closed its end; the listener carries on.
         assert!(matches!(listener.accept(), Err(Refusal::Peer(_))));
         let _client = Pipe::connect_to(&name, &this_process()).unwrap();
@@ -1504,6 +1715,52 @@ mod tests {
         // This process, as the system tells it, without any short name.
         let own = text(std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap());
         assert!(same_file_name(own_program(), &own), "{}", own_program());
+    }
+    #[test]
+    fn a_private_folder_is_this_users_own_and_no_link() {
+        let folder = std::env::temp_dir().join(format!("kanade-private-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let run = |program: &str, arguments: &[&std::ffi::OsStr]| {
+            let status = std::process::Command::new(program)
+                .args(arguments)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            assert!(status.unwrap().success(), "{program}");
+        };
+        let refused = |path: &Path| {
+            let error = private_directory(path).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{path:?}");
+        };
+        let own = folder.join("own");
+        private_directory(&own).unwrap();
+        // The one made before is taken again, and so is a file in it.
+        private_directory(&own).unwrap();
+        let file = own.join("file");
+        std::fs::write(&file, "x").unwrap();
+        let user = sid(unsafe { GetCurrentProcess() }).unwrap();
+        let handle = std::fs::File::open(&file).unwrap();
+        assert!(private_to(handle.as_raw_handle(), &user).unwrap());
+        drop(handle);
+        // Everyone may read it: another user is given access.
+        let everyone = "*S-1-1-0:(RX)".as_ref();
+        run("icacls", &[own.as_ref(), "/grant".as_ref(), everyone]);
+        refused(&own);
+        // A link to a folder that is private itself.
+        let target = folder.join("target");
+        private_directory(&target).unwrap();
+        let link = folder.join("link");
+        let arguments = ["/d", "/c", "mklink", "/J"].map(std::ffi::OsStr::new);
+        run(
+            "cmd",
+            &[&arguments[..], &[link.as_ref(), target.as_ref()]].concat(),
+        );
+        refused(&link);
+        // A file, and a folder of somebody else.
+        refused(&file);
+        refused(Path::new(&std::env::var_os("SystemRoot").unwrap()));
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
     }
     #[test]
     fn less_integrity_than_that_of_the_desktop_counts_as_a_sandbox() {
@@ -1585,6 +1842,17 @@ mod tests {
         let upper = PathBuf::from(native.to_string_lossy().to_uppercase());
         let _client = Pipe::connect_to(&name, &Program::Native(upper)).unwrap();
         assert!(listener.accept().is_ok());
+    }
+    #[test]
+    fn only_the_named_program_beside_this_one_manages() {
+        let (_client, server) = pipe_pair();
+        let own = native_executable().unwrap();
+        let name = own.file_name().unwrap().to_str().unwrap();
+        server.verify_management_peer(name).unwrap();
+        for other in ["kanade-ui.exe", &format!(r"other\{name}")] {
+            let refused = server.verify_management_peer(other).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        }
     }
     #[test]
     fn a_mapped_address_names_its_file_natively() {

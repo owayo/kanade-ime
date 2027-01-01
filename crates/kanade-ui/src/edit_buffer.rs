@@ -52,6 +52,19 @@ impl EditBuffer {
         let b = self.offset_from_utf16(range.end);
         a.min(b)..a.max(b)
     }
+    /// The nearest position at or before `offset` that lies inside the text
+    /// and not inside a character. A position found on a painted line belongs
+    /// to the text of that frame, which an edit may have replaced since.
+    pub fn clamp(&self, offset: usize) -> usize {
+        self.content.floor_char_boundary(offset)
+    }
+    fn clamp_range(&self, range: &Range<usize>) -> Range<usize> {
+        let (a, b) = (self.clamp(range.start), self.clamp(range.end));
+        a.min(b)..a.max(b)
+    }
+    pub fn selected_text(&self) -> &str {
+        &self.content[self.clamp_range(&self.selected_range)]
+    }
     pub fn replace(
         &mut self,
         range: Option<Range<usize>>,
@@ -63,6 +76,7 @@ impl EditBuffer {
             .map(|r| self.range_from_utf16(r))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
+        let range = self.clamp_range(&range);
         if !self.enabled || self.content.len() - range.len() + text.len() > 4096 {
             return false;
         }
@@ -131,6 +145,27 @@ mod tests {
         assert!(!b.replace(None, "かな", Some(None)));
         assert_eq!(b.content, "仮名");
         assert_eq!(b.marked_range, None);
+    }
+    /// A click is placed on the line as it was last painted. That line can
+    /// show a text which an edit has replaced since.
+    #[test]
+    fn a_selection_taken_from_an_older_text_stays_inside_the_present_one() {
+        for (selection, selected, typed) in [
+            // Past the end, and with one end past it.
+            (12..12, "", "かなもx"),
+            (3..12, "なも", "かx"),
+            // Inside a character: back to where that character starts.
+            (4..4, "", "かxなも"),
+            (4..8, "な", "かxも"),
+        ] {
+            let mut b = EditBuffer::new("かなも".into());
+            b.selected_range = selection.clone();
+            assert_eq!(b.selected_text(), selected, "{selection:?}");
+            assert!(b.replace(None, "x", None));
+            assert_eq!(b.content, typed, "{selection:?}");
+            let caret = typed.find('x').unwrap() + 1;
+            assert_eq!(b.selected_range, caret..caret);
+        }
     }
     #[test]
     fn invalid_utf16_offsets_are_bounded_and_never_split_utf8() {

@@ -87,10 +87,7 @@ pub(crate) fn apply(data: &Path, edit: Edit) -> Result<(Project, u64)> {
     registry.ensure_exclusive_storage(data, &edit.query.id)?;
     ensure!(snapshot.enabled, "project disabled");
     if let Some(binding) = &snapshot.directory_binding {
-        ensure!(
-            crate::directory_matches(&snapshot.root, binding),
-            "approved directory changed"
-        );
+        crate::RootIdentity::approved(&snapshot.root, Some(binding))?;
     }
     let target = registry
         .projects

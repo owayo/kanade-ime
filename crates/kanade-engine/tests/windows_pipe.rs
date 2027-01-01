@@ -15,10 +15,14 @@ use kanade_ipc::{
 };
 use std::{
     io::Write,
+    path::{Path, PathBuf},
     sync::{Arc, Barrier},
     time::{Duration, Instant},
 };
-use windows_support::{Engine, Frozen, children, wait_until};
+use windows_support::{
+    Elsewhere, Engine, Frozen, Small, children, engine_command, exit_code, files, label, register,
+    set_read_only, wait_until,
+};
 
 #[test]
 #[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
@@ -351,6 +355,46 @@ fn many_frontends_convert_at_once_without_losing_a_connection() {
 
 #[test]
 #[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn frontends_that_connect_at_the_same_moment_are_all_served() {
+    // How long opening the pipe waits for an instance. A refusal after that
+    // long means that the engine's listener got no processor meanwhile.
+    const BUSY: Duration = Duration::from_millis(50);
+    let engine = Engine::start("together");
+    let connect = || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let started = Instant::now();
+            match engine.pipe() {
+                Err(error)
+                    if error.raw_os_error() == Some(231)
+                        && started.elapsed() >= BUSY
+                        && Instant::now() < deadline => {}
+                result => break result,
+            }
+        }
+    };
+    for peers in 2..=8 {
+        for round in 0..20 {
+            let barrier = Barrier::new(peers);
+            std::thread::scope(|scope| {
+                for _ in 0..peers {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        let pipe = connect();
+                        let mut pipe = pipe.unwrap_or_else(|error| {
+                            panic!("{peers} at once, round {round}: {error}")
+                        });
+                        RuntimeStatus::query(&mut pipe).unwrap();
+                    });
+                }
+            });
+        }
+    }
+    assert!(fresh_frontend_converts(&engine));
+}
+
+#[test]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
 fn a_frontend_that_leaves_during_a_request_frees_its_session() {
     let engine = Engine::start("midway");
     for round in 0..96 {
@@ -508,7 +552,7 @@ fn saved_input_settings_hold_from_the_first_key_and_for_every_fresh_frontend() {
     assert!(
         !events
             .iter()
-            .any(|event| event.starts_with("fatal-") || event == "settings-unreadable"),
+            .any(|event| event.starts_with("fatal-") || event.starts_with("settings-unreadable")),
         "{events:?}"
     );
 }
@@ -595,6 +639,68 @@ fn a_frontend_notices_a_replaced_engine_before_its_next_key() {
 
 #[test]
 #[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn readings_come_back_with_every_character_after_the_engine_is_replaced() {
+    // What is typed on the letter keys and then on the keypad, whether it is
+    // converted, and what the next key gives on a new connection.
+    let readings = [
+        ("kyou", "", true, "きょうあ"),
+        ("kan", "", true, "かんあ"),
+        ("2024nen", "", true, "2024ねんあ"),
+        ("100en", "", true, "100えんあ"),
+        ("3.14", "", true, "3。14あ"),
+        ("1,000", "", true, "1、000あ"),
+        ("nani?", "", true, "なに？あ"),
+        ("sugoi!", "", true, "すごい！あ"),
+        ("kan", "", false, "かな"),
+        ("2024nen", "", false, "２０２４ねな"),
+        ("a", "1", false, "あ1あ"),
+    ];
+    let western = [("kyou,", "", true, "きょう，あ")];
+    for (settings, readings) in [
+        ("numpad_character_form = \"half_width\"\n", &readings[..]),
+        ("punctuation_method = \"comma_period\"\n", &western[..]),
+    ] {
+        let files = [("kanade/settings.toml", settings)];
+        let mut engine = Engine::start_with_files("readings", &files);
+        let mut frontends: Vec<_> = readings
+            .iter()
+            .map(|&(keys, keypad, convert, _)| {
+                let mut client = engine.client().unwrap();
+                let mut editor = Editor::default();
+                assert!(letters(&mut client, &mut editor, keys));
+                for digit in keypad.chars() {
+                    let digit = Key {
+                        text: digit.into(),
+                        keypad: KeypadFallback::ToApplication as i32,
+                        ..Default::default()
+                    };
+                    assert!(client.key(digit, context(), false, &mut editor));
+                }
+                assert!(!convert || press(&mut client, &mut editor, SpecialKey::Space));
+                (client, editor)
+            })
+            .collect();
+        engine.restart();
+        for ((client, editor), &(keys, _, _, expected)) in frontends.iter_mut().zip(readings) {
+            // The frontend keeps what it displays and asks the new session
+            // for the reading with the next key.
+            let displayed = editor.preedit.clone();
+            assert!(client.needs_transport() && client.is_held());
+            client.reattach(engine.pipe().unwrap()).unwrap();
+            assert_eq!(editor.preedit, displayed);
+            assert!(letters(client, editor, "a"));
+            assert!(!client.is_held(), "{keys}: {:?}", engine.events());
+            assert_eq!(editor.preedit, expected);
+            assert!(editor.committed.is_empty());
+        }
+        let events = engine.events();
+        let refused = |event: &String| event.starts_with("request-rejected request=restore");
+        assert!(!events.iter().any(refused), "{events:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
 fn an_engine_started_at_sign_in_has_no_console_window_to_close() {
     let engine = Engine::start_as_at_sign_in("console");
     assert!(fresh_frontend_converts(&engine));
@@ -662,6 +768,241 @@ fn a_panic_while_handling_a_request_is_recorded_and_the_engine_stays() {
     assert!(letters(&mut bystander, &mut bystander_editor, "n"));
     assert!(bystander.is_held());
     assert_eq!(bystander_editor.committed, "");
+}
+
+/// A letter that keeps the engine's thread for `delay` before it is typed.
+#[cfg(feature = "fault-injection")]
+fn slow_letter(text: &str, delay: Duration) -> Key {
+    Key {
+        text: kanade_engine::server::fault::slow_key(text, delay),
+        ..Default::default()
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn a_key_that_takes_long_is_answered_and_every_other_session_stays_as_it_was() {
+    let engine = Engine::start("slow-key");
+    let mut typing = engine.client().unwrap();
+    let mut typed = Editor::default();
+    let mut converting = engine.client().unwrap();
+    let mut shown = Editor::default();
+    let mut idle = engine.client().unwrap();
+    let mut empty = Editor::default();
+    assert!(letters(&mut typing, &mut typed, "ka"));
+    assert!(letters(&mut converting, &mut shown, "nihon"));
+    assert!(press(&mut converting, &mut shown, SpecialKey::Space));
+    assert_eq!(shown.preedit, "日本");
+    // Longer than the steps of one key may take together. What the others
+    // send meanwhile waits, for less than queued work may.
+    let delay = Duration::from_millis(500);
+    std::thread::scope(|scope| {
+        let slow = scope.spawn(|| {
+            let started = Instant::now();
+            let consumed = typing.key(slow_letter("n", delay), context(), false, &mut typed);
+            (consumed, started.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let newcomer = scope.spawn(|| fresh_frontend_converts(&engine));
+        let other = scope.spawn(|| convert(&mut idle, &mut empty));
+        // What was converted is committed as it was shown.
+        assert!(press(&mut converting, &mut shown, SpecialKey::Enter));
+        assert_eq!(shown.committed, "日本");
+        let (consumed, waited) = slow.join().unwrap();
+        assert!(consumed && waited >= delay, "{waited:?}");
+        assert!(newcomer.join().unwrap() && other.join().unwrap());
+    });
+    assert!(typing.is_connected() && !typing.is_held());
+    assert!(letters(&mut typing, &mut typed, "i"));
+    assert_eq!(typed.preedit, "かに");
+    // A reply that comes later than queued work may wait is still delivered,
+    // and the acknowledgement that follows it is taken.
+    assert!(letters(&mut converting, &mut shown, "nihon"));
+    assert!(press(&mut converting, &mut shown, SpecialKey::Space));
+    let delay = QUEUE_TIMEOUT + Duration::from_millis(100);
+    assert!(typing.key(slow_letter("n", delay), context(), false, &mut typed));
+    assert!(letters(&mut typing, &mut typed, "a"));
+    assert!(typing.is_connected() && !typing.is_held());
+    assert!(press(&mut typing, &mut typed, SpecialKey::Enter));
+    assert_eq!(typed.committed, "かにな");
+    assert!(press(&mut converting, &mut shown, SpecialKey::Enter));
+    assert_eq!(shown.committed, "日本".repeat(2));
+    assert_eq!(empty.committed, "日本");
+    // Nobody was refused, and nothing gave up.
+    let events = engine.events();
+    let trouble = |event: &String| event.starts_with("request-") || troubled(event);
+    assert!(!events.iter().any(trouble), "{events:?}");
+}
+
+/// One turn takes several seconds, far longer than a connection waits for the
+/// engine. A frontend that connects meanwhile tries again with every key, and
+/// its host stands still for as long as each attempt takes. Only the handshake
+/// that came before the engine could know of the long turn is held up.
+#[cfg(feature = "fault-injection")]
+#[test]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn a_long_turn_holds_up_one_handshake_and_nobody_after_it() {
+    let engine = Engine::start("long-turn");
+    let mut stuck = engine.client().unwrap();
+    let mut composing = engine.client().unwrap();
+    let mut shown = Editor::default();
+    assert!(letters(&mut composing, &mut shown, "ka"));
+    let long = Duration::from_secs(6);
+    let mut waits = Vec::new();
+    let mut next = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // Its connection gives up. Nothing was composed, so the key goes
+            // to the application.
+            let mut editor = Editor::default();
+            assert!(!stuck.key(slow_letter("a", long), context(), false, &mut editor));
+        });
+        let began = Instant::now();
+        loop {
+            let started = Instant::now();
+            match engine.client() {
+                // The key has not arrived yet.
+                Ok(_) if waits.is_empty() => {}
+                Ok(client) => break client,
+                Err(_) => waits.push(started.elapsed()),
+            }
+            assert!(began.elapsed() < Duration::from_secs(40), "{waits:?}");
+            if waits.len() == 3 {
+                // A key on a connection that was open before is refused as
+                // fast. The reading stays on display.
+                let started = Instant::now();
+                assert!(letters(&mut composing, &mut shown, "n"));
+                assert!(started.elapsed() < REQUEST_TIMEOUT);
+                assert!(composing.is_held());
+            }
+            // The next key, a tenth of a second later.
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    // Were the others held up as well, there would be three and more of them,
+    // and the host would have stood still for most of the turn. A loaded
+    // machine may add a pause of its own.
+    let long_waits = waits.iter().filter(|wait| **wait >= QUEUE_TIMEOUT);
+    assert!(long_waits.count() <= 2, "{waits:?}");
+    let held_up: Duration = waits.iter().sum();
+    assert!(
+        held_up < REQUEST_TIMEOUT * 2,
+        "held up for {held_up:?}: {waits:?}"
+    );
+    // The turn did take long, and the others were told at once.
+    assert!(waits.len() > 10, "{waits:?}");
+    // The first handshake after it is accepted, and everybody goes on.
+    let mut editor = Editor::default();
+    assert!(convert(&mut next, &mut editor));
+    assert_eq!(editor.committed, "日本");
+    assert!(composing.needs_transport());
+    composing.reattach(engine.pipe().unwrap()).unwrap();
+    assert!(letters(&mut composing, &mut shown, "na"));
+    assert!(press(&mut composing, &mut shown, SpecialKey::Enter));
+    assert_eq!(shown.committed, "かな");
+    let events = engine.events();
+    for request in ["hello", "key"] {
+        let refused = format!("request-rejected request={request} code=unavailable");
+        assert!(
+            events.iter().any(|event| event.starts_with(&refused)),
+            "{events:?}"
+        );
+    }
+    // Nothing else went wrong: the engine itself goes on.
+    let failed = |event: &String| troubled(event) && !event.starts_with("request-");
+    assert!(!events.iter().any(failed), "{events:?}");
+}
+
+/// A document shows the chosen candidate while the key of another frontend has
+/// kept the engine busy for longer than queued work may wait. Nobody waits for
+/// the acknowledgement. It is taken up after that key: the choice is learned,
+/// and the frontend goes on in the same session.
+#[cfg(feature = "fault-injection")]
+#[test]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn a_choice_acknowledged_during_a_long_turn_is_learned() {
+    struct Shown<F> {
+        editor: Editor,
+        before_commit: F,
+    }
+    impl<F: FnMut()> Document for Shown<F> {
+        fn apply(&mut self, reply: &KeyReply) -> bool {
+            if reply.commit.is_some() {
+                (self.before_commit)();
+            }
+            self.editor.apply(reply)
+        }
+        fn finish_reading(&mut self, reading: &str) -> bool {
+            self.editor.finish_reading(reading)
+        }
+    }
+    /// Converts in an ordinary field, where choices are learned.
+    fn display(client: &mut Client<Pipe>, document: &mut impl Document) -> bool {
+        let letters = "nihon".chars().map(|letter| Key {
+            text: letter.into(),
+            ..Default::default()
+        });
+        let space = Key {
+            special: SpecialKey::Space as i32,
+            ..Default::default()
+        };
+        letters.chain([space]).all(|key| {
+            let context = Context {
+                privacy: Privacy::Normal as i32,
+                app: "com.example.Editor".into(),
+                ..Default::default()
+            };
+            client.key(key, context, false, document)
+        })
+    }
+    let engine = Engine::start("late-acknowledgement");
+    let mut client = engine.client().unwrap();
+    let mut other = engine.client().unwrap();
+    let (begin, begun) = std::sync::mpsc::channel();
+    let chosen = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            begun.recv().unwrap();
+            // The connection gives up on it after a while, the engine does not.
+            let long = slow_letter("a", Duration::from_secs(4));
+            other.key(long, context(), false, &mut Editor::default());
+        });
+        let mut document = Shown {
+            editor: Editor::default(),
+            before_commit: || {
+                begin.send(()).unwrap();
+                // A handshake that fails has waited in vain, so by then the
+                // engine has been busy for long enough.
+                let busy = || engine.client().is_err();
+                assert!(wait_until(Duration::from_secs(20), busy));
+            },
+        };
+        assert!(display(&mut client, &mut document));
+        let second = document.editor.page.as_ref().unwrap().items[1].clone();
+        assert_ne!(document.editor.preedit, second.value);
+        assert!(client.select(second.handle.unwrap(), Privacy::Normal, &mut document));
+        assert_eq!(document.editor.committed, second.value);
+        second.value
+    });
+    assert!(wait_until(Duration::from_secs(20), || engine
+        .client()
+        .is_ok()));
+    assert!(!client.needs_transport(), "{:?}", engine.events());
+    // It is learned in the background.
+    let learned = || {
+        let mut editor = Editor::default();
+        let mut fresh = engine.client().unwrap();
+        display(&mut fresh, &mut editor) && editor.preedit == chosen
+    };
+    assert!(wait_until(Duration::from_secs(10), learned));
+    let mut editor = Editor::default();
+    assert!(display(&mut client, &mut editor) && !client.is_held());
+    assert_eq!(editor.preedit, chosen);
+    let events = engine.events();
+    // Handshakes were refused meanwhile, and no acknowledgement was.
+    let failed = |event: &String| {
+        event.contains("request=ack") || troubled(event) && !event.starts_with("request-")
+    };
+    assert!(!events.iter().any(failed), "{events:?}");
 }
 
 /// Everything at once, for `KANADE_SOAK_SECONDS` (twenty by default):
@@ -792,7 +1133,10 @@ fn files_that_cannot_be_read_leave_conversion_working_and_unchanged() {
     );
     assert!(fresh_frontend_converts(&engine));
     let events = engine.events();
-    for expected in ["settings-unreadable", "learning-store-unreadable"] {
+    for expected in [
+        "settings-unreadable file=settings reason=invalid-contents",
+        "learning-store-unreadable file=learning reason=invalid-contents",
+    ] {
         assert!(events.iter().any(|event| event == expected), "{events:?}");
     }
     assert!(
@@ -803,6 +1147,342 @@ fn files_that_cannot_be_read_leave_conversion_working_and_unchanged() {
     let read = |path: &str| std::fs::read_to_string(engine.data().join(path)).unwrap();
     assert_eq!(read("kanade/settings.toml"), settings);
     assert_eq!(read("kanade/learning.json"), learning);
+}
+
+/// Another program has the settings, the learning store and the registered
+/// words open, without sharing them, and lets them go only after the engine has
+/// started without them. Nobody opens the settings application.
+#[test]
+fn files_in_use_for_the_whole_start_are_read_while_nobody_types() {
+    use std::{fs::File, os::windows::fs::OpenOptionsExt};
+    let small = Small::new();
+    let mut held = vec![];
+    let engine = Engine::start_prepared(
+        "busy-files",
+        |data| {
+            let folder = data.join("kanade");
+            std::fs::create_dir(&folder).unwrap();
+            let settings = folder.join("settings.toml");
+            std::fs::write(&settings, "punctuation_method = \"comma_period\"\n").unwrap();
+            let learning = folder.join("learning.json");
+            let mut store = kanade_learn::Store::default();
+            let chosen = kanade_learn::Correction {
+                reading: "あい".into(),
+                accepted: "藍".into(),
+                rejected: None,
+                evidence: kanade_learn::Evidence::Weak,
+            };
+            store.apply(chosen, 1, false).unwrap();
+            store.save(&learning).unwrap();
+            let words = register(data, "ああ", "登録語");
+            for file in [settings, learning, words] {
+                let open = File::options().read(true).share_mode(0).open(file);
+                held.push(open.unwrap());
+            }
+        },
+        |command| small.given_to(command),
+    );
+    // What a frontend that connects now makes of two keys and a comma, and of
+    // the same keys without the comma when Space and Enter follow them.
+    let converted = |second: &str| {
+        let mut client = engine.client().unwrap();
+        let mut editor = Editor::default();
+        let ordinary = || Context {
+            privacy: Privacy::Normal as i32,
+            app: "com.example.Editor".into(),
+            ..Default::default()
+        };
+        for text in ["a", second, ","] {
+            let key = Key {
+                text: text.into(),
+                ..Default::default()
+            };
+            assert!(client.key(key, ordinary(), false, &mut editor));
+        }
+        let typed = std::mem::take(&mut editor.preedit);
+        for special in [SpecialKey::Backspace, SpecialKey::Space, SpecialKey::Enter] {
+            let key = Key {
+                special: special as i32,
+                ..Default::default()
+            };
+            assert!(client.key(key, ordinary(), false, &mut editor));
+        }
+        (typed, editor.committed)
+    };
+    let named = |expected: &[&str]| {
+        let events = engine.events();
+        expected.iter().all(|name| events.iter().any(|e| e == name))
+    };
+    let unread = [
+        "settings-unreadable file=settings reason=in-use",
+        "learning-store-unreadable file=learning reason=in-use",
+        "user-dictionary-unreadable file=user-dictionary reason=in-use",
+    ];
+    assert!(
+        wait_until(Duration::from_secs(30), || named(&unread)),
+        "{:?}",
+        engine.events()
+    );
+    assert_eq!(converted("i"), ("あい、".into(), "愛".into()));
+    assert_ne!(converted("a").1, "登録語");
+    drop(held);
+    let recovered = [
+        "settings-recovered",
+        "learning-store-recovered",
+        "user-dictionary-recovered",
+    ];
+    assert!(
+        wait_until(Duration::from_secs(30), || named(&recovered)),
+        "{:?}",
+        engine.events()
+    );
+    assert_eq!(converted("i"), ("あい，".into(), "藍".into()));
+    // Settings that could not be read keep applications from the registered
+    // words as well, so these are offered only now.
+    assert_eq!(converted("a").1, "登録語");
+    assert!(engine.running());
+}
+
+/// Words that a backup or a scan has open at the moment of the start come a
+/// little later. They neither hold the start up nor are missed for good.
+#[test]
+fn registered_words_in_use_for_a_moment_do_not_hold_up_the_start() {
+    use std::{fs::File, os::windows::fs::OpenOptionsExt};
+    let small = Small::new();
+    let mut held = None;
+    let engine = Engine::start_prepared(
+        "busy-words",
+        |data| {
+            let words = register(data, "ああ", "登録語");
+            held = Some(
+                File::options()
+                    .read(true)
+                    .share_mode(0)
+                    .open(words)
+                    .unwrap(),
+            );
+        },
+        |command| small.given_to(command),
+    );
+    // It serves while the file is still held.
+    assert!(fresh_frontend_converts(&engine));
+    drop(held);
+    let recovered = || {
+        let events = engine.events();
+        events.iter().any(|e| e == "user-dictionary-recovered")
+    };
+    assert!(
+        wait_until(Duration::from_secs(30), recovered),
+        "{:?}",
+        engine.events()
+    );
+}
+
+/// The attribute can come with a copy of the data directory, or from a change
+/// to every file in it. The lock holds nothing: it is only locked.
+#[test]
+fn a_read_only_lock_keeps_out_a_second_engine_and_not_the_first() {
+    let small = Small::new();
+    let mut lock = PathBuf::new();
+    let engine = Engine::start_prepared(
+        "read-only-lock",
+        |data| {
+            lock = data.join("engine.lock");
+            std::fs::write(&lock, "").unwrap();
+            set_read_only(&lock, true);
+        },
+        |command| small.given_to(command),
+    );
+    assert!(fresh_frontend_converts(&engine), "{:?}", engine.events());
+    // The lock still keeps another engine from the same data.
+    let mut second = engine_command(&label("read-only-second"), engine.data());
+    small.given_to(&mut second);
+    let mut second = second.spawn().unwrap();
+    let code = exit_code(&mut second, Duration::from_secs(30));
+    let _ = second.kill();
+    assert_eq!(code, Some(2), "{:?}", engine.events());
+    let refused = |event: &&String| *event == "fatal-already-running";
+    assert_eq!(engine.events().iter().filter(refused).count(), 1);
+    assert!(engine.running());
+    // Nobody took the attribute off.
+    assert!(std::fs::metadata(&lock).unwrap().permissions().readonly());
+    set_read_only(&lock, false);
+}
+
+#[test]
+fn an_engine_whose_files_are_all_read_only_converts_and_records_it_elsewhere() {
+    let small = Small::new();
+    let mut engine = Engine::start_with("read-only-files", |command| small.given_to(command));
+    assert!(fresh_frontend_converts(&engine));
+    engine.stop();
+    let written = files(engine.data());
+    for file in &written {
+        set_read_only(file, true);
+    }
+    let before = engine.log();
+    let elsewhere = Elsewhere::new();
+    engine.restart_elsewhere(&elsewhere, &small);
+    assert!(fresh_frontend_converts(&engine), "{:?}", elsewhere.events());
+    let events = elsewhere.events();
+    assert_eq!(events[0], "log-unwritable reason=permission-denied");
+    assert!(
+        !events.iter().any(|event| event.starts_with("fatal-")),
+        "{events:?}"
+    );
+    engine.stop();
+    assert_eq!(engine.log(), before);
+    for file in &written {
+        set_read_only(file, false);
+    }
+}
+
+/// Approves a folder for each name. Each has a dictionary that offers its name
+/// for one reading.
+fn approve_projects(data: &Path, sources: &Path, names: &[&str]) {
+    use kanade_indexer::{Generation, Project, Registry, Term, directory_binding, write_json};
+    let projects = data.join("kanade/projects");
+    let mut registry = Registry::default();
+    for (approval, name) in (1..).zip(names) {
+        let root = sources.join(name);
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        registry.projects.push(Project {
+            id: (*name).into(),
+            approval,
+            directory_binding: Some(directory_binding(&root).unwrap()),
+            root,
+            monitoring: false,
+            apps: vec!["com.example.Editor".into()],
+            enabled: true,
+            readings: Default::default(),
+        });
+        let term = Term {
+            reading: "カナデ".into(),
+            value: (*name).into(),
+        };
+        let generation = Generation {
+            generation: 1,
+            approval,
+            files: [("source.rs".into(), vec![term])].into(),
+        };
+        let folder = projects.join(name);
+        write_json(&folder.join("generation-1.json"), &generation).unwrap();
+        write_json(&folder.join("current.json"), &1u64).unwrap();
+    }
+    registry.save(&projects).unwrap();
+    let settings = data.join("kanade/settings.toml");
+    std::fs::write(settings, "project_dictionary = true\n").unwrap();
+}
+/// The project terms that the first conversion of a new frontend offers.
+fn offered(engine: &Engine) -> Vec<String> {
+    let mut client = engine.client().unwrap();
+    let mut editor = Editor::default();
+    let context = Context {
+        privacy: Privacy::Normal as i32,
+        app: "com.example.Editor".into(),
+        ..Default::default()
+    };
+    let space = Key {
+        special: SpecialKey::Space as i32,
+        ..Default::default()
+    };
+    let letters = "kanade".chars().map(|letter| Key {
+        text: letter.into(),
+        ..Default::default()
+    });
+    for key in letters.chain(Some(space)) {
+        assert!(client.key(key, context.clone(), false, &mut editor));
+    }
+    let page = editor.page.expect("a conversion");
+    page.items
+        .into_iter()
+        .filter(|item| item.source == CandidateSource::Project as i32)
+        .map(|item| item.value)
+        .collect()
+}
+/// Waits for the project dictionaries' part of the log, which has a thread of
+/// its own.
+fn records(engine: &Engine, expected: &[&str]) -> bool {
+    wait_until(Duration::from_secs(30), || {
+        let mut events = engine.events();
+        events.retain(|event| event.starts_with("project-"));
+        events == expected
+    })
+}
+
+#[test]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn an_approved_folder_that_does_not_answer_holds_up_neither_the_start_nor_input() {
+    let sources = tempfile::tempdir().unwrap();
+    let mut held = None;
+    let mut engine = Engine::start_prepared(
+        "folder-held",
+        |data| {
+            approve_projects(data, sources.path(), &["far", "near"]);
+            held = Some(kanade_indexer::fault::hold(&sources.path().join("far")));
+        },
+        |_| {},
+    );
+    // It serves, although one look has not come to an end yet.
+    assert!(fresh_frontend_converts(&engine));
+    assert!(offered(&engine).is_empty());
+    drop(held);
+    assert!(wait_until(Duration::from_secs(30), || {
+        offered(&engine) == ["far", "near"]
+    }));
+    // An ordinary start leaves nothing in the log either.
+    engine.restart();
+    assert!(wait_until(Duration::from_secs(30), || {
+        offered(&engine) == ["far", "near"]
+    }));
+    assert!(records(&engine, &[]));
+}
+
+#[test]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn project_dictionaries_that_cannot_be_read_are_recorded_and_looked_for_again() {
+    let sources = tempfile::tempdir().unwrap();
+    let (root, away) = (sources.path().join("lost"), sources.path().join("away"));
+    let mut engine = Engine::start_prepared(
+        "projects-unreadable",
+        |data| {
+            approve_projects(data, sources.path(), &["kept", "lost"]);
+            std::fs::rename(&root, &away).unwrap();
+        },
+        |_| {},
+    );
+    assert!(fresh_frontend_converts(&engine));
+    assert!(wait_until(Duration::from_secs(30), || {
+        offered(&engine) == ["kept"]
+    }));
+    let left_out = "project-dictionaries-left-out count=1";
+    assert!(records(&engine, &[left_out]));
+    // Nobody asks for a reload after the volume has come back.
+    std::fs::rename(&away, &root).unwrap();
+    assert!(wait_until(Duration::from_secs(60), || {
+        offered(&engine) == ["kept", "lost"]
+    }));
+    let complete = "project-dictionaries-left-out count=0";
+    assert!(records(&engine, &[left_out, complete]));
+    // Approvals that end in the middle of one tell of no project at all.
+    let registry = engine.data().join("kanade/projects/registry.json");
+    let saved = std::fs::read(&registry).unwrap();
+    std::fs::write(&registry, &saved[..saved.len() / 2]).unwrap();
+    engine.restart();
+    let unreadable = "project-approvals-unreadable";
+    assert!(records(&engine, &[left_out, complete, unreadable]));
+    assert!(fresh_frontend_converts(&engine));
+    assert!(offered(&engine).is_empty());
+    let events = engine.events();
+    assert!(
+        !events.iter().any(|event| event.starts_with("fatal-")),
+        "{events:?}"
+    );
+    engine.stop();
+    assert_eq!(std::fs::read(&registry).unwrap(), saved[..saved.len() / 2]);
+    for private in ["lost", "kept", "away", "Editor", "registry"] {
+        assert!(!engine.log().contains(private), "{private}");
+    }
 }
 
 #[test]

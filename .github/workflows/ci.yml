@@ -51,7 +51,7 @@ jobs:
         run: ./.github/scripts/test-windows-registration.ps1
   windows-authoring:
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
       MISE_DISABLE_TOOLS: rust,cargo:owayo/astro-sight
     steps:
@@ -68,9 +68,9 @@ jobs:
       - name: Compile the Windows installer definitions
         shell: pwsh
         run: ./.github/scripts/test-windows-authoring.ps1
-      - name: Verify the Windows engine launcher
+      - name: Verify the Windows setup scripts with stand-ins
         shell: pwsh
-        run: ./.github/scripts/test-windows-engine-recovery.ps1
+        run: ./.github/scripts/test-windows-setup-scripts.ps1
       - name: Test model publishing without network access
         run: python .github/scripts/test_publish_tsumugi.py
       - name: Test installation from the checked-out commit
@@ -96,6 +96,10 @@ jobs:
           mise exec -- python .github/scripts/check_msrv.py
           mise exec -- cargo check --locked --workspace
       - run: make ci
+      # The macOS job runs these too, but it starts last and is often cancelled
+      # by the next push. This job reports first.
+      - name: Test the engine contracts and conversion quality
+        run: make contract evaluate input-regression learning-contract
       - name: Check conversion on synthetic and upstream cases
         run: |
           mise exec -- cargo run --locked -p kanade-eval -- compare-core --check
@@ -155,6 +159,18 @@ jobs:
         env:
           KANADE_TEST_SKIP_CUAS_EDIT: "0"
         run: cargo test --locked --workspace --no-fail-fast
+      # Each Windows process test starts its own engine on a private pipe with a
+      # temporary profile. The sandbox tests run a frontend in an AppContainer
+      # made without a registered profile.
+      # PowerShell goes on after a line whose command failed and reports the
+      # last one only, so the commands are one chain.
+      - name: Test the engine contracts and conversion quality on Windows
+        if: runner.os == 'Windows'
+        timeout-minutes: 30
+        run: >-
+          cargo xtask contract
+          && cargo run --locked -p kanade-eval -- evaluate
+          && cargo run --locked -p kanade-eval -- evaluate eval/input-regression.jsonl --baseline eval/input-regression-baseline.json
       - name: Test the native settings window and icons
         run: python .github/scripts/feature_tests.py settings
       - name: Test the inference worker without a model
@@ -163,10 +179,20 @@ jobs:
         if: runner.os == 'Windows'
         env:
           KANADE_LLM_MODEL: ${{ github.workspace }}/artifacts/models/tsumugi.gguf
-        run: cargo test --release --locked --target ${{ matrix.target }} -p kanade-llm --features llama --test real_model -- --ignored --test-threads 1
+        run: cargo test --release --locked --target ${{ matrix.target }} -p kanade-llm --features llama --bin kanade-llm-worker --test real_model -- --ignored --test-threads 1
+      # A profile made for tests shows that a model is only used with its own.
+      - name: Test the model profiles with the bundled model
+        if: runner.os == 'Windows'
+        env:
+          KANADE_LLM_MODEL: ${{ github.workspace }}/artifacts/models/tsumugi.gguf
+        run: python .github/scripts/feature_tests.py profiles
       - name: Build the Windows native frontends
         if: runner.os == 'Windows'
         run: cargo build --release --locked --target ${{ matrix.target }} -p kanade-engine -p kanade-ui -p kanade-tip -p kanade-llm -p kanade-indexer --features kanade-ui/native,kanade-llm/llama
+      - name: Verify the Windows engine launcher from both PowerShells
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./.github/scripts/test-windows-engine-recovery.ps1 -Engine target/${{ matrix.target }}/release/kanade-engine.exe
       - name: Build and verify the macOS installer with a temporary CI identity
         if: runner.os == 'macOS'
         run: bash .github/scripts/test-macos-package.sh
@@ -182,6 +208,14 @@ jobs:
           path: artifacts/release/kanade-ime-aarch64-apple-darwin.pkg
           archive: false
           if-no-files-found: error
+      # The signed app was built with this inference worker.
+      - name: Check refinement through the engine's socket with the bundled model
+        if: runner.os == 'macOS'
+        env:
+          KANADE_ALLOW_UNSIGNED: "1"
+          KANADE_LLM_MODEL: ${{ github.workspace }}/artifacts/models/tsumugi.gguf
+          KANADE_LLM_WORKER: ${{ github.workspace }}/target/release/kanade-llm-worker
+        run: cargo test --locked -p kanade-engine --test llm_socket -- --ignored
       - name: Build the 32-bit Windows frontend
         if: runner.os == 'Windows'
         run: |
@@ -191,28 +225,32 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./.github/scripts/package-windows.ps1 -Unsigned
-      # Each test starts its own engine on a private pipe with a temporary
-      # profile. The sandbox tests run a frontend in an AppContainer made
-      # without a registered profile.
-      - name: Test the Windows engine process
-        if: runner.os == 'Windows'
-        run: cargo test --locked -p kanade-engine --test windows_pipe --test windows_supervisor --test windows_sandbox -- --ignored --test-threads 1
-      - name: Check live conversion before Space with the bundled model
+      - name: Check live conversion and the candidate order with the bundled model
         if: runner.os == 'Windows'
         env:
           KANADE_LLM_MODEL: ${{ github.workspace }}/artifacts/models/tsumugi.gguf
           KANADE_LLM_WORKER: ${{ github.workspace }}/target/${{ matrix.target }}/release/kanade-llm-worker.exe
-        run: cargo test --locked -p kanade-engine --test live_model -- --ignored
-      - name: Test that the inference worker leaves no crash record
+        run: cargo test --locked -p kanade-engine --test live_model --test refine -- --ignored
+      # One of these limits the memory of its own process: run them in turn.
+      - name: Test the inference worker without memory and without a crash record
         if: runner.os == 'Windows'
         env:
+          KANADE_LLM_MODEL: ${{ github.workspace }}/artifacts/models/tsumugi.gguf
           KANADE_LLM_WORKER: ${{ github.workspace }}/target/${{ matrix.target }}/release/kanade-llm-worker.exe
-        run: cargo test --locked -p kanade-engine --test windows_inference -- --ignored an_inference_worker_on_its_own
-      - name: Test physical keypad input through TSF and the real engine
+        run: cargo test --locked -p kanade-engine --test windows_inference -- --ignored --test-threads 1
+      # The macOS job runs make project-contract. This adds the test that only
+      # Windows has. Those in watching.rs are left out: they wait for change
+      # notifications, which Kanade does not use on Windows.
+      - name: Test the project index on Windows with the pinned analyzer
         if: runner.os == 'Windows'
         run: |
+          $env:KANADE_ASTRO_SIGHT = mise which astro-sight
+          cargo test --locked -p kanade-indexer --lib --test indexing --test management -- --include-ignored --skip benchmark_ --test-threads 1
+      - name: Test the input DLL through TSF and the real engine
+        if: runner.os == 'Windows'
+        run: >-
           cargo build --locked -p kanade-engine
-          cargo test --locked -p kanade-tip --lib keypad_forms_reach_the_tsf_document_through_the_real_engine -- --ignored --test-threads 1
+          && cargo test --locked -p kanade-tip --lib through_the_real_engine -- --ignored --test-threads 1
       - name: Test Windows installation and rollback
         if: runner.os == 'Windows'
         shell: pwsh

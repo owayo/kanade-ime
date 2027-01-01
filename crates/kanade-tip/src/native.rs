@@ -2,7 +2,7 @@
 use kanade_ipc::{
     self as ipc, Key, KeyReply, Preedit, Privacy, SpecialKey,
     frontend::{Client, Document, PreviewPoll, Transport},
-    windows::Pipe,
+    windows::{Pipe, served_by_another_program},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -29,6 +29,7 @@ use windows::{
 use windows_core::IUnknownImpl;
 mod attributes;
 mod candidates;
+mod entry;
 #[cfg(test)]
 mod host;
 mod input_mode;
@@ -39,6 +40,7 @@ mod programs;
 mod registration;
 mod uiless;
 use candidates::CandidateWindow;
+use entry::{guarded, guarded_or, vacate};
 pub use registration::BRAND_ICON_INDEX;
 const CLSID: GUID = GUID::from_u128(0x6dafa84e_c56a_42be_983e_0d18f3dc5b21);
 const PROFILE: GUID = GUID::from_u128(0xa1c81465_d31b_41d4_b7c4_35641955f560);
@@ -60,14 +62,14 @@ impl Drop for ModuleGuard {
 fn failure() -> Error {
     E_FAIL.into()
 }
+/// The path this DLL was loaded from. An update can have moved its file since.
 fn module_path() -> Result<PathBuf> {
+    path_of(MODULE.load(Ordering::Acquire))
+}
+fn path_of(module: usize) -> Result<PathBuf> {
     let mut buffer = [0u16; 32768];
-    let len = unsafe {
-        GetModuleFileNameW(
-            Some(HMODULE(MODULE.load(Ordering::Acquire) as *mut c_void)),
-            &mut buffer,
-        )
-    } as usize;
+    let len =
+        unsafe { GetModuleFileNameW(Some(HMODULE(module as *mut c_void)), &mut buffer) } as usize;
     let value = buffer
         .get(..len)
         .filter(|_| len > 0 && len < 32768)
@@ -207,9 +209,18 @@ struct SessionPipe {
     #[cfg(not(test))]
     pipe: Pipe,
     retry_after: Rc<Cell<Option<Instant>>>,
+    // A call further out can still hold the session of a text service that
+    // was given up, and go on to acknowledge an edit.
+    stopped: Rc<Cell<bool>>,
 }
 
 impl SessionPipe {
+    fn check(&self) -> io::Result<()> {
+        if self.stopped.get() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        Ok(())
+    }
     fn on_error(&self, error: &io::Error) {
         if error.kind() == io::ErrorKind::TimedOut {
             self.retry_after
@@ -220,14 +231,16 @@ impl SessionPipe {
 
 impl Transport for SessionPipe {
     fn is_open(&mut self) -> bool {
-        self.pipe.is_open()
+        !self.stopped.get() && self.pipe.is_open()
     }
     fn exchange(&mut self, request: &ipc::Request) -> io::Result<ipc::Response> {
+        self.check()?;
         self.pipe
             .exchange(request)
             .inspect_err(|e| self.on_error(e))
     }
     fn notify(&mut self, request: &ipc::Request) -> io::Result<()> {
+        self.check()?;
         self.pipe.notify(request).inspect_err(|e| self.on_error(e))
     }
 }
@@ -310,8 +323,16 @@ impl Action {
 }
 
 struct Shared {
-    open_pipe: fn(bool) -> Option<Pipe>,
+    /// A panic has given this text service up. Until it is activated again
+    /// every key is the application's.
+    stopped: Rc<Cell<bool>>,
+    /// Counts the keys that were handed to the engine.
+    sent: Cell<u32>,
+    open_pipe: Cell<fn(bool) -> io::Result<Pipe>>,
     retry_after: Rc<Cell<Option<Instant>>>,
+    /// Since when every attempt to connect has met another program than the
+    /// engine that this text service was installed with.
+    refused_since: Cell<Option<Instant>>,
     observed: RefCell<ipc::Context>,
     attribute: Cell<u32>,
     target_attribute: Cell<u32>,
@@ -350,9 +371,12 @@ struct Shared {
 }
 impl Shared {
     fn new() -> Rc<Self> {
-        Rc::new(Self {
-            open_pipe: programs::engine,
+        let service = Rc::new(Self {
+            stopped: Rc::default(),
+            sent: Cell::default(),
+            open_pipe: Cell::new(programs::engine),
             retry_after: Rc::default(),
+            refused_since: Cell::default(),
             observed: RefCell::new(ipc::Context::default()),
             attribute: Cell::new(0),
             target_attribute: Cell::new(0),
@@ -386,7 +410,9 @@ impl Shared {
             anchor: Cell::default(),
             owner: Cell::new(HWND::default()),
             layout: RefCell::new(None),
-        })
+        });
+        entry::enrol(&service);
+        service
     }
     fn session_pipe(&self, pipe: Pipe) -> SessionPipe {
         SessionPipe {
@@ -395,13 +421,25 @@ impl Shared {
             #[cfg(not(test))]
             pipe,
             retry_after: self.retry_after.clone(),
+            stopped: self.stopped.clone(),
         }
     }
     fn try_open_pipe(&self, allow_start: bool) -> Option<Pipe> {
-        if self.retry_after.get().is_some_and(|t| Instant::now() < t) {
+        if self.stopped.get() || self.retry_after.get().is_some_and(|t| Instant::now() < t) {
             return None;
         }
-        (self.open_pipe)(allow_start)
+        let opened = self.open_pipe.get()(allow_start);
+        match &opened {
+            Err(error) if served_by_another_program(error) => {
+                let since = self.refused_since.get().unwrap_or_else(Instant::now);
+                self.refused_since.set(Some(since));
+            }
+            // A busy pipe does not tell who serves it. A missing one does:
+            // that program is gone, and the next may be the engine.
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {}
+            _ => self.refused_since.set(None),
+        }
+        opened.ok()
     }
     fn connect_for_key(&self, key: &Key, starter: bool, allow_start: bool) -> Connection {
         // Only a possible first edit needs a fresh idle session. An existing
@@ -503,7 +541,10 @@ impl Shared {
             shared: self.clone(),
         };
         let (client, result) = operation(client, &mut doc).unzip();
-        if client.is_none() {
+        // A client that is gone or whose edit was refused is dropped below,
+        // and with it whoever could finish the mark. End the mark here; its
+        // text stays as the document shows it.
+        if client.as_ref().is_none_or(Client::edit_rejected) {
             doc.end_owned(None);
         }
         if !editing.leaving.get() && !self.pending.borrow().is_empty() && !self.focused(context) {
@@ -560,8 +601,36 @@ impl Shared {
                 }
             }
         }
+        // The session was gone, or it left the mark as it was. Nothing
+        // would end the mark once its reference is dropped below.
+        if !editing.terminated.get()
+            && let Some(mark) = self.forget_mark()
+        {
+            self.end_forgotten(mark);
+        }
         self.clear_document();
         self.editing.take();
+    }
+
+    /// Takes the mark out of its slot for `end_forgotten`. A mark that the
+    /// host ended is not there: outside an edit its slot was emptied then,
+    /// and during an edit `terminated` says so.
+    fn forget_mark(&self) -> Option<ITfComposition> {
+        self.composition
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut mark| mark.take())
+    }
+
+    /// Ends a mark that no session is left to finish, in its own context.
+    /// The text stays as the document shows it. If the host refuses the
+    /// write now, the end of this mark is requested for later. The host can
+    /// call back during this, so the caller has put its state in order.
+    fn end_forgotten(&self, mark: ITfComposition) {
+        let context = unsafe { mark.GetRange().and_then(|range| range.GetContext()) };
+        if let Ok(context) = context {
+            EndEdit::request(&context, self.tid.get(), mark, None);
+        }
     }
 
     fn active_edit(&self) -> Option<Rc<Editing>> {
@@ -878,9 +947,9 @@ impl Shared {
                 .is_ok_and(|slot| slot.as_ref().is_none_or(Client::can_start_offline))
     }
     fn hide(&self) {
-        self.layout.take();
+        drop(vacate(&self.layout));
         self.anchor.take();
-        *self.page.borrow_mut() = ipc::CandidatePage::default();
+        drop(vacate(&self.page));
         self.ui_selection.set(None);
         self.stop_refinement();
         let element = self
@@ -921,10 +990,16 @@ impl Shared {
         {
             return;
         }
+        // Nobody can finish a mark from here: there is no client, or no
+        // context to finish it in.
+        let mark = self.forget_mark();
         if let Ok(mut client) = self.client.try_borrow_mut() {
             client.take();
         }
         self.clear_document();
+        if let Some(mark) = mark {
+            self.end_forgotten(mark);
+        }
     }
     fn clear_document(&self) {
         if let Ok(mut hint) = self.mode_hint.try_borrow_mut() {
@@ -1035,12 +1110,12 @@ impl Shared {
                     window.take(),
                     move |handle| {
                         if let Some(s) = weak.upgrade() {
-                            s.choose(handle);
+                            s.guarded(|| s.choose(handle));
                         }
                     },
                     move |expired| {
                         if let Some(s) = polling.upgrade() {
-                            s.poll_refinement(expired);
+                            s.guarded(|| s.poll_refinement(expired));
                         }
                     },
                 )
@@ -1270,6 +1345,11 @@ impl Shared {
         }) == Some(true)
     }
 }
+impl Drop for Shared {
+    fn drop(&mut self) {
+        entry::strike_off();
+    }
+}
 #[implement(
     ITfTextInputProcessorEx,
     ITfKeyEventSink,
@@ -1368,24 +1448,27 @@ impl Tip {
 }
 impl ITfTextInputProcessor_Impl for Tip_Impl {
     fn Activate(&self, manager: Ref<ITfThreadMgr>, tid: u32) -> Result<()> {
-        self.ActivateEx(manager, tid, 0)
+        guarded(|| self.activate(manager, tid, 0))
     }
+    // A text service that was given up is deactivated like any other.
     fn Deactivate(&self) -> Result<()> {
+        guarded(|| self.deactivate())
+    }
+}
+impl ITfTextInputProcessorEx_Impl for Tip_Impl {
+    fn ActivateEx(&self, manager: Ref<ITfThreadMgr>, tid: u32, flags: u32) -> Result<()> {
+        guarded(|| self.activate(manager, tid, flags))
+    }
+}
+impl Tip_Impl {
+    /// Each step is taken even if one before it panics: TSF goes on calling
+    /// whatever is not removed.
+    fn deactivate(&self) -> Result<()> {
         // A mode key can still be waiting to show its hint.
         self.shared.show_mode_hint.set(false);
-        let button = self
-            .button
-            .try_borrow_mut()
-            .ok()
-            .and_then(|mut button| button.take());
-        drop(button);
-        let mode = self
-            .mode
-            .try_borrow_mut()
-            .ok()
-            .and_then(|mut mode| mode.take());
-        drop(mode);
-        self.shared.reset();
+        guarded(|| drop(vacate(&self.button)));
+        guarded(|| drop(vacate(&self.mode)));
+        guarded(|| self.shared.reset());
         if let Some(manager) = self
             .shared
             .manager
@@ -1405,13 +1488,26 @@ impl ITfTextInputProcessor_Impl for Tip_Impl {
         if let Ok(mut c) = self.shared.client.try_borrow_mut() {
             c.take();
         }
-        self.presses.take();
+        // A field that is left during a key keeps its mark until that key
+        // has been drained, and the client that would finish it is gone
+        // now. TSF forgets this text service once it is deactivated, so the
+        // mark is ended before that. An edit that is still running has its
+        // client and ends the mark itself.
+        let editing = self
+            .shared
+            .editing
+            .try_borrow()
+            .map_or(true, |edit| edit.is_some());
+        if !editing && let Some(mark) = self.shared.forget_mark() {
+            self.shared.end_forgotten(mark);
+        }
+        drop(vacate(&self.presses));
         Ok(())
     }
-}
-impl ITfTextInputProcessorEx_Impl for Tip_Impl {
-    fn ActivateEx(&self, manager: Ref<ITfThreadMgr>, tid: u32, flags: u32) -> Result<()> {
+    fn activate(&self, manager: Ref<ITfThreadMgr>, tid: u32, flags: u32) -> Result<()> {
         let manager = manager.ok()?;
+        // Nothing is left of a text service that was given up before.
+        self.shared.stopped.set(false);
         self.shared.secure.set(flags & TF_TMAE_SECUREMODE != 0);
         self.shared
             .show_mode_hint
@@ -1466,13 +1562,52 @@ impl ITfTextInputProcessorEx_Impl for Tip_Impl {
 }
 impl ITfCompartmentEventSink_Impl for Tip_Impl {
     fn OnChange(&self, _: *const GUID) -> Result<()> {
-        self.sync_mode();
-        Ok(())
+        self.shared.guarded_or(
+            || Ok(()),
+            || {
+                self.sync_mode();
+                Ok(())
+            },
+        )
     }
 }
+// A text service that was given up takes no key, whether TSF tests it or not.
 impl ITfKeyEventSink_Impl for Tip_Impl {
     fn OnSetFocus(&self, foreground: BOOL) -> Result<()> {
-        if foreground.as_bool() {
+        self.shared
+            .guarded_or(|| Ok(()), || self.keyboard_focus(foreground.as_bool()))
+    }
+    fn OnTestKeyDown(&self, context: Ref<ITfContext>, w: WPARAM, l: LPARAM) -> Result<BOOL> {
+        self.shared
+            .guarded_or(|| Ok(false.into()), || self.on_test_down(context, w, l))
+    }
+    fn OnKeyDown(&self, context: Ref<ITfContext>, w: WPARAM, l: LPARAM) -> Result<BOOL> {
+        self.shared.guarded_press(|| self.on_down(context, w, l))
+    }
+    fn OnTestKeyUp(&self, _: Ref<ITfContext>, w: WPARAM, l: LPARAM) -> Result<BOOL> {
+        self.shared
+            .guarded_or(|| Ok(false.into()), || self.on_up(w, l, false))
+    }
+    fn OnKeyUp(&self, _: Ref<ITfContext>, w: WPARAM, l: LPARAM) -> Result<BOOL> {
+        self.shared
+            .guarded_or(|| Ok(false.into()), || self.on_up(w, l, true))
+    }
+    fn OnPreservedKey(&self, context: Ref<ITfContext>, guid: *const GUID) -> Result<BOOL> {
+        self.shared.guarded_or(
+            || Ok(false.into()),
+            || {
+                if let Some(command) = unsafe { guid.as_ref() }.and_then(input_mode::preserved) {
+                    self.set_input_mode(command, context.as_ref())?;
+                    return Ok(true.into());
+                }
+                Ok(false.into())
+            },
+        )
+    }
+}
+impl Tip_Impl {
+    fn keyboard_focus(&self, foreground: bool) -> Result<()> {
+        if foreground {
             if let Some(edit) = self.shared.active_edit().filter(|e| e.leaving.get()) {
                 let manager = self.shared.manager.borrow().clone();
                 edit.destination
@@ -1485,9 +1620,12 @@ impl ITfKeyEventSink_Impl for Tip_Impl {
         }
         Ok(())
     }
-    fn OnTestKeyDown(&self, context: Ref<ITfContext>, w: WPARAM, l: LPARAM) -> Result<BOOL> {
+    fn on_test_down(&self, context: Ref<ITfContext>, w: WPARAM, l: LPARAM) -> Result<BOOL> {
         let press = self.presses.borrow_mut().begin(w, l);
         let tested = self.test_down(context, w, l);
+        // An edit within the test can have given the text service up. Nothing
+        // has been done with the key so far, so it is the application's.
+        let tested = tested.map(|taken| taken && !self.shared.stopped.get());
         if !matches!(tested, Ok(true))
             && let Some(press) = press
         {
@@ -1495,7 +1633,7 @@ impl ITfKeyEventSink_Impl for Tip_Impl {
         }
         tested.map(BOOL::from)
     }
-    fn OnKeyDown(&self, context: Ref<ITfContext>, w: WPARAM, l: LPARAM) -> Result<BOOL> {
+    fn on_down(&self, context: Ref<ITfContext>, w: WPARAM, l: LPARAM) -> Result<BOOL> {
         let press = self.presses.borrow_mut().begin(w, l);
         let consumed = self.key_down(context, w, l);
         if let Some(press) = press {
@@ -1507,23 +1645,10 @@ impl ITfKeyEventSink_Impl for Tip_Impl {
         }
         consumed.map(BOOL::from)
     }
-    fn OnTestKeyUp(&self, _: Ref<ITfContext>, w: WPARAM, l: LPARAM) -> Result<BOOL> {
+    fn on_up(&self, w: WPARAM, l: LPARAM, delivered: bool) -> Result<BOOL> {
         self.shared.tested.set(None);
-        Ok(self.presses.borrow_mut().up(w, l, false).into())
+        Ok(self.presses.borrow_mut().up(w, l, delivered).into())
     }
-    fn OnKeyUp(&self, _: Ref<ITfContext>, w: WPARAM, l: LPARAM) -> Result<BOOL> {
-        self.shared.tested.set(None);
-        Ok(self.presses.borrow_mut().up(w, l, true).into())
-    }
-    fn OnPreservedKey(&self, context: Ref<ITfContext>, guid: *const GUID) -> Result<BOOL> {
-        if let Some(command) = unsafe { guid.as_ref() }.and_then(input_mode::preserved) {
-            self.set_input_mode(command, context.as_ref())?;
-            return Ok(true.into());
-        }
-        Ok(false.into())
-    }
-}
-impl Tip_Impl {
     fn test_down(&self, context: Ref<ITfContext>, w: WPARAM, l: LPARAM) -> Result<bool> {
         let previous = self.shared.tested.take();
         if !self.shared.busy() {
@@ -1849,6 +1974,9 @@ impl Shared {
             if matches!(delivery, Delivery::Queued) && is_enter(&key) {
                 doc.purpose = EditPurpose::QueuedEnter;
             }
+            if matches!(delivery, Delivery::Down | Delivery::Starter) {
+                self.sent.set(self.sent.get().wrapping_add(1));
+            }
             let result = if matches!(delivery, Delivery::Down)
                 && (key.special == SpecialKey::Space as i32 || ipc::frontend::is_keypad(&key))
             {
@@ -1900,7 +2028,14 @@ impl Shared {
         {
             return;
         }
-        let hint = mode_hint::Hint::for_outage(context, self.tid.get());
+        // An engine that is starting is soon there. Another program in its
+        // place stays: this host keeps the text service that it has loaded,
+        // and only a host that is opened again loads the one installed now.
+        let reopen = self
+            .refused_since
+            .get()
+            .is_some_and(|since| since.elapsed() >= REPEAT_AFTER);
+        let hint = mode_hint::Hint::for_outage(context, self.tid.get(), reopen);
         if let Ok(hint) = hint
             && let Ok(mut previous) = self.mode_hint.try_borrow_mut()
         {
@@ -1913,10 +2048,33 @@ impl ITfThreadMgrEventSink_Impl for Tip_Impl {
         Ok(())
     }
     fn OnUninitDocumentMgr(&self, document: Ref<ITfDocumentMgr>) -> Result<()> {
-        self.reset_document(document.as_ref());
-        Ok(())
+        self.shared.guarded_or(
+            || Ok(()),
+            || {
+                self.reset_document(document.as_ref());
+                Ok(())
+            },
+        )
     }
     fn OnSetFocus(
+        &self,
+        focused: Ref<ITfDocumentMgr>,
+        previous: Ref<ITfDocumentMgr>,
+    ) -> Result<()> {
+        self.shared
+            .guarded_or(|| Ok(()), || self.document_focus(focused, previous))
+    }
+    fn OnPushContext(&self, context: Ref<ITfContext>) -> Result<()> {
+        self.shared
+            .guarded_or(|| Ok(()), || self.context_pushed(context))
+    }
+    fn OnPopContext(&self, context: Ref<ITfContext>) -> Result<()> {
+        self.shared
+            .guarded_or(|| Ok(()), || self.context_popped(context))
+    }
+}
+impl Tip_Impl {
+    fn document_focus(
         &self,
         focused: Ref<ITfDocumentMgr>,
         previous: Ref<ITfDocumentMgr>,
@@ -1946,14 +2104,14 @@ impl ITfThreadMgrEventSink_Impl for Tip_Impl {
         }
         Ok(())
     }
-    fn OnPushContext(&self, context: Ref<ITfContext>) -> Result<()> {
+    fn context_pushed(&self, context: Ref<ITfContext>) -> Result<()> {
         let manager = context
             .as_ref()
             .and_then(|c| unsafe { c.GetDocumentMgr().ok() });
         self.reset_document(manager.as_ref());
         Ok(())
     }
-    fn OnPopContext(&self, context: Ref<ITfContext>) -> Result<()> {
+    fn context_popped(&self, context: Ref<ITfContext>) -> Result<()> {
         let leaving = self.shared.active_edit().filter(|e| e.leaving.get());
         if let Some(edit) = leaving {
             let manager = context
@@ -1973,8 +2131,6 @@ impl ITfThreadMgrEventSink_Impl for Tip_Impl {
         }
         Ok(())
     }
-}
-impl Tip_Impl {
     fn reset_document(&self, previous: Option<&ITfDocumentMgr>) {
         let leaving = self.shared.active_edit().filter(|e| e.leaving.get());
         if let Some(edit) = leaving {
@@ -2001,18 +2157,25 @@ impl Shared {
 }
 impl ITfCompositionSink_Impl for Tip_Impl {
     fn OnCompositionTerminated(&self, cookie: u32, composition: Ref<ITfComposition>) -> Result<()> {
-        self.shared
-            .composition_terminated(cookie, composition, None);
-        Ok(())
+        self.shared.guarded_or(
+            || Ok(()),
+            || {
+                self.shared
+                    .composition_terminated(cookie, composition, None);
+                Ok(())
+            },
+        )
     }
 }
 impl ITfDisplayAttributeProvider_Impl for Tip_Impl {
     fn EnumDisplayAttributeInfo(&self) -> Result<IEnumTfDisplayAttributeInfo> {
-        Ok(attributes::Enumerator::new().into())
+        guarded(|| Ok(attributes::Enumerator::new().into()))
     }
     fn GetDisplayAttributeInfo(&self, guid: *const GUID) -> Result<ITfDisplayAttributeInfo> {
-        let guid = unsafe { guid.as_ref() }.ok_or(E_INVALIDARG)?;
-        attributes::Attribute::lookup(*guid)
+        guarded(|| {
+            let guid = unsafe { guid.as_ref() }.ok_or(E_INVALIDARG)?;
+            attributes::Attribute::lookup(*guid)
+        })
     }
 }
 #[implement(ITfCompositionSink)]
@@ -2023,10 +2186,15 @@ struct CompositionObserver {
 }
 impl ITfCompositionSink_Impl for CompositionObserver_Impl {
     fn OnCompositionTerminated(&self, cookie: u32, composition: Ref<ITfComposition>) -> Result<()> {
-        if let Some(shared) = self.shared.upgrade() {
-            shared.composition_terminated(cookie, composition, Some(self.generation));
-        }
-        Ok(())
+        guarded_or(
+            || Ok(()),
+            || {
+                if let Some(shared) = self.shared.upgrade() {
+                    shared.composition_terminated(cookie, composition, Some(self.generation));
+                }
+                Ok(())
+            },
+        )
     }
 }
 
@@ -2082,6 +2250,15 @@ impl Shared {
     }
 }
 
+/// The window of this thread that has the input focus.
+fn focused_window() -> HWND {
+    #[cfg(test)]
+    if let Some(window) = host::FOCUSED.get() {
+        return window;
+    }
+    unsafe { GetFocus() }
+}
+
 #[derive(Clone, Copy, Default)]
 enum CandidateAnchor {
     Text(RECT),
@@ -2103,7 +2280,7 @@ impl CandidateAnchor {
             return Self::Text(rect);
         }
         // TSF can have a focused document without a Win32 focus window.
-        if unsafe { GetFocus() }.is_invalid()
+        if focused_window().is_invalid()
             && let Ok(bounds) = unsafe { view.GetScreenExt() }
             && bounds.bottom > bounds.top
             && bounds.right > bounds.left
@@ -2144,11 +2321,37 @@ impl ITfTextLayoutSink_Impl for LayoutObserver_Impl {
         code: TfLayoutCode,
         _: Ref<ITfContextView>,
     ) -> Result<()> {
-        if code != TF_LC_DESTROY
-            && self.active.get()
+        guarded_or(
+            || Ok(()),
+            || {
+                if code != TF_LC_DESTROY {
+                    self.request_position(context.as_ref());
+                }
+                Ok(())
+            },
+        )
+    }
+}
+
+impl ITfEditSession_Impl for LayoutObserver_Impl {
+    fn DoEditSession(&self, cookie: u32) -> Result<()> {
+        guarded(|| {
+            if !self.active.get() || self.reading.replace(true) {
+                return Ok(());
+            }
+            self.update_position(cookie);
+            self.reading.set(false);
+            Ok(())
+        })
+    }
+}
+
+impl LayoutObserver_Impl {
+    fn request_position(&self, context: Option<&ITfContext>) {
+        if self.active.get()
             && !self.reading.get()
             && let Some(shared) = self.shared.upgrade()
-            && let Some(context) = context.as_ref()
+            && let Some(context) = context
             && shared
                 .context
                 .try_borrow()
@@ -2159,18 +2362,6 @@ impl ITfTextLayoutSink_Impl for LayoutObserver_Impl {
                 context.RequestEditSession(shared.tid.get(), &edit, TF_ES_READ | TF_ES_ASYNC)
             };
         }
-        Ok(())
-    }
-}
-
-impl ITfEditSession_Impl for LayoutObserver_Impl {
-    fn DoEditSession(&self, cookie: u32) -> Result<()> {
-        if !self.active.get() || self.reading.replace(true) {
-            return Ok(());
-        }
-        self.update_position(cookie);
-        self.reading.set(false);
-        Ok(())
     }
 }
 
@@ -2292,7 +2483,10 @@ impl NativeDocument<'_> {
         let Some(composition) = self.shared.composition.borrow_mut().take() else {
             return true;
         };
-        let finish = reading.map(|r| (ipc::surface(&self.shared.preedit.borrow()), r.to_owned()));
+        // A text service that was given up leaves the text as it is shown.
+        let finish = reading
+            .filter(|_| !self.shared.stopped.get())
+            .map(|r| (ipc::surface(&self.shared.preedit.borrow()), r.to_owned()));
         EndEdit::request(
             &self.editing.context,
             self.shared.tid.get(),
@@ -2422,7 +2616,13 @@ impl EndEdit {
     }
 }
 impl ITfEditSession_Impl for EndEdit_Impl {
+    // Runs for a text service that was given up as well: this ends its mark.
     fn DoEditSession(&self, cookie: u32) -> Result<()> {
+        guarded(|| self.end(cookie))
+    }
+}
+impl EndEdit {
+    fn end(&self, cookie: u32) -> Result<()> {
         if let Ok(range) = unsafe { self.composition.GetRange() } {
             // The store may change its scope after releasing the read lock,
             // including while the frontend is waiting for a commit.
@@ -2474,6 +2674,11 @@ struct PreviewEdit {
 
 impl ITfEditSession_Impl for PreviewEdit_Impl {
     fn DoEditSession(&self, cookie: u32) -> Result<()> {
+        self.shared.guarded(|| self.poll(cookie))
+    }
+}
+impl PreviewEdit {
+    fn poll(&self, cookie: u32) -> Result<()> {
         let mut outcome = self.outcome.try_borrow_mut().map_err(|_| failure())?;
         let mut slot = self.client.try_borrow_mut().map_err(|_| failure())?;
         let client = slot.as_mut().ok_or_else(failure)?;
@@ -2558,7 +2763,7 @@ struct ApplyEdit {
 }
 impl ITfEditSession_Impl for ApplyEdit_Impl {
     fn DoEditSession(&self, cookie: u32) -> Result<()> {
-        self.write(cookie)
+        self.shared.guarded(|| self.write(cookie))
     }
 }
 impl ApplyEdit {
@@ -2768,6 +2973,14 @@ struct ScopeEdit {
 }
 impl ITfEditSession_Impl for ScopeEdit_Impl {
     fn DoEditSession(&self, cookie: u32) -> Result<()> {
+        guarded(|| self.read(cookie))
+    }
+}
+impl ScopeEdit {
+    fn read(&self, cookie: u32) -> Result<()> {
+        if self.shared.as_ref().is_some_and(|s| s.stopped.get()) {
+            return Err(failure());
+        }
         let mut selections = [TF_SELECTION::default()];
         let mut count = 0;
         unsafe {
@@ -3151,36 +3364,47 @@ impl IClassFactory_Impl for Factory_Impl {
         iid: *const GUID,
         out: *mut *mut c_void,
     ) -> Result<()> {
-        if outer.is_some() {
-            return Err(CLASS_E_NOAGGREGATION.into());
-        }
-        if iid.is_null() || out.is_null() {
-            return Err(E_POINTER.into());
-        }
-        let object: ITfTextInputProcessorEx = Tip::new().into();
-        unsafe { object.query(iid, out).ok() }
+        guarded(|| {
+            if outer.is_some() {
+                return Err(CLASS_E_NOAGGREGATION.into());
+            }
+            if iid.is_null() || out.is_null() {
+                return Err(E_POINTER.into());
+            }
+            let object: ITfTextInputProcessorEx = Tip::new().into();
+            unsafe { object.query(iid, out).ok() }
+        })
     }
     fn LockServer(&self, lock: BOOL) -> Result<()> {
-        if lock.as_bool() {
-            LOCKS.fetch_add(1, Ordering::AcqRel);
-        } else {
-            let _ = LOCKS.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
-        }
-        Ok(())
+        guarded(|| {
+            if lock.as_bool() {
+                LOCKS.fetch_add(1, Ordering::AcqRel);
+            } else {
+                let _ = LOCKS.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+            }
+            Ok(())
+        })
     }
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(module: HMODULE, reason: u32, _: *mut c_void) -> BOOL {
-    if reason == 1 {
-        MODULE.store(module.0 as usize, Ordering::Release);
-    }
-    true.into()
+    guarded_or(
+        || true.into(),
+        || {
+            if reason == 1 {
+                MODULE.store(module.0 as usize, Ordering::Release);
+            }
+            true.into()
+        },
+    )
 }
 
 // Initialize outside DllMain's loader lock. The shipped cdylib links its own
 // Rust runtime. Never replace a hook in the host or in a shared runtime: it
-// could run after Windows has unloaded this DLL.
-fn silence_dll_panics() {
+// could run after Windows has unloaded this DLL. The hook keeps the place of a
+// panic for the call that catches it. A shipped build prints nothing: the
+// message can quote the text that was being handled.
+fn note_dll_panics() {
     use windows::{
         Win32::System::LibraryLoader::{
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -3188,7 +3412,8 @@ fn silence_dll_panics() {
         },
         core::PCWSTR,
     };
-    if cfg!(any(debug_assertions, test)) {
+    // The unit tests are a program of their own, with its own hook.
+    if cfg!(test) {
         return;
     }
     static INSTALL: std::sync::Once = std::sync::Once::new();
@@ -3200,7 +3425,13 @@ fn silence_dll_panics() {
         if unsafe { GetModuleHandleExW(flags, address, &mut runtime) }.is_ok()
             && runtime.0 as usize == MODULE.load(Ordering::Acquire)
         {
-            std::panic::set_hook(Box::new(|_| {}));
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |panic| {
+                entry::note(panic.location());
+                if cfg!(debug_assertions) {
+                    previous(panic);
+                }
+            }));
         }
     });
 }
@@ -3211,46 +3442,75 @@ pub unsafe extern "system" fn DllGetClassObject(
     iid: *const GUID,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    if class.is_null() || iid.is_null() || out.is_null() {
-        return E_POINTER;
-    }
-    unsafe {
-        *out = std::ptr::null_mut();
-        if *class != CLSID {
-            return CLASS_E_CLASSNOTAVAILABLE;
-        }
-    }
-    silence_dll_panics();
-    let factory: IClassFactory = Factory {
-        _guard: ModuleGuard::new(),
-    }
-    .into();
-    unsafe { factory.query(iid, out) }
+    guarded_or(
+        || E_UNEXPECTED,
+        || {
+            if class.is_null() || iid.is_null() || out.is_null() {
+                return E_POINTER;
+            }
+            unsafe {
+                *out = std::ptr::null_mut();
+                if *class != CLSID {
+                    return CLASS_E_CLASSNOTAVAILABLE;
+                }
+            }
+            note_dll_panics();
+            programs::remember_installation();
+            let factory: IClassFactory = Factory {
+                _guard: ModuleGuard::new(),
+            }
+            .into();
+            unsafe { factory.query(iid, out) }
+        },
+    )
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn DllCanUnloadNow() -> HRESULT {
-    if OBJECTS.load(Ordering::Acquire) == 0 && LOCKS.load(Ordering::Acquire) == 0 {
-        S_OK
-    } else {
-        S_FALSE
-    }
+    guarded_or(
+        || S_FALSE,
+        || {
+            if OBJECTS.load(Ordering::Acquire) == 0 && LOCKS.load(Ordering::Acquire) == 0 {
+                S_OK
+            } else {
+                S_FALSE
+            }
+        },
+    )
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn DllRegisterServer() -> HRESULT {
-    silence_dll_panics();
-    registration::register().into()
+    guarded_or(
+        || E_UNEXPECTED,
+        || {
+            note_dll_panics();
+            registration::register().into()
+        },
+    )
 }
 #[unsafe(no_mangle)]
 pub extern "system" fn DllUnregisterServer() -> HRESULT {
-    silence_dll_panics();
-    registration::unregister().into()
+    guarded_or(
+        || E_UNEXPECTED,
+        || {
+            note_dll_panics();
+            registration::unregister().into()
+        },
+    )
 }
 
-// Only the DLL built by tests/windows_panic.rs exports this probe.
+// Only the DLL built by tests/windows_panic.rs exports these probes.
+/// The guarded call of this thread that begins after `skipped` others panics.
 #[cfg(kanade_tip_panic_probe)]
 #[unsafe(no_mangle)]
-pub extern "system" fn KanadeTestPanic() -> bool {
-    std::panic::catch_unwind(|| std::panic::panic_any("synthetic TIP panic")).is_err()
+pub extern "system" fn KanadeTestPanicIn(skipped: u32) {
+    guarded(|| entry::probe::panic_in(skipped, false))
+}
+/// The place that was reported to the engine: the file in the upper half and
+/// the line in the lower one. Zero if none arrives in time.
+#[cfg(kanade_tip_panic_probe)]
+#[unsafe(no_mangle)]
+pub extern "system" fn KanadeTestReported() -> u64 {
+    guarded_or(|| 0, programs::reported)
 }
 
 #[cfg(test)]

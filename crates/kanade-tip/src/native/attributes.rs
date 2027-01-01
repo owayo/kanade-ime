@@ -68,34 +68,38 @@ impl Attribute {
 }
 impl ITfDisplayAttributeInfo_Impl for Attribute_Impl {
     fn GetGUID(&self) -> Result<GUID> {
-        Ok(self.guid)
+        guarded(|| Ok(self.guid))
     }
     fn GetDescription(&self) -> Result<BSTR> {
-        Ok(if self.guid == TARGET {
-            "Kanade conversion target"
-        } else {
-            "Kanade composition"
-        }
-        .into())
+        guarded(|| {
+            Ok(if self.guid == TARGET {
+                "Kanade conversion target"
+            } else {
+                "Kanade composition"
+            }
+            .into())
+        })
     }
     fn GetAttributeInfo(&self, out: *mut TF_DISPLAYATTRIBUTE) -> Result<()> {
-        if out.is_null() {
-            return Err(E_POINTER.into());
-        }
-        let target = self.guid == TARGET;
-        unsafe {
-            *out = TF_DISPLAYATTRIBUTE {
-                lsStyle: TF_LS_SOLID,
-                fBoldLine: target.into(),
-                bAttr: if target {
-                    TF_ATTR_TARGET_CONVERTED
-                } else {
-                    TF_ATTR_INPUT
-                },
-                ..Default::default()
-            };
-        }
-        Ok(())
+        guarded(|| {
+            if out.is_null() {
+                return Err(E_POINTER.into());
+            }
+            let target = self.guid == TARGET;
+            unsafe {
+                *out = TF_DISPLAYATTRIBUTE {
+                    lsStyle: TF_LS_SOLID,
+                    fBoldLine: target.into(),
+                    bAttr: if target {
+                        TF_ATTR_TARGET_CONVERTED
+                    } else {
+                        TF_ATTR_INPUT
+                    },
+                    ..Default::default()
+                };
+            }
+            Ok(())
+        })
     }
     fn SetAttributeInfo(&self, _: *const TF_DISPLAYATTRIBUTE) -> Result<()> {
         Err(E_NOTIMPL.into())
@@ -126,11 +130,13 @@ impl Enumerator {
 }
 impl IEnumTfDisplayAttributeInfo_Impl for Enumerator_Impl {
     fn Clone(&self) -> Result<IEnumTfDisplayAttributeInfo> {
-        Ok(Enumerator {
-            remaining: self.remaining.clone(),
-            _guard: ModuleGuard::new(),
-        }
-        .into())
+        guarded(|| {
+            Ok(Enumerator {
+                remaining: self.remaining.clone(),
+                _guard: ModuleGuard::new(),
+            }
+            .into())
+        })
     }
     fn Next(
         &self,
@@ -138,31 +144,37 @@ impl IEnumTfDisplayAttributeInfo_Impl for Enumerator_Impl {
         out: *mut Option<ITfDisplayAttributeInfo>,
         fetched: *mut u32,
     ) -> Result<()> {
-        if out.is_null() || (fetched.is_null() && count != 1) {
-            return Err(E_POINTER.into());
-        }
-        let items = self.take(count);
-        for (index, &guid) in items.iter().enumerate() {
-            unsafe { out.add(index).write(Some(Attribute::lookup(guid)?)) };
-        }
-        if !fetched.is_null() {
-            unsafe { *fetched = items.len() as u32 };
-        }
-        if items.len() == count as usize {
-            Ok(())
-        } else {
-            Err(Error::from_hresult(S_FALSE))
-        }
+        guarded(|| {
+            if out.is_null() || (fetched.is_null() && count != 1) {
+                return Err(E_POINTER.into());
+            }
+            let items = self.take(count);
+            for (index, &guid) in items.iter().enumerate() {
+                unsafe { out.add(index).write(Some(Attribute::lookup(guid)?)) };
+            }
+            if !fetched.is_null() {
+                unsafe { *fetched = items.len() as u32 };
+            }
+            if items.len() == count as usize {
+                Ok(())
+            } else {
+                Err(Error::from_hresult(S_FALSE))
+            }
+        })
     }
     fn Reset(&self) -> Result<()> {
-        self.remaining.set(ATTRIBUTES);
-        Ok(())
+        guarded(|| {
+            self.remaining.set(ATTRIBUTES);
+            Ok(())
+        })
     }
     fn Skip(&self, count: u32) -> Result<()> {
-        if self.take(count).len() == count as usize {
-            Ok(())
-        } else {
-            Err(Error::from_hresult(S_FALSE))
-        }
+        guarded(|| {
+            if self.take(count).len() == count as usize {
+                Ok(())
+            } else {
+                Err(Error::from_hresult(S_FALSE))
+            }
+        })
     }
 }

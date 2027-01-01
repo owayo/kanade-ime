@@ -1,5 +1,5 @@
 use anyhow::{Result, anyhow, bail};
-use kanade_ipc::{Manage, StoreState, manage::Action};
+use kanade_ipc::{Manage, StoreProblem, StoreState, manage::Action};
 use std::num::NonZeroU64;
 mod dictionary;
 mod projects;
@@ -24,7 +24,10 @@ fn release_own_console() {
 fn main() -> Result<()> {
     #[cfg(windows)]
     kanade_ipc::windows::leave_no_crash_record();
-    std::panic::set_hook(Box::new(|_| eprintln!("kanade-ui: interface failure")));
+    std::panic::set_hook(Box::new(|info| {
+        kanade_ui::failures::panicked(info);
+        eprintln!("kanade-ui: interface failure");
+    }));
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("assist") | Some("assist-json") => {
@@ -44,18 +47,13 @@ fn main() -> Result<()> {
         }
         Some("projects") => projects::run(&args[2..]),
         Some("reload-projects") => {
-            let reply = kanade_ui::manage(Manage {
-                action: Action::ReloadProjects as i32,
-                ..Default::default()
-            })?;
-            check_project_reload(&reply)
+            let parts: Vec<_> = args[2..].iter().map(String::as_str).collect();
+            check_project_reload(&kanade_ui::manage(reload_request(&parts)?)?)
         }
         Some("settings") => {
-            if args.get(2).map(String::as_str) == Some("set") {
+            let parts: Vec<_> = args[2..].iter().map(String::as_str).collect();
+            if let Some(path) = settings_file(&parts)? {
                 use std::io::Read;
-                let path = args
-                    .get(3)
-                    .ok_or_else(|| anyhow::anyhow!("settings JSON file required"))?;
                 let mut bytes = vec![];
                 std::fs::File::open(path)?
                     .take(65537)
@@ -65,7 +63,13 @@ fn main() -> Result<()> {
                 }
                 // The file is saved by now. The worker may take the input
                 // settings later than that.
-                match kanade_ui::save_document(serde_json::from_slice(&bytes)?)? {
+                let saved = kanade_ui::save_document(serde_json::from_slice(&bytes)?)?;
+                if saved.loading_projects {
+                    eprintln!(
+                        "Saved. The engine is still looking at the approved folders. Project terms appear once it has finished."
+                    );
+                }
+                match saved.reach {
                     kanade_ui::Reach::Applied => {}
                     kanade_ui::Reach::Deferred => eprintln!(
                         "Saved. Input and suggestion settings take effect when the current composition ends."
@@ -79,7 +83,12 @@ fn main() -> Result<()> {
                 }
             }
             let (settings, stores) = kanade_ui::settings_document()?;
-            if stores.settings == StoreState::Unreadable {
+            if stores.settings_problem == StoreProblem::Unavailable {
+                eprintln!(
+                    "The settings file {} cannot be opened. The engine keeps every optional feature off and saves no settings until it can, and tries again by itself.",
+                    stores.settings_file
+                );
+            } else if stores.settings == StoreState::Unreadable {
                 eprintln!(
                     "The settings file {} cannot be read. The engine keeps every optional feature off and saves no settings until it can.",
                     stores.settings_file
@@ -94,7 +103,12 @@ fn main() -> Result<()> {
             let parts: Vec<_> = args[2..].iter().map(String::as_str).collect();
             let request = learning_request(&parts)?;
             let (result, stores) = kanade_ui::manage_with_stores(request)?;
-            if stores.learning == StoreState::Unreadable {
+            if stores.learning_problem == StoreProblem::Unavailable {
+                eprintln!(
+                    "The learning store {} cannot be opened. Kanade learns nothing until it can, and the engine tries again by itself.",
+                    stores.learning_file
+                );
+            } else if stores.learning == StoreState::Unreadable {
                 eprintln!(
                     "The learning store {} cannot be read. Kanade learns nothing and leaves the file unchanged until it is started again.",
                     stores.learning_file
@@ -102,6 +116,21 @@ fn main() -> Result<()> {
             }
             if result.get("cleared") == Some(&serde_json::Value::Bool(false)) {
                 bail!("learning could not be cleared: {}", result["reason"]);
+            }
+            if stores.learning_save_failed {
+                eprintln!(
+                    "The latest change to the learning records could not be saved and was dropped. Check the free space of the disk and whether another program keeps learning.json open."
+                );
+            }
+            if stores.learning_journal_skipped {
+                eprintln!(
+                    "Some of what was learned last was not read, because learning.json has another modification time than learning.json.journal names. Copy both files again in a way that keeps their times. What was not read is not removed: the next change keeps it as learning.json.journal.skipped."
+                );
+            }
+            if let Some(limit) = kanade_ui::learning::full(&result) {
+                eprintln!(
+                    "The learning store is full. It holds at most {limit} records and 4 MiB. New records replace those chosen least often, the oldest first."
+                );
             }
             println!("{}", serde_json::to_string_pretty(&result)?);
             Ok(())
@@ -118,9 +147,34 @@ fn main() -> Result<()> {
                 bail!("run the native settings window with mise run ui")
             }
         }
-        _ => bail!(
-            "usage: kanade-ui [settings|projects COMMAND|reload-projects|models COMMAND|dictionary [list|edit|status|cancel|promote]|{LEARNING_USAGE}]"
-        ),
+        _ => bail!(usage()),
+    }
+}
+
+fn usage() -> String {
+    format!(
+        "usage: kanade-ui [settings [set FILE]|projects COMMAND|reload-projects|models COMMAND|dictionary [list|edit|status|cancel|promote]|{LEARNING_USAGE}]"
+    )
+}
+
+/// An argument that is not used, such as `--help`, must not let the command
+/// run as if it had been left out.
+fn reload_request(args: &[&str]) -> Result<Manage> {
+    if !args.is_empty() {
+        bail!(usage());
+    }
+    Ok(Manage {
+        action: Action::ReloadProjects as i32,
+        ..Default::default()
+    })
+}
+
+/// The file that `settings set` saves. None shows the settings in force.
+fn settings_file<'a>(args: &[&'a str]) -> Result<Option<&'a str>> {
+    match args {
+        [] => Ok(None),
+        ["set", path] if !matches!(*path, "--help" | "-h") => Ok(Some(path)),
+        _ => bail!(usage()),
     }
 }
 
@@ -194,8 +248,13 @@ fn learning_request(args: &[&str]) -> Result<Manage> {
 }
 
 fn check_project_reload(reply: &serde_json::Value) -> Result<()> {
+    projects::readable(reply.clone())?;
     match reply["reloaded"].as_bool() {
         Some(true) => Ok(()),
+        // The engine goes on with it by itself.
+        Some(false) if reply["reason"] == "loading" => bail!(
+            "The engine is still looking at the approved folders. Their dictionaries take effect once it has finished. Run `kanade-ui reload-projects` again to confirm."
+        ),
         Some(false) => bail!(
             "The engine could not load all project dictionaries. Run `kanade-ui reload-projects` again when the files are readable."
         ),
@@ -209,8 +268,46 @@ fn project_reload_requires_confirmation_and_explains_how_to_retry() {
     check_project_reload(&json!({"reloaded": true})).unwrap();
     let error = check_project_reload(&json!({"reloaded": false})).unwrap_err();
     assert!(error.to_string().contains("kanade-ui reload-projects"));
+    let loading = json!({"reloaded": false, "reason": "loading"});
+    let error = check_project_reload(&loading).unwrap_err().to_string();
+    assert!(error.contains("still looking") && error.contains("kanade-ui reload-projects"));
+    let unreadable =
+        json!({"reloaded": false, "reason": "approvals_unreadable", "file": "example.json"});
+    let error = check_project_reload(&unreadable).unwrap_err().to_string();
+    assert!(error.contains("example.json") && error.contains("approve the projects again"));
     assert!(check_project_reload(&json!({})).is_err());
     assert!(check_project_reload(&json!({"reloaded": "true"})).is_err());
+}
+
+#[test]
+fn reloading_and_settings_refuse_arguments_they_do_not_use() {
+    assert_eq!(
+        reload_request(&[]).unwrap().action(),
+        Action::ReloadProjects
+    );
+    for args in [&["--help"][..], &["-h"], &["sample"]] {
+        let error = reload_request(args).unwrap_err();
+        assert!(error.to_string().starts_with("usage: kanade-ui"));
+    }
+    assert_eq!(settings_file(&[]).unwrap(), None);
+    assert_eq!(
+        settings_file(&["set", "settings.json"]).unwrap(),
+        Some("settings.json")
+    );
+    for args in [
+        &["--help"][..],
+        &["-h"],
+        &["show"],
+        &["set"],
+        &["set", "--help"],
+        &["set", "-h"],
+        // The file is not saved on the way to an argument that asks for help.
+        &["set", "settings.json", "--help"],
+        &["set", "settings.json", "extra"],
+    ] {
+        let error = settings_file(args).unwrap_err();
+        assert!(error.to_string().starts_with("usage: kanade-ui"));
+    }
 }
 
 #[test]

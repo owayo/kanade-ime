@@ -35,8 +35,11 @@ message CandidatePoll { Revision revision = 1; uint64 candidate_revision = 2; op
 message RuntimeStatusRequest {}
 enum AiState { AI_STATE_UNSPECIFIED = 0; AI_STATE_OFF = 1; AI_STATE_PREPARING = 2; AI_STATE_RUNNING = 3; AI_STATE_IDLE = 4; AI_STATE_RETRYING = 5; AI_STATE_SETUP_REQUIRED = 6; AI_STATE_STOPPED = 7; }
 message RuntimeStatus { optional bool engine_running = 1; AiState ai = 2; }
+// The Windows input DLL caught a panic of its own. One exchange on a fresh connection, like RuntimeStatusRequest, answered with an ack.
+// Numbers only: build is the version of the DLL, file a position in the fixed list of its source files counted from one, and line a line of that file. Both are zero where the panic started elsewhere.
+message FrontendPanic { uint32 build = 1; uint32 file = 2; uint32 line = 3; }
 message Request {
-  oneof body { Hello hello = 1; KeyRequest key = 2; SelectRequest select = 3; Ack ack = 4; Reset reset = 5; bool close = 6; Manage manage = 7; CandidatePoll poll = 8; RestoreRequest restore = 9; RuntimeStatusRequest runtime_status = 10; }
+  oneof body { Hello hello = 1; KeyRequest key = 2; SelectRequest select = 3; Ack ack = 4; Reset reset = 5; bool close = 6; Manage manage = 7; CandidatePoll poll = 8; RestoreRequest restore = 9; RuntimeStatusRequest runtime_status = 10; FrontendPanic frontend_panic = 11; }
 }
 message Segment { string reading = 1; string value = 2; bool focused = 3; uint32 value_utf16 = 4; }
 message Preedit { repeated Segment segments = 1; uint32 cursor_utf16 = 2; }
@@ -57,12 +60,17 @@ enum KeypadPolicy { KEYPAD_POLICY_UNSUPPORTED = 0; KEYPAD_POLICY_PLATFORM_DEFAUL
 message KeyPolicySummary { bool composing = 1; bool enabled = 2; bool can_undo_learning = 3; bool idle_space = 4; KeypadPolicy keypad_policy = 5; }
 message KeyReply { Revision revision = 1; uint64 event_seq = 2; uint64 state_revision = 3; bool consumed = 4; Preedit preedit = 5; Commit commit = 6; CandidatePage candidates = 7; KeyPolicySummary key_policy = 8; }
 message Failure { enum Code { INVALID = 0; STALE = 1; SEQUENCE = 2; UNAVAILABLE = 3; PRIVACY = 4; } Code code = 1; }
-// Whether the engine could read a file of its data directory when it started. A missing file reads as its defaults.
+// Whether the engine could read a file of its data directory. A file that was missing when it started reads as its defaults.
 enum StoreState { STORE_STATE_UNSPECIFIED = 0; STORE_STATE_READ = 1; STORE_STATE_UNREADABLE = 2; }
+// Why a file could not be read. Unavailable: it could not be opened, which says nothing about its contents, and the engine tries again by itself. Invalid: its contents cannot be used until somebody repairs them.
+enum StoreProblem { STORE_PROBLEM_UNSPECIFIED = 0; STORE_PROBLEM_UNAVAILABLE = 1; STORE_PROBLEM_INVALID = 2; }
 // `settings` and `learning` describe the settings file and the learning store. Unspecified: an engine from before these fields.
-// `settings_file` and `learning_file` name, as the engine opened it, a file it could not read and are empty otherwise.
+// `settings_file` and `learning_file` name, as the engine opened it, a file it could not read and are empty otherwise. The learning store has two files.
 // `correction_dictionary` is independent of the learning store. Unspecified while loading, without a store, or on an older engine.
-message Management { string json = 1; StoreState settings = 2; StoreState learning = 3; string settings_file = 4; string learning_file = 5; StoreState correction_dictionary = 6; }
+// `settings_problem` and `learning_problem` tell why such a file could not be read. Unspecified: it was read, or the engine is from before these fields.
+// `learning_save_failed`: the latest change to the learning store could not be saved and was dropped. The next one that is saved ends this. Never set by an older engine.
+// `learning_journal_skipped`: what was learned last was not read, because `learning.json` has another modification time than the journal beside it names. That journal is kept under another name. Never set by an older engine.
+message Management { string json = 1; StoreState settings = 2; StoreState learning = 3; string settings_file = 4; string learning_file = 5; StoreState correction_dictionary = 6; StoreProblem settings_problem = 7; StoreProblem learning_problem = 8; bool learning_save_failed = 9; bool learning_journal_skipped = 10; }
 // Replaces the displayed page only. Never carries a commit or a preedit change; the selected surface is unchanged.
 message CandidateUpdate { Revision revision = 1; CandidatePage candidates = 2; bool pending = 3; RefinementOutcome refinement_outcome = 4; }
 message Response { oneof body { Welcome welcome = 1; KeyReply key = 2; bool ack = 3; Failure failure = 4; Management management = 5; CandidateUpdate candidates = 6; RuntimeStatus runtime_status = 7; } }

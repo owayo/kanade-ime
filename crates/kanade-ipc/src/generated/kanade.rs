@@ -310,10 +310,22 @@ pub struct RuntimeStatus {
     #[prost(enumeration = "AiState", tag = "2")]
     pub ai: i32,
 }
+/// The Windows input DLL caught a panic of its own. One exchange on a fresh connection, like RuntimeStatusRequest, answered with an ack.
+/// Numbers only: build is the version of the DLL, file a position in the fixed list of its source files counted from one, and line a line of that file. Both are zero where the panic started elsewhere.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FrontendPanic {
+    #[prost(uint32, tag = "1")]
+    pub build: u32,
+    #[prost(uint32, tag = "2")]
+    pub file: u32,
+    #[prost(uint32, tag = "3")]
+    pub line: u32,
+}
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Request {
-    #[prost(oneof = "request::Body", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
+    #[prost(oneof = "request::Body", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11")]
     pub body: ::core::option::Option<request::Body>,
 }
 /// Nested message and enum types in `Request`.
@@ -341,6 +353,8 @@ pub mod request {
         Restore(super::RestoreRequest),
         #[prost(message, tag = "10")]
         RuntimeStatus(super::RuntimeStatusRequest),
+        #[prost(message, tag = "11")]
+        FrontendPanic(super::FrontendPanic),
     }
 }
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -533,8 +547,11 @@ pub mod failure {
     }
 }
 /// `settings` and `learning` describe the settings file and the learning store. Unspecified: an engine from before these fields.
-/// `settings_file` and `learning_file` name, as the engine opened it, a file it could not read and are empty otherwise.
+/// `settings_file` and `learning_file` name, as the engine opened it, a file it could not read and are empty otherwise. The learning store has two files.
 /// `correction_dictionary` is independent of the learning store. Unspecified while loading, without a store, or on an older engine.
+/// `settings_problem` and `learning_problem` tell why such a file could not be read. Unspecified: it was read, or the engine is from before these fields.
+/// `learning_save_failed`: the latest change to the learning store could not be saved and was dropped. The next one that is saved ends this. Never set by an older engine.
+/// `learning_journal_skipped`: what was learned last was not read, because `learning.json` has another modification time than the journal beside it names. That journal is kept under another name. Never set by an older engine.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Management {
@@ -551,6 +568,18 @@ pub struct Management {
     #[prost(enumeration = "StoreState", tag = "6")]
     #[serde(default)]
     pub correction_dictionary: i32,
+    #[prost(enumeration = "StoreProblem", tag = "7")]
+    #[serde(default)]
+    pub settings_problem: i32,
+    #[prost(enumeration = "StoreProblem", tag = "8")]
+    #[serde(default)]
+    pub learning_problem: i32,
+    #[prost(bool, tag = "9")]
+    #[serde(default)]
+    pub learning_save_failed: bool,
+    #[prost(bool, tag = "10")]
+    #[serde(default)]
+    pub learning_journal_skipped: bool,
 }
 /// Replaces the displayed page only. Never carries a commit or a preedit change; the selected surface is unchanged.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -892,7 +921,7 @@ impl KeypadPolicy {
         }
     }
 }
-/// Whether the engine could read a file of its data directory when it started. A missing file reads as its defaults.
+/// Whether the engine could read a file of its data directory. A file that was missing when it started reads as its defaults.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -919,6 +948,37 @@ impl StoreState {
             "STORE_STATE_UNSPECIFIED" => Some(Self::Unspecified),
             "STORE_STATE_READ" => Some(Self::Read),
             "STORE_STATE_UNREADABLE" => Some(Self::Unreadable),
+            _ => None,
+        }
+    }
+}
+/// Why a file could not be read. Unavailable: it could not be opened, which says nothing about its contents, and the engine tries again by itself. Invalid: its contents cannot be used until somebody repairs them.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum StoreProblem {
+    Unspecified = 0,
+    Unavailable = 1,
+    Invalid = 2,
+}
+impl StoreProblem {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "STORE_PROBLEM_UNSPECIFIED",
+            Self::Unavailable => "STORE_PROBLEM_UNAVAILABLE",
+            Self::Invalid => "STORE_PROBLEM_INVALID",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "STORE_PROBLEM_UNSPECIFIED" => Some(Self::Unspecified),
+            "STORE_PROBLEM_UNAVAILABLE" => Some(Self::Unavailable),
+            "STORE_PROBLEM_INVALID" => Some(Self::Invalid),
             _ => None,
         }
     }

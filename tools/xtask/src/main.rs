@@ -122,6 +122,8 @@ fn generate(root: &Path, output: &Path) -> Result<()> {
             "kanade.Management.correction_dictionary",
             "#[serde(default)]",
         )
+        .field_attribute("kanade.Management.settings_problem", "#[serde(default)]")
+        .field_attribute("kanade.Management.learning_problem", "#[serde(default)]")
         .field_attribute("kanade.Hello.management_only", "#[serde(default)]")
         .field_attribute("kanade.Welcome.space_event", "#[serde(default)]")
         .field_attribute("kanade.KeyPolicySummary.idle_space", "#[serde(default)]")
@@ -140,6 +142,14 @@ fn generate(root: &Path, output: &Path) -> Result<()> {
         )
         .field_attribute(
             "kanade.CandidateUpdate.refinement_outcome",
+            "#[serde(default)]",
+        )
+        .field_attribute(
+            "kanade.Management.learning_save_failed",
+            "#[serde(default)]",
+        )
+        .field_attribute(
+            "kanade.Management.learning_journal_skipped",
             "#[serde(default)]",
         )
         .compile_protos(&[root.join("proto/kanade.proto")], &[root.join("proto")])?;

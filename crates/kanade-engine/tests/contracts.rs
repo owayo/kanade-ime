@@ -5,6 +5,11 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+
+/// How long a test waits for the learning thread when it is not about that
+/// wait. Beside many other writers a synced write can outlast the five
+/// seconds of a request.
+const PATIENT: std::time::Duration = std::time::Duration::from_secs(60);
 fn engine() -> (tempfile::TempDir, Engine<RustBackend>, u64, Revision) {
     let temp = tempfile::tempdir().unwrap();
     let backend = RustBackend::open_default().unwrap();
@@ -1164,10 +1169,10 @@ fn dictionary_correction_persists_after_ack_and_is_revoked_after_deletion() {
     }
     editor.convert();
     let correction = editor.choose("校正");
-    learner.flush().unwrap();
+    learner.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(learner.read(|s| s.records().count()), Some(0));
     editor.confirm(correction);
-    learner.flush().unwrap();
+    learner.flush_with_timeout(PATIENT).unwrap();
     let records = learner
         .read(|s| s.records().cloned().collect::<Vec<_>>())
         .unwrap();
@@ -1188,7 +1193,7 @@ fn dictionary_correction_persists_after_ack_and_is_revoked_after_deletion() {
     editor.key("", SpecialKey::Backspace);
     editor.key("", SpecialKey::Backspace);
     editor.key("a", SpecialKey::None);
-    learner.flush().unwrap();
+    learner.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(learner.read(|s| s.records().count()), Some(0));
 }
 

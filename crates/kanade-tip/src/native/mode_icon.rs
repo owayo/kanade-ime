@@ -424,11 +424,11 @@ impl IDWritePixelSnapping_Impl for GlyphRenderer_Impl {
     }
 
     fn GetCurrentTransform(&self, _: *const c_void, transform: *mut DWRITE_MATRIX) -> Result<()> {
-        unsafe { self.target.GetCurrentTransform(transform) }
+        guarded(|| unsafe { self.target.GetCurrentTransform(transform) })
     }
 
     fn GetPixelsPerDip(&self, _: *const c_void) -> Result<f32> {
-        Ok(unsafe { self.target.GetPixelsPerDip() })
+        guarded(|| Ok(unsafe { self.target.GetPixelsPerDip() }))
     }
 }
 
@@ -443,10 +443,10 @@ impl IDWriteTextRenderer_Impl for GlyphRenderer_Impl {
         _: *const DWRITE_GLYPH_RUN_DESCRIPTION,
         _: Ref<IUnknown>,
     ) -> Result<()> {
-        unsafe {
+        guarded(|| unsafe {
             self.target
                 .DrawGlyphRun(x, y, mode, run, &self.params, self.colour, None)
-        }
+        })
     }
 
     // The mode glyph has no decorations or inline objects.

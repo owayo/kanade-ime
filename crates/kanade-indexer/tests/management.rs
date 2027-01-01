@@ -3,6 +3,10 @@ use std::{
     process::{Command, Output},
 };
 
+#[path = "support/stand_in.rs"]
+#[allow(dead_code)]
+mod stand_in;
+
 fn command(data: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_kanade-indexer"))
         .env("KANADE_DATA_DIR", data)
@@ -103,7 +107,7 @@ fn remove_reports_incomplete_cleanup_and_retries_without_changing_the_registry()
     use kanade_indexer::Registry;
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("data");
-    let projects = data.join("kanade/projects");
+    let projects = data.join("kanade").join("projects");
     let root = temp.path().join("source");
     std::fs::create_dir(&root).unwrap();
     assert!(
@@ -172,6 +176,89 @@ fn failed_pruning_warns_without_failing_the_published_index() {
             .lookup("editor", "キャッシュリクエスト"),
         ["CacheRequest"]
     );
+}
+#[test]
+fn every_command_says_which_file_keeps_it_from_reading_the_approvals() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let root = temp.path().join("source");
+    std::fs::create_dir(&root).unwrap();
+    let root = root.to_str().unwrap();
+    assert!(
+        command(&data, &["approve", "sample", root, "editor"])
+            .status
+            .success()
+    );
+    // As the system writes it, for whoever looks for the file.
+    let file = data.join("kanade").join("projects").join("registry.json");
+    let saved = std::fs::read(&file).unwrap();
+    let damaged = &saved[..saved.len() / 2];
+    std::fs::write(&file, damaged).unwrap();
+    for args in [
+        &["list"][..],
+        &["approve", "other", root, "editor"],
+        &["index", "sample"],
+        &["monitor", "sample"],
+        &["disable", "sample"],
+        &["remove", "sample"],
+    ] {
+        let refused = command(&data, args);
+        assert!(!refused.status.success());
+        let text = String::from_utf8_lossy(&refused.stderr);
+        assert!(text.contains(&file.display().to_string()), "{text}");
+        assert!(text.contains("restore that file, or move it away"));
+        assert_eq!(std::fs::read(&file).unwrap(), damaged);
+    }
+    // Both ways out work.
+    std::fs::rename(&file, temp.path().join("aside")).unwrap();
+    assert!(command(&data, &["list"]).status.success());
+    std::fs::write(&file, saved).unwrap();
+    assert!(command(&data, &["remove", "sample"]).status.success());
+}
+#[test]
+fn only_the_index_command_names_the_files_that_kept_it_from_completing() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let root = temp.path().join("source");
+    std::fs::create_dir(&root).unwrap();
+    let approved = command(
+        &data,
+        &["approve", "sample", root.to_str().unwrap(), "editor"],
+    );
+    assert!(approved.status.success());
+    let analyzer = stand_in::StandIn::new(temp.path());
+    let index = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_kanade-indexer"))
+            .env("KANADE_DATA_DIR", &data)
+            .env("KANADE_ASTRO_SIGHT", analyzer.program())
+            .args(["index", "sample"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stderr).replace('\r', "");
+        (output.status.success(), text)
+    };
+    let indexed = || {
+        let listing = command(&data, &["list"]).stdout;
+        let listing: serde_json::Value = serde_json::from_slice(&listing).unwrap();
+        listing[0]["indexed"].clone()
+    };
+    analyzer.answer(
+        r#"{"complete":false,"diagnostics":["parse diagnostics: src/one.rs",
+            "oversized source: two.rs","parse diagnostics: three.rs"]}"#,
+    );
+    let (done, text) = index();
+    assert!(!done);
+    assert_eq!(
+        text,
+        "Error: source files are larger than the analyzer reads (1)\n  \
+         oversized source: two.rs\n  parse diagnostics: src/one.rs\n  \
+         parse diagnostics: three.rs\nThe dictionary was left as it was.\n"
+    );
+    // An approval without a dictionary can be told in the list.
+    assert_eq!(indexed(), false);
+    analyzer.answer(r#"{"complete":true,"files":[]}"#);
+    assert_eq!(index(), (true, String::new()));
+    assert_eq!(indexed(), true);
 }
 #[test]
 fn both_approval_paths_reserve_disabled_project_ids_before_indexing() {

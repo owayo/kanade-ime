@@ -2,6 +2,7 @@
 //! edit if the outcome of a management request is unknown.
 use anyhow::{Context, Result, bail, ensure};
 use kanade_indexer::{
+    Registry,
     management::{Edit, EditState, Listing, Operation, Reply, ScopeQuery, valid_apps},
     overrides, valid_id,
     workflow::{ApprovalRequest, Request as Job},
@@ -46,6 +47,12 @@ fn applications(apps: &[&str]) -> Result<Vec<String>> {
 }
 
 fn execute(args: &[&str], mut send: impl FnMut(Manage) -> Result<Value>) -> Result<Value> {
+    // No project, application, identifier or reading is called this, and the
+    // checks of an application and an identifier would let it through.
+    ensure!(
+        !args.iter().any(|arg| matches!(*arg, "--help" | "-h")),
+        PROJECT_USAGE
+    );
     let mut query = |id: &str| -> Result<ScopeQuery> {
         ensure!(valid_id(id), "invalid project ID");
         let listing: Listing = serde_json::from_value(send(request(Action::ListProjects))?)?;
@@ -154,9 +161,19 @@ fn execute(args: &[&str], mut send: impl FnMut(Manage) -> Result<Value>) -> Resu
     send(command)
 }
 
+/// Fails for an engine that cannot read the approvals, and says which file it
+/// is. The engine may run with another data directory than this program.
+pub fn readable(reply: Value) -> Result<Value> {
+    ensure!(
+        reply["reason"] != "approvals_unreadable",
+        Registry::repair_advice(reply["file"].as_str().unwrap_or("registry.json"))
+    );
+    Ok(reply)
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     let args: Vec<_> = args.iter().map(String::as_str).collect();
-    let result = execute(&args, kanade_ui::manage)?;
+    let result = execute(&args, |request| readable(kanade_ui::manage(request)?))?;
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
 }
@@ -193,6 +210,54 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    /// An application, an identifier and a folder are free text, so the flag
+    /// would pass their checks. The engine is asked for nothing, not even for
+    /// the list that an edit reads first.
+    #[test]
+    fn help_is_never_taken_for_a_value() {
+        let mut ran = vec![];
+        for help in ["--help", "-h"] {
+            for args in [
+                &["apps", "sample", help][..],
+                &["apps", "sample", "editor", help],
+                &["apps", help, "editor"],
+                &["reading", "sample", help, "ネーム"],
+                &["reading", "sample", "Name", help],
+                &["clear-reading", "sample", help],
+                &["prepare", "sample", ".", help],
+                &["prepare", "sample", help, "editor"],
+                &["enable", "sample", help],
+                &["disable", "sample", help],
+                &["remove", "sample", help],
+                &["monitor", help],
+                &["monitor", "sample", help],
+                &["index", "sample", help],
+                &["readings", "sample", help],
+                &["scope", help],
+                &["approve", help],
+                &["cancel", help],
+                &["jobs", help],
+                &["list", help],
+                &[help],
+            ] {
+                let mut sent = false;
+                let result = execute(args, |request| {
+                    sent = true;
+                    Ok(match request.action() {
+                        Action::ListProjects => listing(),
+                        _ => json!({"result":"applied","listing":null,
+                            "cleanup_complete":true,"reloaded":true}),
+                    })
+                });
+                let usage = result.is_err_and(|error| error.to_string() == PROJECT_USAGE);
+                if sent || !usage {
+                    ran.push(args.join(" "));
+                }
+            }
+        }
+        assert!(ran.is_empty(), "{ran:#?}");
     }
 
     #[test]
@@ -323,6 +388,31 @@ mod tests {
             })
             .unwrap();
             assert_eq!(reply["received"], true);
+        }
+    }
+
+    #[test]
+    fn approvals_the_engine_cannot_read_are_named_and_not_taken_for_none() {
+        let unreadable = json!({"reason":"approvals_unreadable","file":"example/registry.json"});
+        for args in [
+            &["list"][..],
+            &["scope", "sample"],
+            &["index", "sample"],
+            &["remove", "sample"],
+            &["prepare", "sample", ".", "editor"],
+        ] {
+            let error = execute(args, |r| {
+                assert_eq!(r.action, Action::ListProjects as i32);
+                readable(unreadable.clone())
+            })
+            .unwrap_err();
+            let text = error.to_string();
+            assert!(text.contains("example/registry.json"), "{text}");
+            assert!(text.contains("approve the projects again"));
+        }
+        // Other answers pass, whatever their form.
+        for reply in [listing(), json!([]), json!([{"reason":"syntax_errors"}])] {
+            assert_eq!(readable(reply.clone()).unwrap(), reply);
         }
     }
 }

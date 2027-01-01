@@ -154,6 +154,8 @@ struct LegacyQualification {
 pub enum Reason {
     None,
     WorkerMissing,
+    /// The worker cannot run on the processor of this machine.
+    RuntimeUnsupported,
     ModelMissing,
     ModelChanged,
     /// The qualification names another worker binary or runtime, as after

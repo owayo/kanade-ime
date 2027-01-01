@@ -20,6 +20,8 @@ pub use generated::*;
 mod app;
 pub mod diagnostics;
 pub mod frontend;
+pub mod frontend_panic;
+pub mod lock_file;
 #[cfg(unix)]
 pub mod unix;
 #[cfg(windows)]
@@ -52,8 +54,10 @@ pub const WORKER_KEY_TIMEOUT: std::time::Duration = std::time::Duration::from_mi
 /// Worker calls for session open or close, settings and administration.
 /// Input has a shorter limit. Only background history sync can take longer.
 pub const WORKER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
-/// A request the engine has not started by now is refused unprocessed. It may
-/// still expire during background history sync or a worker replacement.
+/// A request the engine has not started by now is refused unprocessed. Once the
+/// engine has been on the same piece of work for as long, whatever arrives is
+/// refused at once. Nobody waits for an acknowledgement, which is never refused
+/// for its age.
 pub const QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1100);
 /// How long a connection waits for the engine to answer its request.
 pub const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1750);
@@ -331,6 +335,13 @@ pub fn read_idle_frame<R: Read>(
 }
 pub fn send<M: Message, W: Write>(writer: &mut W, message: &M) -> io::Result<()> {
     write_frame(writer, &message.encode_to_vec())
+}
+/// A name of fixed length for something that is not told itself, such as a
+/// user or a path (FNV-1a). It tells two apart; it does not protect either.
+pub(crate) fn fingerprint(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+    })
 }
 pub fn utf16_len(s: &str) -> u32 {
     s.encode_utf16().count() as u32

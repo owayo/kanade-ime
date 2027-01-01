@@ -19,13 +19,18 @@ mod candidates;
 pub mod config;
 pub mod dates;
 mod english;
+#[cfg(windows)]
+pub mod heartbeat;
 mod key;
 mod live;
+pub mod progress;
 mod refine;
 pub mod rust_backend;
 mod sentence;
 #[cfg(any(unix, windows))]
 pub mod server;
+#[cfg(windows)]
+pub mod setup;
 mod suggestions;
 #[cfg(windows)]
 pub mod supervisor;
@@ -48,10 +53,6 @@ pub mod exit {
 pub enum InputChange {
     /// The worker types as the settings say: it did already, or was told now.
     Applied,
-    /// A composition is displayed or a document edit awaits its
-    /// acknowledgement. Telling the worker ends what its sessions can undo,
-    /// which a rejected edit still needs, so it is told once neither is left.
-    Deferred,
     /// The worker did not take them and may type either way. It must be
     /// replaced before it is given input.
     Failed,
@@ -82,6 +83,8 @@ struct Pending {
     preceding: String,
     automatic: bool,
     selections: Vec<Word>,
+    /// When these were chosen, for the learning store.
+    made: kanade_learn::service::Moment,
 }
 struct VisibleCommit {
     receipt: u64,
@@ -215,7 +218,7 @@ pub struct Engine<C> {
     projects: std::sync::Arc<kanade_indexer::Catalog>,
     settings: config::Config,
     /// How the worker types a space, punctuation and symbols now. It differs
-    /// from `settings` while a change waits for input to end. Frontends are
+    /// from `settings` only if the worker did not take them. Frontends are
     /// told of this one, and what counts as punctuation follows it.
     input: kanade_session::InputSettings,
     #[cfg(windows)]
@@ -228,6 +231,8 @@ pub struct Engine<C> {
     unsent_deletes: VecDeque<SessionId>,
     next_epoch: u64,
     next_receipt: u64,
+    /// What the thread that owns this engine is on. The server keeps it.
+    progress: std::sync::Arc<progress::Progress>,
     started: Instant,
     last_activity: Instant,
     learning: Option<LearningService>,
@@ -285,8 +290,14 @@ impl<C: ConversionEngine> Engine<C> {
     pub fn set_projects(&mut self, projects: std::sync::Arc<kanade_indexer::Catalog>) {
         self.projects = projects;
     }
-    /// Takes the saved settings into force. Everything but the input
-    /// settings holds from the next key on; see `settle_input` for those.
+    /// Learns from here on, and prefers what the store holds from the next
+    /// conversion on. For a store that could not be read when the engine
+    /// started. An edit that awaits its acknowledgement is learned with it. An
+    /// earlier one is not in the store, so taking it back changes nothing.
+    pub fn set_learning(&mut self, learning: LearningService) {
+        self.learning = Some(learning);
+    }
+    /// Takes the saved settings into force. They hold from the next key on.
     pub fn configure(&mut self, settings: config::Config) -> InputChange {
         for session in self.sessions.values_mut() {
             // A displayed preview still needs to be unwound on the next edit.
@@ -331,25 +342,19 @@ impl<C: ConversionEngine> Engine<C> {
         }
         self.settings = settings;
         self.update_probe_listener();
-        self.settle_input()
+        self.apply_input()
     }
     /// Tells the worker the saved input settings if it does not type that way
     /// yet. Nothing is sent for settings it holds, so a change of anything
-    /// else costs no worker call. While a composition is displayed or a
-    /// document edit awaits its acknowledgement the change waits: call this
-    /// again once a request or a closed connection may have ended that. It is
-    /// never called for a key, whose time limit a configuration would use up.
-    pub fn settle_input(&mut self) -> InputChange {
-        self.settle_input_by(Instant::now() + WORKER_TIMEOUT)
-    }
-    fn settle_input_by(&mut self, until: Instant) -> InputChange {
+    /// else costs no worker call. A composition on display keeps what was
+    /// typed, and an edit that awaits its acknowledgement can still be taken
+    /// back. Neither is waited for: its application may have stopped.
+    fn apply_input(&mut self) -> InputChange {
         let wanted = self.settings.input();
         if wanted == self.input {
             return InputChange::Applied;
         }
-        if self.composing() {
-            return InputChange::Deferred;
-        }
+        let until = Instant::now() + WORKER_TIMEOUT;
         match self.with_worker_deadline(until, |engine| engine.backend.set_input(wanted)) {
             Ok(()) => {
                 self.applied_input(wanted);
@@ -409,6 +414,7 @@ impl<C: ConversionEngine> Engine<C> {
             unsent_deletes: VecDeque::new(),
             next_epoch: epoch.max(1),
             next_receipt: 0,
+            progress: Default::default(),
             started: Instant::now(),
             last_activity: Instant::now(),
             learning,
@@ -883,7 +889,7 @@ impl<C: ConversionEngine> Engine<C> {
                 && (!corrections.is_empty() || !pending.selections.is_empty())
                 && let Some(learning) = &self.learning
             {
-                learning.learned(receipt, corrections, pending.selections, now);
+                learning.learned_since(pending.made, receipt, corrections, pending.selections, now);
             }
             session.visible = if allowed && !commit.transient {
                 // 文書の照合には確定全体を使う。履歴には選んだ文節だけを登録し、
@@ -1020,6 +1026,11 @@ impl<C: ConversionEngine> Engine<C> {
             privacy: session.typed_in,
             automatic,
             selections,
+            made: self
+                .learning
+                .as_ref()
+                .map(LearningService::moment)
+                .unwrap_or_default(),
         });
         // Commits belong to this reply/pending ACK, never to the steady state used
         // by later synthetic previews or no-op commands. The retry cache keeps it.

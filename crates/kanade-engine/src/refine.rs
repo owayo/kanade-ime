@@ -149,11 +149,12 @@ impl Frozen {
 /// Why nothing was scored. A model that waits for the user in the settings,
 /// as after an update that changed the bundled model, is told apart from one
 /// that is merely unavailable: the candidate window asks for the settings.
+/// On a machine that cannot run the model the window says nothing of it.
 pub(super) fn unscored(llm: Option<&(dyn Rerank + Sync)>) -> RefinementOutcome {
-    if llm.is_some_and(|llm| llm.setup_required()) {
-        RefinementOutcome::SetupRequired
-    } else {
-        RefinementOutcome::Unavailable
+    match llm {
+        Some(llm) if llm.unsupported() => RefinementOutcome::Unspecified,
+        Some(llm) if llm.setup_required() => RefinementOutcome::SetupRequired,
+        _ => RefinementOutcome::Unavailable,
     }
 }
 
@@ -234,15 +235,9 @@ impl<C: ConversionEngine> Engine<C> {
             ) {
                 return;
             }
-            if !page.refinement_pending {
-                if llm.setup_required() {
-                    page.refinement_outcome = RefinementOutcome::SetupRequired as i32;
-                    return;
-                }
-                if llm.paused() {
-                    page.refinement_outcome = RefinementOutcome::Unavailable as i32;
-                    return;
-                }
+            if !page.refinement_pending && (llm.setup_required() || llm.paused()) {
+                page.refinement_outcome = unscored(Some(llm)) as i32;
+                return;
             }
         }
         pending.segment = session.refinement.as_ref().map(|refinement| refinement.job);

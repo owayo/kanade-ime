@@ -93,11 +93,15 @@ fn granted(block: *mut u8) -> *mut u8 {
     block
 }
 
-/// Ends the process now with [`EXIT_OUT_OF_MEMORY`]. It takes no memory, no
-/// lock and no formatting to get there, and runs nothing registered for an
-/// exit: this is called from inside the allocator.
+/// Ends the process now with [`EXIT_OUT_OF_MEMORY`].
 pub fn leave() -> ! {
-    end(EXIT_OUT_OF_MEMORY);
+    leave_with(EXIT_OUT_OF_MEMORY)
+}
+/// Ends the process now. It takes no memory, no lock and no formatting to
+/// get there, and runs nothing registered for an exit: this is called from
+/// inside the allocator, and before the inference runtime may be touched.
+pub fn leave_with(code: i32) -> ! {
+    end(code);
     // Ending oneself does not return. Should it ever, the runtime's own way
     // out is left.
     std::process::abort()

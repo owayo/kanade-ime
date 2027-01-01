@@ -1,9 +1,17 @@
 //! Selection snapshots and rollback with a scripted backend.
 use kanade_engine::{Engine, InputChange, config::Config, dates::Date};
 use kanade_ipc::*;
-use kanade_learn::{Correction, Evidence, Store, service::LearningService};
+use kanade_learn::{
+    Correction, Evidence, Store,
+    service::{AdminAction, LearningService, Managed},
+};
 use kanade_session::{ConversionEngine, Error, FocusCandidate, Result, SessionId, Snapshot};
 use std::{cell::Cell, rc::Rc};
+
+/// How long a test waits for the learning thread when it is not about that
+/// wait. Beside many other writers a synced write can outlast the five
+/// seconds of a request.
+const PATIENT: std::time::Duration = std::time::Duration::from_secs(60);
 
 struct Backend {
     learning: LearningService,
@@ -106,7 +114,7 @@ impl ConversionEngine for Backend {
                 }],
                 0
             ));
-            self.learning.flush().unwrap();
+            self.learning.flush_with_timeout(PATIENT).unwrap();
         }
         Ok(self.snapshot())
     }
@@ -174,6 +182,20 @@ struct Editor {
 }
 
 fn editor(learning: &LearningService, inject_publication: bool, reading: &'static str) -> Editor {
+    started_with(
+        Some(learning.clone()),
+        learning,
+        inject_publication,
+        reading,
+    )
+}
+/// An engine that was given `known` when it started.
+fn started_with(
+    known: Option<LearningService>,
+    learning: &LearningService,
+    inject_publication: bool,
+    reading: &'static str,
+) -> Editor {
     let history_calls = Rc::new(Cell::new(0));
     let history_error = Rc::new(Cell::new(None));
     let undos = Rc::new(Cell::new(0));
@@ -189,7 +211,7 @@ fn editor(learning: &LearningService, inject_publication: bool, reading: &'stati
             selected: String::new(),
             injected: !inject_publication,
         },
-        Some(learning.clone()),
+        known,
     );
     let welcome = engine
         .open(&Hello {
@@ -347,6 +369,97 @@ fn preview_learned(editor: &mut Editor) -> String {
         editor.press("", SpecialKey::Down, "");
     }
     page.items[learned - 1].value.clone()
+}
+
+/// The store could not be read when the engine started, and is handed over
+/// while fields are in use.
+#[test]
+fn a_store_that_is_read_later_counts_from_the_next_acknowledgement_and_conversion() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = Store::default();
+    // Mozc puts this word last.
+    let preferred = Correction {
+        reading: "こうせい".into(),
+        accepted: "公正".into(),
+        rejected: None,
+        evidence: Evidence::Weak,
+    };
+    store.apply(preferred, 0, false).unwrap();
+    let learning = LearningService::with_store(
+        store,
+        temp.path().join("learning.json"),
+        temp.path().join("absent.hsd"),
+    )
+    .unwrap();
+    // How often 校正 was chosen, as far as the store knows.
+    let chosen = || {
+        learning.flush_with_timeout(PATIENT).unwrap();
+        let count = |store: &Store| {
+            let mut records = store.records();
+            let record = records.find(|record| record.correction.accepted == "校正");
+            record.map_or(0, |record| record.selection_count)
+        };
+        learning.read(count).unwrap()
+    };
+    let values = |reply: &KeyReply| -> Vec<String> {
+        let items = &reply.candidates.as_ref().unwrap().items;
+        let words = items
+            .iter()
+            .filter(|item| item.source() == CandidateSource::Mozc);
+        words.map(|item| item.value.clone()).collect()
+    };
+    let convert = |editor: &mut Editor, document: &str| -> KeyReply {
+        editor.press("a", SpecialKey::None, document);
+        editor.press("", SpecialKey::Space, document)
+    };
+    // Deletes what was committed last, as the next key finds out.
+    let take_back = |editor: &mut Editor, document: &str| {
+        editor.press("", SpecialKey::Backspace, document);
+        let shorter: String = document
+            .chars()
+            .take(document.chars().count() - 1)
+            .collect();
+        editor.press("a", SpecialKey::None, &shorter);
+        editor.press("", SpecialKey::Escape, &shorter);
+    };
+    let order = ["構成", "校正", "公正"];
+
+    // A list is on screen. Its order stays until it is closed.
+    let mut editor = started_with(None, &learning, false, "こうせい");
+    assert_eq!(values(&convert(&mut editor, "")), order);
+    editor.engine.set_learning(learning.clone());
+    let moved = editor.press("", SpecialKey::Down, "");
+    assert_eq!(values(&moved), order);
+    assert_eq!(moved.candidates.as_ref().unwrap().selected, 1);
+    editor.press("", SpecialKey::Escape, "");
+    editor.press("", SpecialKey::Escape, "");
+    assert_eq!(values(&convert(&mut editor, ""))[0], "公正");
+
+    // An edit awaits its acknowledgement, and is learned with it. Another was
+    // acknowledged before; taking that one back takes nothing from the store.
+    let mut editor = started_with(None, &learning, false, "こうせい");
+    for (document, known, left) in [("", false, 0), ("校正", true, 1)] {
+        convert(&mut editor, document);
+        let reply = editor.send("2", SpecialKey::None, document);
+        assert_eq!(reply.commit.unwrap().value, "校正");
+        if known {
+            editor.engine.set_learning(learning.clone());
+        }
+        editor.ack(true).unwrap();
+        assert_eq!(chosen(), left);
+    }
+    // The learned one is taken back as any other.
+    take_back(&mut editor, "校正校正");
+    assert_eq!(chosen(), 0);
+
+    let mut editor = started_with(None, &learning, false, "こうせい");
+    convert(&mut editor, "");
+    editor.press("2", SpecialKey::None, "");
+    editor.engine.set_learning(learning.clone());
+    let before = learning.read(|store| store.records().count());
+    take_back(&mut editor, "校正");
+    assert_eq!(chosen(), 0);
+    assert_eq!(learning.read(|store| store.records().count()), before);
 }
 
 #[test]
@@ -563,9 +676,8 @@ fn navigation_reflects_cleared_vocabulary_without_a_reading_change() {
             .iter()
             .any(|c| c.source == CandidateSource::Learned as i32)
     );
-    learning
-        .manage(kanade_learn::service::AdminAction::Clear)
-        .unwrap();
+    let cleared = learning.manage_with_timeout(AdminAction::Clear, PATIENT);
+    assert_eq!(cleared.unwrap(), Managed::Saved);
     let moved = editor.press("", SpecialKey::Up, "").candidates.unwrap();
     assert!(
         moved
@@ -596,10 +708,10 @@ fn shift_space_replaces_the_previous_choice_only_after_commit_ack() {
     editor.ack(true).unwrap();
     let commit = editor.send("", SpecialKey::Enter, "").commit.unwrap();
     assert_eq!(commit.value, "校正");
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(0));
     editor.ack(true).unwrap();
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(
         learning.read(|s| s.preferences("こうせい")),
         Some(vec!["校正".into()])
@@ -622,10 +734,10 @@ fn selection_uses_the_segment_reading_and_all_its_committed_words() {
     editor.press("", SpecialKey::Down, "");
     let commit = editor.send("", SpecialKey::Enter, "").commit.unwrap();
     assert_eq!(commit.words.len(), 2);
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(0));
     editor.ack(true).unwrap();
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(1));
     assert_eq!(
         learning.read(|s| s.preferences("かんじを")),
@@ -656,7 +768,7 @@ fn one_key_uses_one_preference_snapshot_for_selection_and_order() {
         }],
         0,
     );
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     let mut editor = editor(&learning, true, "こうせい");
     for (i, (text, key)) in [
         ("a", SpecialKey::None),
@@ -690,7 +802,7 @@ fn check_backspaces(anchor: &str, documents: &[&str], undone: bool) {
     editor.press("", SpecialKey::Space, anchor);
     let reply = editor.press("2", SpecialKey::None, anchor);
     assert_eq!(reply.commit.unwrap().value, "校正");
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(1));
 
     let (after, before) = documents.split_last().unwrap();
@@ -698,7 +810,7 @@ fn check_backspaces(anchor: &str, documents: &[&str], undone: bool) {
         assert!(!editor.press("", SpecialKey::Backspace, document).consumed);
     }
     editor.press("a", SpecialKey::None, after);
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(
         learning.read(|s| s.records().count()),
         Some(usize::from(!undone))

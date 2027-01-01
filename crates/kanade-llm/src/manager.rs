@@ -4,6 +4,8 @@
 //! Imports, hashing and qualification run on one management thread. Status
 //! reads are cheap and never touch a file.
 use crate::{
+    cpu,
+    process::{Failure, Worker},
     profile::{self, Model},
     qualify::{self, Measurement, Phase, Refusal},
     service::{Health, ProcessSpawner, Service},
@@ -65,6 +67,9 @@ pub enum JobError {
     /// The stored consent does not cover the current terms; import again.
     ConsentRequired,
     ActivationFailed,
+    /// The worker cannot run on the processor of this machine. Asking again
+    /// does not end otherwise.
+    RuntimeUnsupported,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct JobStatus {
@@ -140,6 +145,8 @@ pub struct Status {
     /// Model and runtime are qualified; `llm` may be switched on.
     pub ready: bool,
     pub enabled: bool,
+    /// Whether the worker is `available`, is `missing`, or is `unsupported`
+    /// by the processor of this machine, whatever is installed.
     pub runtime: &'static str,
     pub state: Lifecycle,
     pub reason: Reason,
@@ -240,6 +247,8 @@ impl State {
 struct Inner {
     store: Store,
     worker: PathBuf,
+    /// The processor of this machine has what the worker needs.
+    supported: bool,
     service: Service,
     state: Mutex<State>,
     tasks: Mutex<Option<SyncSender<(Manager, Task)>>>,
@@ -256,16 +265,23 @@ impl Manager {
         let service = Service::new(ProcessSpawner {
             worker: worker.clone(),
         });
-        let manager = Self::unread(service, dir, worker, enabled);
+        let manager = Self::unread(service, dir, worker, enabled, cpu::supported());
         manager.send(Task::Refresh);
         manager
     }
     /// A manager that has not read its records.
-    fn unread(service: Service, dir: PathBuf, worker: PathBuf, enabled: bool) -> Self {
+    fn unread(
+        service: Service,
+        dir: PathBuf,
+        worker: PathBuf,
+        enabled: bool,
+        supported: bool,
+    ) -> Self {
         Self(Arc::new(Inner {
             service,
             store: Store::new(dir),
             worker,
+            supported,
             state: Mutex::new(State {
                 enabled,
                 install: None,
@@ -301,6 +317,7 @@ impl Manager {
             Health::Backoff => AiState::Retrying,
             Health::Faulted(_) => AiState::Stopped,
             Health::Inactive if !state.loaded || state.busy() => AiState::Preparing,
+            Health::Inactive if self.unsupported(&state) => AiState::Stopped,
             Health::Inactive => AiState::SetupRequired,
         }
     }
@@ -357,7 +374,9 @@ impl Manager {
         Status {
             ready: ready(&state, health),
             enabled: state.enabled,
-            runtime: if state.worker_present {
+            runtime: if self.unsupported(&state) {
+                "unsupported"
+            } else if state.worker_present {
                 "available"
             } else {
                 "missing"
@@ -637,13 +656,27 @@ impl Manager {
         drop(state);
         self.dispatch(renewal);
     }
+    /// Whether this machine cannot run the worker, as far as is known: its
+    /// processor lacks something, or the worker of the last job ended as if
+    /// it did. The latter is not kept for the next engine. A trap in the
+    /// worker's own code looks the same, so it proves less than the look at
+    /// the processor, and the next engine tries again.
+    fn unsupported(&self, state: &State) -> bool {
+        !self.0.supported
+            || state
+                .job
+                .is_some_and(|job| job.error == JobError::RuntimeUnsupported)
+    }
     /// Tells the key loop whether the user is needed in the settings: the
     /// model is switched on and nothing is served, nor is a job under way
-    /// that may still make it servable.
+    /// that may still make it servable. Where the worker cannot run, nobody
+    /// is needed.
     fn announce(&self, state: &State) {
-        self.0
-            .service
-            .set_setup_required(state.enabled && state.loaded && !state.serving && !state.busy());
+        let unserved = state.enabled && state.loaded && !state.serving && !state.busy();
+        let unsupported = self.unsupported(state);
+        let service = &self.0.service;
+        service.set_unsupported(unserved && unsupported);
+        service.set_setup_required(unserved && !unsupported);
     }
     /// Re-reads the records and the worker binary and derives readiness.
     fn refresh(&self) {
@@ -669,6 +702,9 @@ impl Manager {
             // when there is no record from which to recover its identity.
             (None, _) if self.0.store.has_model_files() => Reason::RemovalFailed,
             (None, _) => Reason::ReportMissing,
+            // Neither a measurement nor another import would help. A record
+            // that another machine made is left for that machine.
+            (Some(_), _) if !self.0.supported => Reason::RuntimeUnsupported,
             (Some(_), None) => Reason::ModelUnsupported,
             (Some(install), Some(model)) => {
                 if !install.names(model) {
@@ -712,6 +748,18 @@ impl Manager {
         }
         self.settle(&mut state)
     }
+    /// Starts the worker once and lets it go, to learn whether this machine
+    /// can run it before anything is saved, copied or cleared. A setting
+    /// saved as on for a worker that cannot run would stay on without ever
+    /// being of use. Any other failure can be gone at the next start and is
+    /// left to the measurement to report.
+    fn runnable(&self) -> Result<(), JobError> {
+        let started = Worker::spawn(&self.0.worker);
+        if !self.0.supported || matches!(started, Err(Failure::Unsupported)) {
+            return Err(JobError::RuntimeUnsupported);
+        }
+        Ok(())
+    }
     fn run_import(
         &self,
         id: u64,
@@ -719,6 +767,9 @@ impl Manager {
         model: &'static Model,
         activation: Option<Activation>,
     ) {
+        if let Err(error) = self.runnable() {
+            return self.finish(id, error);
+        }
         // The previous model must not be scored while it is being replaced,
         // and its verdict says nothing about the files until they are read
         // again.
@@ -790,6 +841,9 @@ impl Manager {
             Reason::ModelMissing => return Err(JobError::NotInstalled),
             _ => return Err(JobError::ModelMismatch),
         }
+        if activation.is_some() || !self.0.supported {
+            self.runnable()?;
+        }
         {
             // One model in memory at a time, and no stale verdict while measuring.
             let mut state = self.lock();
@@ -826,6 +880,7 @@ impl Manager {
                 }
                 match refusal {
                     Refusal::Identity => JobError::IdentityMismatch,
+                    Refusal::Worker(Failure::Unsupported) => JobError::RuntimeUnsupported,
                     Refusal::Worker(_) | Refusal::Corpus => JobError::WorkerFailed,
                 }
             })?;
@@ -876,7 +931,6 @@ mod tests {
     use super::*;
     use crate::{
         Job, Rerank,
-        process::Failure,
         profile::{CATALOG, fixture},
         service::{Backend, Spawner, StartError},
         store::{
@@ -1005,11 +1059,17 @@ mod tests {
         }
         /// A manager that reads its records when the test calls `reload`.
         fn unread(&self, enabled: bool, worker: Stub) -> Manager {
+            self.unread_on(enabled, worker, true)
+        }
+        /// The same on a machine whose processor the worker can run on, or
+        /// cannot.
+        fn unread_on(&self, enabled: bool, worker: Stub, supported: bool) -> Manager {
             Manager::unread(
                 Service::new(worker),
                 self.data.clone(),
                 self.worker.clone(),
                 enabled,
+                supported,
             )
         }
         fn open(&self, enabled: bool) -> (Manager, Status) {
@@ -1516,6 +1576,127 @@ mod tests {
         // Switched off, nothing is asked.
         manager.set_enabled(false);
         assert!(!Rerank::setup_required(&service));
+    }
+    #[test]
+    fn a_processor_that_cannot_run_the_worker_is_named_without_starting_one() {
+        let tsumugi = &CATALOG[0];
+        // Whatever the records say, among them a passing measurement that
+        // another machine made.
+        type Records = fn(&Fixture);
+        let cases: [(&str, Records); 5] = [
+            ("nothing installed", |f| {
+                std::fs::remove_file(f.data.join("model.gguf")).unwrap()
+            }),
+            ("never measured", |f| f.install(&CATALOG[0])),
+            ("measured by another worker", |f| {
+                f.install(&CATALOG[0]);
+                f.record(f.stale(&CATALOG[0]));
+            }),
+            ("qualified", |f| {
+                f.install(&CATALOG[0]);
+                f.record(f.qualified(&CATALOG[0]));
+            }),
+            ("terms that were not accepted", |f| {
+                let install = legacy_install(&CATALOG[0], f.stamp);
+                let mut install: serde_json::Value = serde_json::from_str(&install).unwrap();
+                install["terms_sha256"] = "1".repeat(64).into();
+                f.write("install.json", &install.to_string());
+            }),
+        ];
+        for (name, records) in cases {
+            let f = fixture();
+            records(&f);
+            let manager = f.unread_on(true, Stub::Serving, false);
+            // No measurement is owed, now or at any later start.
+            assert_eq!(manager.reload(), None, "{name}");
+            let status = manager.status();
+            assert_eq!((status.runtime, status.job), ("unsupported", None));
+            let expected = if status.installed.is_some() {
+                (Lifecycle::Installed, Reason::RuntimeUnsupported)
+            } else {
+                (Lifecycle::NotInstalled, Reason::None)
+            };
+            assert_eq!((status.state, status.reason), expected, "{name}");
+            assert!(!status.ready && !manager.ready(), "{name}");
+            // Nothing is served, and no conversion asks for the settings.
+            let service = manager.service();
+            assert!(!service.active(), "{name}");
+            assert_eq!(service.submit(job()), None, "{name}");
+            assert!(Rerank::unsupported(&service), "{name}");
+            assert!(!Rerank::setup_required(&service), "{name}");
+            assert_eq!(manager.ai_state(), kanade_ipc::AiState::Stopped, "{name}");
+            // Switched off there is nothing to say while typing. The
+            // settings still learn why the model cannot be switched on.
+            manager.set_enabled(false);
+            assert!(!Rerank::unsupported(&service), "{name}");
+            assert!(!Rerank::setup_required(&service), "{name}");
+            assert_eq!(manager.ai_state(), kanade_ipc::AiState::Off, "{name}");
+            assert_eq!(manager.status().runtime, "unsupported", "{name}");
+        }
+
+        // A machine that can run the worker takes the same records as they
+        // are. Nothing was written on the other one that says otherwise.
+        let f = fixture();
+        f.install(tsumugi);
+        f.record(f.qualified(tsumugi));
+        assert_eq!(f.unread_on(true, Stub::Serving, false).reload(), None);
+        let manager = f.unread(true, Stub::Serving);
+        assert_eq!(manager.reload(), None);
+        assert_eq!(manager.status().runtime, "available");
+        assert!(manager.ready() && manager.service().active());
+    }
+    #[test]
+    fn a_request_on_such_a_machine_fails_before_it_changes_anything() {
+        let tsumugi = &CATALOG[0];
+        let f = fixture();
+        f.install(tsumugi);
+        f.record(f.qualified(tsumugi));
+        let records = || {
+            ["install.json", "qualification.json", "model.gguf"]
+                .map(|name| std::fs::read(f.data.join(name)).unwrap())
+        };
+        let before = records();
+        let manager = f.unread_on(false, Stub::Serving, false);
+        assert_eq!(manager.reload(), None);
+        let refused = |started: Started| {
+            assert_eq!(started.result, StartResult::Started);
+            let status = finished(&manager);
+            let job = status.job.unwrap();
+            assert_eq!(job.error, JobError::RuntimeUnsupported);
+            assert_eq!(status.runtime, "unsupported");
+            assert!(records() == before);
+        };
+        let activation = || -> Option<Activation> {
+            Some(Box::new(|| {
+                panic!("nothing may be switched on for this machine")
+            }))
+        };
+        refused(manager.qualify_with_activation(activation()));
+        refused(manager.qualify());
+        let source = f.data.join("source.gguf");
+        small(&source);
+        let request = ImportRequest {
+            path: source,
+            model: tsumugi.id.into(),
+            license: tsumugi.license.into(),
+            terms_sha256: profile::terms_sha256(tsumugi),
+            accept_license: true,
+            accept_local_processing: true,
+        };
+        refused(manager.import_with_activation(request, activation()));
+        // What is installed can still be removed.
+        assert_eq!(manager.remove(), RemoveResult::Removed);
+        let status = manager.status();
+        assert_eq!(
+            (status.state, status.runtime, status.job),
+            (Lifecycle::NotInstalled, "unsupported", None)
+        );
+        // So can what an interrupted copy left without a record.
+        f.write("model.import", "partial copy");
+        let manager = f.unread_on(true, Stub::Serving, false);
+        assert_eq!(manager.reload(), None);
+        assert_eq!(manager.status().reason, Reason::RemovalFailed);
+        assert_eq!(manager.remove(), RemoveResult::Removed);
     }
     #[test]
     fn removal_during_startup_discards_the_qualified_records_already_read() {

@@ -4,6 +4,11 @@ use kanade_ipc::*;
 use kanade_learn::service::LearningService;
 use std::time::{Duration, Instant};
 
+/// How long a test waits for the learning thread when it is not about that
+/// wait. Beside many other writers a synced write can outlast the five
+/// seconds of a request.
+const PATIENT: std::time::Duration = std::time::Duration::from_secs(60);
+
 struct Editor {
     engine: Engine<RustBackend>,
     id: u64,
@@ -253,7 +258,7 @@ fn default_learning_works_across_two_non_textedit_apps() {
     editor.convert();
     let chosen = editor.choose_third();
     editor.acknowledge(true);
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(1));
     drop(editor);
     let mut editor = Editor::new(learning);
@@ -287,7 +292,7 @@ fn exclusions_stop_a_stale_client_and_allow_learning_again_after_removal() {
     // before the document acknowledges the edit.
     editor.engine.configure(Default::default());
     editor.acknowledge(true);
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(0));
     // The frontend is still claiming Normal on the original connection.
     editor.engine.configure(kanade_engine::config::Config {
@@ -297,13 +302,13 @@ fn exclusions_stop_a_stale_client_and_allow_learning_again_after_removal() {
     editor.convert();
     editor.choose_third();
     editor.acknowledge(true);
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(0));
     editor.engine.configure(Default::default());
     editor.convert();
     editor.choose_third();
     editor.acknowledge(true);
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(1));
 }
 
@@ -410,7 +415,7 @@ fn a_choice_in_a_field_that_has_turned_private_is_made_and_not_learned() {
         // Checks that the chosen spelling is committed.
         let chosen = editor.choose_third();
         editor.acknowledge(true);
-        learning.flush().unwrap();
+        learning.flush_with_timeout(PATIENT).unwrap();
         assert_eq!(
             learning.read(|s| s.records().count()),
             Some(usize::from(learned)),
@@ -490,11 +495,11 @@ fn third_choice_is_acknowledged_once_and_becomes_first_with_a_fresh_engine() {
     let mut editor = Editor::new(learning.clone());
     editor.convert();
     let chosen = editor.choose_third();
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(0));
     editor.acknowledge(true);
     editor.acknowledge(true);
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(1));
     drop(editor);
     drop(learning);
@@ -513,7 +518,7 @@ fn third_choice_is_acknowledged_once_and_becomes_first_with_a_fresh_engine() {
     // Accepting the default must not reinforce an automatic preference.
     editor.enter();
     editor.acknowledge(true);
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(1));
     assert_eq!(
         learning.read(|s| {
@@ -561,10 +566,10 @@ fn explicit_choices_with_particles_or_inflections_learn_the_whole_segment() {
             editor.seq += 1;
             let commit = editor.response(request).commit.unwrap();
             assert_eq!(commit.value, chosen.value);
-            learning.flush().unwrap();
+            learning.flush_with_timeout(PATIENT).unwrap();
             assert_eq!(learning.read(|s| s.records().count()), Some(0));
             editor.acknowledge(true);
-            learning.flush().unwrap();
+            learning.flush_with_timeout(PATIENT).unwrap();
             assert_eq!(learning.read(|s| s.records().count()), Some(1));
             assert_eq!(
                 learning.read(|s| s.preferences(&reading)),
@@ -602,11 +607,11 @@ fn navigation_and_digit_choices_learn_only_the_final_committed_choice() {
         } else {
             editor.key("", SpecialKey::Down);
             editor.key("", SpecialKey::Down);
-            learning.flush().unwrap();
+            learning.flush_with_timeout(PATIENT).unwrap();
             assert_eq!(learning.read(|s| s.records().count()), Some(0));
             editor.key("", SpecialKey::Enter);
         }
-        learning.flush().unwrap();
+        learning.flush_with_timeout(PATIENT).unwrap();
         assert_eq!(learning.read(|s| s.records().count()), Some(1));
         assert_eq!(
             learning.read(|s| s.records().next().unwrap().correction.accepted.clone()),
@@ -667,7 +672,7 @@ fn navigation_learns_only_the_committed_ordinary_candidate() {
         }
         editor.key("", SpecialKey::Enter);
         assert_eq!(editor.last.commit.as_ref().unwrap().value, shown);
-        learning.flush().unwrap();
+        learning.flush_with_timeout(PATIENT).unwrap();
         if let Some(row) = expected {
             assert_eq!(shown, offered[row]);
             assert_eq!(
@@ -729,7 +734,7 @@ fn cancellation_failed_ack_and_disabling_before_ack_do_not_learn() {
                 _ => unreachable!(),
             }
         }
-        learning.flush().unwrap();
+        learning.flush_with_timeout(PATIENT).unwrap();
         assert_eq!(learning.read(|s| s.records().count()), Some(0));
     }
 }
@@ -747,7 +752,7 @@ fn private_unknown_excluded_and_disabled_contexts_neither_use_nor_update_prefere
     training.convert();
     let chosen = training.choose_third();
     training.acknowledge(true);
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     drop(training);
     for (privacy, app, enabled) in [
         (Privacy::Private, "com.example.Editor", true),
@@ -771,7 +776,7 @@ fn private_unknown_excluded_and_disabled_contexts_neither_use_nor_update_prefere
         );
         editor.choose_third();
         editor.acknowledge(true);
-        learning.flush().unwrap();
+        learning.flush_with_timeout(PATIENT).unwrap();
         assert_eq!(
             learning.read(|s| s
                 .records()
@@ -806,7 +811,7 @@ fn another_composition_keeps_its_order_while_learning_is_published() {
     training.convert();
     training.choose_third();
     training.acknowledge(true);
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     current.key("", SpecialKey::Down);
     assert_eq!(current.last.candidates.as_ref().unwrap().selected, 1);
     assert_eq!(
@@ -847,10 +852,10 @@ fn a_multisegment_commit_records_only_the_explicitly_selected_term() {
     assert_eq!(editor.response(click), selected);
     editor.acknowledge(true);
     editor.enter();
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(0));
     editor.acknowledge(true);
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(1));
     assert_eq!(
         learning.read(|s| s.records().next().unwrap().correction.accepted.clone()),
@@ -983,7 +988,7 @@ fn check_navigation_learning(key: CommitKey) {
                 .is_some_and(|c| !c.synthetic && c.value == chosen)
         );
         assert!(editor.response(retry.clone()) == reply);
-        learning.flush().unwrap();
+        learning.flush_with_timeout(PATIENT).unwrap();
         assert_eq!(learning.read(|s| s.records().count()), Some(0));
         match outcome {
             Outcome::Reject => {
@@ -1019,7 +1024,7 @@ fn check_navigation_learning(key: CommitKey) {
             }
         }
         let applied = outcome == Outcome::Apply;
-        learning.flush().unwrap();
+        learning.flush_with_timeout(PATIENT).unwrap();
         assert_eq!(
             learning.read(|s| s.records().map(|r| r.selection_count).sum::<u32>()),
             Some(u32::from(applied))
@@ -1177,7 +1182,7 @@ fn live_preview_shares_the_explicit_preference_and_preserves_romaji() {
     editor.convert();
     let chosen = editor.choose_third();
     editor.acknowledge(true);
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     drop(editor);
     let mut editor = Editor::with_version(learning, LIVE_VERSION);
     editor.engine.configure(live_settings());
@@ -1241,7 +1246,7 @@ fn live_commit_keys_preserve_the_spelling_and_use_the_applied_punctuation() {
             assert_eq!(editor.last.commit.as_ref().unwrap().value, suffix);
         }
     }
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(0));
 
     for (keypad, expected) in [(false, "にほんご。"), (true, "にほんご．")] {
@@ -1295,7 +1300,7 @@ fn live_preview_edits_the_same_reading_and_submits_on_enter() {
     let displayed = surface(marked);
     editor.key("", SpecialKey::Enter);
     assert_eq!(editor.last.commit.as_ref().unwrap().value, displayed);
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(0));
 }
 
@@ -1396,7 +1401,7 @@ fn composing_suggestions_navigate_without_replacing_the_reading_or_stealing_conv
         .expect("ordinary conversion");
     assert!(!converted.suggestion);
     assert_eq!(converted.items[0].number, 1);
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(0));
 }
 
@@ -1447,7 +1452,7 @@ fn composing_suggestions_commit_by_keyboard_or_click_and_learn_only_after_ack() 
         let reply = editor.response(submit.clone());
         assert_eq!(reply.commit.as_ref().unwrap().value, choice.value);
         assert_eq!(editor.response(submit), reply);
-        learning.flush().unwrap();
+        learning.flush_with_timeout(PATIENT).unwrap();
         assert_eq!(learning.read(|s| s.records().count()), Some(0));
         let ack = Request {
             body: Some(request::Body::Ack(Ack {
@@ -1465,7 +1470,7 @@ fn composing_suggestions_commit_by_keyboard_or_click_and_learn_only_after_ack() 
                 Err(failure::Code::Unavailable)
             );
         }
-        learning.flush().unwrap();
+        learning.flush_with_timeout(PATIENT).unwrap();
         assert_eq!(
             learning.read(|s| s.records().map(|r| r.selection_count).sum::<u32>()),
             Some(u32::from(applied))
@@ -1499,6 +1504,22 @@ fn composing_suggestions_respect_versions_privacy_source_changes_and_separate_si
         ..Default::default()
     };
     editor.engine.configure(config.clone());
+    // A change of anything else leaves the displayed suggestions alone.
+    editor.type_reading();
+    let suggested = editor.suggestion().items[0].value.clone();
+    let config = kanade_engine::config::Config {
+        punctuation_method: kanade_session::PunctuationMethod::CommaPeriod,
+        ..config
+    };
+    assert_eq!(
+        editor.engine.configure(config.clone()),
+        kanade_engine::InputChange::Applied
+    );
+    editor.key("", SpecialKey::Tab);
+    assert_eq!(editor.suggestion().highlighted_row(), Some(0));
+    editor.key("", SpecialKey::Enter);
+    assert_eq!(editor.last.commit.as_ref().unwrap().value, suggested);
+    // Those of a source that was switched off can no longer be chosen.
     editor.type_reading();
     assert_eq!(editor.suggestion().items.len(), 1);
     let handle = editor.suggestion().items[0].handle.unwrap();
@@ -1508,7 +1529,7 @@ fn composing_suggestions_respect_versions_privacy_source_changes_and_separate_si
             use_dictionary_suggest: false,
             ..config
         }),
-        kanade_engine::InputChange::Deferred
+        kanade_engine::InputChange::Applied
     );
     let stale = editor.selection_request(handle, true);
     assert_eq!(
@@ -1516,10 +1537,6 @@ fn composing_suggestions_respect_versions_privacy_source_changes_and_separate_si
         Err(failure::Code::Stale)
     );
     editor.key("", SpecialKey::Enter);
-    assert_eq!(
-        editor.engine.settle_input(),
-        kanade_engine::InputChange::Applied
-    );
     editor.type_reading();
     assert!(editor.last.candidates.is_none());
     editor.key("", SpecialKey::Space);
@@ -1566,7 +1583,7 @@ fn password_and_excluded_contexts_invalidate_a_visible_suggestion_handle() {
             editor.engine.handle(editor.id, stale),
             Err(failure::Code::Stale)
         );
-        learning.flush().unwrap();
+        learning.flush_with_timeout(PATIENT).unwrap();
         assert_eq!(learning.read(|s| s.records().count()), Some(0));
     }
 }
@@ -1650,7 +1667,7 @@ fn keypad_digits_during_suggestions_and_conversion_keep_their_physical_meaning()
             }
         }
     }
-    learning.flush().unwrap();
+    learning.flush_with_timeout(PATIENT).unwrap();
     assert_eq!(learning.read(|s| s.records().count()), Some(0));
 
     // The same two physical keys take different paths on a numbered conversion page.

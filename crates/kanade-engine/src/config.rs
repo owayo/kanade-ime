@@ -295,7 +295,14 @@ impl Config {
         std::fs::rename(temp, path)?;
         Ok(())
     }
+    /// The saved settings. A first start has no file, and the defaults.
     pub fn load(path: &Path) -> io::Result<Self> {
+        Self::read(path).map(Option::unwrap_or_default)
+    }
+    /// The saved settings, or `None` where there is no file. `InvalidData`
+    /// says that the file was read and that its contents cannot be used; any
+    /// other error says nothing about them.
+    pub fn read(path: &Path) -> io::Result<Option<Self>> {
         match std::fs::read_to_string(path) {
             Ok(data) => {
                 let mut table: toml::Table =
@@ -313,10 +320,10 @@ impl Config {
                     }
                 }
                 let config: Self = table.try_into().map_err(|_| io::ErrorKind::InvalidData)?;
-                config.validate()?;
-                Ok(config)
+                config.validate().map_err(|_| io::ErrorKind::InvalidData)?;
+                Ok(Some(config))
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -331,6 +338,19 @@ pub fn endpoint() -> io::Result<String> {
         Err(std::env::VarError::NotPresent) => kanade_ipc::windows::endpoint(),
         Err(std::env::VarError::NotUnicode(_)) => Err(io::ErrorKind::InvalidInput.into()),
     }
+}
+/// Where the engine and its supervisor record what happens to them, in a data
+/// directory.
+pub fn log_directory(data: &Path) -> PathBuf {
+    data.join("logs")
+}
+/// Whether the engine could make a file in this data directory, or in the
+/// folder that would hold it where there is none yet. The file this is tried
+/// with is gone once it is closed, so nothing is left of it.
+pub fn check_writable(data: &Path) -> io::Result<()> {
+    let data = std::path::absolute(data)?;
+    let folder = data.ancestors().find(|folder| folder.exists());
+    tempfile::tempfile_in(folder.ok_or(io::ErrorKind::NotFound)?).map(drop)
 }
 pub fn data_directory() -> io::Result<PathBuf> {
     if let Some(path) = std::env::var_os("KANADE_DATA_DIR") {
@@ -715,6 +735,20 @@ mod tests {
         assert!(saved.use_history_suggest);
         assert!(!saved.use_dictionary_suggest);
         assert_eq!(saved.suggestions_size, 8);
+    }
+    #[test]
+    fn a_folder_is_checked_for_writing_without_leaving_anything_in_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        // There is none before the first start, and none is made.
+        check_writable(&data).unwrap();
+        check_writable(&data.join("deeper")).unwrap();
+        assert!(!data.exists());
+        // A file has the name of the folder.
+        std::fs::write(&data, "").unwrap();
+        assert!(check_writable(&data).is_err());
+        let left = std::fs::read_dir(temp.path()).unwrap().count();
+        assert_eq!(left, 1);
     }
     #[test]
     fn app_scope_is_bound_to_its_snapshot_and_preserves_other_settings() {

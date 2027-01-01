@@ -1,25 +1,27 @@
-use crate::{Engine, InputChange, Origin, config, rust_backend::RustBackend};
+use crate::{Engine, InputChange, Origin, config, progress::Progress, rust_backend::RustBackend};
 mod admin;
 mod dictionary;
+mod projects;
+mod reports;
 #[cfg(unix)]
-use kanade_ipc::unix::{secure_directory, verify_peer};
+use kanade_ipc::unix::{Listener, Refusal, secure_directory, verify_peer};
 #[cfg(windows)]
-use kanade_ipc::windows::{Pipe as NativeStream, PipeDisconnect as Disconnect};
+use kanade_ipc::windows::{Listener, Pipe as NativeStream, PipeDisconnect as Disconnect, Refusal};
 use kanade_ipc::{
     self as ipc,
-    diagnostics::{Detail, Event, Thread, record, record_with},
+    diagnostics::{
+        Detail, Event, Reason, RequestKind, StoredFile, Thread, Turn, record, record_with,
+    },
     *,
 };
 pub use kanade_learn::block_reading_key;
+use kanade_learn::{Store, service::LearningService};
 use kanade_session::ConversionEngine;
+use projects::Projects;
 #[cfg(unix)]
 use std::fs;
-use std::fs::File;
 #[cfg(unix)]
-use std::os::unix::{
-    fs::{FileTypeExt, OpenOptionsExt, PermissionsExt},
-    net::{UnixListener, UnixStream as NativeStream},
-};
+use std::os::unix::{fs::FileTypeExt, net::UnixStream as NativeStream};
 use std::{
     collections::VecDeque,
     io,
@@ -48,23 +50,65 @@ impl std::error::Error for AlreadyRunning {}
 /// only with the `fault-injection` feature, which no shipped build enables.
 #[cfg(feature = "fault-injection")]
 pub mod fault {
+    use kanade_ipc::{Request, request::Body};
+    use std::time::Duration;
+
     /// A key with this text panics on the thread that handles every request.
     pub const PANIC_KEY: &str = "\u{1}panic";
     /// Stands for text a real panic could quote. It must never be recorded.
     pub const PANIC_MESSAGE: &str = "injected fault quoting ひみつのよみ";
-    pub(super) fn check(request: &kanade_ipc::Request) {
-        if let Some(kanade_ipc::request::Body::Key(key)) = &request.body
-            && key.key.as_ref().is_some_and(|key| key.text == PANIC_KEY)
+    /// Makes the start of the engine take this many milliseconds longer.
+    pub const SLOW_START: &str = "KANADE_FAULT_SLOW_START";
+    /// The milliseconds from one look at the engine's thread to the next, and
+    /// from one heartbeat to the next. The limits counted in looks become
+    /// shorter with it. The supervisor keeps its own interval.
+    pub const WATCH_INTERVAL: &str = "KANADE_FAULT_WATCH_INTERVAL";
+    const SLOW_KEY: &str = "\u{1}slow:";
+
+    /// The text of a key that is `text`, and keeps the thread that handles
+    /// every request for `delay` before it is handled.
+    pub fn slow_key(text: &str, delay: Duration) -> String {
+        format!("{SLOW_KEY}{}:{text}", delay.as_millis())
+    }
+    pub(super) fn meet(mut request: Request) -> Request {
+        if let Some(Body::Key(key)) = &mut request.body
+            && let Some(key) = &mut key.key
         {
-            panic!("{PANIC_MESSAGE}");
+            if key.text == PANIC_KEY {
+                panic!("{PANIC_MESSAGE}");
+            }
+            let slow = key.text.strip_prefix(SLOW_KEY);
+            if let Some((delay, text)) = slow.and_then(|slow| slow.split_once(':')) {
+                std::thread::sleep(milliseconds(delay).expect("a delay in milliseconds"));
+                key.text = text.to_owned();
+            }
         }
+        request
+    }
+    pub(super) fn hold_start() {
+        if let Some(delay) = planned(SLOW_START) {
+            std::thread::sleep(delay);
+        }
+    }
+    pub(crate) fn watch_interval() -> Option<Duration> {
+        planned(WATCH_INTERVAL)
+    }
+    fn planned(name: &str) -> Option<Duration> {
+        milliseconds(&std::env::var(name).ok()?)
+    }
+    fn milliseconds(text: &str) -> Option<Duration> {
+        text.parse().ok().map(Duration::from_millis)
     }
 }
 
 enum Work {
     Date(Option<crate::dates::Calendar>),
     Dictionary(Box<dictionary::Command>),
+    /// Registered words that could not be read when the engine started.
+    Words(Box<dictionary::Late>),
     Projects(Arc<kanade_indexer::Catalog>, SyncSender<()>),
+    /// A learning store that could not be read when the engine started.
+    Learning(LearningService),
     /// Saved settings, answered with how far the input settings among them
     /// have reached the worker.
     Configure(
@@ -88,14 +132,38 @@ enum Work {
     ),
     Close(u64),
     /// The listener gave up; nobody can connect to this process any more.
-    #[cfg_attr(not(windows), allow(dead_code))]
     ListenerLost,
+}
+/// The name by which a turn is recorded if it does not end.
+fn turn_of(work: &Result<Work, mpsc::RecvTimeoutError>) -> Turn {
+    use request::Body;
+    match work {
+        Ok(Work::Open(..)) => Turn::Open,
+        Ok(Work::Close(_)) => Turn::Close,
+        Ok(Work::Request(_, request, ..)) => match &request.body {
+            Some(Body::Key(_)) => Turn::Key,
+            Some(Body::Select(_)) => Turn::Select,
+            Some(Body::Poll(_)) => Turn::Poll,
+            Some(Body::Restore(_)) => Turn::Restore,
+            Some(Body::Ack(_)) => Turn::Ack,
+            _ => Turn::Other,
+        },
+        _ => Turn::Other,
+    }
 }
 /// Records why the process is about to exit. The error itself may name a
 /// path, so only the stage reaches the log.
 fn fatal<T, E: Into<anyhow::Error>>(event: Event, result: Result<T, E>) -> anyhow::Result<T> {
     result.map_err(|error| {
         record(event);
+        error.into()
+    })
+}
+/// The same for a file or a folder that cannot be used. The record also has
+/// the kind of the error.
+fn unusable<T>(event: Event, result: io::Result<T>) -> anyhow::Result<T> {
+    result.map_err(|error| {
+        record_with(event, Detail::Reason(Reason::of(&error)));
         error.into()
     })
 }
@@ -116,35 +184,110 @@ fn bundled_dictionary() -> Option<PathBuf> {
     let resources = exe.parent()?;
     Some(resources.join("dict/ipadic.hsd"))
 }
-fn load_settings(data: &Path) -> Option<config::Config> {
-    config::Config::load(&settings_file(data))
-        .inspect_err(|_| record(Event::SettingsUnreadable))
-        .ok()
+/// A file of the data directory that could not be read, and why. It is left
+/// as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Unread {
+    file: StoredFile,
+    reason: Reason,
+}
+impl Unread {
+    fn of(file: StoredFile, error: &io::Error) -> Self {
+        Self {
+            file,
+            reason: Reason::of(error),
+        }
+    }
+    /// The file could not be looked into, which can end by itself: another
+    /// program lets it go, or the user is given access to it. Contents that
+    /// were read and cannot be used stay so until somebody repairs them.
+    fn may_pass(self) -> bool {
+        self.reason != Reason::InvalidContents
+    }
+    fn record(self) {
+        let event = match self.file {
+            StoredFile::Settings => Event::SettingsUnreadable,
+            StoredFile::Learning | StoredFile::LearningJournal => Event::LearningStoreUnreadable,
+            StoredFile::UserDictionary => Event::UserDictionaryUnreadable,
+        };
+        let Self { file, reason } = self;
+        record_with(event, Detail::Unread { file, reason });
+    }
+}
+/// How long a start waits altogether for files that other programs hold open.
+const BUSY_FILES: Duration = Duration::from_secs(3);
+/// Reads a file again while another program has it open, until `until`. A
+/// program that holds it for a moment, as a scan or a backup does, says
+/// nothing about its contents. `read` is told why the attempt before it
+/// failed: that file was there. If it is gone by now, somebody is replacing
+/// it, and it is waited for as well. Any other failure is returned at once.
+fn once_free<T>(
+    until: Instant,
+    mut read: impl FnMut(Option<Unread>) -> Result<T, Unread>,
+) -> Result<T, Unread> {
+    let mut pause = Duration::from_millis(50);
+    let mut before = None;
+    loop {
+        let result = read(before);
+        let passing = matches!(&result, Err(unread) if unread.reason == Reason::InUse
+            || (before.is_some() && unread.reason == Reason::NotFound));
+        let left = until.saturating_duration_since(Instant::now());
+        if !passing || left.is_zero() {
+            return result;
+        }
+        before = result.err();
+        std::thread::sleep(pause.min(left));
+        pause *= 2;
+    }
+}
+/// The saved settings. A first start has none, and the defaults. That a file
+/// which could not be opened `before` is gone does not make this a first
+/// start: whoever replaces it may not have finished, and the defaults would
+/// switch on what it may say is off. Whoever removes contents that cannot be
+/// used asks for the defaults.
+fn read_settings(file: &Path, before: Option<Unread>) -> Result<config::Config, Unread> {
+    let unread = |error| Unread::of(StoredFile::Settings, &error);
+    match config::Config::read(file).map_err(unread)? {
+        None if before.is_some_and(Unread::may_pass) => Err(unread(io::ErrorKind::NotFound.into())),
+        settings => Ok(settings.unwrap_or_default()),
+    }
+}
+/// The learning store of that file, by the same rule: a new store would be
+/// written over the one that is on its way back.
+fn read_learning(file: &Path, before: Option<Unread>) -> Result<Store, Unread> {
+    match before {
+        None => Store::open(file).map(Option::unwrap_or_default),
+        Some(unread) => Store::open_again(file, unread.file),
+    }
+    .map_err(|failure| Unread::of(failure.file, &failure.error))
+}
+/// An unreadable file is left untouched and keeps optional features off.
+fn load_settings(data: &Path, until: Instant) -> Result<config::Config, Unread> {
+    let file = settings_file(data);
+    once_free(until, |before| read_settings(&file, before)).inspect_err(|unread| unread.record())
 }
 /// An unreadable store disables correction learning without stopping conversion.
-fn open_learning(data: &Path) -> anyhow::Result<Option<kanade_learn::service::LearningService>> {
-    let path = learning_file(data);
-    let learning = match kanade_learn::Store::load(&path) {
+fn open_learning(data: &Path, until: Instant) -> anyhow::Result<Result<LearningService, Unread>> {
+    let file = learning_file(data);
+    let store = once_free(until, |before| read_learning(&file, before));
+    Ok(match store {
         // A store that was read is not reported as unreadable when only its
         // thread cannot start.
-        Ok(store) => Some(fatal(
-            Event::FatalThread,
-            kanade_learn::service::LearningService::with_dictionary_fallback(
-                store,
-                path,
-                data.join("dict/ipadic.hsd"),
-                bundled_dictionary(),
-            ),
-        )?),
-        Err(_) => {
-            record(Event::LearningStoreUnreadable);
-            None
+        Ok(store) => Ok(fatal(Event::FatalThread, start_learning(data, store))?),
+        Err(unread) => {
+            unread.record();
+            Err(unread)
         }
-    };
-    Ok(learning)
+    })
 }
-fn load_projects(data: &Path) -> Arc<kanade_indexer::Catalog> {
-    Arc::new(kanade_indexer::Catalog::load(&data.join("kanade/projects")).unwrap_or_default())
+/// Learns into a store that was read from this data directory.
+fn start_learning(data: &Path, store: Store) -> io::Result<LearningService> {
+    LearningService::with_dictionary_fallback(
+        store,
+        learning_file(data),
+        data.join("dict/ipadic.hsd"),
+        bundled_dictionary(),
+    )
 }
 /// Only failure to spawn should run the loader on this thread. A panic
 /// in a loader that did start must propagate as it would on the caller.
@@ -159,25 +302,35 @@ fn finish_load<T>(
         Err(_) => load(),
     }
 }
-/// The worker needs settings at start. All other data need only be ready
-/// when the engine accepts its first connection.
-fn start_with_data<B, L: Send, P: Send + Default>(
+/// Starts the backend while the learning store is read. The store takes part
+/// from the first key, so the start waits for it.
+fn start_with_data<B, L: Send>(
     learning: impl Fn() -> L + Sync,
-    projects: Option<impl Fn() -> P + Sync>,
     start: impl FnOnce() -> B,
-) -> (B, L, P) {
+) -> (B, L) {
     std::thread::scope(|scope| {
         let learner = std::thread::Builder::new().spawn_scoped(scope, &learning);
-        let index = projects
-            .as_ref()
-            .map(|load| (std::thread::Builder::new().spawn_scoped(scope, load), load));
         let backend = start();
-        let learning = finish_load(learner, &learning);
-        let projects = index
-            .map(|(task, load)| finish_load(task, load))
-            .unwrap_or_default();
-        (backend, learning, projects)
+        (backend, finish_load(learner, &learning))
     })
+}
+/// Everything the engine needs before it accepts its first connection, and
+/// the project dictionaries on their way to it. A look at an approved folder
+/// can take as long as its volume does, which would keep every application
+/// from connecting. So the dictionaries come through the queue: ahead of the
+/// first connection if they were read while the backend started, as they
+/// usually are, and behind it otherwise.
+fn prepare<B>(
+    data: &Path,
+    settings: &config::Config,
+    until: Instant,
+    tx: &SyncSender<Work>,
+    start: impl FnOnce() -> B,
+) -> (B, anyhow::Result<Result<LearningService, Unread>>, Projects) {
+    let projects = Projects::new(data, settings.project_dictionary);
+    projects.request(tx);
+    let (backend, learning) = start_with_data(|| open_learning(data, until), start);
+    (backend, learning, projects)
 }
 /// Keep the usual interval even when there was no input to flush. Otherwise
 /// the first composition after a long idle period would immediately reach
@@ -252,22 +405,6 @@ fn recover(
         .retire(engine.next_epoch);
     engine.recover_worker();
     *last_sync = Instant::now();
-    Ok(())
-}
-/// Hands the worker input settings that were saved while a composition was
-/// displayed or a document edit awaited its acknowledgement, once neither is
-/// left. This runs after the reply to the request that ended them was sent,
-/// never within a key. A worker that did not take them may type either way,
-/// so it is replaced before it is given input.
-fn settle(
-    engine: &mut Engine<RustBackend>,
-    connections: &Mutex<Connections>,
-    until: Instant,
-    last_sync: &mut Instant,
-) -> anyhow::Result<()> {
-    if !engine.worker_healthy() || engine.settle_input_by(until) == InputChange::Failed {
-        recover(engine, connections, last_sync)?;
-    }
     Ok(())
 }
 /// One admitted connection. A panic while serving it also returns the slot.
@@ -432,13 +569,19 @@ fn contain(
     }
 }
 
-pub fn serve(path: &Path, data: &Path) -> anyhow::Result<()> {
-    serve_backend(path, data, RustBackend::open_default)
+/// `progress` shows what this thread, which becomes the engine's, is on.
+pub fn serve(path: &Path, data: &Path, progress: Arc<Progress>) -> anyhow::Result<()> {
+    serve_backend(path, data, progress, || {
+        #[cfg(feature = "fault-injection")]
+        fault::hold_start();
+        RustBackend::open_default()
+    })
 }
 
 fn serve_backend(
     path: &Path,
     data: &Path,
+    progress: Arc<Progress>,
     start: impl FnOnce() -> io::Result<RustBackend>,
 ) -> anyhow::Result<()> {
     #[cfg(unix)]
@@ -446,22 +589,16 @@ fn serve_backend(
         let parent = path
             .parent()
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        fatal(Event::FatalSocketDirectory, secure_directory(parent))?;
-        let lock = fatal(
+        unusable(Event::FatalSocketDirectory, secure_directory(parent))?;
+        let lock = unusable(
             Event::FatalSocketDirectory,
-            File::options()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .mode(0o600)
-                .open(parent.join("engine.lock")),
+            ipc::lock_file::open(&parent.join("engine.lock")),
         )?;
         fatal(
             Event::FatalAlreadyRunning,
             lock.try_lock().map_err(|_| AlreadyRunning),
         )?;
-        fatal(
+        unusable(
             Event::FatalSocketDirectory,
             match fs::symlink_metadata(path) {
                 Ok(meta) if meta.file_type().is_socket() => fs::remove_file(path),
@@ -476,16 +613,10 @@ fn serve_backend(
     // The pipe name cannot tell: an isolated instance has its own.
     #[cfg(windows)]
     let _lock = {
-        let lock = fatal(
+        let lock = unusable(
             Event::FatalConfiguration,
-            std::fs::create_dir_all(data).and_then(|()| {
-                File::options()
-                    .create(true)
-                    .truncate(false)
-                    .read(true)
-                    .write(true)
-                    .open(data.join("engine.lock"))
-            }),
+            std::fs::create_dir_all(data)
+                .and_then(|()| ipc::lock_file::open(&data.join("engine.lock"))),
         )?;
         fatal(
             Event::FatalAlreadyRunning,
@@ -493,22 +624,25 @@ fn serve_backend(
         )?;
         lock
     };
-    let settings = load_settings(data);
-    let in_force = settings.clone().unwrap_or_else(config::Config::unreadable);
+    // Input starts with the settings and the learning store. Both together may
+    // hold it up no longer than one of them, so they share the time for it.
+    let until = Instant::now() + BUSY_FILES;
+    let settings = load_settings(data, until);
+    let in_force = settings
+        .clone()
+        .unwrap_or_else(|_| config::Config::unreadable());
     let project_changes = kanade_indexer::watch::catalog_changes(&data.join("kanade/projects"));
-    let (backend, learning, projects) = start_with_data(
-        || open_learning(data),
-        in_force
-            .project_dictionary
-            .then_some(|| load_projects(data)),
-        start,
-    );
+    let (tx, rx) = mpsc::sync_channel::<Work>(64);
+    let (backend, learning, projects) = prepare(data, &in_force, until, &tx, start);
+    // A slow disk can have taken most of the time that a start is given. What
+    // is left of it has its own.
+    progress.begin(Turn::Start);
     let learning = learning?;
     let mut backend = backend.inspect_err(|_| record(Event::RustDictionaryRejected))?;
     backend.set_input(in_force.input())?;
-    // Keep existing profiles in place. A damaged personal dictionary must not disable input.
-    backend.personal = kanade_session::dictionary::PersonalDictionary::open(&data.join("mozc"))
-        .unwrap_or_default();
+    // Keep existing profiles in place. Registered words that cannot be read
+    // must neither disable input nor hold it up.
+    let words = dictionary::read(data).map(|words| backend.personal = words);
     record(Event::RustCoreStarted);
     // Model records are read and the worker is started on background threads.
     let llm = kanade_llm::Manager::open(
@@ -516,15 +650,21 @@ fn serve_backend(
         kanade_llm::default_worker(),
         in_force.llm,
     );
-    let administration = admin::Administration::new(
+    let mut administration = admin::Administration::new(
         data.to_owned(),
-        settings,
-        learning.clone(),
+        settings.clone().ok(),
+        learning.as_ref().ok().cloned(),
         projects.clone(),
         llm.clone(),
     );
+    administration.note_unread(
+        settings.err(),
+        learning.as_ref().err().copied(),
+        words.err(),
+    );
     let administration = Arc::new(administration);
-    let mut engine = Engine::new(backend, learning);
+    let mut engine = Engine::new(backend, learning.ok());
+    engine.progress = progress;
     #[cfg(windows)]
     {
         engine.space_event =
@@ -533,14 +673,8 @@ fn serve_backend(
     engine.set_reranker(Some(Box::new(llm.service())));
     engine.set_calendar(crate::dates::Calendar::local());
     engine.configure(in_force.follow_links());
-    engine.set_projects(projects);
     #[cfg(unix)]
-    let listener = fatal(Event::FatalListener, UnixListener::bind(path))?;
-    #[cfg(unix)]
-    fatal(
-        Event::FatalListener,
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)),
-    )?;
+    let mut listener = fatal(Event::FatalListener, Listener::bind(path))?;
     // The pipe admits packaged applications, and a frontend connects only
     // after it has checked which program serves the pipe. Without this a
     // text service inside such an application could open the pipe and
@@ -553,7 +687,7 @@ fn serve_backend(
     let mut listener = match path
         .to_str()
         .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))
-        .and_then(kanade_ipc::windows::Listener::bind_to)
+        .and_then(Listener::bind_to)
     {
         Ok(listener) => listener,
         // ERROR_ACCESS_DENIED: the name already has its first instance, which
@@ -563,7 +697,6 @@ fn serve_backend(
         }
         Err(error) => return fatal(Event::FatalListener, Err(error)),
     };
-    let (tx, rx) = mpsc::sync_channel::<Work>(64);
     {
         let administration = administration.clone();
         let tx = tx.clone();
@@ -593,32 +726,14 @@ fn serve_backend(
     }
     match project_changes {
         Ok(changes) => {
-            let administration = administration.clone();
             let tx = tx.clone();
             std::thread::Builder::new()
                 .name("kanade-project-reload".into())
                 .spawn(move || {
-                    let mut retry: Option<Duration> = None;
-                    while let Ok(changed) = changes.wait(retry.unwrap_or(Duration::from_secs(3600)))
-                    {
-                        if !changed && retry.is_none() {
-                            continue;
-                        }
-                        match administration.reload_projects(&tx) {
-                            Ok(false) => retry = None,
-                            outcome => {
-                                #[allow(
-                                    clippy::print_stderr,
-                                    reason = "fixed message without project data"
-                                )]
-                                if outcome.is_err() {
-                                    eprintln!("project reload failed; vocabulary disabled");
-                                }
-                                retry = Some(
-                                    (retry.unwrap_or(Duration::from_millis(2500)) * 2)
-                                        .min(Duration::from_secs(300)),
-                                );
-                            }
+                    // What a load leaves out is looked for again by itself.
+                    while let Ok(changed) = changes.wait(Duration::from_secs(3600)) {
+                        if changed {
+                            projects.request(&tx);
                         }
                     }
                 })
@@ -627,62 +742,86 @@ fn serve_backend(
         #[allow(clippy::print_stderr, reason = "fixed message without project data")]
         Err(_) => eprintln!("project notifications unavailable; explicit reload required"),
     }
+    let (quiet, rest) = mpsc::sync_channel(1);
+    if administration.may_read_again() {
+        let administration = administration.clone();
+        let tx = tx.clone();
+        // Reading the files is not for the thread that takes the keys, nor
+        // for a moment in which somebody types.
+        let _ = std::thread::Builder::new()
+            .name("kanade-read-again".into())
+            .spawn(move || {
+                administration.read_words_soon(&tx);
+                while rest.recv().is_ok() && administration.read_again(&tx) {}
+            });
+    }
     let connections = Arc::new(Mutex::new(Connections::default()));
     let editing = connections.clone();
+    // The start is over. However long it took, the first peer is no later than
+    // any other, and it can be there as soon as the next thread runs.
+    engine.progress.rest();
+    let progress = engine.progress.clone();
     std::thread::Builder::new()
         .name(Thread::LISTENER.into())
         .spawn(move || {
             let engine = tx.clone();
             let mut pool = ConnectionThreads::new(move |stream| {
-                let _ = serve_connection(stream, &engine, &administration, &connections);
+                let _ = serve_connection(stream, &engine, &administration, &connections, &progress);
             });
             let mut admit = |stream| {
                 if let Err(event) = pool.admit(stream) {
                     record(event);
                 }
             };
-            #[cfg(unix)]
-            for stream in listener.incoming().flatten() {
-                admit(stream);
-            }
             // One peer that cannot be accepted says nothing about the next.
-            // Only a listener that stays unable to offer a pipe instance ends
-            // the engine, so that a new process can take the endpoint: a
-            // process nobody can connect to is worse than none.
-            #[cfg(windows)]
-            {
-                use kanade_ipc::windows::Refusal;
-                const ATTEMPTS: u32 = 10;
-                let mut failures = 0;
-                loop {
-                    match listener.accept() {
-                        Ok(stream) => {
-                            failures = 0;
-                            admit(stream);
+            // Only a listener that stays unable to take one, or whose socket
+            // nobody can find any more, ends the engine, so that a new process
+            // can take the endpoint: a process nobody can connect to is worse
+            // than none. This is the listener's to notice. The thread that owns
+            // the engine can be busy for long, and may never be idle.
+            const ATTEMPTS: u32 = 10;
+            let mut failures = 0;
+            loop {
+                match listener.accept() {
+                    Ok(stream) => {
+                        failures = 0;
+                        admit(stream);
+                    }
+                    Err(Refusal::Peer(_)) => {
+                        failures = 0;
+                        record(Event::ConnectionRejected);
+                    }
+                    Err(Refusal::Listener(_)) => {
+                        record(Event::ListenerFailed);
+                        failures += 1;
+                        if failures == ATTEMPTS {
+                            break;
                         }
-                        Err(Refusal::Peer(_)) => {
-                            failures = 0;
-                            record(Event::ConnectionRejected);
-                        }
-                        Err(Refusal::Listener(_)) => {
-                            record(Event::ListenerFailed);
-                            failures += 1;
-                            if failures == ATTEMPTS {
-                                let _ = tx.send(Work::ListenerLost);
-                                return;
-                            }
-                            std::thread::sleep(Duration::from_millis(100) * failures);
-                        }
+                        std::thread::sleep(Duration::from_millis(100) * failures);
+                    }
+                    #[cfg(unix)]
+                    Err(Refusal::Lost(reason)) => {
+                        record_with(Event::SocketLost, Detail::Reason(reason));
+                        break;
                     }
                 }
             }
+            let _ = tx.send(Work::ListenerLost);
         })
         .inspect_err(|_| record(Event::FatalThread))?;
     record(Event::EngineStarted);
     let mut last_sync = Instant::now();
     let mut storm = Storm::default();
     loop {
+        // Only here does the thread rest. What ends this function, and what is
+        // done after it, still belongs to the last turn: a process that does
+        // not get to its end is as useless as one that is stuck before.
+        engine.progress.rest();
         let work = rx.recv_timeout(Duration::from_secs(5));
+        engine.progress.begin(turn_of(&work));
+        if matches!(work, Err(mpsc::RecvTimeoutError::Timeout)) {
+            let _ = quiet.try_send(());
+        }
         match contain(
             || turn(&mut engine, work, &mut last_sync, &editing),
             &mut storm,
@@ -715,10 +854,12 @@ fn turn(
     match work {
         Ok(Work::Date(date)) => engine.set_calendar(date),
         Ok(Work::Dictionary(command)) => command.execute(engine),
+        Ok(Work::Words(words)) => words.execute(engine),
         Ok(Work::Projects(projects, ack)) => {
             engine.set_projects(projects);
             let _ = ack.send(());
         }
+        Ok(Work::Learning(learning)) => engine.set_learning(learning),
         Ok(Work::Configure(settings, projects, ack)) => {
             if let Some(projects) = projects {
                 engine.set_projects(projects);
@@ -742,6 +883,7 @@ fn turn(
                 return Ok(Flow::Continue);
             }
             let result = engine.open_from(&hello, origin);
+            engine.progress.answered();
             if let Err(mpsc::SendError(Ok(welcome))) = reply.send(result) {
                 // The handshake timed out while waiting for the engine.
                 // No connection took ownership of the session.
@@ -753,26 +895,32 @@ fn turn(
             }
         }
         Ok(Work::Request(id, request, deadline, reply)) => {
-            if Instant::now() > deadline {
+            // Only what somebody waits for can come too late. Nobody waits for
+            // an acknowledgement, and it tells what the document already shows.
+            // One for a session that is over finds none, as ever.
+            if !acknowledges(&request) && Instant::now() > deadline {
                 // Refused before any of it ran; the session is unchanged.
                 record(Event::RequestExpiredInQueue);
                 let _ = reply.send(Err(failure::Code::Unavailable));
                 return Ok(Flow::Continue);
             }
             #[cfg(feature = "fault-injection")]
-            fault::check(&request);
+            let request = fault::meet(request);
             let result = engine.handle(id, request);
+            engine.progress.answered();
             // Only a worker that stopped answering is replaced. Replacing
             // it ends every composition, so a failure confined to one
             // session must not do that to the others.
             let _ = reply.send(result);
-            // The request may have ended the last composition or
-            // acknowledged the last edit that saved settings waited for.
-            settle(engine, connections, until, last_sync)?;
+            if !engine.worker_healthy() {
+                recover(engine, connections, last_sync)?;
+            }
         }
         Ok(Work::Close(id)) => {
             engine.close_by(id, until);
-            settle(engine, connections, until, last_sync)?;
+            if !engine.worker_healthy() {
+                recover(engine, connections, last_sync)?;
+            }
         }
         Ok(Work::ListenerLost) => {
             let _ = engine.sync();
@@ -803,21 +951,48 @@ fn turn(
             return Ok(Flow::Stop);
         }
     }
-    // Applying input settings, immediately or after a composition, syncs
-    // the worker. A settings edit that leaves the input unchanged does not.
+    // Applying input settings syncs the worker. A settings edit that leaves
+    // the input unchanged does not.
     if engine.input != input {
         *last_sync = Instant::now();
     }
     Ok(Flow::Continue)
+}
+/// The only request whose peer expects no reply.
+fn acknowledges(request: &Request) -> bool {
+    matches!(request.body, Some(request::Body::Ack(_)))
+}
+/// Ends a connection whose handshake or request was refused, and says so
+/// unless the peer expects no reply. A frontend from before the refusal of a
+/// handshake takes every reply but a welcome for a failed one.
+fn refuse(
+    stream: &mut NativeStream,
+    request: RequestKind,
+    code: failure::Code,
+    one_way: bool,
+) -> io::Result<()> {
+    record_with(Event::RequestRejected, Detail::Rejected { request, code });
+    if !one_way {
+        #[cfg(windows)]
+        stream.begin(ipc::KEY_TIMEOUT);
+        ipc::send(
+            stream,
+            &Response {
+                body: Some(response::Body::Failure(Failure { code: code as i32 })),
+            },
+        )?;
+    }
+    Err(io::ErrorKind::InvalidData.into())
 }
 fn serve_connection(
     mut stream: NativeStream,
     tx: &SyncSender<Work>,
     admin: &Arc<admin::Administration>,
     connections: &Mutex<Connections>,
+    progress: &Progress,
 ) -> io::Result<()> {
     #[cfg(unix)]
-    verify_peer(&stream)?;
+    verify_peer(&stream).inspect_err(|_| record(Event::ConnectionRejected))?;
     #[cfg(unix)]
     stream.set_read_timeout(Some(ipc::FRAME_TIMEOUT))?;
     #[cfg(unix)]
@@ -825,12 +1000,27 @@ fn serve_connection(
     #[cfg(windows)]
     stream.begin(ipc::FRAME_TIMEOUT);
     let first: Request = ipc::receive(&mut stream)?;
+    let kind = first.diagnostic_kind();
     let hello = match first.body {
         Some(request::Body::RuntimeStatus(_)) => {
             return ipc::send(
                 &mut stream,
                 &Response {
                     body: Some(response::Body::RuntimeStatus(admin.runtime_status(tx))),
+                },
+            );
+        }
+        Some(request::Body::FrontendPanic(report)) => {
+            // The input method of macOS records its own panics and sends none.
+            #[cfg(unix)]
+            let sandboxed = true;
+            #[cfg(windows)]
+            let sandboxed = stream.peer_is_sandboxed();
+            admin.frontend_panics.record(&report, sandboxed);
+            return ipc::send(
+                &mut stream,
+                &Response {
+                    body: Some(response::Body::Ack(true)),
                 },
             );
         }
@@ -866,6 +1056,12 @@ fn serve_connection(
     };
     #[cfg(unix)]
     let origin = Origin::default();
+    // A frontend holds up its host until the welcome comes, and tries again
+    // with every key. While the engine's thread is on one long turn, only the
+    // handshake that came early in it waits.
+    if progress.overdue() {
+        return refuse(&mut stream, kind, failure::Code::Unavailable, false);
+    }
     // Transfer ownership directly to the waiting connection. A buffered
     // welcome could be dropped after recv_timeout without closing its session.
     let (reply, response) = mpsc::sync_channel(0);
@@ -876,12 +1072,19 @@ fn serve_connection(
         reply,
     ))
     .map_err(|_| io::ErrorKind::WouldBlock)?;
-    let welcome = response
+    match response
         .recv_timeout(ipc::REQUEST_TIMEOUT)
         .map_err(|_| io::ErrorKind::TimedOut)?
-        .map_err(|_| io::ErrorKind::InvalidData)?;
-    serve_session(stream, welcome, tx, admin, connections)
+    {
+        Ok(welcome) => serve_session(stream, welcome, tx, admin, connections, progress),
+        Err(code) => refuse(&mut stream, kind, code, false),
+    }
 }
+
+/// How long a connection waits for the engine to take up an acknowledgement
+/// before it reads on. Its peer does not wait for the answer. What the peer
+/// sends next would, for as long as the engine is on something else.
+const ACKNOWLEDGED_WITHIN: Duration = Duration::from_millis(100);
 
 fn serve_session(
     stream: NativeStream,
@@ -889,6 +1092,7 @@ fn serve_session(
     tx: &SyncSender<Work>,
     admin: &Arc<admin::Administration>,
     connections: &Mutex<Connections>,
+    progress: &Progress,
 ) -> io::Result<()> {
     let id = welcome.connection;
     let _leaving = Leaving(tx, id);
@@ -909,6 +1113,8 @@ fn serve_session(
                 body: Some(response::Body::Welcome(welcome)),
             },
         )?;
+        // The answer to an acknowledgement that the engine is late to take up.
+        let mut unanswered = None;
         loop {
             // No limit while the peer is quiet. Once a frame begins, all of it
             // must arrive in time, so a stalled sender cannot hold this
@@ -930,8 +1136,18 @@ fn serve_session(
                 serve_management(&mut stream, manage, tx, admin)?;
                 continue;
             }
-            let one_way = matches!(request.body, Some(request::Body::Ack(_)));
+            let one_way = acknowledges(&request);
             let kind = request.diagnostic_kind();
+            // As for a handshake: it would wait to be refused. Nobody waits for
+            // an acknowledgement, and the engine takes it up when it can.
+            if !one_way && progress.overdue() {
+                return refuse(&mut stream, kind, failure::Code::Unavailable, false);
+            }
+            // One follows a reply, and no reply comes before the engine has
+            // taken up the last one. So each connection has one waiting at most.
+            if one_way && unanswered.is_some() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             let (reply, response) = mpsc::sync_channel(1);
             tx.try_send(Work::Request(
                 id,
@@ -940,47 +1156,44 @@ fn serve_session(
                 reply,
             ))
             .map_err(|_| io::ErrorKind::WouldBlock)?;
-            // Longer than the queue limit plus the request's worker budget, so
-            // an answer or a refusal normally arrives first. A reply that was
-            // dropped unsent means the turn handling it was interrupted;
-            // that is recorded where it happened, and the frontend learns of
-            // it at once from its closed connection.
-            let answer = response
-                .recv_timeout(ipc::REQUEST_TIMEOUT)
-                .map_err(|error| {
-                    if error == mpsc::RecvTimeoutError::Timeout {
-                        record(Event::RequestAbandonedByConnection);
-                        io::ErrorKind::TimedOut
-                    } else {
-                        io::ErrorKind::ConnectionAborted
-                    }
-                })?;
+            let limit = if one_way {
+                ACKNOWLEDGED_WITHIN
+            } else {
+                // Longer than the queue limit plus the request's worker budget,
+                // so an answer or a refusal normally arrives first.
+                ipc::REQUEST_TIMEOUT
+            };
+            let mut answer = match response.recv_timeout(limit) {
+                Ok(answer) => answer,
+                Err(mpsc::RecvTimeoutError::Timeout) if one_way => {
+                    unanswered = Some(response);
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    record(Event::RequestAbandonedByConnection);
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                // A reply that was dropped unsent means the turn handling it
+                // was interrupted. That is recorded where it happened, and the
+                // frontend learns of it at once from its closed connection.
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
+            };
+            // The engine takes the requests of a connection in turn. One that
+            // came before this has its answer, and the session ends with it.
+            if let Some(Ok(Err(code))) = unanswered.take().map(|late| late.try_recv()) {
+                answer = Err(code);
+            }
             #[cfg(windows)]
             stream.begin(ipc::KEY_TIMEOUT);
             match answer {
                 Ok(Some(reply)) => ipc::send(&mut stream, &reply)?,
                 Ok(None) if one_way => {}
                 Ok(None) => return Err(io::ErrorKind::InvalidData.into()),
-                Err(code) => {
-                    // The session ends even if the peer expects no reply or
-                    // has already disconnected before the failure can be sent.
-                    record_with(
-                        Event::RequestRejected,
-                        Detail::Rejected {
-                            request: kind,
-                            code,
-                        },
-                    );
-                    if !one_way {
-                        ipc::send(
-                            &mut stream,
-                            &Response {
-                                body: Some(response::Body::Failure(Failure { code: code as i32 })),
-                            },
-                        )?;
-                    }
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
+                // The session ends even if the peer expects no reply or
+                // has already disconnected before the failure can be sent.
+                Err(code) => return refuse(&mut stream, kind, code, one_way),
             }
         }
         Ok(())
@@ -995,7 +1208,7 @@ fn serve_management(
 ) -> io::Result<()> {
     #[cfg(windows)]
     stream
-        .verify_management_peer(&std::env::current_exe()?.with_file_name("kanade-ui.exe"))
+        .verify_management_peer("kanade-ui.exe")
         .inspect_err(|_| record(Event::ManagementRefused))?;
     let body = admin.response(manage, tx)?;
     #[cfg(windows)]
@@ -1006,6 +1219,11 @@ fn serve_management(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How long a test waits for the learning thread when it is not about that
+    /// wait. Beside many other writers a synced write can outlast the five
+    /// seconds of a request.
+    const PATIENT: std::time::Duration = std::time::Duration::from_secs(60);
     #[test]
     fn unreadable_settings_do_not_bypass_dictionary_verification() {
         let data = tempfile::tempdir().unwrap();
@@ -1015,8 +1233,10 @@ mod tests {
         std::fs::write(&settings, broken).unwrap();
         let endpoint = data.path().join("run/engine.sock");
         let missing = data.path().join("missing.knd");
-        let error =
-            serve_backend(&endpoint, data.path(), || RustBackend::load(&missing)).unwrap_err();
+        let error = serve_backend(&endpoint, data.path(), Arc::default(), || {
+            RustBackend::load(&missing)
+        })
+        .unwrap_err();
         assert_eq!(
             error.downcast_ref::<io::Error>().unwrap().kind(),
             io::ErrorKind::NotFound
@@ -1135,32 +1355,96 @@ mod tests {
         assert!(sync_due(&mut last, at(601), false, at(635)));
     }
     #[test]
-    fn startup_loads_both_stores_during_worker_start_and_skips_disabled_projects() {
-        for enabled in [false, true] {
-            let (entered, wait) = mpsc::channel();
-            let (backend, learning, projects) = start_with_data(
-                || {
-                    entered.send(1).unwrap();
-                    42
-                },
-                enabled.then_some(|| {
-                    entered.send(2).unwrap();
-                    91
-                }),
-                || {
-                    let mut started = 0;
-                    for _ in 0..if enabled { 2 } else { 1 } {
-                        started += wait.recv_timeout(Duration::from_secs(5)).unwrap();
-                    }
-                    assert_eq!(started, if enabled { 3 } else { 1 });
-                    Err::<(), _>(io::ErrorKind::InvalidData)
-                },
+    fn startup_loads_the_learning_store_during_worker_start() {
+        let (entered, wait) = mpsc::channel();
+        let (backend, learning) = start_with_data(
+            || {
+                entered.send(()).unwrap();
+                42
+            },
+            || {
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                Err::<(), _>(io::ErrorKind::InvalidData)
+            },
+        );
+        assert_eq!(backend, Err(io::ErrorKind::InvalidData));
+        assert_eq!(learning, 42);
+        assert!(wait.try_recv().is_err());
+    }
+    #[test]
+    fn startup_queues_project_terms_ahead_of_the_first_connection() {
+        let managed = Managed::new(&[]);
+        let folder = managed.approve_project();
+        write_generation(&folder, 1, "First");
+        kanade_indexer::write_json(&folder.join("current.json"), &1u64).unwrap();
+        let settings = config::Config {
+            project_dictionary: true,
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::sync_channel(4);
+        // Connections enter the same queue, and only once this has returned.
+        let start = || {
+            let work = rx.recv_timeout(Duration::from_secs(60));
+            let Ok(Work::Projects(catalog, ack)) = work else {
+                panic!("the dictionary was not read during the start");
+            };
+            ack.send(()).unwrap();
+            catalog
+        };
+        let data = managed.data.path();
+        let (catalog, _, projects) = prepare(data, &settings, Instant::now(), &tx, start);
+        assert_eq!(catalog.lookup("com.example.Editor", "サンプル"), ["First"]);
+        let settled = projects.settled(Duration::from_secs(60));
+        assert_eq!(settled, Some(projects::Outcome::Loaded));
+    }
+    #[test]
+    fn startup_goes_on_while_an_approved_folder_does_not_answer() {
+        let managed = Managed::new(&[]);
+        let data = managed.data.path();
+        let folder = managed.approve_project();
+        write_generation(&folder, 1, "First");
+        kanade_indexer::write_json(&folder.join("current.json"), &1u64).unwrap();
+        std::thread::scope(|scope| {
+            let held = kanade_indexer::fault::hold(&data.join("source"));
+            let started = |enabled| {
+                let settings = config::Config {
+                    project_dictionary: enabled,
+                    ..Default::default()
+                };
+                let (tx, rx) = mpsc::sync_channel(4);
+                let (done, prepared) = mpsc::channel();
+                let until = Instant::now();
+                scope.spawn(move || {
+                    done.send(prepare(data, &settings, until, &tx, || 42))
+                        .unwrap();
+                });
+                let (backend, learning, projects) = prepared
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("the start waits for a folder");
+                assert_eq!(backend, 42);
+                assert!(learning.unwrap().is_ok());
+                assert!(rx.try_recv().is_err());
+                (projects, rx)
+            };
+            // With the setting off there is nothing to wait for later either.
+            let (projects, _rx) = started(false);
+            assert_eq!(
+                projects.settled(Duration::ZERO),
+                Some(projects::Outcome::Off)
             );
-            assert_eq!(backend, Err(io::ErrorKind::InvalidData));
-            assert_eq!(learning, 42);
-            assert_eq!(projects, if enabled { 91 } else { 0 });
-            assert!(wait.try_recv().is_err());
-        }
+            // With it on, connections can be accepted before the folder
+            // answers. The dictionary follows once it does.
+            let (projects, rx) = started(true);
+            assert_eq!(projects.settled(Duration::ZERO), None);
+            drop(held);
+            let Ok(Work::Projects(catalog, ack)) = rx.recv_timeout(Duration::from_secs(60)) else {
+                panic!("the dictionary did not follow");
+            };
+            assert_eq!(catalog.lookup("com.example.Editor", "サンプル"), ["First"]);
+            ack.send(()).unwrap();
+            let settled = projects.settled(Duration::from_secs(60));
+            assert_eq!(settled, Some(projects::Outcome::Loaded));
+        });
     }
     #[test]
     fn a_failed_loader_thread_reads_the_store_on_the_caller() {
@@ -1173,10 +1457,10 @@ mod tests {
     #[test]
     fn files_that_cannot_be_read_neither_stop_the_engine_nor_are_written() {
         let data = tempfile::tempdir().unwrap();
-        let settings = load_settings(data.path());
-        let learning = open_learning(data.path()).unwrap();
+        let settings = load_settings(data.path(), Instant::now());
+        let learning = open_learning(data.path(), Instant::now()).unwrap();
         assert!(settings.unwrap().learning, "a first start has the defaults");
-        assert!(learning.is_some());
+        assert!(learning.is_ok());
         drop(learning);
         let settings_file = data.path().join("kanade/settings.toml");
         let learning_file = data.path().join("kanade/learning.json");
@@ -1192,10 +1476,17 @@ mod tests {
         ] {
             std::fs::write(&settings_file, settings_text).unwrap();
             std::fs::write(&learning_file, learning_text).unwrap();
-            let settings = load_settings(data.path());
-            let learning = open_learning(data.path()).unwrap();
-            assert!(settings.is_none());
-            assert!(learning.is_none());
+            // Nobody holds the files, so there is nothing to wait for.
+            let started = Instant::now();
+            let settings = load_settings(data.path(), started + BUSY_FILES);
+            let learning = open_learning(data.path(), started + BUSY_FILES).unwrap();
+            assert!(started.elapsed() < BUSY_FILES);
+            let invalid = |file| Unread {
+                file,
+                reason: Reason::InvalidContents,
+            };
+            assert_eq!(settings.err(), Some(invalid(StoredFile::Settings)));
+            assert_eq!(learning.err(), Some(invalid(StoredFile::Learning)));
             assert_eq!(
                 std::fs::read_to_string(&settings_file).unwrap(),
                 settings_text
@@ -1225,10 +1516,10 @@ mod tests {
             store.pointer_mut(pointer).unwrap()["future_counter"] = 7.into();
             let original = serde_json::to_vec_pretty(&store).unwrap();
             std::fs::write(&path, &original).unwrap();
-            let settings = load_settings(data.path());
-            let learning = open_learning(data.path()).unwrap();
+            let settings = load_settings(data.path(), Instant::now());
+            let learning = open_learning(data.path(), Instant::now()).unwrap();
             assert!(settings.unwrap().learning);
-            let unreadable = learning.is_none();
+            let unreadable = learning.is_err();
             drop(learning);
             assert_eq!(std::fs::read(&path).unwrap(), original, "at {pointer:?}");
             assert!(unreadable, "at {pointer:?}");
@@ -1241,9 +1532,9 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut expected = legacy_learning_store();
         std::fs::write(&path, expected.to_string()).unwrap();
-        let learning = open_learning(data.path()).unwrap();
+        let learning = open_learning(data.path(), Instant::now()).unwrap();
         let learning = learning.unwrap();
-        learning.flush().unwrap();
+        learning.flush_with_timeout(PATIENT).unwrap();
         drop(learning);
 
         expected["blocked"] = serde_json::json!([]);
@@ -1254,6 +1545,498 @@ mod tests {
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(saved, expected);
+    }
+    #[test]
+    fn only_a_file_in_use_is_tried_again_and_for_no_longer_than_allowed() {
+        let unread = |reason| Unread {
+            file: StoredFile::Settings,
+            reason,
+        };
+        let mut attempts = 0;
+        // It is let go before the third attempt.
+        let read = once_free(Instant::now() + BUSY_FILES, |_| {
+            attempts += 1;
+            if attempts < 3 {
+                return Err(unread(Reason::InUse));
+            }
+            Ok(attempts)
+        });
+        assert_eq!(read, Ok(3));
+        // Each attempt knows how the one before it ended. A file that was
+        // there and is gone is waited for like one in use.
+        let mut told = vec![];
+        let read = once_free(Instant::now() + BUSY_FILES, |before| {
+            told.push(before);
+            match told.len() {
+                1 => Err(unread(Reason::InUse)),
+                2 => Err(unread(Reason::NotFound)),
+                _ => Ok(()),
+            }
+        });
+        assert_eq!(read, Ok(()));
+        let ended = [Reason::InUse, Reason::NotFound].map(|reason| Some(unread(reason)));
+        assert_eq!(told, [None, ended[0], ended[1]]);
+        for reason in Reason::ALL {
+            // The span is over, or waiting would not help.
+            let left = if reason == Reason::InUse {
+                Duration::ZERO
+            } else {
+                BUSY_FILES
+            };
+            let mut attempts = 0;
+            let read = once_free(Instant::now() + left, |_| {
+                attempts += 1;
+                Err::<(), _>(unread(reason))
+            });
+            assert_eq!((read, attempts), (Err(unread(reason)), 1));
+        }
+        // Two files that stay in use share the span.
+        let started = Instant::now();
+        let span = Duration::from_millis(400);
+        for _ in 0..2 {
+            let read = once_free(started + span, |_| Err::<(), _>(unread(Reason::InUse)));
+            assert_eq!(read, Err(unread(Reason::InUse)));
+            assert!(started.elapsed() >= span);
+        }
+        assert!(started.elapsed() < BUSY_FILES);
+    }
+    #[test]
+    fn only_a_file_that_was_never_there_makes_a_first_start() {
+        use StoredFile::{Learning, LearningJournal, Settings};
+        let data = tempfile::tempdir().unwrap();
+        let settings = settings_file(data.path());
+        let learning = learning_file(data.path());
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        assert!(read_settings(&settings, None).unwrap().learning);
+        let records = |before| read_learning(&learning, before).map(|s| s.records().count());
+        assert_eq!(records(None), Ok(0));
+        let after = |file, reason| Some(Unread { file, reason });
+        for reason in [Reason::InUse, Reason::PermissionDenied, Reason::NotFound] {
+            let read = read_settings(&settings, after(Settings, reason));
+            assert_eq!(read.err(), after(Settings, Reason::NotFound));
+            let gone = after(Learning, Reason::NotFound);
+            assert_eq!(records(after(Learning, reason)).err(), gone);
+        }
+        // Whoever removes contents that cannot be used asks for the defaults.
+        let broken = after(Settings, Reason::InvalidContents);
+        assert!(read_settings(&settings, broken).unwrap().learning);
+        // The store is back, and the changes since it was last written are not.
+        std::fs::write(&learning, legacy_learning_store().to_string()).unwrap();
+        assert_eq!(records(after(Learning, Reason::InUse)), Ok(1));
+        let busy = after(LearningJournal, Reason::InUse);
+        assert_eq!(
+            records(busy).err(),
+            after(LearningJournal, Reason::NotFound)
+        );
+        std::fs::write(learning.with_added_extension("journal"), "").unwrap();
+        assert_eq!(records(busy), Ok(1));
+    }
+    /// Another program reads these files without sharing them, as a scan or a
+    /// backup does, and lets them go soon after the engine started.
+    #[cfg(windows)]
+    #[test]
+    fn files_that_were_only_busy_at_start_are_read() {
+        use std::{fs::File, os::windows::fs::OpenOptionsExt};
+        let data = tempfile::tempdir().unwrap();
+        let settings = settings_file(data.path());
+        let learning = learning_file(data.path());
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "font_size = 24.0\n").unwrap();
+        std::fs::write(&learning, legacy_learning_store().to_string()).unwrap();
+        let hold = |file: &Path| {
+            let held = File::options().read(true).share_mode(0).open(file).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                drop(held);
+            })
+        };
+        let release = hold(&settings);
+        let read = load_settings(data.path(), Instant::now() + BUSY_FILES);
+        assert_eq!(read.unwrap().font_size, 24.0);
+        release.join().unwrap();
+        let release = hold(&learning);
+        let read = open_learning(data.path(), Instant::now() + BUSY_FILES).unwrap();
+        let records = read.unwrap().read(|store| store.records().count());
+        assert_eq!(records, Some(1));
+        release.join().unwrap();
+    }
+    /// Another program replaces these files while the engine starts: it has one
+    /// open, takes it away and puts it back.
+    #[cfg(windows)]
+    #[test]
+    fn files_that_are_replaced_during_the_start_are_waited_for() {
+        use std::{fs::File, os::windows::fs::OpenOptionsExt};
+        const FILE_SHARE_DELETE: u32 = 4;
+        let data = tempfile::tempdir().unwrap();
+        let settings = settings_file(data.path());
+        let learning = learning_file(data.path());
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "font_size = 24.0\nlearning = false\n").unwrap();
+        std::fs::write(&learning, legacy_learning_store().to_string()).unwrap();
+        let replace = |file: &Path| {
+            let mut options = File::options();
+            options.read(true).share_mode(FILE_SHARE_DELETE);
+            let held = options.open(file).unwrap();
+            let (file, aside) = (file.to_owned(), file.with_added_extension("aside"));
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                std::fs::rename(&file, &aside).unwrap();
+                drop(held);
+                std::thread::sleep(Duration::from_millis(300));
+                std::fs::rename(&aside, &file).unwrap();
+            })
+        };
+        let replacing = replace(&settings);
+        let read = load_settings(data.path(), Instant::now() + BUSY_FILES);
+        replacing.join().unwrap();
+        // The defaults learn.
+        assert_eq!(read.map(|s| (s.font_size, s.learning)), Ok((24.0, false)));
+        let replacing = replace(&learning);
+        let read = open_learning(data.path(), Instant::now() + BUSY_FILES).unwrap();
+        replacing.join().unwrap();
+        let records = read.unwrap().read(|store| store.records().count());
+        assert_eq!(records, Some(1));
+    }
+    /// An administration over a data directory of which the engine could not
+    /// read everything, and what it hands to the engine.
+    struct Rereading {
+        data: tempfile::TempDir,
+        admin: Arc<admin::Administration>,
+        tx: SyncSender<Work>,
+        engine: std::thread::JoinHandle<Handed>,
+    }
+    #[derive(Default)]
+    struct Handed {
+        settings: Vec<config::Config>,
+        learning: Vec<LearningService>,
+        /// What is registered for あい, as far as the engine knows.
+        words: Vec<String>,
+    }
+    impl Rereading {
+        /// `populate` leaves the files as the engine finds them.
+        fn start(populate: impl FnOnce(&Path)) -> Self {
+            let data = tempfile::tempdir().unwrap();
+            let folder = data.path().join("kanade");
+            std::fs::create_dir(&folder).unwrap();
+            populate(&folder);
+            let settings = load_settings(data.path(), Instant::now());
+            let learning = open_learning(data.path(), Instant::now()).unwrap();
+            let words = dictionary::read(data.path()).err();
+            let mut admin = admin::Administration::new(
+                data.path().to_owned(),
+                settings.clone().ok(),
+                learning.clone().ok(),
+                Projects::new(data.path(), false),
+                kanade_llm::Manager::open(folder.join("llm"), data.path().join("no-worker"), false),
+            );
+            admin.note_unread(settings.err(), learning.err(), words);
+            let (tx, rx) = mpsc::sync_channel::<Work>(4);
+            let engine = std::thread::spawn(move || {
+                let mut handed = Handed::default();
+                let mut engine = small_engine();
+                while let Ok(work) = rx.recv() {
+                    match work {
+                        Work::Configure(settings, _, ack) => {
+                            handed.settings.push(settings);
+                            let _ = ack.send(InputChange::Applied);
+                        }
+                        Work::Learning(learning) => handed.learning.push(learning),
+                        Work::Words(words) => words.execute(&mut engine),
+                        _ => panic!("nothing else was asked for"),
+                    }
+                }
+                handed.words = registered(&engine);
+                handed
+            });
+            Self {
+                data,
+                admin: Arc::new(admin),
+                tx,
+                engine,
+            }
+        }
+        fn file(&self, name: &str) -> PathBuf {
+            self.data.path().join("kanade").join(name)
+        }
+        fn ask(&self, action: manage::Action) -> Management {
+            let request = Manage {
+                action: action as i32,
+                ..Default::default()
+            };
+            self.admin.handle(&request, &self.tx).unwrap()
+        }
+        /// What the engine was handed, once nothing more can come.
+        fn handed(self) -> Handed {
+            drop(self.tx);
+            self.engine.join().unwrap()
+        }
+    }
+    #[test]
+    fn files_that_could_not_be_opened_are_read_later_without_being_asked_for() {
+        use manage::Action::{GetSettings, ListLearning};
+        const SETTINGS: &str = "font_size = 24.0\nlearning = false\n";
+        // A folder cannot be read as a file, on any system, whoever asks.
+        let names = ["settings.toml", "learning.json"];
+        let rereading = Rereading::start(|folder| {
+            for name in names {
+                std::fs::create_dir(folder.join(name)).unwrap();
+            }
+        });
+        let admin = rereading.admin.clone();
+        assert!(admin.may_read_again());
+        assert!(admin.read_again(&rereading.tx), "both are still there");
+        let unavailable = |reply: &Management| {
+            assert_eq!(reply.settings(), StoreState::Unreadable);
+            assert_eq!(reply.learning(), StoreState::Unreadable);
+            let unavailable = StoreProblem::Unavailable;
+            assert_eq!(reply.settings_problem(), unavailable);
+            assert_eq!(reply.learning_problem(), unavailable);
+            let shown = [&reply.settings_file, &reply.learning_file];
+            assert_eq!(shown.map(PathBuf::from), names.map(|n| rereading.file(n)));
+        };
+        unavailable(&rereading.ask(GetSettings));
+        // Whoever replaces the files has taken the old ones away. Settings
+        // that may say so must not be taken for the defaults, which learn, and
+        // no new store may begin in place of the old one.
+        for name in names {
+            std::fs::remove_dir(rereading.file(name)).unwrap();
+        }
+        assert!(admin.read_again(&rereading.tx));
+        unavailable(&rereading.ask(ListLearning));
+        unavailable(&rereading.ask(GetSettings));
+        assert!(!rereading.file("learning.json").exists());
+        // They are back.
+        std::fs::write(rereading.file("settings.toml"), SETTINGS).unwrap();
+        let store = legacy_learning_store().to_string();
+        std::fs::write(rereading.file("learning.json"), &store).unwrap();
+        assert!(!admin.read_again(&rereading.tx), "nothing is left");
+        assert!(!admin.may_read_again());
+        let reply = rereading.ask(ListLearning);
+        assert_eq!(reply.settings(), StoreState::Read);
+        assert_eq!(reply.learning(), StoreState::Read);
+        assert_eq!(reply.settings_problem(), StoreProblem::Unspecified);
+        assert_eq!(reply.learning_problem(), StoreProblem::Unspecified);
+        assert!(reply.settings_file.is_empty() && reply.learning_file.is_empty());
+        let records: serde_json::Value = serde_json::from_str(&reply.json).unwrap();
+        assert_eq!(records["total"], 1);
+        // The engine was handed both, once, and reading wrote nothing.
+        admin.read_again(&rereading.tx);
+        for (name, text) in [
+            ("settings.toml", SETTINGS),
+            ("learning.json", store.as_str()),
+        ] {
+            let now = std::fs::read_to_string(rereading.file(name)).unwrap();
+            assert_eq!(now, text);
+        }
+        drop(admin);
+        let handed = rereading.handed();
+        assert_eq!(handed.settings.len(), 1);
+        assert!(handed.settings[0].font_size == 24.0 && !handed.settings[0].learning);
+        assert_eq!(handed.learning.len(), 1);
+        let records = handed.learning[0].read(|store| store.records().count());
+        assert_eq!(records, Some(1));
+    }
+    #[test]
+    fn a_learning_store_is_taken_up_once_by_whichever_request_finds_it_readable() {
+        use manage::Action::ListLearning;
+        // The changes since the store was last written cannot be read.
+        let store = legacy_learning_store().to_string();
+        let rereading = Rereading::start(|folder| {
+            std::fs::write(folder.join("learning.json"), &store).unwrap();
+            std::fs::create_dir(folder.join("learning.json.journal")).unwrap();
+        });
+        let reply = rereading.ask(ListLearning);
+        assert_eq!(reply.settings(), StoreState::Read);
+        assert_eq!(reply.learning_problem(), StoreProblem::Unavailable);
+        // The file that is at fault is named, and not the one beside it.
+        let journal = rereading.file("learning.json.journal");
+        assert_eq!(PathBuf::from(reply.learning_file), journal);
+        // Without them the next ones would take their place.
+        std::fs::remove_dir(&journal).unwrap();
+        let reply = rereading.ask(ListLearning);
+        assert_eq!(reply.learning_problem(), StoreProblem::Unavailable);
+        std::fs::write(&journal, "").unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let reply = rereading.ask(ListLearning);
+                    assert_eq!(reply.learning(), StoreState::Read);
+                });
+            }
+        });
+        let handed = rereading.handed();
+        assert!(handed.settings.is_empty());
+        assert_eq!(handed.learning.len(), 1);
+    }
+    #[test]
+    fn contents_that_cannot_be_used_wait_for_a_repair_and_for_somebody_to_ask() {
+        use manage::Action::GetSettings;
+        let broken = ["font_size = ", "{\"records\":{"];
+        let rereading = Rereading::start(|folder| {
+            std::fs::write(folder.join("settings.toml"), broken[0]).unwrap();
+            std::fs::write(folder.join("learning.json"), broken[1]).unwrap();
+        });
+        let files = ["settings.toml", "learning.json"].map(|name| rereading.file(name));
+        assert!(!rereading.admin.may_read_again());
+        let reply = rereading.ask(GetSettings);
+        assert_eq!(reply.settings_problem(), StoreProblem::Invalid);
+        assert_eq!(reply.learning_problem(), StoreProblem::Invalid);
+        for (file, text) in files.iter().zip(broken) {
+            assert_eq!(std::fs::read_to_string(file).unwrap(), text);
+        }
+        // A repair that may not be finished is not taken up by itself.
+        std::fs::write(&files[0], "font_size = 24.0\n").unwrap();
+        std::fs::write(&files[1], legacy_learning_store().to_string()).unwrap();
+        assert!(!rereading.admin.read_again(&rereading.tx));
+        let reply = rereading.ask(GetSettings);
+        assert_eq!(reply.settings(), StoreState::Read);
+        // Learning waits for the next start, as before.
+        assert_eq!(reply.learning(), StoreState::Unreadable);
+        let handed = rereading.handed();
+        assert_eq!(handed.settings.len(), 1);
+        assert!(handed.learning.is_empty());
+    }
+    fn small_engine() -> Engine<RustBackend> {
+        let words = "あい\t0\t0\t1\t愛\n";
+        let dictionary = kanade_converter::Dictionary::parse("1\n0\n", &[words]).unwrap();
+        Engine::new(RustBackend::new(dictionary), None)
+    }
+    /// What the engine offers as registered for あい.
+    fn registered(engine: &Engine<RustBackend>) -> Vec<String> {
+        let words = engine.backend.personal.values("あい", false);
+        words.map(str::to_owned).collect()
+    }
+    /// An edit that leaves `value` as the only word for あい.
+    fn word_edit(data: &Path, value: &str) -> kanade_session::dictionary::Edit {
+        use kanade_session::dictionary::{Edit, NewEntry, read};
+        let page = read(&data.join("mozc"), 0).unwrap();
+        let known = page.entries.first();
+        Edit::Upsert {
+            revision: page.revision,
+            dictionary_index: known.map(|word| word.dictionary_index),
+            entry_index: known.map(|word| word.entry_index),
+            entry: NewEntry {
+                reading: "あい".into(),
+                value: value.into(),
+                pos: "noun".into(),
+                comment: String::new(),
+            },
+        }
+    }
+    /// Saves a word as an earlier engine did.
+    fn register(data: &Path, value: &str) {
+        let edit = word_edit(data, value);
+        let mut edit = kanade_session::dictionary::prepare(&data.join("mozc"), edit).unwrap();
+        edit.publish().unwrap();
+    }
+    /// The words were read, and before the engine takes them somebody edits
+    /// them. Whoever comes first, the edit stays.
+    #[test]
+    fn registered_words_that_were_read_before_an_edit_never_take_its_place() {
+        for words_first in [false, true] {
+            let data = tempfile::tempdir().unwrap();
+            register(data.path(), "相");
+            let read = dictionary::read(data.path()).unwrap();
+            let loaded = dictionary::Loaded::new(false);
+            let (tx, rx) = mpsc::sync_channel::<Work>(4);
+            let mut engine = small_engine();
+            let mut take = |work: Work| {
+                // Edits wait for a pause in the input. There was none.
+                engine.last_activity = Instant::now()
+                    .checked_sub(Duration::from_secs(5))
+                    .unwrap_or_else(Instant::now);
+                turn(
+                    &mut engine,
+                    Ok(work),
+                    &mut Instant::now(),
+                    &Mutex::default(),
+                )
+                .unwrap();
+                registered(&engine)
+            };
+            let service =
+                dictionary::Service::start(data.path().join("mozc"), tx.clone(), loaded.clone())
+                    .unwrap();
+            let edit = |service: &dictionary::Service| {
+                service.submit(word_edit(data.path(), "藍")).unwrap();
+            };
+            let hand_over = |read| {
+                let (loaded, tx) = (loaded.clone(), tx.clone());
+                std::thread::spawn(move || loaded.hand_over(read, &tx, Duration::from_secs(30)))
+            };
+            let next = || rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            let words = if words_first {
+                let handing = hand_over(read);
+                assert_eq!(take(next()), ["相"]);
+                handing.join().unwrap();
+                edit(&service);
+                take(next())
+            } else {
+                edit(&service);
+                assert_eq!(take(next()), ["藍"]);
+                let handing = hand_over(read);
+                let words = take(next());
+                handing.join().unwrap();
+                words
+            };
+            assert_eq!(words, ["藍"]);
+            assert!(loaded.get());
+        }
+    }
+    /// An application that stopped with a composition on display, or before it
+    /// acknowledged an edit, does not keep the words from the others.
+    #[test]
+    fn registered_words_read_late_are_taken_beside_a_composition() {
+        let data = tempfile::tempdir().unwrap();
+        register(data.path(), "相");
+        let loaded = dictionary::Loaded::new(false);
+        let mut driven = Driven::start(small_engine());
+        let waiting = driven.send(Key {
+            text: "a".into(),
+            ..Default::default()
+        });
+        assert!(driven.engine.composing());
+        let (tx, rx) = mpsc::sync_channel::<Work>(1);
+        let words = dictionary::read(data.path()).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| loaded.hand_over(words, &tx, Duration::from_secs(30)));
+            driven.turn(rx.recv().unwrap());
+        });
+        assert!(loaded.get());
+        assert_eq!(registered(&driven.engine), ["相"]);
+        // That composition goes on where it was.
+        driven.acknowledge(&waiting);
+        assert_eq!(displayed(&driven.typed("i")), "あい");
+    }
+    #[test]
+    fn registered_words_that_cannot_be_used_stay_as_they_are_until_somebody_looks() {
+        use manage::Action::{GetSettings, ListMozcDictionary};
+        let broken = [0xff];
+        let rereading = Rereading::start(|folder| {
+            let data = folder.parent().unwrap();
+            register(data, "相");
+            std::fs::write(dictionary::file(data), broken).unwrap();
+        });
+        let data = rereading.data.path().to_owned();
+        let file = dictionary::file(&data);
+        let unread = dictionary::read(&data).err().unwrap();
+        assert_eq!(unread.reason, Reason::InvalidContents);
+        assert_eq!(unread.file, StoredFile::UserDictionary);
+        assert!(!rereading.admin.may_read_again());
+        rereading.ask(GetSettings);
+        assert_eq!(std::fs::read(&file).unwrap(), broken);
+        // Without a file none are registered, which is no failure. But one
+        // that was there may be about to come back.
+        std::fs::remove_file(&file).unwrap();
+        assert!(dictionary::read(&data).is_ok());
+        let unread = dictionary::read_again(&data).err().unwrap();
+        assert_eq!(unread.reason, Reason::NotFound);
+        register(&data, "藍");
+        rereading.ask(GetSettings);
+        // The words that are shown are offered from here on.
+        let shown = rereading.ask(ListMozcDictionary);
+        assert!(shown.json.contains("藍"));
+        assert_eq!(rereading.handed().words, ["藍"]);
     }
     #[test]
     fn settings_that_cannot_be_read_are_never_saved_and_read_again_on_request() {
@@ -1271,7 +2054,7 @@ mod tests {
             data.path().to_owned(),
             None,
             None,
-            Arc::default(),
+            Projects::new(data.path(), false),
             llm,
         ));
         // Applies configuration as the engine thread does.
@@ -1367,6 +2150,10 @@ mod tests {
     }
     impl Managed {
         fn new(answers: &[InputChange]) -> Self {
+            Self::waiting(answers, Duration::from_secs(60))
+        }
+        /// The same with a limit on the wait for project dictionaries.
+        fn waiting(answers: &[InputChange], patience: Duration) -> Self {
             let data = tempfile::tempdir().unwrap();
             let llm = kanade_llm::Manager::open(
                 data.path().join("kanade/llm"),
@@ -1379,10 +2166,12 @@ mod tests {
                 data.path().to_owned(),
                 settings,
                 None,
-                Arc::default(),
+                // No load comes between those that a test asks for.
+                Projects::at_pace(data.path(), false, projects::Pace::NEVER),
                 llm,
-            );
-            let admin = Arc::new(admin.with_patience(Duration::from_millis(100)));
+            )
+            .with_patience(Duration::from_secs(60));
+            let admin = Arc::new(admin.with_project_patience(patience));
             let (tx, rx) = mpsc::sync_channel::<Work>(4);
             let (published, projects) = mpsc::channel();
             let mut answers = VecDeque::from(answers.to_vec());
@@ -1392,7 +2181,7 @@ mod tests {
                 while let Ok(work) = rx.recv() {
                     if let Work::Projects(catalog, ack) = work {
                         published.send(catalog).unwrap();
-                        ack.send(()).unwrap();
+                        let _ = ack.send(());
                     } else if let Work::Configure(settings, catalog, ack) = work {
                         if let Some(catalog) = catalog {
                             published.send(catalog).unwrap();
@@ -1413,6 +2202,17 @@ mod tests {
                 tx,
                 projects,
                 engine,
+            }
+        }
+        /// From here on the engine gives no answer, and the wait for it is
+        /// short. Any other answer is waited for, however slow the machine is.
+        fn without_answers(self) -> Self {
+            let Some(admin) = Arc::into_inner(self.admin) else {
+                panic!("somebody else holds the administration");
+            };
+            Self {
+                admin: Arc::new(admin.with_patience(Duration::from_millis(100))),
+                ..self
             }
         }
         fn ask(
@@ -1455,8 +2255,23 @@ mod tests {
         }
         /// Ends the engine thread and returns what it was handed.
         fn configured(self) -> Vec<config::Config> {
+            // The thread that loads project dictionaries can hand work over.
+            drop(self.admin);
             drop(self.tx);
             self.engine.join().unwrap()
+        }
+        /// The same as `ask`, for other threads than the test's own.
+        fn asker(&self) -> impl Fn(manage::Action, serde_json::Value) -> serde_json::Value + Copy {
+            let (admin, tx) = (&self.admin, &self.tx);
+            move |action, json| {
+                let request = Manage {
+                    action: action as i32,
+                    json: json.to_string(),
+                    ..Default::default()
+                };
+                let reply = admin.handle(&request, tx).unwrap();
+                serde_json::from_str(&reply.json).unwrap()
+            }
         }
         fn with_projects() -> Self {
             let managed = Self::new(&[InputChange::Applied]);
@@ -1528,7 +2343,12 @@ mod tests {
         };
         // No readable generation yet. Both a notification and an explicit
         // reload are complete without retry or publication while disabled.
-        assert!(!managed.admin.reload_projects(&managed.tx).unwrap());
+        let catalog = managed.admin.project_catalog();
+        catalog.request(&managed.tx);
+        assert_eq!(
+            catalog.settled(Duration::ZERO),
+            Some(projects::Outcome::Off)
+        );
         reload();
         write_generation(&folder, 1, "First");
         write_json(&current, &1u64).unwrap();
@@ -1538,6 +2358,116 @@ mod tests {
         write_json(&current, &2u64).unwrap();
         reload();
         assert_eq!(set(true), ["Second"]);
+    }
+    #[test]
+    fn switching_projects_on_holds_no_settings_while_a_folder_does_not_answer() {
+        use serde_json::json;
+        let managed = Managed::new(&[InputChange::Applied]);
+        let folder = managed.approve_project();
+        write_generation(&folder, 1, "First");
+        kanade_indexer::write_json(&folder.join("current.json"), &1u64).unwrap();
+        let root = managed.data.path().join("source");
+        let ask = managed.asker();
+        std::thread::scope(|scope| {
+            let held = kanade_indexer::fault::hold(&root);
+            let on = json!({"changes": {"project_dictionary": true}});
+            let switch = scope.spawn(move || ask(manage::Action::SetSettings, on));
+            // That request waits for the folder. Others get their answers.
+            let (read, answered) = mpsc::channel();
+            scope.spawn(move || {
+                let query = json!({"fields": []});
+                while ask(manage::Action::GetSettings, query.clone())["project_dictionary"] != true
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                read.send(()).unwrap();
+            });
+            answered
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the settings are held");
+            assert!(!switch.is_finished());
+            drop(held);
+            // A load that ends in time is answered for as ever.
+            let reply = switch.join().unwrap();
+            assert!(reply["saved"] == true && reply.get("projects").is_none());
+        });
+        let catalog = managed.projects.try_recv().unwrap();
+        assert_eq!(catalog.lookup("com.example.Editor", "サンプル"), ["First"]);
+    }
+    #[test]
+    fn requests_tell_that_project_dictionaries_are_still_loading() {
+        use manage::Action::{EditProject, ListProjects, ReloadProjects};
+        use serde_json::{Value, json};
+        let managed = Managed::waiting(&[InputChange::Applied; 2], Duration::from_millis(50));
+        let folder = managed.approve_project();
+        write_generation(&folder, 1, "First");
+        kanade_indexer::write_json(&folder.join("current.json"), &1u64).unwrap();
+        let held = kanade_indexer::fault::hold(&managed.data.path().join("source"));
+        let reply = managed.change(json!({"project_dictionary": true})).unwrap();
+        assert!(reply["saved"] == true && reply["projects"] == "loading");
+        assert!(
+            config::Config::load(&managed.file())
+                .unwrap()
+                .project_dictionary
+        );
+        // No other setting waits for it.
+        let reply = managed.change(json!({"font_size": 20.0})).unwrap();
+        assert!(reply.get("projects").is_none());
+        let reply = managed.ask(ReloadProjects, Value::Null).unwrap();
+        assert_eq!(reply, json!({"reloaded": false, "reason": "loading"}));
+        let listing = managed.ask(ListProjects, Value::Null).unwrap();
+        let edit = json!({
+            "revision": listing["revision"], "id": "sample", "approval": 91,
+            "operation": {"kind": "set_apps", "apps": ["com.example.Other"]}
+        });
+        let saved = managed.ask(EditProject, edit).unwrap();
+        assert_eq!(saved["result"], "applied");
+        assert_eq!(saved["reloaded"], false);
+        assert!(managed.projects.try_recv().is_err());
+        drop(held);
+        let settled = managed
+            .admin
+            .project_catalog()
+            .settled(Duration::from_secs(60));
+        assert_eq!(settled, Some(projects::Outcome::Loaded));
+        // No catalogue from before the edit came first.
+        for catalog in managed.projects.try_iter() {
+            assert!(catalog.lookup("com.example.Editor", "サンプル").is_empty());
+            assert_eq!(catalog.lookup("com.example.Other", "サンプル"), ["First"]);
+        }
+    }
+    #[test]
+    fn approvals_that_cannot_be_read_are_named_to_whoever_asks() {
+        use manage::Action::{ListProjects, ReloadProjects};
+        use serde_json::{Value, json};
+        let managed = Managed::with_projects();
+        let folder = managed.approve_project();
+        let file = folder.with_file_name("registry.json");
+        let saved = std::fs::read(&file).unwrap();
+        let damaged = &saved[..saved.len() / 2];
+        std::fs::write(&file, damaged).unwrap();
+        // As the system writes it, for whoever looks for the file.
+        let data = managed.data.path();
+        let name = data.join("kanade").join("projects").join("registry.json");
+        let name = name.to_string_lossy();
+        let listing = managed.ask(ListProjects, Value::Null).unwrap();
+        assert_eq!(
+            listing,
+            json!({"reason": "approvals_unreadable", "file": name})
+        );
+        // An older program must not take this for an empty list.
+        assert!(serde_json::from_value::<kanade_indexer::management::Listing>(listing).is_err());
+        assert_eq!(
+            managed.ask(ReloadProjects, Value::Null).unwrap(),
+            json!({"reloaded": false, "reason": "approvals_unreadable", "file": name})
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), damaged);
+        std::fs::write(&file, saved).unwrap();
+        kanade_indexer::write_json(&folder.join("current.json"), &1u64).unwrap();
+        assert_eq!(
+            managed.ask(ReloadProjects, Value::Null).unwrap(),
+            json!({"reloaded": false, "reason": "dictionaries_unreadable"})
+        );
     }
     #[test]
     fn project_reload_reports_when_the_engine_keeps_the_previous_generation() {
@@ -1564,6 +2494,156 @@ mod tests {
         reload(false, "Other");
         write_generation(&folder, 2, "Second");
         reload(true, "Second");
+    }
+    #[test]
+    fn an_approval_without_a_generation_leaves_reloads_and_edits_confirmed() {
+        use kanade_indexer::{Registry, write_json};
+        use manage::Action::{EditProject, ListProjects, ReloadProjects};
+        use serde_json::{Value, json};
+        let managed = Managed::with_projects();
+        let folder = managed.approve_project();
+        let data = folder.parent().unwrap();
+        // The first scan of this one failed: it is saved, and there is no
+        // generation of it.
+        let mut registry = Registry::load(data).unwrap();
+        let mut pending = registry.projects[0].clone();
+        pending.id = "pending".into();
+        pending.approval = 92;
+        registry.projects.push(pending);
+        registry.save(data).unwrap();
+        write_generation(&folder, 1, "First");
+        write_json(&folder.join("current.json"), &1u64).unwrap();
+        // An edit can first hand over what it leaves of the terms in use.
+        let offered = |app: &str| {
+            let catalog = managed.projects.try_iter().last().unwrap();
+            catalog.lookup(app, "サンプル")
+        };
+        let reply = managed.ask(ReloadProjects, Value::Null).unwrap();
+        assert_eq!(offered("com.example.Editor"), ["First"]);
+        assert_eq!(reply["reloaded"], true);
+        // So is an edit of the project that works.
+        let listing = managed.ask(ListProjects, Value::Null).unwrap();
+        let edit = json!({
+            "revision": listing["revision"], "id": "sample", "approval": 91,
+            "operation": {"kind": "set_apps", "apps": ["com.example.Other"]}
+        });
+        let saved = managed.ask(EditProject, edit).unwrap();
+        assert_eq!(saved["result"], "applied");
+        assert_eq!(offered("com.example.Other"), ["First"]);
+        assert_eq!(saved["reloaded"], true);
+        // The list tells which one has no dictionary yet.
+        for listing in [&listing, &saved["listing"]] {
+            let indexed = |index: usize| listing["projects"][index]["indexed"].clone();
+            assert_eq!([indexed(0), indexed(1)], [true, false]);
+        }
+    }
+    #[test]
+    fn a_folder_that_is_away_leaves_the_other_projects_confirmed() {
+        use kanade_indexer::{Registry, directory_binding, write_json};
+        use manage::Action::{EditProject, ListProjects, ReloadProjects};
+        use serde_json::{Value, json};
+        let managed = Managed::with_projects();
+        let folder = managed.approve_project();
+        let data = folder.parent().unwrap();
+        write_generation(&folder, 1, "First");
+        write_json(&folder.join("current.json"), &1u64).unwrap();
+        // This one has a dictionary as well, on a volume that is then gone.
+        let root = managed.data.path().join("external");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let mut registry = Registry::load(data).unwrap();
+        let mut external = registry.projects[0].clone();
+        external.id = "external".into();
+        external.directory_binding = Some(directory_binding(&root).unwrap());
+        external.root = root.clone();
+        registry.projects.push(external);
+        registry.save(data).unwrap();
+        let other = folder.with_file_name("external");
+        write_generation(&other, 1, "Second");
+        write_json(&other.join("current.json"), &1u64).unwrap();
+        // An edit can first hand over what it leaves of the terms in use.
+        let offered = |app: &str| {
+            let catalog = managed.projects.try_iter().last().unwrap();
+            catalog.lookup(app, "サンプル")
+        };
+        let reply = managed.ask(ReloadProjects, Value::Null).unwrap();
+        assert_eq!(reply, json!({"reloaded": true}));
+        assert_eq!(offered("com.example.Editor"), ["First", "Second"]);
+        std::fs::rename(&root, managed.data.path().join("away")).unwrap();
+        let reply = managed.ask(ReloadProjects, Value::Null).unwrap();
+        assert_eq!(reply, json!({"reloaded": true}));
+        assert_eq!(offered("com.example.Editor"), ["First"]);
+        let listing = managed.ask(ListProjects, Value::Null).unwrap();
+        let edit = json!({
+            "revision": listing["revision"], "id": "sample", "approval": 91,
+            "operation": {"kind": "set_apps", "apps": ["com.example.Other"]}
+        });
+        let saved = managed.ask(EditProject, edit).unwrap();
+        assert_eq!(saved["result"], "applied");
+        assert_eq!(saved["reloaded"], true);
+        assert_eq!(offered("com.example.Other"), ["First"]);
+    }
+    #[test]
+    fn taking_an_approval_back_does_not_wait_for_another_folder() {
+        use kanade_indexer::{Registry, fault, write_json};
+        use manage::Action::EditProject;
+        use serde_json::json;
+        for operation in [
+            json!({"kind": "set_enabled", "enabled": false}),
+            json!({"kind": "set_apps", "apps": ["com.example.Other"]}),
+            // Its cleanup looks at the folders of all other approvals.
+            json!({"kind": "revoke"}),
+        ] {
+            let managed = Managed::with_projects();
+            let folder = managed.approve_project();
+            let data = folder.parent().unwrap();
+            let root = managed.data.path().join("far");
+            std::fs::create_dir(&root).unwrap();
+            let mut registry = Registry::load(data).unwrap();
+            let mut far = registry.projects[0].clone();
+            far.id = "far".into();
+            far.root = root.canonicalize().unwrap();
+            registry.projects.push(far);
+            registry.save(data).unwrap();
+            for (id, value) in [("sample", "First"), ("far", "Second")] {
+                write_generation(&data.join(id), 1, value);
+                write_json(&data.join(id).join("current.json"), &1u64).unwrap();
+            }
+            let terms = |catalog: &kanade_indexer::Catalog| {
+                ["com.example.Editor", "com.example.Other"]
+                    .map(|app| catalog.lookup(app, "サンプル").join(" "))
+            };
+            let ask = managed.asker();
+            ask(manage::Action::ReloadProjects, json!(null));
+            let catalog = managed.projects.try_recv().unwrap();
+            assert_eq!(terms(&catalog), ["First Second", ""]);
+
+            let held = fault::hold(&registry.projects[1].root);
+            let edit = json!({
+                "revision": registry.revision, "id": "sample", "approval": 91,
+                "operation": operation
+            });
+            std::thread::scope(|scope| {
+                let edit = scope.spawn(move || ask(EditProject, edit));
+                let catalog = managed.projects.recv_timeout(Duration::from_secs(30));
+                let catalog = catalog.expect("the terms stay until the folder answers");
+                assert_eq!(terms(&catalog), ["Second", ""], "{operation}");
+                assert!(!edit.is_finished());
+                drop(held);
+                let reply = edit.join().unwrap();
+                assert_eq!(reply["result"], "applied");
+                assert_eq!(reply["reloaded"], true);
+                let revoked = operation["kind"] == "revoke";
+                assert_eq!(reply["cleanup_complete"], true);
+                assert_eq!(folder.exists(), !revoked);
+            });
+            let catalog = managed.projects.try_iter().last().unwrap();
+            let moved = operation["kind"] == "set_apps";
+            assert_eq!(
+                terms(&catalog),
+                ["Second", if moved { "First" } else { "" }]
+            );
+        }
     }
     #[test]
     fn project_monitoring_edit_keeps_candidates_until_a_successful_reload() {
@@ -1801,16 +2881,17 @@ mod tests {
     }
     #[test]
     fn saving_settings_names_how_far_the_input_settings_reached_the_worker() {
-        use InputChange::{Applied, Deferred, Failed};
-        let managed = Managed::new(&[Applied, Deferred, Failed]);
+        let mut managed = Managed::new(&[InputChange::Applied, InputChange::Failed]);
         let mut spaces = vec![];
         for (space, reach) in [
             ("full_width", "applied"),
-            ("input_mode", "deferred"),
             ("half_width", "failed"),
             // The engine does not answer within the wait.
             ("full_width", "unconfirmed"),
         ] {
+            if reach == "unconfirmed" {
+                managed = managed.without_answers();
+            }
             let reply = managed
                 .change(serde_json::json!({ "space_character_form": space }))
                 .unwrap();
@@ -2047,7 +3128,7 @@ mod tests {
         reply.commit.as_ref().map(|commit| commit.value.as_str())
     }
     #[test]
-    fn saved_input_settings_reach_the_worker_between_compositions_and_survive_its_replacement() {
+    fn saved_input_settings_hold_from_the_next_key_and_survive_a_replacement() {
         use kanade_session::{PunctuationMethod, SpaceCharacterForm, SymbolMethod};
         let worker = RustBackend::new(
             kanade_converter::Dictionary::parse("1\n0\n", &["あ\t0\t0\t1\t亜\n"]).unwrap(),
@@ -2064,55 +3145,55 @@ mod tests {
             symbol_method: SymbolMethod::SquareBracketSlash,
             ..Default::default()
         };
-        // Saved during a composition: nothing is typed differently until it
-        // has ended and its last edit was acknowledged.
-        assert_eq!(displayed(&driven.typed("a")), "あ");
-        assert_eq!(driven.configure(chosen.clone()), InputChange::Deferred);
-        assert_eq!(displayed(&driven.typed(",")), "あ、");
-        assert_eq!(displayed(&driven.typed("[")), "あ、「");
-        assert!(!driven.idle_space);
-        let enter = driven.send(Key {
-            special: SpecialKey::Enter as i32,
+        // Saved during a composition whose last edit was not acknowledged.
+        // What was typed stays, a letter still gets its vowel, and the marks
+        // that follow are those of the new settings.
+        assert_eq!(displayed(&driven.typed(",")), "、");
+        assert_eq!(displayed(&driven.typed("[")), "、「");
+        let waiting = driven.send(Key {
+            text: "k".into(),
             ..Default::default()
         });
-        assert_eq!(inserted(&enter), Some("あ、「"));
-        assert_eq!(driven.engine.settle_input(), InputChange::Deferred);
-        // The turn that takes the acknowledgement also hands the settings
-        // over. The connection stays open and hears of them with its next
-        // reply.
-        driven.acknowledge(&enter);
+        assert_eq!(displayed(&waiting), "、「k");
+        assert_eq!(driven.configure(chosen.clone()), InputChange::Applied);
         assert_eq!(driven.engine.input, chosen.input());
-        assert_eq!(displayed(&driven.typed(",")), "，");
+        driven.acknowledge(&waiting);
+        assert_eq!(displayed(&driven.typed("a")), "、「か");
         assert!(driven.idle_space);
-        assert_eq!(displayed(&driven.typed("[")), "，［");
-        assert_eq!(displayed(&driven.typed("/")), "，［／");
-        assert_eq!(inserted(&driven.special(SpecialKey::Enter)), Some("，［／"));
+        assert_eq!(displayed(&driven.typed(",")), "、「か，");
+        assert_eq!(displayed(&driven.typed("]")), "、「か，］");
+        assert_eq!(displayed(&driven.typed("/")), "、「か，］／");
+        assert_eq!(
+            inserted(&driven.special(SpecialKey::Enter)),
+            Some("、「か，］／")
+        );
         let space = driven.special(SpecialKey::Space);
         assert!(space.consumed);
         assert_eq!(inserted(&space), Some("\u{3000}"));
         assert!(displayed(&space).is_empty());
-        // With a reading the same key converts.
+        // With a reading the same key converts. A conversion on display is
+        // kept as well, and the mark typed after it is a new one.
         driven.typed("a");
         let converted = driven.special(SpecialKey::Space);
         assert!(converted.consumed && converted.commit.is_none());
         assert!(converted.candidates.is_some());
-        driven.special(SpecialKey::Enter);
-        // Saved with nothing composed: in force at once.
+        assert_eq!(displayed(&converted), "亜");
         let japanese = config::Config {
             punctuation_method: PunctuationMethod::ToutenKuten,
             ..chosen.clone()
         };
         assert_eq!(driven.configure(japanese.clone()), InputChange::Applied);
-        assert_eq!(driven.configure(japanese), InputChange::Applied);
-        assert_eq!(displayed(&driven.typed(",")), "、");
+        let mark = driven.typed(",");
+        assert_eq!(inserted(&mark), Some("亜"));
+        assert_eq!(displayed(&mark), "、");
         driven.special(SpecialKey::Enter);
-        // A replacement of the worker starts with what is saved by then,
-        // including a change that was still waiting.
-        driven.typed("a");
-        assert_eq!(driven.configure(chosen.clone()), InputChange::Deferred);
+        // Saved with nothing composed, and saved again.
+        assert_eq!(driven.configure(chosen.clone()), InputChange::Applied);
+        assert_eq!(driven.configure(chosen.clone()), InputChange::Applied);
+        assert_eq!(displayed(&driven.typed(",")), "，");
+        // A replacement of the worker starts with what is in force.
         driven.engine.recover_worker();
         assert_eq!(driven.engine.input, chosen.input());
-        assert_eq!(driven.engine.settle_input(), InputChange::Applied);
         driven.connect();
         assert!(driven.idle_space);
         assert_eq!(
@@ -2301,6 +3382,340 @@ mod tests {
         }
     }
 
+    /// The code with which the engine refused this peer, or nothing if it
+    /// ended the connection without a word.
+    fn refusal(client: &mut NativeStream) -> Option<failure::Code> {
+        match ipc::receive::<Response, _>(client).ok()?.body {
+            Some(response::Body::Failure(failure)) => Some(failure.code()),
+            other => panic!("expected a refusal: {other:?}"),
+        }
+    }
+    /// Longer than queued work may wait.
+    const LONG: Duration = Duration::from_secs(2);
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_handshake_is_refused_in_words_and_during_a_long_turn_at_once() {
+        let managed = Managed::new(&[]);
+        for long in [true, false] {
+            let progress = Progress::busy_for(Turn::Key, LONG);
+            if !long {
+                progress.rest();
+            }
+            let (tx, rx) = mpsc::sync_channel(4);
+            let (server, mut client) = stream_pair();
+            let admin = managed.admin.clone();
+            let connection = std::thread::spawn(move || {
+                serve_connection(server, &tx, &admin, &Mutex::default(), &progress)
+            });
+            let hello = Request {
+                body: Some(request::Body::Hello(Hello::for_input())),
+            };
+            ipc::send(&mut client, &hello).unwrap();
+            if !long {
+                // Taken up too late, or there is no room for one more.
+                let Ok(Work::Open(_, _, _, reply)) = rx.recv_timeout(KEY_TIMEOUT) else {
+                    panic!("expected the handshake");
+                };
+                reply.send(Err(failure::Code::Unavailable)).unwrap();
+            }
+            assert_eq!(refusal(&mut client), Some(failure::Code::Unavailable));
+            assert!(connection.join().unwrap().is_err());
+            // During the long turn nothing was queued behind it.
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    /// A connection with session 7, while the test stands for the engine.
+    struct Opened {
+        client: NativeStream,
+        rx: mpsc::Receiver<Work>,
+        progress: Arc<Progress>,
+        thread: std::thread::JoinHandle<io::Result<()>>,
+    }
+    impl Opened {
+        /// During a turn that is already long.
+        fn start() -> Self {
+            let progress = Arc::new(Progress::busy_for(Turn::Other, LONG));
+            let (tx, rx) = mpsc::sync_channel(4);
+            let (server, mut client) = stream_pair();
+            let admin = Managed::new(&[]).admin.clone();
+            let seen = progress.clone();
+            let thread = std::thread::spawn(move || {
+                let welcome = Welcome {
+                    connection: 7,
+                    ..Default::default()
+                };
+                serve_session(server, welcome, &tx, &admin, &Mutex::default(), &seen)
+            });
+            let welcome: Response = ipc::receive(&mut client).unwrap();
+            assert!(matches!(welcome.body, Some(response::Body::Welcome(_))));
+            Self {
+                client,
+                rx,
+                progress,
+                thread,
+            }
+        }
+        fn send(&mut self, body: request::Body) {
+            ipc::send(&mut self.client, &Request { body: Some(body) }).unwrap();
+        }
+        fn acknowledge(&mut self) {
+            self.send(request::Body::Ack(Ack::default()));
+        }
+        fn key(&mut self) {
+            self.send(request::Body::Key(KeyRequest::default()));
+        }
+        /// The next request that the engine is handed, and where its answer
+        /// goes.
+        fn handed(&self) -> (Request, SyncSender<Answer>) {
+            match self.rx.recv_timeout(KEY_TIMEOUT) {
+                Ok(Work::Request(7, request, _, reply)) => (request, reply),
+                _ => panic!("expected a request"),
+            }
+        }
+        /// The connection is over, and the engine hears nothing else.
+        fn over(self) -> io::Result<()> {
+            let result = self.thread.join().unwrap();
+            assert!(matches!(self.rx.try_recv(), Ok(Work::Close(7))));
+            assert!(self.rx.try_recv().is_err());
+            result
+        }
+    }
+    type Answer = Result<Option<Response>, failure::Code>;
+    fn key_answer() -> Answer {
+        Ok(Some(Response {
+            body: Some(response::Body::Key(KeyReply::default())),
+        }))
+    }
+
+    #[test]
+    fn a_request_on_an_open_connection_is_refused_at_once_during_a_long_turn() {
+        let mut opened = Opened::start();
+        opened.key();
+        assert_eq!(
+            refusal(&mut opened.client),
+            Some(failure::Code::Unavailable)
+        );
+        assert!(opened.over().is_err());
+    }
+
+    /// Nobody waits for an acknowledgement. It is not refused for a long turn,
+    /// and what its peer sends next does not wait for its answer.
+    #[test]
+    fn an_acknowledgement_is_handed_over_during_a_long_turn_and_its_connection_goes_on() {
+        let mut opened = Opened::start();
+        opened.acknowledge();
+        let (request, acknowledged) = opened.handed();
+        assert!(acknowledges(&request));
+        // The turn has ended, and the engine is on its way.
+        opened.progress.rest();
+        opened.key();
+        let (request, reply) = opened.handed();
+        assert!(!acknowledges(&request));
+        acknowledged.send(Ok(None)).unwrap();
+        reply.send(key_answer()).unwrap();
+        let answer: Response = ipc::receive(&mut opened.client).unwrap();
+        assert!(matches!(answer.body, Some(response::Body::Key(_))));
+        // The next one is answered in time, as usual.
+        opened.acknowledge();
+        opened.handed().1.send(Ok(None)).unwrap();
+        opened.send(request::Body::Close(true));
+        assert!(opened.over().is_ok());
+    }
+
+    /// A key that is refused ends its connection, but not what came before it:
+    /// the engine finds the acknowledgement first and the end after it.
+    #[test]
+    fn an_acknowledgement_stays_queued_when_the_next_key_is_refused() {
+        let mut opened = Opened::start();
+        opened.acknowledge();
+        let (_, acknowledged) = opened.handed();
+        opened.key();
+        let refused = Some(failure::Code::Unavailable);
+        assert_eq!(refusal(&mut opened.client), refused);
+        assert!(opened.over().is_err());
+        // Nobody is left to hear of it.
+        assert!(acknowledged.send(Ok(None)).is_err());
+    }
+
+    #[test]
+    fn a_late_acknowledgement_that_fails_ends_the_session_with_the_next_request() {
+        let mut opened = Opened::start();
+        opened.acknowledge();
+        let (_, acknowledged) = opened.handed();
+        opened.progress.rest();
+        opened.key();
+        let (_, reply) = opened.handed();
+        acknowledged.send(Err(failure::Code::Stale)).unwrap();
+        reply.send(key_answer()).unwrap();
+        assert_eq!(refusal(&mut opened.client), Some(failure::Code::Stale));
+        assert!(opened.over().is_err());
+    }
+
+    #[test]
+    fn a_connection_has_one_acknowledgement_waiting_at_most() {
+        let mut opened = Opened::start();
+        opened.acknowledge();
+        let (_, _acknowledged) = opened.handed();
+        opened.acknowledge();
+        assert_eq!(refusal(&mut opened.client), None);
+        assert!(opened.over().is_err());
+    }
+
+    /// The first choice for a reading is another word, so this one is learned.
+    const CHOSEN: &str = "阿";
+
+    /// The engine takes up an acknowledgement however late. The choice that
+    /// the document shows is learned and the session goes on. One for a
+    /// session that is over is dropped, and no later session takes it. What
+    /// the user has cleared meanwhile does not come back with it.
+    #[test]
+    fn a_late_acknowledgement_is_learned_from_unless_its_session_is_over() {
+        for (over, cleared) in [(false, false), (true, false), (false, true)] {
+            let data = tempfile::tempdir().unwrap();
+            let learning = kanade_learn::service::LearningService::start(
+                data.path().join("learning.json"),
+                data.path().join("none.hsd"),
+            )
+            .unwrap();
+            let words = ["あ\t0\t0\t1\t亜\n", "あ\t0\t0\t2\t阿\n"];
+            let dictionary = kanade_converter::Dictionary::parse("1\n0\n", &words).unwrap();
+            let engine = Engine::new(RustBackend::new(dictionary), Some(learning.clone()));
+            let mut driven = Driven::start(engine);
+            let late = |driven: &mut Driven, body: request::Body| {
+                let (reply, answer) = mpsc::sync_channel(1);
+                let request = Request { body: Some(body) };
+                let passed = Instant::now() - Duration::from_millis(1);
+                driven.turn(Work::Request(driven.connection, request, passed, reply));
+                answer.try_recv().unwrap()
+            };
+            let in_an_ordinary_field = |driven: &mut Driven, key: Key| {
+                let mut body = driven.next_key(key);
+                let request::Body::Key(key) = &mut body else {
+                    unreachable!();
+                };
+                key.context = Some(Context {
+                    privacy: Privacy::Normal as i32,
+                    app: "com.example.Editor".into(),
+                    ..Default::default()
+                });
+                body
+            };
+            let special = |special: SpecialKey| Key {
+                special: special as i32,
+                ..Default::default()
+            };
+            let letter = Key {
+                text: "a".into(),
+                ..Default::default()
+            };
+            let [space, enter] = [SpecialKey::Space, SpecialKey::Enter].map(special);
+            let mut last = KeyReply::default();
+            for key in [letter.clone(), space.clone(), space, enter] {
+                if last.event_seq != 0 {
+                    driven.acknowledge(&last);
+                }
+                let body = in_an_ordinary_field(&mut driven, key);
+                let Ok(Some(Response {
+                    body: Some(response::Body::Key(reply)),
+                })) = driven.request(body)
+                else {
+                    panic!("expected a key reply");
+                };
+                driven.revision = reply.revision.unwrap();
+                last = reply;
+            }
+            assert_eq!(last.commit.as_ref().unwrap().value, CHOSEN);
+            if cleared {
+                use kanade_learn::service::{AdminAction, Managed};
+                let cleared = learning.manage_with_timeout(AdminAction::Clear, PATIENT);
+                assert_eq!(cleared.unwrap(), Managed::Saved);
+            }
+            let acknowledged = request::Body::Ack(Ack {
+                revision: last.revision,
+                event_seq: last.event_seq,
+                applied: true,
+            });
+            if over {
+                driven.turn(Work::Close(driven.connection));
+                let stale = Err(failure::Code::Stale);
+                assert_eq!(late(&mut driven, acknowledged.clone()), stale);
+                // The frontend has a new session by now.
+                driven.connect();
+                assert!(late(&mut driven, acknowledged).is_err());
+            } else {
+                assert_eq!(late(&mut driven, acknowledged), Ok(None));
+                // A key that comes as late is not taken up, and changes
+                // nothing. Its peer has given up on it.
+                let key = in_an_ordinary_field(&mut driven, letter);
+                let refused = Err(failure::Code::Unavailable);
+                assert_eq!(late(&mut driven, key.clone()), refused);
+                assert!(matches!(driven.request(key), Ok(Some(_))));
+            }
+            learning.flush_with_timeout(PATIENT).unwrap();
+            let learned: Vec<_> = learning
+                .read(|store| {
+                    let records = store.records();
+                    records
+                        .map(|record| record.correction.accepted.clone())
+                        .collect()
+                })
+                .unwrap();
+            let expected: &[&str] = if over || cleared { &[] } else { &[CHOSEN] };
+            assert_eq!(learned, expected);
+        }
+    }
+
+    /// Takes up `work` in a turn that has already been long, and returns what
+    /// its peer was answered. At that moment the turn is not over yet.
+    fn answered_late<T: Send + 'static>(
+        engine: &mut Engine<RustBackend>,
+        work: impl FnOnce(Instant, SyncSender<T>) -> Work,
+    ) -> T {
+        let progress = Arc::new(Progress::busy_for(Turn::Key, LONG));
+        engine.progress = progress.clone();
+        let (reply, answer) = mpsc::sync_channel(0);
+        let peer = std::thread::spawn(move || {
+            let answer = answer.recv().unwrap();
+            // What the peer sends next is not refused for its own turn.
+            assert!(!progress.overdue());
+            answer
+        });
+        let work = work(Instant::now() + QUEUE_TIMEOUT, reply);
+        turn(engine, Ok(work), &mut Instant::now(), &Mutex::default()).unwrap();
+        peer.join().unwrap()
+    }
+    #[test]
+    fn a_peer_that_was_answered_late_can_go_on_at_once() {
+        let dictionary = kanade_converter::Dictionary::parse("1\n0\n", &["あ\t0\t0\t1\t亜\n"]);
+        let mut engine = Engine::new(RustBackend::new(dictionary.unwrap()), None);
+        let welcome = answered_late(&mut engine, |deadline, reply| {
+            Work::Open(Hello::for_input(), Origin::default(), deadline, reply)
+        });
+        let connection = welcome.unwrap().connection;
+        let key = Request {
+            body: Some(request::Body::Key(KeyRequest {
+                revision: Some(Revision {
+                    connection,
+                    context: 1,
+                    composition: 0,
+                }),
+                event_seq: 1,
+                key: Some(Key {
+                    text: "a".into(),
+                    ..Default::default()
+                }),
+                context: Some(Context::default()),
+                passed_through: false,
+            })),
+        };
+        let reply = answered_late(&mut engine, |deadline, reply| {
+            Work::Request(connection, key, deadline, reply)
+        });
+        assert!(matches!(reply, Ok(Some(_))));
+    }
+
     // The macOS engine only accepts peers from the signed bundle. An
     // unsigned UnixStream::pair in this test binary cannot identify one.
     #[cfg(not(target_os = "macos"))]
@@ -2311,8 +3726,11 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(4);
         let editing = Arc::new(Mutex::new(Connections::default()));
         let connections = editing.clone();
+        // The thread that stands for the engine's is never on a long turn.
+        let progress = Progress::default();
+        progress.rest();
         let mut pool = ConnectionThreads::new(move |stream| {
-            serve_connection(stream, &tx, &admin, &connections).unwrap();
+            serve_connection(stream, &tx, &admin, &connections, &progress).unwrap();
         });
         assert_eq!(pool.spawned, ConnectionThreads::IDLE);
         for id in 1..=100 {

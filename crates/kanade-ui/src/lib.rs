@@ -7,7 +7,11 @@ use std::time::Duration;
 pub mod chosen_program;
 #[cfg(any(test, all(feature = "native", any(windows, target_os = "macos"))))]
 mod edit_buffer;
+pub mod failures;
+pub mod learning;
 pub mod models;
+#[cfg(any(test, all(feature = "native", any(windows, target_os = "macos"))))]
+mod notices;
 pub mod placement;
 #[cfg(any(test, all(feature = "native", any(windows, target_os = "macos"))))]
 mod settings_save;
@@ -27,8 +31,15 @@ pub struct Stores {
     /// application may run with another data directory. Empty otherwise.
     pub settings_file: String,
     pub learning_file: String,
+    /// Why it could not. Unspecified where it did, and on an older engine.
+    pub settings_problem: StoreProblem,
+    pub learning_problem: StoreProblem,
     /// Fields actually returned by the settings engine, including defaults.
     settings_fields: Vec<String>,
+    /// The latest change to the learning store could not be saved.
+    pub learning_save_failed: bool,
+    /// What was learned last was not read when the engine started.
+    pub learning_journal_skipped: bool,
 }
 impl Stores {
     pub const UNKNOWN: Self = Self {
@@ -37,7 +48,11 @@ impl Stores {
         correction_dictionary: StoreState::Unspecified,
         settings_file: String::new(),
         learning_file: String::new(),
+        settings_problem: StoreProblem::Unspecified,
+        learning_problem: StoreProblem::Unspecified,
         settings_fields: Vec::new(),
+        learning_save_failed: false,
+        learning_journal_skipped: false,
     };
     pub fn supports_setting(&self, name: &str) -> bool {
         self.settings_fields.iter().any(|field| field == name)
@@ -48,16 +63,22 @@ pub fn manage(request: Manage) -> Result<serde_json::Value> {
 }
 /// Like `manage`, also reporting what the engine could read.
 pub fn manage_with_stores(request: Manage) -> Result<(serde_json::Value, Stores)> {
+    let action = request.action();
     let (stream, close) = connect_management(request.action)?;
-    send_management(stream, close, request)?.context("engine rejected the management request")
+    learning::outcome(action, send_management(stream, close, request))?
+        .context("engine rejected the management request")
 }
 /// Failures up to and including the handshake leave the request unsent.
 fn connect_management(action: i32) -> Result<(Stream, bool)> {
+    #[cfg(test)]
+    no_engine::refuse()?;
     let timeout = Duration::from_secs(match Action::try_from(action) {
         Ok(Action::EditProject) => 15,
         // The server waits up to five seconds after saving. Allow the file
         // write and delivery of the answer on either side of that wait.
         Ok(Action::SetSettings | Action::SetLearningExclusions) => 10,
+        // It waits as long for the learning store to be saved.
+        Ok(action) if learning::edits(action) => 10,
         _ => 5,
     });
     #[cfg(unix)]
@@ -85,6 +106,26 @@ fn connect_management(action: i32) -> Result<(Stream, bool)> {
     };
     stream.begin(timeout);
     Ok((stream, welcome.connection != 0))
+}
+/// The unit tests press the same buttons as a user. The computer that runs
+/// them may have an engine installed, with the settings and the learning of
+/// its user, so they never look for one. What a test was about to ask is
+/// counted for its own thread.
+#[cfg(test)]
+mod no_engine {
+    use std::cell::Cell;
+    thread_local! {
+        static ASKED: Cell<usize> = const { Cell::new(0) };
+    }
+    pub(crate) fn refuse() -> anyhow::Result<()> {
+        ASKED.set(ASKED.get() + 1);
+        anyhow::bail!("a unit test has no engine")
+    }
+    /// How often the engine was wanted since the last call.
+    #[cfg(all(feature = "window-tests", any(windows, target_os = "macos")))]
+    pub(crate) fn asked() -> usize {
+        ASKED.take()
+    }
 }
 /// Once the write begins, even a failed flush can mean the request arrived.
 /// Only an explicit refusal is known to have left the settings unchanged.
@@ -131,13 +172,18 @@ fn receive_management(
         _ => bail!("unexpected management response"),
     };
     let state = |value| StoreState::try_from(value).unwrap_or(StoreState::Unspecified);
+    let problem = |value| StoreProblem::try_from(value).unwrap_or(StoreProblem::Unspecified);
     let stores = Stores {
         settings: state(result.settings),
         learning: state(result.learning),
         correction_dictionary: state(result.correction_dictionary),
+        settings_problem: problem(result.settings_problem),
+        learning_problem: problem(result.learning_problem),
         settings_file: result.settings_file,
         learning_file: result.learning_file,
         settings_fields: Vec::new(),
+        learning_save_failed: result.learning_save_failed,
+        learning_journal_skipped: result.learning_journal_skipped,
     };
     Ok(Some((serde_json::from_str(&result.json)?, stores)))
 }
@@ -178,8 +224,9 @@ pub fn settings_document() -> Result<(SettingsFields, Stores)> {
 pub enum Reach {
     /// In force.
     Applied,
-    /// A composition is displayed somewhere. The input settings follow once
-    /// it has ended.
+    /// The input settings follow once the compositions on display have ended.
+    /// Only engines up to v26.12.109 wait for that. One of them can still run
+    /// after an update.
     Deferred,
     /// The worker did not take the input settings. The engine replaces it,
     /// and the replacement starts with them.
@@ -200,6 +247,22 @@ impl Reach {
         }
     }
 }
+/// What the engine answered to settings that it saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Saved {
+    pub reach: Reach,
+    /// Project candidates were switched on, and the engine has not finished
+    /// looking at the approved folders. Their terms follow by themselves.
+    pub loading_projects: bool,
+}
+impl Saved {
+    fn of(reply: &serde_json::Value) -> Self {
+        Self {
+            reach: Reach::of(reply),
+            loading_projects: reply["projects"] == "loading",
+        }
+    }
+}
 pub fn save(settings: &Config) -> Result<Reach> {
     settings.validate()?;
     let (_, stores) = settings_with_stores()?;
@@ -207,11 +270,11 @@ pub fn save(settings: &Config) -> Result<Reach> {
     let mut fields = settings.fields()?;
     // Typed callers have no way to distinguish absent fields from defaults.
     fields.retain(|key, value| stores.supports_setting(key) || defaults.get(key) != Some(value));
-    save_fields(fields, &stores)
+    Ok(save_fields(fields, &stores)?.reach)
 }
 /// A settings JSON file must contain every field returned by `settings`.
 /// Validate a copy so Config's defaults cannot hide omissions in the original.
-pub fn save_document(fields: SettingsFields) -> Result<Reach> {
+pub fn save_document(fields: SettingsFields) -> Result<Saved> {
     let requested: Config = serde_json::from_value(serde_json::Value::Object(fields.clone()))?;
     requested.validate()?;
     let (_, stores) = settings_with_stores()?;
@@ -240,9 +303,9 @@ fn replacement_request(fields: SettingsFields, stores: &Stores) -> Result<Manage
         ..Default::default()
     })
 }
-fn save_fields(fields: SettingsFields, stores: &Stores) -> Result<Reach> {
+fn save_fields(fields: SettingsFields, stores: &Stores) -> Result<Saved> {
     let reply = manage(replacement_request(fields, stores)?)?;
-    Ok(Reach::of(&reply))
+    Ok(Saved::of(&reply))
 }
 /// The settings whose value differs, by the name the engine knows them by. A
 /// value changed back to its default is among them: every setting is always
@@ -448,6 +511,20 @@ mod tests {
             Reach::of(&json!({ "saved": true, "input": "pending" })),
             Reach::Unconfirmed
         );
+        // Project dictionaries that are still loading change nothing of that.
+        for (reply, loading_projects) in [
+            (json!({ "saved": true, "input": "applied" }), false),
+            (
+                json!({ "saved": true, "input": "applied", "projects": "loading" }),
+                true,
+            ),
+        ] {
+            let saved = Saved {
+                reach: Reach::Applied,
+                loading_projects,
+            };
+            assert_eq!(Saved::of(&reply), saved);
+        }
     }
     #[test]
     fn editing_a_suggestion_setting_sends_only_that_setting_including_its_default() {

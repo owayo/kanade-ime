@@ -1,6 +1,6 @@
 //! Real TSF managers with isolated documents. The key sink uses an in-process
 //! TIP and opens only the test's own endpoint.
-use super::*;
+use super::{programs::Folder, *};
 use kanade_ipc::windows::{Listener, Program, instance_endpoint};
 use windows::{
     Win32::{
@@ -10,6 +10,7 @@ use windows::{
     core::{BSTR, PCWSTR, PWSTR},
 };
 use windows_core::ComObject;
+mod panics;
 
 /// The input scope reported by the test store.
 #[implement(ITfInputScope)]
@@ -87,6 +88,10 @@ struct Store {
     empty_scope: Cell<bool>,
     range_readonly: Cell<Option<bool>>,
     readonly_asked: Cell<Option<bool>>,
+    /// How often TSF read the text before the selection from this store. Zero
+    /// says that nothing asked for it. Any other count says little: TSF can
+    /// answer the text service from what it read before, and it reads more
+    /// than it was asked for. Compare `PRECEDING_REQUESTS` then.
     preceding_reads: Cell<u32>,
     reject_lock_after: Cell<Option<u32>>,
     refusal: Cell<Option<Refusal>>,
@@ -569,17 +574,71 @@ thread_local! {
     // Windows can accept SetKeyboardState on an inactive desktop and read
     // back all keys released. Only the synthetic host supplies its own state.
     pub(super) static HOST_KEYBOARD: Cell<Option<[u8; 256]>> = const { Cell::new(None) };
+    /// How often the text service asked for the text before the caret,
+    /// wherever TSF took the answer from.
     pub(super) static PRECEDING_REQUESTS: Cell<usize> = const { Cell::new(0) };
+    /// The panics that were caught on this thread, each once.
+    pub(super) static REPORTED: RefCell<Vec<entry::Caught>> = const { RefCell::new(Vec::new()) };
+    /// What was on its way to the engine on this thread.
+    static SENT: RefCell<Vec<Sent>> = const { RefCell::new(Vec::new()) };
+    /// How much of it was, and how many connections had been opened, when a
+    /// panic was made.
+    static STRUCK: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    /// How many requests come first, and whether their answers are awaited.
+    static PANIC_AT_REQUEST: Cell<Option<(u32, bool)>> = const { Cell::new(None) };
     static ENDPOINT: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The program that has to serve the endpoint, if not this process.
+    static EXPECTED_ENGINE: RefCell<Option<Program>> = const { RefCell::new(None) };
     static OPENS: Cell<usize> = const { Cell::new(0) };
     static START_PROBES: Cell<usize> = const { Cell::new(0) };
     static HINTS: Cell<usize> = const { Cell::new(0) };
+    /// The window that the text service of this thread takes for the focused
+    /// one. The focus of Windows itself is no base for a test: any other
+    /// program, and another test, can take it away in the middle of one.
+    pub(super) static FOCUSED: Cell<Option<HWND>> = const { Cell::new(None) };
     static LAST_HINT: Cell<HWND> = Cell::new(HWND::default());
     static FAIL_ACK: Cell<bool> = const { Cell::new(false) };
     static CLOSE_AFTER_PROBE: Cell<bool> = const { Cell::new(false) };
     static HELLOS: Cell<usize> = const { Cell::new(0) };
     pub(super) static LAYOUT_ADVISES: Cell<usize> = const { Cell::new(0) };
     pub(super) static LAYOUT_UNADVISES: Cell<usize> = const { Cell::new(0) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sent {
+    Key,
+    Ack { applied: bool },
+    Other,
+}
+
+fn log_sent(request: &ipc::Request) {
+    let sent = match &request.body {
+        Some(ipc::request::Body::Key(key)) if !key.passed_through => Sent::Key,
+        Some(ipc::request::Body::Ack(ack)) => Sent::Ack {
+            applied: ack.applied,
+        },
+        _ => Sent::Other,
+    };
+    SENT.with_borrow_mut(|all| all.push(sent));
+}
+
+/// Called right before every synthetic panic.
+pub(super) fn struck() {
+    STRUCK.set(Some((SENT.with_borrow(Vec::len), OPENS.get())));
+}
+
+/// Panics in the middle of a call, where the session is checked out and an
+/// edit is under way: as a request goes out, or as its answer is back.
+fn panic_at_request(answered: bool) {
+    let target = PANIC_AT_REQUEST.get();
+    if let Some((requests, moment)) = target
+        && moment == answered
+    {
+        PANIC_AT_REQUEST.set(requests.checked_sub(1).map(|left| (left, moment)));
+        if requests == 0 {
+            entry::probe::synthetic();
+        }
+    }
 }
 
 /// A real pipe whose peer can disappear immediately after a successful probe.
@@ -609,13 +668,21 @@ impl Transport for TestPipe {
         if matches!(request.body, Some(ipc::request::Body::Hello(_))) {
             HELLOS.set(HELLOS.get() + 1);
         }
-        self.pipe()?.exchange(request)
+        log_sent(request);
+        panic_at_request(false);
+        let answer = self.pipe()?.exchange(request);
+        panic_at_request(true);
+        answer
     }
     fn notify(&mut self, request: &ipc::Request) -> std::io::Result<()> {
         if FAIL_ACK.replace(false) {
             return Err(std::io::ErrorKind::BrokenPipe.into());
         }
-        self.pipe()?.notify(request)
+        log_sent(request);
+        panic_at_request(false);
+        let sent = self.pipe()?.notify(request);
+        panic_at_request(true);
+        sent
     }
 }
 
@@ -626,13 +693,28 @@ pub(super) fn hinted(window: HWND) {
     }
 }
 
-fn open_pipe(allow_start: bool) -> Option<Pipe> {
+/// The text of the notice that was shown last.
+fn shown_hint() -> Result<String> {
+    let mut text = [0u16; 128];
+    let len = unsafe { GetWindowTextW(LAST_HINT.get(), &mut text) } as usize;
+    Ok(String::from_utf16_lossy(
+        text.get(..len).ok_or_else(failure)?,
+    ))
+}
+
+fn open_pipe(allow_start: bool) -> std::io::Result<Pipe> {
     OPENS.set(OPENS.get() + 1);
     if allow_start {
         START_PROBES.set(START_PROBES.get() + 1);
     }
-    let name = ENDPOINT.with_borrow(Clone::clone)?;
-    Pipe::connect_to(&name, &Program::Win32(std::env::current_exe().ok()?)).ok()
+    let name = ENDPOINT
+        .with_borrow(Clone::clone)
+        .ok_or(std::io::ErrorKind::NotFound)?;
+    let expected = match EXPECTED_ENGINE.with_borrow(Clone::clone) {
+        Some(engine) => engine,
+        None => Program::Win32(std::env::current_exe()?),
+    };
+    Pipe::connect_to(&name, &expected)
 }
 
 impl Shared {
@@ -642,6 +724,37 @@ impl Shared {
     }
 }
 
+/// A file of the system, loaded from a place of its own. It stands in for the
+/// text service of an application: it is mapped and not run.
+pub(super) struct Loaded(HMODULE);
+
+impl Loaded {
+    pub(super) fn from(file: &std::path::Path) -> Result<Self> {
+        use windows::Win32::System::LibraryLoader::{DONT_RESOLVE_DLL_REFERENCES, LoadLibraryExW};
+        let root = std::env::var_os("SystemRoot").ok_or_else(failure)?;
+        let source = PathBuf::from(root).join(r"System32\version.dll");
+        std::fs::copy(source, file).map_err(|_| failure())?;
+        let name = windows::core::HSTRING::from(file.as_os_str());
+        unsafe { LoadLibraryExW(&name, None, DONT_RESOLVE_DLL_REFERENCES) }.map(Self)
+    }
+    pub(super) fn address(&self) -> usize {
+        self.0.0 as usize
+    }
+    /// Where this module is, asked now.
+    pub(super) fn folder(&self) -> Result<Folder> {
+        Folder::of(self.address()).ok_or_else(failure)
+    }
+}
+
+impl Drop for Loaded {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = FreeLibrary(self.0);
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Host {
     tip: ComObject<Tip>,
     owner_id: u32,
@@ -763,8 +876,8 @@ impl Host {
 }
 
 fn test_tip(manager: &ITfThreadMgr) -> Result<ComObject<Tip>> {
-    let mut tip = Tip::new();
-    Rc::get_mut(&mut tip.shared).ok_or_else(failure)?.open_pipe = open_pipe;
+    let tip = Tip::new();
+    tip.shared.open_pipe.set(open_pipe);
     tip.shared
         .tid
         .set(unsafe { manager.cast::<ITfClientId>()?.GetClientId(&CLSID)? });
@@ -843,9 +956,8 @@ fn with_host(check: impl FnOnce(&Host) -> Result<()>) -> Result<()> {
 
 // Give caret hints a real owner, including when testing their suppression.
 fn with_hint_host(check: impl FnOnce(&Host) -> Result<()>) -> Result<()> {
-    with_host_window(|host, window| unsafe {
-        let _ = SetFocus(Some(window));
-        assert!(GetFocus() == window);
+    with_host_window(|host, window| {
+        FOCUSED.set(Some(window));
         check(host)
     })
 }
@@ -876,6 +988,7 @@ fn with_host_window(check: impl FnOnce(&Host, HWND) -> Result<()>) -> Result<()>
         )?;
         OPENS.set(0);
         HINTS.set(0);
+        FOCUSED.set(None);
         START_PROBES.set(0);
         CLOSE_AFTER_PROBE.set(false);
         HELLOS.set(0);
@@ -883,7 +996,9 @@ fn with_host_window(check: impl FnOnce(&Host, HWND) -> Result<()>) -> Result<()>
         let result =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&host, window)));
         HOST_KEYBOARD.set(keyboard);
+        FOCUSED.set(None);
         ENDPOINT.with_borrow_mut(Option::take);
+        EXPECTED_ENGINE.with_borrow_mut(Option::take);
         drop(host);
         DestroyWindow(window)?;
         documents.Pop(TF_POPF_ALL)?;
@@ -2451,7 +2566,7 @@ fn reentry_discard_notice_uses_the_input_monitor_after_focus_loss() -> Result<()
         true.into()
     }
     with_hint_host(|_| unsafe {
-        let field = GetFocus();
+        let field = focused_window();
         let mut screens: Vec<HMONITOR> = Vec::new();
         EnumDisplayMonitors(
             None,
@@ -2476,7 +2591,7 @@ fn reentry_discard_notice_uses_the_input_monitor_after_focus_loss() -> Result<()
                 40,
                 SWP_NOACTIVATE | SWP_NOZORDER,
             )?;
-            let _ = SetFocus(Some(field));
+            FOCUSED.set(Some(field));
             let mut window_rect = RECT::default();
             GetWindowRect(field, &mut window_rect)?;
             assert_eq!(mode_hint::input_rect(), window_rect);
@@ -2489,7 +2604,7 @@ fn reentry_discard_notice_uses_the_input_monitor_after_focus_loss() -> Result<()
                 (window_rect.left + 8, window_rect.top + 6)
             );
             DestroyCaret()?;
-            let _ = SetFocus(None);
+            FOCUSED.set(Some(HWND::default()));
             for rect in [window_rect, caret] {
                 let _notice = mode_hint::Hint::for_discard(rect)?;
                 check_discard_position(screen)?;
@@ -3371,7 +3486,7 @@ fn candidate_layout_follows_late_and_moving_text_until_commit_or_focus_loss() ->
         with_hint_host(|host| unsafe {
             LAYOUT_ADVISES.set(0);
             LAYOUT_UNADVISES.set(0);
-            SetWindowPos(GetFocus(), None, 60, 80, 120, 60, SWP_NOACTIVATE)?;
+            SetWindowPos(focused_window(), None, 60, 80, 120, 60, SWP_NOACTIVATE)?;
             let server = serve(if delayed {
                 &[Reply::Candidates, Reply::Candidates]
             } else {
@@ -3413,7 +3528,7 @@ fn candidate_layout_follows_late_and_moving_text_until_commit_or_focus_loss() ->
                 Ok(())
             };
             store.no_layout.set(false);
-            let reads = store.preceding_reads.get();
+            let reads = PRECEDING_REQUESTS.get();
             store.layout_locks.borrow_mut().clear();
             notify()?;
             assert_eq!(position()?, (10, 34));
@@ -3426,7 +3541,7 @@ fn candidate_layout_follows_late_and_moving_text_until_commit_or_focus_loss() ->
             notify()?;
             assert_eq!(position()?, (100, 134));
             assert_eq!(*store.layout_locks.borrow(), [TS_LF_READ.0; 2]);
-            assert_eq!(store.preceding_reads.get(), reads);
+            assert_eq!(PRECEDING_REQUESTS.get(), reads);
             assert_eq!(store.ends.get(), 0);
 
             // Another page on the same composition must reuse the sink,
@@ -3533,7 +3648,7 @@ fn candidate_click_and_poll_disconnect_when_the_field_becomes_a_password() -> Re
             );
             assert!(shared.observed.borrow().privacy() == Privacy::Normal);
             let displayed = host.store.text.borrow().clone();
-            let reads = host.store.preceding_reads.get();
+            let reads = PRECEDING_REQUESTS.get();
             host.store.set_scope(IS_PASSWORD);
             if poll {
                 shared.poll_refinement(false);
@@ -3546,7 +3661,7 @@ fn candidate_click_and_poll_disconnect_when_the_field_becomes_a_password() -> Re
             assert!(!shared.page.borrow().refinement_pending);
             assert_eq!(host.store.ends.get(), 1);
             assert!(host.store.text.borrow().as_slice() == displayed);
-            assert_eq!(host.store.preceding_reads.get(), reads);
+            assert_eq!(PRECEDING_REQUESTS.get(), reads);
             finish(server)
         })?;
     }
@@ -4276,6 +4391,191 @@ fn held_reading_restores_only_the_owned_mark_before_the_next_key() -> Result<()>
     Ok(())
 }
 
+/// How a field is left while a key is being handled in it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Departure {
+    /// The thread loses the keyboard.
+    Keyboard,
+    /// The application focuses another document.
+    OtherDocument,
+    /// The application pushes a context over the one that is typed into.
+    PushedContext,
+    /// The text service is deactivated.
+    Deactivation,
+}
+
+impl Departure {
+    const ALL: [Self; 4] = [
+        Self::Keyboard,
+        Self::OtherDocument,
+        Self::PushedContext,
+        Self::Deactivation,
+    ];
+
+    /// Leaves the document of `host` as an application would, and tells the
+    /// text service what TSF tells it then. `elsewhere` is another document
+    /// of the same thread.
+    fn leave(self, host: &Host, manager: &ITfThreadMgr, elsewhere: &ITfDocumentMgr) -> Result<()> {
+        let events: ITfThreadMgrEventSink = host.tip.to_interface();
+        unsafe {
+            let home = host.context.GetDocumentMgr()?;
+            match self {
+                Self::Keyboard => host.tip.to_interface::<ITfKeyEventSink>().OnSetFocus(false),
+                Self::OtherDocument => {
+                    manager.SetFocus(elsewhere)?;
+                    events.OnSetFocus(elsewhere, &home)
+                }
+                Self::PushedContext => {
+                    let mut pushed = None;
+                    let mut cookie = 0;
+                    home.CreateContext(host.owner_id, 0, None, &mut pushed, &mut cookie)?;
+                    let pushed = pushed.ok_or_else(failure)?;
+                    home.Push(&pushed)?;
+                    events.OnPushContext(&pushed)
+                }
+                Self::Deactivation => host
+                    .tip
+                    .to_interface::<ITfTextInputProcessorEx>()
+                    .Deactivate(),
+            }
+        }
+    }
+}
+
+/// Runs `check` with the document of the host focused and a second document
+/// to move to.
+fn with_two_documents(
+    check: impl FnOnce(&Host, &ITfThreadMgr, &ITfDocumentMgr) -> Result<()>,
+) -> Result<()> {
+    with_host(|host| unsafe {
+        let manager: ITfThreadMgr =
+            CoCreateInstance(&CLSID_TF_ThreadMgr, None, CLSCTX_INPROC_SERVER)?;
+        let (elsewhere, other) = test_document(&manager, host.owner_id, host.tip.clone())?;
+        manager.SetFocus(&host.context.GetDocumentMgr()?)?;
+        host.tip.shared.manager.replace(Some(manager.clone()));
+        let result = check(host, &manager, &elsewhere);
+        host.tip.shared.manager.take();
+        drop(other);
+        elsewhere.Pop(TF_POPF_ALL)?;
+        result
+    })
+}
+
+/// The mark ended once, its text is the reading, and the text service has
+/// neither the mark nor a session.
+fn check_mark_ended_as(host: &Host, expected: &str) -> Result<()> {
+    assert_eq!(
+        String::from_utf16_lossy(&host.store.text.borrow()),
+        expected
+    );
+    assert_eq!(host.store.compositions.get(), 0);
+    assert_eq!(host.store.ends.get(), 1);
+    assert!(host.composition_ranges()?.is_empty());
+    assert!(host.tip.shared.composition.borrow().is_none());
+    assert!(host.tip.shared.client.borrow().is_none());
+    Ok(())
+}
+
+#[test]
+fn held_reading_ends_its_mark_when_focus_leaves_during_the_restore() -> Result<()> {
+    for departure in Departure::ALL {
+        for point in [DuringEdit::SetText, DuringEdit::AfterWriteLock] {
+            with_two_documents(|host, manager, elsewhere| {
+                hold_reading(host, false)?;
+                // The restore is acknowledged, the key after it is not applied.
+                let fresh = serve_edits(&[Reply::Restore, Reply::Compose], Some(2))?;
+                let (field, manager, elsewhere) =
+                    (host.clone(), manager.clone(), elsewhere.clone());
+                host.store.callback.set(Some((
+                    point,
+                    Box::new(move || departure.leave(&field, &manager, &elsewhere)),
+                )));
+                let vk = starter()?;
+                assert!(host.test(vk)? && host.down(vk)?);
+                // Deactivation forgets which keys are held.
+                host.check_up(vk, departure != Departure::Deactivation)?;
+                check_mark_ended_as(host, "ABじ")?;
+                finish(fresh)
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_mark_whose_session_is_gone_ends_when_the_focus_leaves() -> Result<()> {
+    for departure in Departure::ALL {
+        with_two_documents(|host, manager, elsewhere| {
+            let server = serve(&[Reply::Compose])?;
+            press(&host.tip, &host.context, starter()?)?;
+            // The session goes away and nothing has ended its mark.
+            host.tip.shared.client.borrow_mut().take();
+            finish(server)?;
+            departure.leave(host, manager, elsewhere)?;
+            check_mark_ended_as(host, "ABじ")
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_departing_mark_whose_session_is_gone_ends_with_its_text() -> Result<()> {
+    for departure in [Departure::Keyboard, Departure::OtherDocument] {
+        with_two_documents(|host, manager, elsewhere| {
+            let server = serve(&[Reply::Compose])?;
+            let vk = starter()?;
+            press(&host.tip, &host.context, vk)?;
+            assert!(host.test(vk)?);
+            // The field is left while the next key reads its scope. That
+            // key still has to be drained, so the mark waits for it, and
+            // the session goes away before its turn.
+            let (field, manager, elsewhere) = (host.clone(), manager.clone(), elsewhere.clone());
+            host.store.callback.set(Some((
+                DuringEdit::AfterReadLock,
+                Box::new(move || {
+                    departure.leave(&field, &manager, &elsewhere)?;
+                    assert!(field.tip.shared.departing.borrow().is_some());
+                    field.tip.shared.client.borrow_mut().take();
+                    Ok(())
+                }),
+            )));
+            assert!(!host.down(vk)?);
+            host.check_up(vk, false)?;
+            finish(server)?;
+            check_mark_ended_as(host, "ABじ")
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn deactivation_during_a_key_ends_the_mark_before_it_returns() -> Result<()> {
+    with_two_documents(|host, manager, elsewhere| {
+        let server = serve(&[Reply::Compose])?;
+        let vk = starter()?;
+        press(&host.tip, &host.context, vk)?;
+        assert!(host.test(vk)?);
+        let (field, manager, elsewhere) = (host.clone(), manager.clone(), elsewhere.clone());
+        let ended = Rc::new(Cell::new(None));
+        let seen = ended.clone();
+        host.store.callback.set(Some((
+            DuringEdit::AfterReadLock,
+            Box::new(move || {
+                Departure::Deactivation.leave(&field, &manager, &elsewhere)?;
+                // TSF forgets a text service once it is deactivated, and
+                // with it the right to ask for an edit later.
+                seen.set(Some(field.store.ends.get()));
+                Ok(())
+            }),
+        )));
+        assert!(!host.down(vk)?);
+        host.check_up(vk, false)?;
+        finish(server)?;
+        assert_eq!(ended.get(), Some(1));
+        check_mark_ended_as(host, "ABじ")
+    })
+}
+
 #[test]
 fn live_timer_preserves_the_hosts_replacement() -> Result<()> {
     with_host(|host| unsafe {
@@ -4417,11 +4717,11 @@ fn suggestion_click_rechecks_privacy_without_reading_text() -> Result<()> {
         let server = serve(&[Reply::Suggestion])?;
         press(&host.tip, &host.context, starter()?)?;
         host.store.set_scope(IS_PRIVATE);
-        let reads = host.store.preceding_reads.get();
+        let reads = PRECEDING_REQUESTS.get();
         assert!(!host.tip.shared.choose_now(test_candidate()));
         assert!(host.tip.shared.page.borrow().items.is_empty());
         assert_eq!(String::from_utf16_lossy(&host.store.text.borrow()), "ABじ");
-        assert_eq!(host.store.preceding_reads.get(), reads);
+        assert_eq!(PRECEDING_REQUESTS.get(), reads);
         host.tip.shared.client.borrow_mut().take();
         finish(server)
     })
@@ -4433,11 +4733,11 @@ fn candidate_click_tells_that_the_field_has_turned_private() -> Result<()> {
         let server = serve(&[Reply::Candidates, Reply::SelectPrivate])?;
         press(&host.tip, &host.context, starter()?)?;
         host.store.set_scope(IS_PRIVATE);
-        let reads = host.store.preceding_reads.get();
+        let reads = PRECEDING_REQUESTS.get();
         // The choice is made; the engine is told not to learn it.
         assert!(host.tip.shared.choose_now(test_candidate()));
         assert_eq!(String::from_utf16_lossy(&host.store.text.borrow()), "AB字");
-        assert_eq!(host.store.preceding_reads.get(), reads);
+        assert_eq!(PRECEDING_REQUESTS.get(), reads);
         host.tip.shared.client.borrow_mut().take();
         finish(server)
     })
@@ -4996,8 +5296,63 @@ fn focus_loss_skips_the_held_reading_if_the_field_becomes_protected() -> Result<
     })
 }
 
+/// Another thread with a document of its own, which it reads through TSF when
+/// it is told to. When this thread asks TSF about a range of its text next,
+/// TSF was seen to read the store again, from the start of the document and
+/// not only in that range. Tests that run in parallel do this to each other.
+struct Neighbour {
+    ask: Option<std::sync::mpsc::Sender<()>>,
+    answers: std::sync::mpsc::Receiver<()>,
+    thread: Option<std::thread::JoinHandle<Result<()>>>,
+}
+
+impl Neighbour {
+    /// Returns once the document is there, since that takes long on a loaded
+    /// machine: a scripted peer waits only so long for the next request.
+    fn start() -> Result<Self> {
+        let (ask, asked) = std::sync::mpsc::channel();
+        let (answer, answers) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            with_host(|host| unsafe {
+                let _ = answer.send(());
+                while asked.recv().is_ok() {
+                    let range = host.context.GetStart(host.owner_cookie)?;
+                    let (mut moved, mut count) = (0, 0);
+                    range.ShiftEnd(host.owner_cookie, 2, &mut moved, std::ptr::null())?;
+                    range.GetText(host.owner_cookie, 0, &mut [0u16; 4], &mut count)?;
+                    assert_eq!(count, 2);
+                    let _ = answer.send(());
+                }
+                Ok(())
+            })
+        });
+        answers.recv().map_err(|_| failure())?;
+        Ok(Self {
+            ask: Some(ask),
+            answers,
+            thread: Some(thread),
+        })
+    }
+
+    fn read(&self) -> Result<()> {
+        let ask = self.ask.as_ref().ok_or_else(failure)?;
+        ask.send(()).map_err(|_| failure())?;
+        self.answers.recv().map_err(|_| failure())
+    }
+}
+
+impl Drop for Neighbour {
+    fn drop(&mut self) {
+        self.ask.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 #[test]
 fn focus_loss_rechecks_privacy_and_skips_unconverted_suggestions() -> Result<()> {
+    let neighbour = Neighbour::start()?;
     for (steps, scope, expected) in [
         (&[Reply::Converted][..], IS_PASSWORD, "AB漢字"),
         (
@@ -5008,11 +5363,12 @@ fn focus_loss_rechecks_privacy_and_skips_unconverted_suggestions() -> Result<()>
         (&[Reply::Suggestion], IS_DEFAULT, "ABじ"),
     ] {
         check_display_end(steps, expected, |host| {
-            let reads = host.store.preceding_reads.get();
+            neighbour.read()?;
+            let reads = PRECEDING_REQUESTS.get();
             host.store.set_scope(scope);
             let events: ITfThreadMgrEventSink = host.tip.to_interface();
             unsafe { events.OnSetFocus(None, &host.context.GetDocumentMgr()?)? };
-            assert_eq!(host.store.preceding_reads.get(), reads);
+            assert_eq!(PRECEDING_REQUESTS.get(), reads);
             Ok(())
         })?;
     }
@@ -6065,6 +6421,47 @@ fn held_backspace_can_restore_even_though_it_cannot_start_conversion() -> Result
     })
 }
 
+/// A busy engine refuses a handshake at once, and says so. That is no timeout,
+/// after which the frontend would stay away for a while. The mark stays, every
+/// key asks again, and the first one that is let in goes on with the reading.
+#[test]
+fn a_refused_handshake_keeps_the_mark_and_the_next_key_asks_again() -> Result<()> {
+    with_host(|host| {
+        hold_reading(host, false)?;
+        let mut listener = listener()?;
+        let refusing = std::thread::spawn(move || {
+            // Two keys, each in Test and again in Down.
+            for _ in 0..4 {
+                let mut pipe = accept_session(&mut listener)?;
+                pipe.begin(ipc::KEY_TIMEOUT);
+                let hello: ipc::Request = ipc::receive(&mut pipe)?;
+                assert!(matches!(hello.body, Some(ipc::request::Body::Hello(_))));
+                let refusal = ipc::response::Body::Failure(ipc::Failure {
+                    code: ipc::failure::Code::Unavailable as i32,
+                });
+                let refusal = ipc::Response {
+                    body: Some(refusal),
+                };
+                ipc::send(&mut pipe, &refusal)?;
+            }
+            Ok(())
+        });
+        for _ in 0..2 {
+            press(&host.tip, &host.context, starter()?)?;
+            assert_eq!(host.store.compositions.get(), 1);
+        }
+        finish(refusing)?;
+        assert_eq!(HELLOS.get(), 5);
+        assert!(host.tip.shared.retry_after.get().is_none());
+        let fresh = serve(&[Reply::Restore, Reply::Cancel])?;
+        press(&host.tip, &host.context, usize::from(VK_BACK.0))?;
+        assert_eq!(HELLOS.get(), 6);
+        assert_eq!(host.store.compositions.get(), 0);
+        host.tip.shared.client.borrow_mut().take();
+        finish(fresh)
+    })
+}
+
 #[test]
 fn timed_out_test_handshake_is_not_repeated_on_delivery() -> Result<()> {
     with_host(|host| {
@@ -6198,6 +6595,108 @@ fn continued_outage_shows_another_hint_on_the_next_drop_after_ten_seconds() -> R
     })
 }
 
+/// A program that serves the endpoint, whoever connects and leaves again.
+struct Serving {
+    endpoint: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Serving {
+    fn start() -> Result<Self> {
+        let mut listener = listener()?;
+        let endpoint = ENDPOINT.with_borrow(Clone::clone).ok_or_else(failure)?;
+        let stop = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+        let stopping = stop.clone();
+        let thread = std::thread::spawn(move || {
+            while !stopping.load(Ordering::Acquire) {
+                let _ = listener.accept();
+            }
+        });
+        Ok(Self {
+            endpoint,
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        // `accept` waits until somebody opens the pipe.
+        while self.thread.as_ref().is_some_and(|t| !t.is_finished()) {
+            drop(
+                std::fs::File::options()
+                    .read(true)
+                    .write(true)
+                    .open(&self.endpoint),
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[test]
+fn a_host_is_asked_to_open_again_once_waiting_for_the_engine_did_not_help() -> Result<()> {
+    with_hint_host(|host| {
+        let shared = &host.tip.shared;
+        let ten_seconds_pass = || {
+            let earlier = |time: std::time::Instant| time.checked_sub(Duration::from_secs(10));
+            let since = shared.refused_since.get();
+            shared.refused_since.set(since.and_then(earlier));
+            if let Some(hint) = shared.mode_hint.borrow_mut().as_mut() {
+                hint.outage_shown_at = hint.outage_shown_at.and_then(earlier);
+            }
+        };
+        let vk = starter()?;
+        let drop_one = || -> Result<()> {
+            assert!(host.test(vk)? && host.down(vk)?);
+            host.check_up(vk, true)
+        };
+        let (wait, reopen) = ("少し待って入力し直してください", "開き直してください");
+
+        // Another program than the engine beside this text service answers.
+        let other = Serving::start()?;
+        EXPECTED_ENGINE.with_borrow_mut(|engine| {
+            *engine = Some(Program::Win32(r"C:\Kanade\kanade-engine.exe".into()));
+        });
+        drop_one()?;
+        assert!(shared.refused_since.get().is_some());
+        // It may be a moment of an update. The first notice asks to wait.
+        assert!(shown_hint()?.ends_with(wait));
+        drop_one()?;
+        assert_eq!(HINTS.get(), 1);
+        ten_seconds_pass();
+        drop_one()?;
+        assert_eq!(HINTS.get(), 2);
+        assert!(shown_hint()?.ends_with(reopen));
+
+        // That program has gone, and nothing serves the pipe: an engine that
+        // starts now is found without opening the host again.
+        drop(other);
+        ten_seconds_pass();
+        drop_one()?;
+        assert!(shared.refused_since.get().is_none());
+        assert_eq!(HINTS.get(), 3);
+        assert!(shown_hint()?.ends_with(wait));
+
+        // The engine is back. Its refusals count from the start again.
+        EXPECTED_ENGINE.with_borrow_mut(Option::take);
+        let server = serve(&[Reply::Commit])?;
+        shared.refused_since.set(Some(std::time::Instant::now()));
+        press(&host.tip, &host.context, vk)?;
+        assert!(shared.refused_since.get().is_none());
+        host.tip.shared.client.borrow_mut().take();
+        finish(server)?;
+        assert_eq!(host.store.end(), 3);
+        Ok(())
+    })
+}
+
 #[test]
 fn secure_mode_uses_the_connected_engine_and_passes_keys_on_loss() -> Result<()> {
     with_hint_host(|host| {
@@ -6248,11 +6747,7 @@ fn hiragana_hint_reports_only_windows_keys_still_down() -> Result<()> {
         let label = |japanese| -> Result<String> {
             let _hint =
                 mode_hint::Hint::at_selection(&host.context, host.tip.shared.tid.get(), japanese)?;
-            let mut text = [0u16; 128];
-            let len = unsafe { GetWindowTextW(LAST_HINT.get(), &mut text) } as usize;
-            Ok(String::from_utf16_lossy(
-                text.get(..len).ok_or_else(failure)?,
-            ))
+            shown_hint()
         };
         let (left, right) = (usize::from(VK_LWIN.0), usize::from(VK_RWIN.0));
         set_held(right, true)?;
@@ -6591,14 +7086,15 @@ fn field_with_private_scope_converts_without_reading_context() -> Result<()> {
         host.check_up(vk, true)?;
         assert!(host.store.preceding_reads.get() > 0);
         host.store.set_scope(IS_PRIVATE);
-        host.store.preceding_reads.set(0);
+        let reads = PRECEDING_REQUESTS.get();
+        assert!(reads > 0);
         assert!(host.test(vk)?);
-        assert_eq!(host.store.preceding_reads.get(), 0);
+        assert_eq!(PRECEDING_REQUESTS.get(), reads);
         assert!(host.down(vk)?);
         host.check_up(vk, true)?;
         host.tip.shared.client.borrow_mut().take();
         finish(server)?;
-        assert_eq!(host.store.preceding_reads.get(), 0);
+        assert_eq!(PRECEDING_REQUESTS.get(), reads);
         assert_eq!(host.store.end(), 4);
         Ok(())
     })
@@ -6772,28 +7268,89 @@ fn keypad_translation_tags_printable_virtual_keys_only() -> Result<()> {
     })
 }
 
-#[test]
-#[ignore = "requires cargo build -p kanade-engine and the pinned dictionary"]
-fn keypad_forms_reach_the_tsf_document_through_the_real_engine() -> Result<()> {
-    use std::process::{Child, Command};
-    use std::time::Instant;
+/// A real engine with a pipe and a data directory of its own.
+struct RealEngine {
+    child: std::process::Child,
+    endpoint: String,
+    data: tempfile::TempDir,
+}
 
-    struct Engine(Child);
-    impl Drop for Engine {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let test = std::env::current_exe().map_err(|_| failure())?;
-    let engine = test
-        .ancestors()
-        .find(|path| {
+impl RealEngine {
+    /// The engine of this build, which `cargo build -p kanade-engine` makes.
+    fn built() -> Result<PathBuf> {
+        let test = std::env::current_exe().map_err(|_| failure())?;
+        let build = test.ancestors().find(|path| {
             path.file_name()
                 .is_some_and(|name| name == "debug" || name == "release")
-        })
-        .ok_or_else(failure)?
-        .join("kanade-engine.exe");
+        });
+        Ok(build.ok_or_else(failure)?.join("kanade-engine.exe"))
+    }
+
+    /// Returns once the engine serves its pipe.
+    fn start(image: &std::path::Path, settings: &str) -> Result<Self> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let label = format!(
+            "tip-engine-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let data = tempfile::tempdir().map_err(|_| failure())?;
+        let folder = data.path().join("kanade");
+        std::fs::create_dir(&folder).map_err(|_| failure())?;
+        std::fs::write(folder.join("settings.toml"), settings).map_err(|_| failure())?;
+        let mut engine = Self {
+            child: std::process::Command::new(image)
+                .env("KANADE_INSTANCE", &label)
+                .env("KANADE_DATA_DIR", data.path())
+                .spawn()
+                .map_err(|_| failure())?,
+            endpoint: instance_endpoint(&label).map_err(|_| failure())?,
+            data,
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !engine
+            .events()
+            .iter()
+            .any(|event| event == "engine-started")
+        {
+            let exited = engine.child.try_wait().map_err(|_| failure())?;
+            assert!(exited.is_none(), "the engine exited during startup");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the engine did not start"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Ok(engine)
+    }
+
+    /// What the engine recorded, without the time and the process.
+    fn events(&self) -> Vec<String> {
+        std::fs::read_to_string(self.data.path().join("logs/engine-events.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.splitn(3, ' ').nth(2).map(str::to_owned))
+            .collect()
+    }
+
+    /// The text service of this thread finds this engine from now on.
+    fn expect(&self, program: Program) {
+        ENDPOINT.with_borrow_mut(|endpoint| *endpoint = Some(self.endpoint.clone()));
+        EXPECTED_ENGINE.with_borrow_mut(|engine| *engine = Some(program));
+    }
+}
+
+impl Drop for RealEngine {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+#[ignore = "requires cargo build -p kanade-engine and cargo xtask prepare"]
+fn keypad_forms_reach_the_tsf_document_through_the_real_engine() -> Result<()> {
+    let image = RealEngine::built()?;
     for (form, composed, expected) in [
         ("platform_default", false, "1+2"),
         ("input_mode", true, "１＋２"),
@@ -6801,46 +7358,15 @@ fn keypad_forms_reach_the_tsf_document_through_the_real_engine() -> Result<()> {
         ("half_width", true, "1+2"),
         ("direct_input", false, "1+2"),
     ] {
-        let data = tempfile::tempdir().map_err(|_| failure())?;
-        let settings = data.path().join("kanade");
-        std::fs::create_dir(&settings).map_err(|_| failure())?;
-        let value = if form == "platform_default" {
+        let settings = if form == "platform_default" {
             String::new()
         } else {
             format!("numpad_character_form = \"{form}\"\n")
         };
-        std::fs::write(settings.join("settings.toml"), value).map_err(|_| failure())?;
-        let label = format!("test-keypad-{}-{form}", std::process::id());
-        let endpoint = instance_endpoint(&label).map_err(|_| failure())?;
-        let mut child = Engine(
-            Command::new(&engine)
-                .env("KANADE_INSTANCE", &label)
-                .env("KANADE_DATA_DIR", data.path())
-                .spawn()
-                .map_err(|_| failure())?,
-        );
+        let engine = RealEngine::start(&image, &settings)?;
         with_host(|host| {
-            // The pipe can exist before the engine is ready to handle Hello.
-            let deadline = Instant::now() + Duration::from_secs(60);
-            let log = data.path().join("logs/engine-events.log");
-            let program = Program::Win32(engine.clone());
-            let pipe = loop {
-                if std::fs::read_to_string(&log).is_ok_and(|events| {
-                    events.lines().any(|line| line.ends_with(" engine-started"))
-                }) && let Ok(pipe) = Pipe::connect_to(&endpoint, &program)
-                {
-                    break pipe;
-                }
-                assert!(
-                    child.0.try_wait().map_err(|_| failure())?.is_none(),
-                    "engine exited during {form} startup"
-                );
-                assert!(Instant::now() < deadline, "engine did not start for {form}");
-                std::thread::sleep(Duration::from_millis(25));
-            };
-            host.tip.shared.client.replace(Some(
-                Client::connect(host.tip.shared.session_pipe(pipe)).map_err(|_| failure())?,
-            ));
+            engine.expect(Program::Win32(image.clone()));
+            assert!(host.tip.shared.connect(false) == Connection::Attached);
             host.store.set_scope(IS_PRIVATE);
             for (vk, c) in [(VK_NUMPAD1, '1'), (VK_ADD, '+'), (VK_NUMPAD2, '2')] {
                 let key = KeySource::Wpf.key(usize::from(vk.0), false);
@@ -6873,6 +7399,166 @@ fn keypad_forms_reach_the_tsf_document_through_the_real_engine() -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+/// Types a letter and Enter in a private field. True if it was converted:
+/// the document then has one more あ.
+fn converts_a_letter(host: &Host) -> Result<bool> {
+    let before = typed_after_the_letters(host);
+    let vk = starter()?;
+    let taken = host.test(vk)? && host.down(vk)?;
+    host.check_up(vk, taken)?;
+    if host.tip.shared.composition.borrow().is_none() {
+        assert_eq!(typed_after_the_letters(host), before);
+        return Ok(false);
+    }
+    press(&host.tip, &host.context, 0x0d)?;
+    assert_eq!(typed_after_the_letters(host), format!("{before}あ"));
+    Ok(true)
+}
+
+/// An application stays open while an update replaces the programs. Windows
+/// Installer moves the files that are in use and puts the new ones in their
+/// place, so the application goes on with the text service it has loaded.
+#[test]
+#[ignore = "requires cargo build -p kanade-engine and cargo xtask prepare"]
+fn an_application_left_open_across_an_update_converts_through_the_real_engine() -> Result<()> {
+    let io = |_: std::io::Error| failure();
+    let scratch = tempfile::tempdir().map_err(io)?;
+    let (install, rollback) = (
+        scratch.path().join("Kanade"),
+        scratch.path().join("Config.Msi"),
+    );
+    for folder in [&install, &rollback] {
+        std::fs::create_dir(folder).map_err(io)?;
+    }
+    let image = install.join("kanade-engine.exe");
+    std::fs::copy(RealEngine::built()?, &image).map_err(io)?;
+    let file = install.join("kanade_tip.dll");
+    let module = Loaded::from(&file)?;
+    let remembered = module.folder()?;
+    let running = RealEngine::start(&image, "")?;
+    with_host(|host| {
+        host.store.set_scope(IS_PRIVATE);
+        running.expect(remembered.program("kanade-engine.exe"));
+        assert!(converts_a_letter(host)?);
+
+        // The update. Both files are in use.
+        for (file, moved) in [(&file, "4d5e6f.rbf"), (&image, "1a2b3c.rbf")] {
+            let moved = rollback.join(moved);
+            std::fs::rename(file, &moved).map_err(io)?;
+            std::fs::copy(&moved, file).map_err(io)?;
+        }
+        // The connection from before the update serves until the focus leaves.
+        assert!(converts_a_letter(host)?);
+        let keys: ITfKeyEventSink = host.tip.to_interface();
+        let leave_and_return = || unsafe {
+            keys.OnSetFocus(false)?;
+            assert!(host.tip.shared.client.borrow().is_none());
+            keys.OnSetFocus(true)
+        };
+        // Then the engine that has been running since before the update, whose
+        // own file was moved as well.
+        leave_and_return()?;
+        assert!(converts_a_letter(host)?);
+        // Then the one that is started from the installed place.
+        let started = RealEngine::start(&image, "")?;
+        started.expect(remembered.program("kanade-engine.exe"));
+        leave_and_return()?;
+        assert!(converts_a_letter(host)?);
+        // A text service that first asks where it is now finds it as well.
+        started.expect(module.folder()?.program("kanade-engine.exe"));
+        leave_and_return()?;
+        assert!(converts_a_letter(host)?);
+        // An engine in another folder stays refused, whatever its name is.
+        let other = Folder::of(0).ok_or_else(failure)?;
+        started.expect(other.program("kanade-engine.exe"));
+        leave_and_return()?;
+        assert!(!converts_a_letter(host)?);
+        assert!(host.tip.shared.refused_since.get().is_some());
+        Ok(())
+    })
+}
+
+/// Types a reading and Space, and returns the candidates in their order.
+fn convert(host: &Host, reading: &str) -> Result<Vec<String>> {
+    for letter in reading.to_ascii_uppercase().bytes() {
+        press(&host.tip, &host.context, usize::from(letter))?;
+    }
+    press(&host.tip, &host.context, usize::from(VK_SPACE.0))?;
+    let page = host.tip.shared.page.borrow();
+    Ok(page.items.iter().map(|item| item.value.clone()).collect())
+}
+
+/// The engine learns a choice once the document is known to have it. A panic
+/// between the two leaves the text in the document and the choice unknown.
+#[test]
+#[ignore = "requires cargo build -p kanade-engine and cargo xtask prepare"]
+fn a_choice_is_not_learned_after_a_panic_before_its_ack_through_the_real_engine() -> Result<()> {
+    let image = RealEngine::built()?;
+    let engine = RealEngine::start(&image, "use_dictionary_suggest = false\n")?;
+    let with_engine = |check: &dyn Fn(&Host) -> Result<()>| {
+        with_hint_host(|host| {
+            engine.expect(Program::Win32(image.clone()));
+            check(host)?;
+            host.tip.shared.client.borrow_mut().take();
+            Ok(())
+        })
+    };
+    // Takes the third candidate and returns it.
+    let choose = |reading: &str, confirmed: bool| -> Result<String> {
+        let chosen = RefCell::new(String::new());
+        with_engine(&|host| {
+            let third = convert(host, reading)?.get(2).cloned();
+            let third = third.ok_or_else(failure)?;
+            if !confirmed {
+                // The key is the first request, and the answer that the
+                // document has the text is the second.
+                PANIC_AT_REQUEST.set(Some((1, false)));
+            }
+            assert!(host.test(0x33)? && host.down(0x33)?);
+            set_held(0x33, false)?;
+            assert!(PANIC_AT_REQUEST.take().is_none());
+            assert_eq!(
+                SENT.with_borrow(|sent| sent.last().copied()),
+                Some(Sent::Ack { applied: true })
+            );
+            assert_eq!(host.tip.shared.stopped.get(), !confirmed);
+            assert_eq!(typed_after_the_letters(host), third);
+            chosen.replace(third);
+            Ok(())
+        })?;
+        Ok(chosen.take())
+    };
+    let place = |reading: &str, value: &str| -> Result<Option<usize>> {
+        let place = Cell::new(None);
+        with_engine(&|host| {
+            let candidates = convert(host, reading)?;
+            place.set(candidates.iter().position(|item| item == value));
+            Ok(())
+        })?;
+        Ok(place.get())
+    };
+    // The engine learns in the background, one choice after the other.
+    let wait_until_first = |reading: &str, value: &str| -> Result<()> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while place(reading, value)? != Some(0) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{reading} was not learned"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    };
+
+    let unconfirmed = choose("kami", false)?;
+    let later = choose("hashi", true)?;
+    wait_until_first("hashi", &later)?;
+    assert_eq!(place("kami", &unconfirmed)?, Some(2));
+    // The same choice is learned once it is confirmed.
+    assert_eq!(choose("kami", true)?, unconfirmed);
+    wait_until_first("kami", &unconfirmed)
 }
 
 #[test]

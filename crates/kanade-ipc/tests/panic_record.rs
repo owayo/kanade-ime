@@ -4,13 +4,18 @@
 use kanade_ipc::diagnostics::{self, Component, Thread};
 use std::{path::Path, process::Command, time::Duration};
 
+fn only(test: &str) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", test, "--nocapture"]);
+    command
+}
+
 #[test]
 fn a_panic_is_recorded_by_thread_and_position_without_its_message() {
     const CHILD: &str = "KANADE_TEST_PANIC_LOG";
     let Ok(file) = std::env::var(CHILD) else {
         for file in ["engine-events.log", "input-events.log"] {
-            let output = Command::new(std::env::current_exe().unwrap())
-                .arg("--nocapture")
+            let output = only("a_panic_is_recorded_by_thread_and_position_without_its_message")
                 .env(CHILD, file)
                 .output()
                 .unwrap();
@@ -64,6 +69,55 @@ fn a_panic_is_recorded_by_thread_and_position_without_its_message() {
         ]
     );
     for quoted in [reading, "char boundary", "not a number", "ParseIntError"] {
+        assert!(!log.contains(quoted), "{quoted}");
+    }
+}
+
+/// The settings program has no writer and no log until it fails.
+#[test]
+fn a_panic_of_the_settings_program_is_the_only_thing_it_records() {
+    const CHILD: &str = "KANADE_TEST_SETTINGS_PANIC";
+    if std::env::var_os(CHILD).is_none() {
+        let output = only("a_panic_of_the_settings_program_is_the_only_thing_it_records")
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        // The hook prints nothing. What the program says is its own affair.
+        assert!(output.stderr.is_empty(), "{output:?}");
+        return;
+    }
+    let data = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("kanade-settings-panic-{}", std::process::id()));
+    let logs = data.join("logs");
+    let folder = logs.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        diagnostics::record_panic_now(Component::Settings, &folder, info);
+    }));
+    let word = "ひみつのことば";
+    std::thread::spawn(move || assert_eq!(word.chars().count(), 7))
+        .join()
+        .unwrap();
+    assert!(!data.exists());
+    let began = line!() + 2;
+    let failed = std::thread::spawn(move || {
+        let _ = std::panic::catch_unwind(|| panic!("no such word: {word}"));
+        // The runtime reports a panic again where it cannot unwind any
+        // further, as in a window procedure, before it ends the process.
+        panic!("panic in a function that cannot unwind");
+    });
+    assert!(failed.join().is_err());
+    let log = std::fs::read_to_string(logs.join("settings-events.log")).unwrap();
+    std::fs::remove_dir_all(&data).unwrap();
+    let records: Vec<_> = log
+        .lines()
+        .map(|line| line.splitn(3, ' ').nth(2).unwrap())
+        .collect();
+    assert_eq!(
+        records,
+        [format!("panicked thread=other at=panic_record.rs:{began}")]
+    );
+    for quoted in [word, "no such word", "unwind"] {
         assert!(!log.contains(quoted), "{quoted}");
     }
 }

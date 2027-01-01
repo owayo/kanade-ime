@@ -78,9 +78,6 @@ impl<C: ConversionEngine> Engine<C> {
             && session.privacy == Privacy::Normal
             && session.origin.may_learn(&session.app, &self.settings)
             && (applied.history || applied.dictionary)
-            // A settings change can wait for the current composition's ACK. An
-            // old list may include a source that the user has just switched off.
-            && applied == self.settings.input().suggestions
     }
 
     pub(super) fn apply_suggestion(
