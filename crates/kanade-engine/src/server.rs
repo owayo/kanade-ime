@@ -2,6 +2,7 @@ use crate::{Engine, InputChange, Origin, config, rust_backend::RustBackend};
 mod admin;
 mod dictionary;
 mod projects;
+mod reports;
 #[cfg(unix)]
 use kanade_ipc::unix::{Listener, Refusal, secure_directory, verify_peer};
 #[cfg(windows)]
@@ -879,6 +880,20 @@ fn serve_connection(
                 },
             );
         }
+        Some(request::Body::FrontendPanic(report)) => {
+            // The input method of macOS records its own panics and sends none.
+            #[cfg(unix)]
+            let sandboxed = true;
+            #[cfg(windows)]
+            let sandboxed = stream.peer_is_sandboxed();
+            admin.frontend_panics.record(&report, sandboxed);
+            return ipc::send(
+                &mut stream,
+                &Response {
+                    body: Some(response::Body::Ack(true)),
+                },
+            );
+        }
         Some(request::Body::Hello(hello)) => hello,
         _ => return Err(io::ErrorKind::InvalidData.into()),
     };
@@ -1040,7 +1055,7 @@ fn serve_management(
 ) -> io::Result<()> {
     #[cfg(windows)]
     stream
-        .verify_management_peer(&std::env::current_exe()?.with_file_name("kanade-ui.exe"))
+        .verify_management_peer("kanade-ui.exe")
         .inspect_err(|_| record(Event::ManagementRefused))?;
     let body = admin.response(manage, tx)?;
     #[cfg(windows)]

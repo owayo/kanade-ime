@@ -34,6 +34,7 @@ pub(super) struct Administration {
     patience: Duration,
     /// How long it waits for the project dictionaries it asked to be loaded.
     project_patience: Duration,
+    pub(super) frontend_panics: reports::FrontendPanics,
 }
 impl Drop for Administration {
     fn drop(&mut self) {
@@ -160,6 +161,7 @@ impl Administration {
             llm,
             patience: Duration::from_secs(5),
             project_patience: REQUEST_WAIT,
+            frontend_panics: Default::default(),
         }
     }
     /// Tells why the files could not be read that `new` was given nothing

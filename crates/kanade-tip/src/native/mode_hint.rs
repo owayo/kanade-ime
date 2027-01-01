@@ -26,28 +26,35 @@ struct SelectionRect {
 
 impl ITfEditSession_Impl for SelectionRect_Impl {
     fn DoEditSession(&self, cookie: u32) -> Result<()> {
-        let mut selection = [TF_SELECTION::default()];
-        let mut count = 0;
-        unsafe {
-            self.context
-                .GetSelection(cookie, TF_DEFAULT_SELECTION, &mut selection, &mut count)?;
-            let selected = selection.first_mut().ok_or_else(failure)?;
-            let range = std::mem::ManuallyDrop::take(&mut selected.range).ok_or_else(failure)?;
-            let anchor = if selected.style.ase == TF_AE_START {
-                TF_ANCHOR_START
-            } else {
-                TF_ANCHOR_END
-            };
-            range.Collapse(cookie, anchor)?;
-            let view = self.context.GetActiveView()?;
-            let mut rect = RECT::default();
-            let mut clipped = BOOL::default();
-            view.GetTextExt(cookie, &range, &mut rect, &mut clipped)?;
-            if !clipped.as_bool() && rect.bottom > rect.top {
-                self.rect.set(Some(rect));
+        guarded(|| {
+            let mut selection = [TF_SELECTION::default()];
+            let mut count = 0;
+            unsafe {
+                self.context.GetSelection(
+                    cookie,
+                    TF_DEFAULT_SELECTION,
+                    &mut selection,
+                    &mut count,
+                )?;
+                let selected = selection.first_mut().ok_or_else(failure)?;
+                let range =
+                    std::mem::ManuallyDrop::take(&mut selected.range).ok_or_else(failure)?;
+                let anchor = if selected.style.ase == TF_AE_START {
+                    TF_ANCHOR_START
+                } else {
+                    TF_ANCHOR_END
+                };
+                range.Collapse(cookie, anchor)?;
+                let view = self.context.GetActiveView()?;
+                let mut rect = RECT::default();
+                let mut clipped = BOOL::default();
+                view.GetTextExt(cookie, &range, &mut rect, &mut clipped)?;
+                if !clipped.as_bool() && rect.bottom > rect.top {
+                    self.rect.set(Some(rect));
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 
@@ -83,7 +90,9 @@ pub(super) fn input_rect() -> RECT {
     win32_caret()
         .or_else(|| unsafe {
             let mut rect = RECT::default();
-            GetWindowRect(GetFocus(), &mut rect).ok().map(|()| rect)
+            GetWindowRect(focused_window(), &mut rect)
+                .ok()
+                .map(|()| rect)
         })
         .unwrap_or(RECT {
             right: 1,
@@ -101,6 +110,12 @@ unsafe extern "system" fn tooltip_proc(
     _: usize,
     _: usize,
 ) -> LRESULT {
+    guarded_or(
+        || unsafe { DefSubclassProc(hwnd, msg, w, l) },
+        || unsafe { handle_message(hwnd, msg, w, l) },
+    )
+}
+unsafe fn handle_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         if msg == WM_TIMER && w.0 == TIMER {
             let _ = KillTimer(Some(hwnd), TIMER);
@@ -135,13 +150,15 @@ impl Hint {
         }
         Self::with_label(context, tid, "あ  ひらがな", 2000)
     }
-    pub(super) fn for_outage(context: &ITfContext, tid: u32) -> Result<Self> {
-        let mut hint = Self::with_label(
-            context,
-            tid,
-            "変換エンジンに接続できません。少し待って入力し直してください",
-            5000,
-        )?;
+    /// `reopen`: waiting does not help, since this host would have to load
+    /// the text service again to reach the engine.
+    pub(super) fn for_outage(context: &ITfContext, tid: u32, reopen: bool) -> Result<Self> {
+        let label = if reopen {
+            "変換エンジンに接続できません。作業を保存して、このアプリを開き直してください"
+        } else {
+            "変換エンジンに接続できません。少し待って入力し直してください"
+        };
+        let mut hint = Self::with_label(context, tid, label, 5000)?;
         hint.outage_shown_at = Some(Instant::now());
         Ok(hint)
     }
@@ -164,7 +181,7 @@ impl Hint {
         unsafe {
             let _ = context.RequestEditSession(tid, &edit, TF_ES_SYNC | TF_ES_READ);
             let caret = result.get().or_else(win32_caret).ok_or_else(failure)?;
-            let owner = GetFocus();
+            let owner = focused_window();
             if owner.is_invalid() {
                 return Err(failure());
             }

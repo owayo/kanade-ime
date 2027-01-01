@@ -165,6 +165,65 @@ fn a_settings_program_inside_an_app_container_manages_nothing() {
     assert_eq!(typed, Some(0), "events: {:?}", engine.events());
 }
 
+/// An update moves the files of running programs and puts the new ones in
+/// their place. A settings window that stays open is still the program that
+/// was installed. A program that was started elsewhere never was, even when
+/// its file is the one in that place now.
+#[test]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn a_settings_program_left_open_across_an_update_still_manages() {
+    let folder = tempfile::tempdir().unwrap();
+    for part in ["Kanade", r"Kanade\other", "Config.Msi"] {
+        std::fs::create_dir(folder.path().join(part)).unwrap();
+    }
+    let installed = folder.path().join("Kanade");
+    let image = installed.join("kanade-engine.exe");
+    std::fs::copy(engine_binary(), &image).unwrap();
+    let settings = installed.join("kanade-ui.exe");
+    std::fs::copy(stand_in_binary(), &settings).unwrap();
+    let elsewhere = installed.join(r"other\kanade-ui.exe");
+    std::fs::copy(stand_in_binary(), &elsewhere).unwrap();
+    let engine = Engine::start_copy(&image, "moved-settings", "");
+    let refused = || {
+        let events = engine.events();
+        let refusals = events
+            .iter()
+            .filter(|e| e.starts_with("management-refused"));
+        refusals.count()
+    };
+    // Each waits with its window open until it is told to ask.
+    let open = |program: &Path, signal: &str, expected: &str| {
+        let signal = folder.path().join(signal);
+        let child = Command::new(program)
+            .args([OsStr::new("manage-after"), signal.as_os_str()])
+            .args([&engine.endpoint, expected])
+            .spawn()
+            .unwrap();
+        (child, signal)
+    };
+    let ask = |(mut child, signal): (std::process::Child, std::path::PathBuf)| {
+        std::fs::write(signal, "").unwrap();
+        child.wait().unwrap().code()
+    };
+    let before = open(&settings, "before", "kanade-engine.exe");
+    let stranger = open(&elsewhere, "stranger", r"..\kanade-engine.exe");
+    for (number, file) in [&image, &settings].into_iter().enumerate() {
+        let moved = folder.path().join(format!(r"Config.Msi\{number}.rbf"));
+        std::fs::rename(file, &moved).unwrap();
+        std::fs::copy(&moved, file).unwrap();
+    }
+    assert_eq!(ask(before), Some(0), "events: {:?}", engine.events());
+    let reopened = open(&settings, "reopened", "kanade-engine.exe");
+    assert_eq!(ask(reopened), Some(0), "events: {:?}", engine.events());
+    assert_eq!(refused(), 0);
+
+    std::fs::rename(&settings, folder.path().join(r"Config.Msi\2.rbf")).unwrap();
+    std::fs::rename(&elsewhere, &settings).unwrap();
+    assert_eq!(ask(stranger), Some(2), "events: {:?}", engine.events());
+    let limit = Duration::from_secs(20);
+    assert!(windows_support::wait_until(limit, || refused() == 1));
+}
+
 /// Keep the other application's connection alive while the sandbox looks.
 /// ACKs have no reply. First observe the learned order outside the sandbox,
 /// or a slow update could make a failure to isolate the two apps go unnoticed.
@@ -291,6 +350,48 @@ fn an_exclusion_holds_for_a_later_version_that_is_started_through_a_link() {
             .status();
         assert_eq!(result.unwrap().code(), Some(expected), "{entry}");
     }
+}
+
+/// The input DLL reports a panic that it caught in an application. Every
+/// application can claim one, so the engine takes the place from a program on
+/// the desktop only. Either way the connection opens no session, and input
+/// goes on.
+#[test]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn a_reported_panic_is_recorded_with_its_place_from_the_desktop_only() {
+    let engine = Engine::start("reported-panics");
+    let build = kanade_ipc::FrontendPanic::at(None).build.to_string();
+    let claim = |line: &'static str| {
+        [
+            OsStr::new("report"),
+            OsStr::new(&engine.endpoint),
+            OsStr::new("kanade-engine.exe"),
+            OsStr::new(&build),
+            OsStr::new("2"),
+            OsStr::new(line),
+        ]
+    };
+    let limit = Duration::from_secs(20);
+    let recorded = |expected: &str| {
+        let found = || engine.events().iter().any(|event| event == expected);
+        assert!(
+            windows_support::wait_until(limit, found),
+            "{expected}: {:?}",
+            engine.events()
+        );
+    };
+    let inside = sandbox::run(&stand_in_binary(), &claim("321"), limit).unwrap();
+    assert_eq!(inside, Some(0), "events: {:?}", engine.events());
+    recorded("frontend-panicked");
+    let outside = Command::new(stand_in_binary()).args(claim("123")).status();
+    assert_eq!(outside.unwrap().code(), Some(0));
+    recorded("frontend-panicked at=kanade-tip/src/native.rs:123");
+    let events = engine.events();
+    assert!(
+        !events.iter().any(|event| event.contains("321")),
+        "{events:?}"
+    );
+    assert_eq!(type_in_sandbox(&engine, "kanade-engine.exe"), Some(0));
 }
 
 /// Runs the stand-in frontend in an AppContainer against `engine`, which

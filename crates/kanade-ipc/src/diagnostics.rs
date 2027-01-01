@@ -209,6 +209,10 @@ pub enum Event {
     /// The supervisor started the engine again. Carries how many times so far.
     EngineRestarted,
     EngineLaunchFailed,
+    /// An input method reported that it caught a panic and gave up in one
+    /// application. This is what it says of itself: every application may
+    /// connect. Carries the place where a report names one that can be.
+    FrontendPanicked,
 }
 impl Event {
     pub fn code(self) -> &'static str {
@@ -297,6 +301,7 @@ impl Event {
             Self::EngineExited => "engine-exited",
             Self::EngineRestarted => "engine-restarted",
             Self::EngineLaunchFailed => "engine-launch-failed",
+            Self::FrontendPanicked => "frontend-panicked",
         }
     }
 }
@@ -777,6 +782,7 @@ impl crate::Request {
             Some(Body::Poll(_)) => "poll",
             Some(Body::Restore(_)) => "restore",
             Some(Body::RuntimeStatus(_)) => "runtime-status",
+            Some(Body::FrontendPanic(_)) => "frontend-panic",
             None => "missing",
         })
     }
@@ -827,6 +833,8 @@ pub enum Detail {
     },
     /// The step of saving the learning store that failed.
     Save(SaveStep),
+    /// A line of the input DLL, from the fixed list of its files.
+    Place(crate::frontend_panic::Place),
 }
 impl Detail {
     pub fn call(step: Step, outcome: Outcome, elapsed: Duration, budget: Duration) -> Self {
@@ -1286,6 +1294,7 @@ impl Line {
                 attempt.map_or(Ok(()), |attempt| write!(line, " attempt={attempt}"))
             }
             Detail::Save(step) => write!(line, " stage={}", step.code()),
+            Detail::Place(place) => write!(line, " at={}:{}", place.file(), place.line()),
         };
         if self.repeated != 0 {
             let _ = write!(line, " repeated={}", self.repeated);

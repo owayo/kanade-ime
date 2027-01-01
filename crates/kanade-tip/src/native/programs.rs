@@ -2,9 +2,11 @@
 //! application and the engine's supervisor. Nothing here reads input or
 //! documents.
 use super::*;
+use entry::contain;
+use kanade_ipc::windows::{Program, native_path_of};
 use std::{
     path::Path,
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 use windows::{
@@ -45,17 +47,61 @@ pub(super) fn installed(name: &str) -> Option<PathBuf> {
     Some(install_root(&module_path().ok()?)?.join(name))
 }
 
-/// A program installed with this text service, named for comparison with
-/// the image of another process. A sandboxed host may not see the drive
-/// letter of the volume, so the program is named by the native path next to
-/// this module, which needs none. The Win32 path stands in only when this
-/// module's native path cannot be read.
-pub(super) fn installed_program(name: &str) -> Option<kanade_ipc::windows::Program> {
-    use kanade_ipc::windows::{Program, native_path_of};
-    match native_path_of(MODULE.load(Ordering::Acquire)) {
-        Ok(native) => Some(Program::Native(install_root(&native)?.join(name))),
-        Err(_) => installed(name).map(Program::Win32),
+/// The folder this text service was installed in when it was loaded, for
+/// comparing programs beside it with the image of another process.
+///
+/// A sandboxed host may not see the drive letter of the volume, so the folder
+/// is named by its native path, which needs none. That path comes from the
+/// file that is mapped, and an update moves a file that is in use: a host that
+/// stays open keeps the moved file, while the engine is still the one at the
+/// installed place. So the path is read once, when the file has just been
+/// loaded, and kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Folder {
+    Native(PathBuf),
+    /// By the path the module was loaded from, which the loader keeps. It
+    /// stands in when the native path cannot be read, and when the file had
+    /// been moved before it was read: it then has another name.
+    Loaded(PathBuf),
+}
+
+impl Folder {
+    pub(super) fn of(module: usize) -> Option<Self> {
+        let loaded = path_of(module).ok()?;
+        let native = native_path_of(module).ok().filter(|native| {
+            native
+                .file_name()
+                .zip(loaded.file_name())
+                .is_some_and(|(now, then)| now.eq_ignore_ascii_case(then))
+        });
+        Some(match native {
+            Some(native) => Self::Native(install_root(&native)?.to_owned()),
+            None => Self::Loaded(install_root(&loaded)?.to_owned()),
+        })
     }
+
+    pub(super) fn program(&self, name: &str) -> Program {
+        match self {
+            Self::Native(folder) => Program::Native(folder.join(name)),
+            Self::Loaded(folder) => Program::Win32(folder.join(name)),
+        }
+    }
+}
+
+static FOLDER: OnceLock<Folder> = OnceLock::new();
+
+fn folder() -> Option<&'static Folder> {
+    if let Some(folder) = FOLDER.get() {
+        return Some(folder);
+    }
+    let folder = Folder::of(MODULE.load(Ordering::Acquire))?;
+    Some(FOLDER.get_or_init(|| folder))
+}
+
+/// Reads where this module is installed while its file is still there. The
+/// class factory calls this: nothing of it may run in `DllMain`.
+pub(super) fn remember_installation() {
+    let _ = folder();
 }
 
 // Mandatory integrity levels: an ordinary desktop process has at least the
@@ -120,13 +166,13 @@ unsafe fn filtered_environment(mut block: *const u16) -> Vec<u16> {
 
 /// Opens the pipe of the installed engine. When no engine serves the pipe its
 /// supervisor may be gone too. Only delivery of an owned key can start it.
-pub(super) fn engine(allow_start: bool) -> Option<Pipe> {
-    Pipe::connect_or_start(&installed_program("kanade-engine.exe")?, || {
+pub(super) fn engine(allow_start: bool) -> io::Result<Pipe> {
+    let folder = folder().ok_or(io::ErrorKind::NotFound)?;
+    Pipe::connect_or_start(&folder.program("kanade-engine.exe"), || {
         if allow_start {
             start_engine()
         }
     })
-    .ok()
 }
 
 /// How long a process waits before it starts the supervisor again.
@@ -159,24 +205,49 @@ fn start_engine() {
     {
         return;
     }
-    // The host may unload the TIP immediately after returning from the key
-    // sink. Keep the DLL mapped through the callback's return instruction.
+    if !in_background(launch_supervisor) {
+        launch_finished();
+    }
+}
+
+/// Runs `task` on the thread pool of the process. False if it will not run.
+///
+/// The host may unload this DLL right after the call it is in now. The DLL
+/// stays mapped through the last instruction of the callback.
+fn in_background(task: impl FnOnce() + Send + 'static) -> bool {
+    struct Job {
+        module: usize,
+        task: Box<dyn FnOnce() + Send>,
+    }
+    unsafe extern "system" fn run(callback: PTP_CALLBACK_INSTANCE, job: *mut c_void) {
+        guarded(|| {
+            let job = unsafe { Box::from_raw(job.cast::<Job>()) };
+            unsafe { FreeLibraryWhenCallbackReturns(callback, HMODULE(job.module as *mut c_void)) };
+            (job.task)();
+        })
+    }
     unsafe {
         let mut module = HMODULE::default();
         if GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-            PCWSTR(launch_supervisor as *const () as *const u16),
+            PCWSTR(run as *const () as *const u16),
             &mut module,
         )
-        .is_ok()
+        .is_err()
         {
-            if TrySubmitThreadpoolCallback(Some(launch_supervisor), Some(module.0), None).is_ok() {
-                return;
-            }
+            return false;
+        }
+        let job = Box::into_raw(Box::new(Job {
+            module: module.0 as usize,
+            task: Box::new(task),
+        }));
+        let submitted = TrySubmitThreadpoolCallback(Some(run), Some(job.cast()), None).is_ok();
+        if !submitted {
+            drop(Box::from_raw(job));
             let _ = FreeLibrary(module);
         }
+        submitted
     }
-    launch_finished();
 }
 
 fn launch_finished() {
@@ -185,10 +256,15 @@ fn launch_finished() {
     }
 }
 
-unsafe extern "system" fn launch_supervisor(callback: PTP_CALLBACK_INSTANCE, module: *mut c_void) {
-    unsafe {
-        FreeLibraryWhenCallbackReturns(callback, HMODULE(module));
+fn launch_supervisor() {
+    // The next launch waits for this one to finish, however it ends.
+    struct Launching;
+    impl Drop for Launching {
+        fn drop(&mut self) {
+            launch_finished();
+        }
     }
+    let _launching = Launching;
     if host().is_ok_and(|host| host.may_start_engine())
         && let Some(engine) = installed("kanade-engine.exe")
         && let Some(environment) = user_environment()
@@ -199,7 +275,71 @@ unsafe extern "system" fn launch_supervisor(callback: PTP_CALLBACK_INSTANCE, mod
             let _ = CloseHandle(process.hProcess);
         }
     }
-    launch_finished();
+}
+
+/// How long a process waits before it reports another panic. An object that
+/// panics whenever the host asks it would report without end.
+const REPORT_AGAIN: Duration = Duration::from_secs(600);
+
+fn report_is_due(last: &mut Option<Instant>, now: Instant) -> bool {
+    let due = last.is_none_or(|last| now.saturating_duration_since(last) >= REPORT_AGAIN);
+    if due {
+        *last = Some(now);
+    }
+    due
+}
+
+/// Tells the engine where a panic was caught. This runs beside the host, over
+/// a connection of its own, and is tried once. Nobody waits for it, and no
+/// engine is started for it.
+#[cfg_attr(test, allow(dead_code))]
+pub(super) fn report_panic(caught: entry::Caught) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if LAST
+        .try_lock()
+        .is_ok_and(|mut last| report_is_due(&mut last, Instant::now()))
+    {
+        in_background(move || {
+            // A panic in here is not worth another report.
+            let _ = contain(|| tell_engine(ipc::FrontendPanic::at(caught.0)));
+        });
+    }
+}
+
+#[cfg(not(kanade_tip_panic_probe))]
+fn tell_engine(report: ipc::FrontendPanic) {
+    if let Ok(mut pipe) = engine(false) {
+        pipe.begin(ipc::KEY_TIMEOUT);
+        let _ = report.report(&mut pipe);
+    }
+}
+
+/// The probe of tests/windows_panic.rs must not reach an installed engine.
+#[cfg(kanade_tip_panic_probe)]
+static TOLD: (Mutex<Option<u64>>, std::sync::Condvar) =
+    (Mutex::new(None), std::sync::Condvar::new());
+
+#[cfg(kanade_tip_panic_probe)]
+fn tell_engine(report: ipc::FrontendPanic) {
+    if let Ok(mut told) = TOLD.0.lock() {
+        *told = Some(u64::from(report.file) << 32 | u64::from(report.line));
+        TOLD.1.notify_all();
+    }
+}
+
+#[cfg(kanade_tip_panic_probe)]
+pub(super) fn reported() -> u64 {
+    let limit = Duration::from_secs(20);
+    TOLD.0
+        .lock()
+        .ok()
+        .and_then(|told| {
+            TOLD.1
+                .wait_timeout_while(told, limit, |told| told.is_none())
+                .ok()
+        })
+        .and_then(|(told, _)| *told)
+        .unwrap_or_default()
 }
 
 struct Handle(HANDLE);
@@ -494,18 +634,58 @@ mod tests {
 
     #[test]
     fn the_engine_is_named_by_the_native_path_beside_this_module() -> Result<()> {
-        use kanade_ipc::windows::{Program, native_executable};
+        use kanade_ipc::windows::native_executable;
         // A test binary is not loaded as a module: its executable stands in.
-        // A null module also names the executable, so other tests that read
-        // the module see the same file.
         let handle =
             unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(PCWSTR::null()) }?;
-        MODULE.store(handle.0 as usize, Ordering::Release);
+        let folder = Folder::of(handle.0 as usize).ok_or_else(failure)?;
         let native = native_executable().map_err(|_| failure())?;
         assert_eq!(
-            installed_program("kanade-engine.exe"),
-            Some(Program::Native(native.with_file_name("kanade-engine.exe")))
+            folder.program("kanade-engine.exe"),
+            Program::Native(native.with_file_name("kanade-engine.exe"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn an_update_that_moves_this_module_does_not_change_which_engine_is_expected() -> Result<()> {
+        let io = |_: std::io::Error| failure();
+        for beside in ["", "x86"] {
+            let scratch = tempfile::tempdir().map_err(io)?;
+            let (install, rollback) = (
+                scratch.path().join("Kanade"),
+                scratch.path().join("Config.Msi"),
+            );
+            std::fs::create_dir_all(install.join(beside)).map_err(io)?;
+            std::fs::create_dir(&rollback).map_err(io)?;
+            let file = install.join(beside).join("kanade_tip.dll");
+            let module = host::Loaded::from(&file)?;
+            let remembered = module.folder()?;
+            let Folder::Native(native) = &remembered else {
+                return Err(failure());
+            };
+            assert!(native.ends_with("Kanade"), "{native:?}");
+            assert_eq!(
+                remembered.program("kanade-engine.exe"),
+                Program::Native(native.join("kanade-engine.exe"))
+            );
+
+            // What Windows Installer does with a file that is in use.
+            let moved = rollback.join("1a2b3c.rbf");
+            std::fs::rename(&file, &moved).map_err(io)?;
+            std::fs::copy(&moved, &file).map_err(io)?;
+            // The mapped file leads to the rollback folder from now on. Only
+            // what was read before tells where the engine is.
+            let now = native_path_of(module.address()).map_err(io)?;
+            assert!(now.ends_with(r"Config.Msi\1a2b3c.rbf"), "{now:?}");
+            // Read for the first time now, the folder is the one this module
+            // was loaded from. It never is the folder of the moved file.
+            assert_eq!(module.folder()?, Folder::Loaded(install.clone()));
+            assert_eq!(
+                module.folder()?.program("kanade-engine.exe"),
+                Program::Win32(install.join("kanade-engine.exe"))
+            );
+        }
         Ok(())
     }
 
@@ -568,6 +748,36 @@ mod tests {
         state = Launch::Finished(now);
         assert!(!state.reserve(now + START_AGAIN - Duration::from_millis(1)));
         assert!(state.reserve(now + START_AGAIN));
+    }
+
+    #[test]
+    fn a_process_reports_one_panic_in_ten_minutes() {
+        let now = Instant::now();
+        let mut last = None;
+        assert!(report_is_due(&mut last, now));
+        assert!(!report_is_due(&mut last, now));
+        assert!(!report_is_due(
+            &mut last,
+            now + REPORT_AGAIN - Duration::from_millis(1)
+        ));
+        assert!(report_is_due(&mut last, now + REPORT_AGAIN));
+        assert!(!report_is_due(&mut last, now + REPORT_AGAIN));
+    }
+
+    #[test]
+    fn a_task_runs_on_the_thread_pool_and_a_panic_ends_there() {
+        let (done, ran) = std::sync::mpsc::channel();
+        for panics in [true, false] {
+            let done = done.clone();
+            assert!(in_background(move || {
+                let _ = done.send(std::thread::current().id());
+                if panics {
+                    entry::probe::synthetic();
+                }
+            }));
+            let thread = ran.recv_timeout(Duration::from_secs(20));
+            assert!(thread.is_ok_and(|thread| thread != std::thread::current().id()));
+        }
     }
 
     #[test]

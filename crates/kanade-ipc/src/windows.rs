@@ -376,7 +376,9 @@ pub enum Program {
     Native(PathBuf),
 }
 
-/// `PROCESS_NAME_NATIVE`.
+/// `PROCESS_NAME_NATIVE`. The system keeps this name from the start of the
+/// process. The Win32 path that it gives without the flag follows the file: an
+/// update that moves the image of a running program changes that one only.
 const NATIVE_NAME: u32 = 1;
 
 fn image_name(process: Handle, flags: u32) -> io::Result<String> {
@@ -388,14 +390,15 @@ fn image_name(process: Handle, flags: u32) -> io::Result<String> {
     String::from_utf16(&buffer[..len as usize]).map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
-/// The native path of this process's executable.
+/// The native path of this process's executable, as it was started.
 pub fn native_executable() -> io::Result<PathBuf> {
     image_name(unsafe { GetCurrentProcess() }, NATIVE_NAME).map(PathBuf::from)
 }
 
 /// The native path of the file mapped at `address` in this process, such as
 /// the base address of a loaded module. Reading it needs no drive letter. The
-/// address is only looked up, never read.
+/// address is only looked up, never read. The path is that of the file now:
+/// once an update has moved the file, it leads to where the file was moved.
 pub fn native_path_of(address: usize) -> io::Result<PathBuf> {
     let mut buffer = vec![0u16; 32768];
     let len = unsafe {
@@ -750,6 +753,13 @@ pub fn identify_to_packages() -> io::Result<()> {
     grant_to_packages(token.0, 0x0008)
 }
 
+/// Whether connecting was refused because the program that serves the pipe is
+/// not the expected one. Trying again does not change that. A failure of the
+/// system, such as a missing pipe or a denied access, carries its own code.
+pub fn served_by_another_program(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied && error.raw_os_error().is_none()
+}
+
 /// Checks the process at the other end of `pipe` and returns a handle to it,
 /// so that whatever else is asked is asked of that very process.
 fn verify(pipe: Handle, server: bool, expected: Option<&Program>) -> io::Result<Owned> {
@@ -860,18 +870,23 @@ impl Pipe {
         Some(program_of(self.client.as_ref()?.0))
     }
 
-    /// Management is restricted to the installed settings executable. Input hosts
-    /// retain conversion access without gaining access to stored learning records.
-    /// The engine is never sandboxed, so the settings executable is named by
-    /// its Win32 path. A sandboxed program can start that executable as well,
-    /// and it then runs inside the same sandbox: it is refused there, as the
-    /// program that started it would be.
-    pub fn verify_management_peer(&self, expected_client: &Path) -> io::Result<()> {
-        let peer = verify(
-            self.handle.0,
-            false,
-            Some(&Program::Win32(expected_client.to_owned())),
-        )?;
+    /// Management is restricted to the installed settings executable, which is
+    /// `name` beside this program. Input hosts retain conversion access without
+    /// gaining access to stored learning records.
+    ///
+    /// Both programs are named by the path they were started from. An update
+    /// moves the files of running programs, and a settings window that stays
+    /// open is still the program that was installed. To be started from that
+    /// path a program has to be written there first, and who may write there
+    /// can replace the settings program itself. A program that was started
+    /// elsewhere is refused even if its file has been moved there since.
+    ///
+    /// A sandboxed program can start that executable as well, and it then runs
+    /// inside the same sandbox: it is refused there, as the program that
+    /// started it would be.
+    pub fn verify_management_peer(&self, name: &str) -> io::Result<()> {
+        let expected = Program::Native(native_executable()?.with_file_name(name));
+        let peer = verify(self.handle.0, false, Some(&expected))?;
         if sandboxed(peer.0)? {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
@@ -1537,10 +1552,11 @@ mod tests {
         let connect = |program: &Program| {
             Pipe::open_verified(&name, program, || starts.set(starts.get() + 1))
         };
-        assert_eq!(
-            connect(&this_process()).err().unwrap().raw_os_error(),
-            Some(2)
-        );
+        let missing = connect(&this_process()).err().unwrap();
+        assert_eq!(missing.raw_os_error(), Some(2));
+        assert!(!served_by_another_program(&missing));
+        // ERROR_ACCESS_DENIED is the system's refusal and tells no program.
+        assert!(!served_by_another_program(&io::Error::from_raw_os_error(5)));
         let mut listener = Listener::bind_to(&name).unwrap();
         let wrong = Program::Win32(std::env::current_exe().unwrap().with_file_name("other.exe"));
         assert_eq!(
@@ -1644,6 +1660,7 @@ mod tests {
         );
         let refused = Pipe::connect_to(&name, &other).err().unwrap();
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        assert!(served_by_another_program(&refused));
         // The frontend closed its end; the listener carries on.
         assert!(matches!(listener.accept(), Err(Refusal::Peer(_))));
         let _client = Pipe::connect_to(&name, &this_process()).unwrap();
@@ -1825,6 +1842,17 @@ mod tests {
         let upper = PathBuf::from(native.to_string_lossy().to_uppercase());
         let _client = Pipe::connect_to(&name, &Program::Native(upper)).unwrap();
         assert!(listener.accept().is_ok());
+    }
+    #[test]
+    fn only_the_named_program_beside_this_one_manages() {
+        let (_client, server) = pipe_pair();
+        let own = native_executable().unwrap();
+        let name = own.file_name().unwrap().to_str().unwrap();
+        server.verify_management_peer(name).unwrap();
+        for other in ["kanade-ui.exe", &format!(r"other\{name}")] {
+            let refused = server.verify_management_peer(other).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        }
     }
     #[test]
     fn a_mapped_address_names_its_file_natively() {

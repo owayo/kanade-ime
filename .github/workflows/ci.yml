@@ -246,11 +246,11 @@ jobs:
         run: |
           $env:KANADE_ASTRO_SIGHT = mise which astro-sight
           cargo test --locked -p kanade-indexer --lib --test indexing --test management -- --include-ignored --skip benchmark_ --test-threads 1
-      - name: Test physical keypad input through TSF and the real engine
+      - name: Test the input DLL through TSF and the real engine
         if: runner.os == 'Windows'
         run: |
           cargo build --locked -p kanade-engine
-          cargo test --locked -p kanade-tip --lib keypad_forms_reach_the_tsf_document_through_the_real_engine -- --ignored --test-threads 1
+          cargo test --locked -p kanade-tip --lib through_the_real_engine -- --ignored --test-threads 1
       - name: Test Windows installation and rollback
         if: runner.os == 'Windows'
         shell: pwsh

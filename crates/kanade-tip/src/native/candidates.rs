@@ -133,7 +133,6 @@ impl DisplayPage {
 }
 
 struct Paint {
-    _guard: ModuleGuard,
     page: RefCell<Option<Rc<DisplayPage>>>,
     pressed: Cell<Option<ipc::CandidateHandle>>,
     drawing: Rc<OnceCell<CandidateDrawing>>,
@@ -144,6 +143,8 @@ struct Paint {
     polls: Cell<u8>,
     timer: Cell<usize>,
     once: Cell<bool>,
+    // Last: the DLL may be unloaded once this is gone.
+    _guard: ModuleGuard,
 }
 
 // These resources belong to the TSF thread, not to a particular owner HWND.
@@ -274,6 +275,10 @@ impl CandidateWindow {
         *users += 1;
         Ok(Self { hwnd, owner, state })
     }
+    #[cfg(test)]
+    pub(super) fn handle(&self) -> HWND {
+        self.hwnd
+    }
     pub fn owned_by(&self, owner: HWND) -> bool {
         self.owner == owner && unsafe { IsWindow(Some(self.hwnd)) }.as_bool()
     }
@@ -339,6 +344,10 @@ impl CandidateWindow {
             }
             #[cfg(test)]
             tests::record(|stats| stats.positions += 1);
+            // The owner keeps its place among the windows. Moving it along
+            // would first ask the owner's window, and when that window
+            // belongs to another thread the call waits until that thread
+            // handles the message.
             SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
@@ -346,7 +355,7 @@ impl CandidateWindow {
                 y,
                 width,
                 height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
             )?;
         }
         Ok(true)
@@ -396,6 +405,14 @@ impl Drop for CandidateWindow {
     }
 }
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // The system's own answer also ends a request to paint, which comes again
+    // and again as long as nobody handles it.
+    guarded_or(
+        || unsafe { DefWindowProcW(hwnd, msg, w, l) },
+        || unsafe { handle_message(hwnd, msg, w, l) },
+    )
+}
+unsafe fn handle_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
         let create = l.0 as *const CREATESTRUCTW;
         if !create.is_null() {
@@ -421,8 +438,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             } else {
                 state.polls.set(state.polls.get() + 1);
             }
-            let _ =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (state.poll)(expired)));
+            (state.poll)(expired);
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
@@ -738,6 +754,7 @@ fn a_mouse_click_uses_the_handle_from_the_pressed_page() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
 
     #[derive(Clone, Copy, Debug, Default)]
     pub(super) struct Stats {
@@ -936,6 +953,268 @@ mod tests {
                 target,
                 after.target.borrow().as_ref().ok_or_else(failure)?.target,
             );
+            Ok(())
+        })
+    }
+
+    /// A window that stands in for one of an application. It is never shown
+    /// or activated: a window that gets the focus starts the text services
+    /// of the computer on its thread, and those keep their own windows on
+    /// the desktop of the test until the process ends.
+    unsafe fn plain_window(style: Option<WINDOW_EX_STYLE>) -> Result<HWND> {
+        unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | style.unwrap_or_default(),
+                w!("STATIC"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                200,
+                200,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+    }
+
+    /// How long a thread that handles no message waits to be told to go on.
+    /// A call that waits for that thread returns only when this is over.
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    enum Order {
+        Rest,
+        Resume,
+        Leave,
+    }
+
+    /// A top-level window of another thread of this desktop. Its thread
+    /// handles messages only while it is told to, like an application that
+    /// is busy with something else.
+    struct Elsewhere {
+        window: usize,
+        orders: mpsc::Sender<Order>,
+        /// True: the thread was told to go on. False: it gave up waiting.
+        resumed: mpsc::Receiver<bool>,
+        resting: mpsc::Receiver<()>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Elsewhere {
+        fn start() -> Result<Self> {
+            use windows::Win32::System::{
+                StationsAndDesktops::{GetThreadDesktop, HDESK, SetThreadDesktop},
+                Threading::GetCurrentThreadId,
+            };
+            let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId())? }.0 as usize;
+            let (orders, ordered) = mpsc::channel();
+            let (created, window) = mpsc::channel();
+            let (rests, resting) = mpsc::channel();
+            let (resumes, resumed) = mpsc::channel();
+            let thread = std::thread::spawn(move || unsafe {
+                let window =
+                    SetThreadDesktop(HDESK(desktop as _)).and_then(|()| plain_window(None));
+                let _ = created.send(window.as_ref().map_or(0, |window| window.0 as usize));
+                let Ok(window) = window else {
+                    return;
+                };
+                loop {
+                    let mut message = MSG::default();
+                    while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&message);
+                    }
+                    match ordered.recv_timeout(Duration::from_millis(1)) {
+                        Ok(Order::Rest) => {
+                            let _ = rests.send(());
+                            // Nothing is handled here, not even a message
+                            // that another thread sent and is waiting for.
+                            let told = matches!(ordered.recv_timeout(PATIENCE), Ok(Order::Resume));
+                            let _ = resumes.send(told);
+                        }
+                        Ok(Order::Resume) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Ok(Order::Leave) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                let _ = DestroyWindow(window);
+            });
+            let window = window.recv().map_err(|_| failure())?;
+            if window == 0 {
+                return Err(failure());
+            }
+            Ok(Self {
+                window,
+                orders,
+                resumed,
+                resting,
+                thread: Some(thread),
+            })
+        }
+
+        fn window(&self) -> HWND {
+            HWND(self.window as *mut c_void)
+        }
+
+        /// Returns once the thread has stopped handling messages.
+        fn rest(&self) -> Result<()> {
+            self.orders.send(Order::Rest).map_err(|_| failure())?;
+            self.resting.recv().map_err(|_| failure())
+        }
+
+        /// Lets the thread handle messages again. False if it had given up
+        /// waiting for this: something waited for that thread meanwhile.
+        fn resume(&self) -> Result<bool> {
+            self.orders.send(Order::Resume).map_err(|_| failure())?;
+            self.resumed.recv().map_err(|_| failure())
+        }
+    }
+
+    impl Drop for Elsewhere {
+        fn drop(&mut self) {
+            let _ = self.orders.send(Order::Leave);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// Shows the popup and moves it while the thread of `busy` handles no
+    /// message. False if either waited for that thread.
+    fn shown_without_waiting(busy: &Elsewhere, owner: HWND) -> Result<bool> {
+        busy.rest()?;
+        let mut window = CandidateWindow::new(owner, None, |_| {}, |_| {})?;
+        let mut caret = RECT::default();
+        window.show(&nine_rows(), caret)?;
+        caret.left += 40;
+        caret.right += 40;
+        window.show(&nine_rows(), caret)?;
+        let told = busy.resume()?;
+        // Whatever its owner was given as, the popup belongs to that window.
+        assert!(unsafe { GetWindow(window.hwnd, GW_OWNER)? } == busy.window());
+        Ok(told)
+    }
+
+    #[test]
+    fn popup_does_not_wait_for_an_owner_of_another_thread() -> Result<()> {
+        host::hidden_desktop(|| {
+            let owner = Elsewhere::start()?;
+            assert!(
+                shown_without_waiting(&owner, owner.window())?,
+                "showing the popup waited for the owner's thread"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn popup_does_not_wait_for_the_thread_of_the_window_around_its_view() -> Result<()> {
+        host::hidden_desktop(|| unsafe {
+            let parent = Elsewhere::start()?;
+            // The view that a text store names can be a child of a window
+            // that another thread owns. Windows then makes that window the
+            // owner of the popup.
+            let view = CreateWindowExW(
+                WS_EX_NOPARENTNOTIFY,
+                w!("STATIC"),
+                None,
+                WS_CHILD,
+                0,
+                0,
+                100,
+                100,
+                Some(parent.window()),
+                None,
+                None,
+                None,
+            )?;
+            let told = shown_without_waiting(&parent, view);
+            DestroyWindow(view)?;
+            assert!(
+                told?,
+                "showing the popup waited for the thread of the view's parent"
+            );
+            Ok(())
+        })
+    }
+
+    /// The named windows of this desktop, front first.
+    fn front_to_back(named: &[(&'static str, HWND)]) -> Vec<&'static str> {
+        let mut order = Vec::new();
+        let mut next = unsafe { GetTopWindow(None) }.ok();
+        while let Some(window) = next {
+            order.extend(
+                named
+                    .iter()
+                    .filter(|(_, known)| *known == window)
+                    .map(|(name, _)| *name),
+            );
+            next = unsafe { GetWindow(window, GW_HWNDNEXT) }.ok();
+        }
+        order
+    }
+
+    #[test]
+    fn popup_stays_in_front_and_leaves_its_owner_where_it_is() -> Result<()> {
+        host::hidden_desktop(|| unsafe {
+            // Puts a window right behind another and leaves every other
+            // window where it is. Windows honours that for every thread;
+            // raising a window to the front it only does for the thread in
+            // the foreground, which a test is not.
+            let behind = |window, front| {
+                let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+                SetWindowPos(window, Some(front), 0, 0, 0, 0, keep)
+            };
+            // The application that is typed into is in front of another one,
+            // or behind it. Showing its candidates does not change that.
+            for (in_front, applications) in [
+                (true, ["application", "other"]),
+                (false, ["other", "application"]),
+            ] {
+                let application = plain_window(None)?;
+                let other = plain_window(None)?;
+                let pinned = plain_window(Some(WS_EX_TOPMOST))?;
+                if in_front {
+                    behind(other, application)?;
+                } else {
+                    behind(application, other)?;
+                }
+                let mut window = CandidateWindow::new(application, None, |_| {}, |_| {})?;
+                let named = [
+                    ("candidates", window.hwnd),
+                    ("application", application),
+                    ("other", other),
+                    ("pinned", pinned),
+                ];
+                let expected = [["candidates", "pinned"], applications].concat();
+                let mut caret = RECT::default();
+                let mut show = |window: &mut CandidateWindow| {
+                    // A new place, so that the popup is positioned again.
+                    caret.left += 40;
+                    caret.right += 40;
+                    window.show(&nine_rows(), caret)
+                };
+                show(&mut window)?;
+                assert_eq!(front_to_back(&named), expected);
+                show(&mut window)?;
+                assert_eq!(front_to_back(&named), expected);
+                // A window that is always on top got in front of them.
+                behind(window.hwnd, pinned)?;
+                assert_eq!(front_to_back(&named).first(), Some(&"pinned"));
+                show(&mut window)?;
+                assert_eq!(front_to_back(&named), expected);
+                window.hide();
+                behind(window.hwnd, pinned)?;
+                show(&mut window)?;
+                assert_eq!(front_to_back(&named), expected);
+                let style = GetWindowLongPtrW(window.hwnd, GWL_EXSTYLE) as u32;
+                assert_ne!(style & WS_EX_TOPMOST.0, 0);
+                assert!(GetWindow(window.hwnd, GW_OWNER)? == application);
+                drop(window);
+                for window in [application, other, pinned] {
+                    DestroyWindow(window)?;
+                }
+            }
             Ok(())
         })
     }

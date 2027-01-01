@@ -20,6 +20,7 @@ pub use generated::*;
 mod app;
 pub mod diagnostics;
 pub mod frontend;
+pub mod frontend_panic;
 pub mod lock_file;
 #[cfg(unix)]
 pub mod unix;

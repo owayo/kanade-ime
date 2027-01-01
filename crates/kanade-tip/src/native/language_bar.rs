@@ -202,6 +202,7 @@ impl MenuHost {
                     return ipc::RuntimeStatus::default();
                 }
                 programs::engine(false)
+                    .ok()
                     .and_then(|mut pipe| {
                         pipe.begin(ipc::MENU_STATUS_TIMEOUT);
                         ipc::RuntimeStatus::query(&mut pipe).ok()
@@ -389,9 +390,11 @@ impl ModeButton {
 
 impl ITfLangBarItem_Impl for ModeButton_Impl {
     fn GetInfo(&self, info: *mut TF_LANGBARITEMINFO) -> Result<()> {
-        let info = unsafe { info.as_mut() }.ok_or_else(|| Error::from(E_INVALIDARG))?;
-        *info = item_info();
-        Ok(())
+        guarded(|| {
+            let info = unsafe { info.as_mut() }.ok_or_else(|| Error::from(E_INVALIDARG))?;
+            *info = item_info();
+            Ok(())
+        })
     }
     fn GetStatus(&self) -> Result<u32> {
         Ok(0)
@@ -401,97 +404,107 @@ impl ITfLangBarItem_Impl for ModeButton_Impl {
         Err(E_NOTIMPL.into())
     }
     fn GetTooltipString(&self) -> Result<BSTR> {
-        Ok(format!(
-            "Kanade: {}（右クリックでメニュー）",
-            face(self.japanese()?).name
-        )
-        .as_str()
-        .into())
+        guarded(|| {
+            Ok(format!(
+                "Kanade: {}（右クリックでメニュー）",
+                face(self.japanese()?).name
+            )
+            .as_str()
+            .into())
+        })
     }
 }
 
 impl ITfLangBarItemButton_Impl for ModeButton_Impl {
     fn OnClick(&self, click: TfLBIClick, at: &POINT, area: *const RECT) -> Result<()> {
-        if click == TF_LBI_CLK_LEFT {
-            return self.switch()?.apply(self.tid, input_mode::Command::Toggle);
-        }
-        if click != TF_LBI_CLK_RIGHT {
-            return Ok(());
-        }
-        let entries = self.entries()?;
-        match popup(&entries, *at, unsafe { area.as_ref() }.copied()) {
-            Some(choice) => self.perform(choice),
-            None => Ok(()),
-        }
+        guarded(|| {
+            if click == TF_LBI_CLK_LEFT {
+                return self.switch()?.apply(self.tid, input_mode::Command::Toggle);
+            }
+            if click != TF_LBI_CLK_RIGHT {
+                return Ok(());
+            }
+            let entries = self.entries()?;
+            match popup(&entries, *at, unsafe { area.as_ref() }.copied()) {
+                Some(choice) => self.perform(choice),
+                None => Ok(()),
+            }
+        })
     }
     // A host that presents the button as a menu gets the same lines.
     fn InitMenu(&self, menu: Ref<ITfMenu>) -> Result<()> {
-        let menu = menu.ok()?;
-        let entries = self.entries()?;
-        let dot = running_dot(&entries);
-        for (id, entry) in (0u32..).zip(entries) {
-            let flags = match entry {
-                Entry { label: "", .. } => TF_LBMENUF_SEPARATOR,
-                Entry { enabled: false, .. } => TF_LBMENUF_GRAYED,
-                Entry { checked: true, .. } => TF_LBMENUF_RADIOCHECKED,
-                _ => 0,
-            };
-            let label: Vec<u16> = entry.label.encode_utf16().collect();
-            let (colour, mask) = dot
-                .as_ref()
-                .filter(|_| entry.running)
-                .map(mode_icon::RunningDot::handles)
-                .unwrap_or_default();
-            unsafe {
-                menu.AddMenuItem(id, flags, colour, mask, &label, std::ptr::null_mut())?;
+        guarded(|| {
+            let menu = menu.ok()?;
+            let entries = self.entries()?;
+            let dot = running_dot(&entries);
+            for (id, entry) in (0u32..).zip(entries) {
+                let flags = match entry {
+                    Entry { label: "", .. } => TF_LBMENUF_SEPARATOR,
+                    Entry { enabled: false, .. } => TF_LBMENUF_GRAYED,
+                    Entry { checked: true, .. } => TF_LBMENUF_RADIOCHECKED,
+                    _ => 0,
+                };
+                let label: Vec<u16> = entry.label.encode_utf16().collect();
+                let (colour, mask) = dot
+                    .as_ref()
+                    .filter(|_| entry.running)
+                    .map(mode_icon::RunningDot::handles)
+                    .unwrap_or_default();
+                unsafe {
+                    menu.AddMenuItem(id, flags, colour, mask, &label, std::ptr::null_mut())?;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
     fn OnMenuSelect(&self, id: u32) -> Result<()> {
-        match self.commands()?.get(id as usize) {
+        guarded(|| match self.commands()?.get(id as usize) {
             Some(Entry {
                 choice: Some(choice),
                 enabled: true,
                 ..
             }) => self.perform(*choice),
             _ => Err(E_INVALIDARG.into()),
-        }
+        })
     }
     fn GetIcon(&self) -> Result<HICON> {
-        self.drawing()?.icon()
+        guarded(|| self.drawing()?.icon())
     }
     fn GetText(&self) -> Result<BSTR> {
-        Ok(face(self.japanese()?).name.into())
+        guarded(|| Ok(face(self.japanese()?).name.into()))
     }
 }
 
 impl ITfSource_Impl for ModeButton_Impl {
     fn AdviseSink(&self, iid: *const GUID, sink: Ref<IUnknown>) -> Result<u32> {
-        if unsafe { iid.as_ref() } != Some(&ITfLangBarItemSink::IID) {
-            return Err(CONNECT_E_CANNOTCONNECT.into());
-        }
-        let sink = sink
-            .ok()?
-            .cast::<ITfLangBarItemSink>()
-            .map_err(|_| Error::from(E_INVALIDARG))?;
-        let mut slot = self.sink.try_borrow_mut().map_err(|_| failure())?;
-        if slot.is_some() {
-            return Err(CONNECT_E_ADVISELIMIT.into());
-        }
-        *slot = Some(sink);
-        Ok(COOKIE)
+        guarded(|| {
+            if unsafe { iid.as_ref() } != Some(&ITfLangBarItemSink::IID) {
+                return Err(CONNECT_E_CANNOTCONNECT.into());
+            }
+            let sink = sink
+                .ok()?
+                .cast::<ITfLangBarItemSink>()
+                .map_err(|_| Error::from(E_INVALIDARG))?;
+            let mut slot = self.sink.try_borrow_mut().map_err(|_| failure())?;
+            if slot.is_some() {
+                return Err(CONNECT_E_ADVISELIMIT.into());
+            }
+            *slot = Some(sink);
+            Ok(COOKIE)
+        })
     }
     fn UnadviseSink(&self, cookie: u32) -> Result<()> {
-        if cookie != COOKIE {
-            return Err(E_INVALIDARG.into());
-        }
-        self.sink
-            .try_borrow_mut()
-            .map_err(|_| failure())?
-            .take()
-            .map(drop)
-            .ok_or_else(|| Error::from(CONNECT_E_NOCONNECTION))
+        guarded(|| {
+            if cookie != COOKIE {
+                return Err(E_INVALIDARG.into());
+            }
+            self.sink
+                .try_borrow_mut()
+                .map_err(|_| failure())?
+                .take()
+                .map(drop)
+                .ok_or_else(|| Error::from(CONNECT_E_NOCONNECTION))
+        })
     }
 }
 

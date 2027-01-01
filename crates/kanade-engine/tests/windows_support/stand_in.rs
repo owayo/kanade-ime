@@ -13,8 +13,12 @@
 //! an idle Space. Its test server supplies its full native executable path.
 //! `manage <endpoint> <engine>` asks for the settings, as the settings program
 //! does; a test copies this program to the name and place of that one.
+//! `manage-after <file> <endpoint> <engine>` does so once the file is there, as
+//! a settings window that was opened before.
 //! `look <endpoint> <engine> <value>` looks for a value that was chosen in
 //! another application.
+//! `report <endpoint> <engine> <build> <file> <line>` claims a panic in the
+//! input method, in these numbers.
 
 /// A command line this program does not know.
 const USAGE: i32 = 64;
@@ -22,8 +26,8 @@ const USAGE: i32 = 64;
 #[cfg(windows)]
 mod frontend {
     use kanade_ipc::{
-        Ack, Context, Hello, Key, KeyReply, KeyRequest, Manage, Privacy, Request, Response,
-        Revision, SpecialKey,
+        Ack, Context, FrontendPanic, Hello, Key, KeyReply, KeyRequest, Manage, Privacy, Request,
+        Response, Revision, SpecialKey,
         frontend::{Client, Document},
         manage, request, response,
         windows::{Pipe, Program, native_executable},
@@ -35,9 +39,14 @@ mod frontend {
     fn connect(endpoint: &OsStr, engine: &OsStr) -> Result<Pipe, i32> {
         let endpoint = endpoint.to_str().ok_or(super::USAGE)?;
         let failed = |error: std::io::Error| 1000 + error.raw_os_error().unwrap_or(0);
-        let folder = native_executable().map_err(failed)?;
-        let folder = folder.parent().ok_or(super::USAGE)?;
-        let expected = Program::Native(folder.join(Path::new(engine)));
+        let program = native_executable().map_err(failed)?;
+        let mut folder = program.parent();
+        let mut engine = Path::new(engine);
+        // The native name is compared as it is written.
+        while let Ok(rest) = engine.strip_prefix("..") {
+            (folder, engine) = (folder.and_then(Path::parent), rest);
+        }
+        let expected = Program::Native(folder.ok_or(super::USAGE)?.join(engine));
         Pipe::connect_to(endpoint, &expected).map_err(failed)
     }
     struct Editor(String);
@@ -118,6 +127,16 @@ mod frontend {
             _ => 2,
         }
     }
+    /// The same, once `file` is there. 6 when it never was.
+    pub fn manage_after(file: &OsStr, endpoint: &OsStr, engine: &OsStr) -> i32 {
+        for _ in 0..3000 {
+            if Path::new(file).exists() {
+                return manage(endpoint, engine);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        6
+    }
     /// Types a word and claims an ordinary field of an application that
     /// learns. Answers 100 times the place of `wanted` in the conversion, and
     /// adds 1 if it was suggested before, 2 if the engine said that the
@@ -185,6 +204,25 @@ mod frontend {
         found
     }
 
+    /// 0 when the engine has taken the report.
+    pub fn report(endpoint: &OsStr, engine: &OsStr, numbers: &[std::ffi::OsString]) -> i32 {
+        let numbers: Vec<u32> = numbers
+            .iter()
+            .filter_map(|number| number.to_str()?.parse().ok())
+            .collect();
+        let &[build, file, line] = numbers.as_slice() else {
+            return super::USAGE;
+        };
+        match connect(endpoint, engine) {
+            Ok(mut pipe) => {
+                pipe.begin(kanade_ipc::REQUEST_TIMEOUT);
+                let report = FrontendPanic { build, file, line };
+                i32::from(report.report(&mut pipe).is_err())
+            }
+            Err(code) => code,
+        }
+    }
+
     /// Two idle presses, using the TSF Test/Down decisions on a single connection.
     pub fn space_changes(endpoint: &OsStr, engine: &OsStr) -> i32 {
         let pipe = match connect(endpoint, engine) {
@@ -237,6 +275,14 @@ fn main() {
         [mode, endpoint, engine] if mode == "space" => frontend::space_changes(endpoint, engine),
         #[cfg(windows)]
         [mode, endpoint, engine] if mode == "manage" => frontend::manage(endpoint, engine),
+        #[cfg(windows)]
+        [mode, file, endpoint, engine] if mode == "manage-after" => {
+            frontend::manage_after(file, endpoint, engine)
+        }
+        #[cfg(windows)]
+        [mode, endpoint, engine, numbers @ ..] if mode == "report" => {
+            frontend::report(endpoint, engine, numbers)
+        }
         #[cfg(windows)]
         [mode, endpoint, engine, wanted] if mode == "look" => {
             frontend::look(endpoint, engine, wanted)

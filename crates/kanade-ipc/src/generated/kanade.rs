@@ -310,10 +310,22 @@ pub struct RuntimeStatus {
     #[prost(enumeration = "AiState", tag = "2")]
     pub ai: i32,
 }
+/// The Windows input DLL caught a panic of its own. One exchange on a fresh connection, like RuntimeStatusRequest, answered with an ack.
+/// Numbers only: build is the version of the DLL, file a position in the fixed list of its source files counted from one, and line a line of that file. Both are zero where the panic started elsewhere.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FrontendPanic {
+    #[prost(uint32, tag = "1")]
+    pub build: u32,
+    #[prost(uint32, tag = "2")]
+    pub file: u32,
+    #[prost(uint32, tag = "3")]
+    pub line: u32,
+}
 #[derive(serde::Serialize, serde::Deserialize)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Request {
-    #[prost(oneof = "request::Body", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
+    #[prost(oneof = "request::Body", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11")]
     pub body: ::core::option::Option<request::Body>,
 }
 /// Nested message and enum types in `Request`.
@@ -341,6 +353,8 @@ pub mod request {
         Restore(super::RestoreRequest),
         #[prost(message, tag = "10")]
         RuntimeStatus(super::RuntimeStatusRequest),
+        #[prost(message, tag = "11")]
+        FrontendPanic(super::FrontendPanic),
     }
 }
 #[derive(serde::Serialize, serde::Deserialize)]

@@ -35,8 +35,11 @@ message CandidatePoll { Revision revision = 1; uint64 candidate_revision = 2; op
 message RuntimeStatusRequest {}
 enum AiState { AI_STATE_UNSPECIFIED = 0; AI_STATE_OFF = 1; AI_STATE_PREPARING = 2; AI_STATE_RUNNING = 3; AI_STATE_IDLE = 4; AI_STATE_RETRYING = 5; AI_STATE_SETUP_REQUIRED = 6; AI_STATE_STOPPED = 7; }
 message RuntimeStatus { optional bool engine_running = 1; AiState ai = 2; }
+// The Windows input DLL caught a panic of its own. One exchange on a fresh connection, like RuntimeStatusRequest, answered with an ack.
+// Numbers only: build is the version of the DLL, file a position in the fixed list of its source files counted from one, and line a line of that file. Both are zero where the panic started elsewhere.
+message FrontendPanic { uint32 build = 1; uint32 file = 2; uint32 line = 3; }
 message Request {
-  oneof body { Hello hello = 1; KeyRequest key = 2; SelectRequest select = 3; Ack ack = 4; Reset reset = 5; bool close = 6; Manage manage = 7; CandidatePoll poll = 8; RestoreRequest restore = 9; RuntimeStatusRequest runtime_status = 10; }
+  oneof body { Hello hello = 1; KeyRequest key = 2; SelectRequest select = 3; Ack ack = 4; Reset reset = 5; bool close = 6; Manage manage = 7; CandidatePoll poll = 8; RestoreRequest restore = 9; RuntimeStatusRequest runtime_status = 10; FrontendPanic frontend_panic = 11; }
 }
 message Segment { string reading = 1; string value = 2; bool focused = 3; uint32 value_utf16 = 4; }
 message Preedit { repeated Segment segments = 1; uint32 cursor_utf16 = 2; }
