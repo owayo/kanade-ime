@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! `kanade-engine.exe --stop-previous`, which setup runs after an update, with
-//! real processes. The engines to tell apart are stand-ins: supervisors in
-//! folders of the test, each with an endpoint that the test serves, so that
-//! they start no engine and stay until they are ended.
+//! real processes. The image comparison test uses supervisors in folders of
+//! the test. Each has an endpoint that the test serves, so they start no
+//! engine. The access and worker tests use copies of this test program.
 //!
 //! The programs of this test have a file name of their own. The engine looks
 //! only at processes with its own file name, so a defect in what it compares
@@ -147,6 +147,19 @@ fn an_engine_that_this_user_may_not_end_is_left_alone() {
     give_up_debugging();
     let root = tempfile::tempdir().unwrap();
     let installed = Installation::new(root.path().join("Kanade"));
+    // A supervisor can exit on its own while update() has moved the old
+    // image and has yet to install the next one. Here only setup should
+    // decide which process exits. Wait for startup before restricting it.
+    let start = || {
+        let mut command = earlier_version(&installed.image(), "waiting");
+        command.stdin(Stdio::null()).stdout(Stdio::piped());
+        let mut child = Ended(patiently(|| command.spawn()));
+        let ready = BufReader::new(child.0.stdout.take().unwrap())
+            .lines()
+            .any(|line| line.unwrap() == "ready");
+        assert!(ready, "the previous engine failed to start");
+        child
+    };
     for (access, moved, result) in [
         // To look at it and to wait for it, but not to end it: a previous
         // engine is left, and setup has to say so.
@@ -154,14 +167,22 @@ fn an_engine_that_this_user_may_not_end_is_left_alone() {
         // Not even to look at it, as with an engine of someone else.
         ("D:", "4d5e6f.rbf", 0),
     ] {
-        let mut closed = StandIn::start(&installed);
-        allow_only(&closed.child.0, access);
-        let mut open = StandIn::start(&installed);
+        patiently(|| std::fs::copy(std::env::current_exe().unwrap(), installed.image()));
+        let mut closed = start();
+        allow_only(&closed.0, access);
+        let mut open = start();
         installed.update(moved);
+        assert_eq!(closed.0.try_wait().unwrap(), None, "before setup: {access}");
+        assert_eq!(open.0.try_wait().unwrap(), None, "before setup: {access}");
         assert_eq!(installed.stop_previous(), Some(result), "{access}");
-        assert!(closed.running(), "{access}");
+        assert_eq!(closed.0.try_wait().unwrap(), None, "after setup: {access}");
         // It does not keep another one from being stopped.
-        assert!(!open.running(), "{access}");
+        let status = open
+            .0
+            .try_wait()
+            .unwrap()
+            .expect("the previous engine ended");
+        assert_eq!(status.code(), Some(-1), "{access}");
     }
 }
 
@@ -179,6 +200,10 @@ fn a_program_of_an_earlier_version() {
         patiently(|| command.spawn())
     };
     match std::env::var(ROLE).as_deref() {
+        Ok("waiting") => {
+            println!("\nready");
+            std::thread::sleep(Duration::from_secs(600));
+        }
         Ok("engine") => {
             let program = std::env::current_exe().unwrap();
             let workers = [
