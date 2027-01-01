@@ -14,6 +14,7 @@ Reply in Japanese. Read `docs/architecture.md` and `docs/status.md` before chang
 - Use astro-sight refs for identifier searches; context while editing and impact/review after changes.
 - Public source, examples and metadata must use generic names and paths; never include internal domains, account addresses or workstation paths.
 - Validate using `cargo xtask check`; run `cargo xtask prepare` and `cargo xtask contract` for integration tests.
+- macOS の入力を修正したら、作業者がエディタの新規書類で奏を選び、[実際に打鍵して変換と確定を確認する](docs/development.md#macos-で入力を確かめる)。実機で確認できた範囲と、模擬した条件を区別して報告する。
 - For candidate ordering changes, run `mise exec -- cargo test --locked -p kanade-engine --lib candidates::tests` and `mise exec -- cargo test --locked -p kanade-engine --test refine --test selection_snapshot`. The release benchmarks in [the development guide](docs/development.md#候補の生成時間を測る) measure candidate construction and order restoration separately with synthetic snapshots. Use `make bench` for conversion timings.
 - `make setup` and `make ci` are the shared local/CI entry points. Release installers target Windows x64 and Apple Silicon macOS only; see `docs/distribution.md`.
 - ツールを更新したら `mise lock --check` と `make setup` でロックと導入を確認する。[ロックの対象環境](docs/adr/0006-mise-lock-platforms.md)を参照。

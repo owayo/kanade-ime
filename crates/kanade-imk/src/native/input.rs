@@ -57,7 +57,7 @@ pub(super) trait CandidateDocument: Document + Sized {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{NSNotFound, NSRange, mark_matches};
+    use super::super::{MarkEcho, NSNotFound, NSRange, mark_matches};
     use super::*;
     use kanade_ipc::*;
     use std::io;
@@ -159,6 +159,7 @@ mod tests {
                     &self.shown,
                     utf16_len(&self.shown) as usize,
                     Some(NSRange::new(10, utf16_len(&self.marked) as usize)),
+                    None,
                     |_| (!self.unreadable).then(|| self.marked.clone()),
                     || unreachable!(),
                 )
@@ -316,11 +317,19 @@ mod tests {
             assert_eq!(view.marked, "かなで");
         }
         let unexpected = || unreachable!();
-        assert!(mark_matches("𠮷", 2, None, |_| unreachable!(), unexpected));
+        assert!(mark_matches(
+            "𠮷",
+            2,
+            None,
+            None,
+            |_| unreachable!(),
+            unexpected
+        ));
         assert!(mark_matches(
             "𠮷",
             2,
             Some(NSRange::new(1, 2)),
+            None,
             |_| Some("𠮷".into()),
             unexpected
         ));
@@ -334,6 +343,7 @@ mod tests {
                 "𠮷",
                 2,
                 Some(range),
+                None,
                 |_| unreachable!(),
                 unexpected
             ));
@@ -344,31 +354,91 @@ mod tests {
     fn empty_substring_needs_the_mark_and_its_exact_utf16_caret() {
         let empty = |_| Some(String::new());
         let first = Some(NSRange::new(0, 1));
-        assert!(mark_matches("s", 1, first, empty, || Some(NSRange::new(
-            1, 0
-        ))));
-        assert!(!mark_matches("s", 2, first, empty, || unreachable!()));
+        assert!(mark_matches("s", 1, first, None, empty, || Some(
+            NSRange::new(1, 0)
+        )));
+        assert!(!mark_matches("s", 2, first, None, empty, || unreachable!()));
 
         let mark = Some(NSRange::new(7, 3));
         let caret = || Some(NSRange::new(9, 0));
-        assert!(mark_matches("𠮷野", 2, mark, empty, caret));
+        assert!(mark_matches("𠮷野", 2, mark, None, empty, caret));
         for selection in [
             None,
             Some(NSRange::new(NSNotFound as usize, 0)),
             Some(NSRange::new(8, 0)),
             Some(NSRange::new(9, 1)),
         ] {
-            assert!(!mark_matches("𠮷野", 2, mark, empty, || selection));
+            assert!(!mark_matches("𠮷野", 2, mark, None, empty, || selection));
         }
         for actual in ["𠮷", "𠮷田"] {
             assert!(!mark_matches(
                 "𠮷野",
                 2,
                 mark,
+                None,
                 |_| Some(actual.into()),
                 || unreachable!()
             ));
         }
+    }
+
+    #[test]
+    fn stale_document_must_match_the_immediate_post_write_observation() {
+        let range = NSRange::new(0, 2);
+        for actual in ["ab", "  ", "x", ""] {
+            for selection in [NSRange::new(19, 0), NSRange::new(1, 0), NSRange::new(8, 3)] {
+                let echo = MarkEcho::new(range, actual, selection).unwrap();
+                let check = |range, text: &str, selected| {
+                    mark_matches(
+                        "さい",
+                        2,
+                        Some(range),
+                        Some(echo),
+                        |_| Some(text.into()),
+                        || selected,
+                    )
+                };
+                assert!(check(range, actual, Some(selection)));
+                assert!(check(range, "さい", Some(selection)));
+                assert!(!check(range, "別字", Some(selection)));
+                assert!(!check(range, actual, Some(NSRange::new(20, 0))));
+                assert!(!check(range, actual, Some(NSRange::new(8, 4))));
+                assert!(!check(range, actual, None));
+                assert!(!check(NSRange::new(6, 2), actual, Some(selection)));
+                assert!(!check(NSRange::new(0, 1), actual, Some(selection)));
+                assert!(!check(
+                    NSRange::new(NSNotFound as usize, 0),
+                    actual,
+                    Some(selection)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn echo_rejects_unavailable_or_overflowing_selections_and_overlong_reads() {
+        let range = NSRange::new(3, 2);
+        assert!(MarkEcho::new(range, "ab", NSRange::new(NSNotFound as usize, 0)).is_none());
+        assert!(MarkEcho::new(range, "ab", NSRange::new(9, usize::MAX)).is_none());
+        assert!(MarkEcho::new(range, "𠮷野", NSRange::new(5, 0)).is_none());
+        let selected = NSRange::new(5, 0);
+        let prior = MarkEcho::new(range, "𠮷", selected);
+        assert!(mark_matches(
+            "あい",
+            2,
+            Some(range),
+            prior,
+            |_| Some("𠮷".into()),
+            || Some(selected)
+        ));
+        assert!(!mark_matches(
+            "あい",
+            2,
+            Some(range),
+            None,
+            |_| Some("𠮷".into()),
+            || Some(selected)
+        ));
     }
 
     #[test]

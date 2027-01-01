@@ -37,6 +37,7 @@ use objc2_input_method_kit::{IMKInputController, IMKServer};
 use std::{
     cell::{Cell, OnceCell, RefCell},
     panic::{AssertUnwindSafe, catch_unwind},
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -120,7 +121,7 @@ struct State {
     selecting_source: Cell<bool>,
     /// No connection attempt before this time, after one failed.
     connect_after: Cell<Option<Instant>>,
-    preedit: RefCell<Preedit>,
+    mark: RefCell<Option<Rc<DisplayedMark>>>,
     engine: RefCell<Option<EngineClient>>,
     panel: RefCell<Option<CandidatePanel>>,
     sender: RefCell<Option<Retained<AnyObject>>>,
@@ -352,9 +353,9 @@ impl Controller {
             return document.return_client(&self.ivars().engine, client) && finished;
         }
         self.ivars()
-            .preedit
+            .mark
             .try_borrow()
-            .is_ok_and(|preedit| preedit.segments.is_empty())
+            .is_ok_and(|mark| mark.is_none())
     }
     fn switch_to_ascii(&self, sender: &AnyObject) {
         if !self.finish_input(sender) {
@@ -387,9 +388,7 @@ impl Controller {
         if let Ok(mut engine) = self.ivars().engine.try_borrow_mut() {
             engine.take();
         }
-        if let Ok(mut preedit) = self.ivars().preedit.try_borrow_mut() {
-            *preedit = Preedit::default();
-        }
+        self.ivars().mark.take();
         if let Ok(mut sender) = self.ivars().sender.try_borrow_mut() {
             sender.take();
         }
@@ -415,14 +414,15 @@ impl Controller {
             if selected.location == NSNotFound as usize || selected.length != 0 {
                 return None;
             }
-            let (cursor, surface) = {
-                let preedit = self.ivars().preedit.try_borrow().ok()?;
-                (preedit.cursor_utf16 as usize, ipc::surface(&preedit))
-            };
-            let end = selected.location.checked_sub(cursor)?;
-            if !surface.is_empty() {
-                let actual: Option<Retained<NSAttributedString>> = msg_send![sender,attributedSubstringFromRange:NSRange::new(end,ipc::utf16_len(&surface) as usize)];
-                if actual?.string().to_string() != surface {
+            let mark = self.ivars().mark.borrow().clone();
+            let mut end = selected.location;
+            if let Some(mark) = mark {
+                if !std::ptr::eq(&*mark.sender, sender) {
+                    return None;
+                }
+                end = end.checked_sub(mark.cursor)?;
+                let actual: Option<Retained<NSAttributedString>> = msg_send![sender,attributedSubstringFromRange:NSRange::new(end,ipc::utf16_len(&mark.text) as usize)];
+                if actual?.string().to_string() != mark.text {
                     return None;
                 }
             }
@@ -434,9 +434,9 @@ impl Controller {
     }
     fn composing(&self) -> bool {
         self.ivars()
-            .preedit
+            .mark
             .try_borrow()
-            .is_ok_and(|preedit| !preedit.segments.is_empty())
+            .is_ok_and(|mark| mark.is_some())
     }
     /// Gives the client a connection when it has none. An existing client is
     /// kept: it may hold a composition that the new session will restore.
@@ -613,76 +613,140 @@ struct NativeDocument<'a> {
     epoch: u64,
 }
 
-// Some clients don't implement one or both read operations. Preserve input
-// there, but never replace a mark the host has removed or changed.
+// Keep the client, surface and optional observation together. Cloning the Rc
+// releases the state borrow before any reentrant host calls.
+struct DisplayedMark {
+    sender: Retained<AnyObject>,
+    text: String,
+    cursor: usize,
+    echo: Option<MarkEcho>,
+}
+
+// Chromium can report the underlying document (including its old selection)
+// instead of the composition. Keep only a process-local comparison value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MarkEcho {
+    range: NSRange,
+    selection: NSRange,
+    fingerprint: u64,
+}
+
+fn valid_range(range: NSRange) -> bool {
+    range
+        .location
+        .checked_add(range.length)
+        .is_some_and(|end| end < NSNotFound as usize)
+}
+
+impl MarkEcho {
+    fn new(range: NSRange, actual: &str, selection: NSRange) -> Option<Self> {
+        use std::{
+            hash::{BuildHasher, RandomState},
+            sync::LazyLock,
+        };
+        static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+        if !valid_range(selection) || ipc::utf16_len(actual) as usize > range.length {
+            return None;
+        }
+        Some(Self {
+            range,
+            selection,
+            fingerprint: HASHER.hash_one(actual),
+        })
+    }
+}
+
+fn valid_mark(range: NSRange, expected: &str) -> bool {
+    range.length != 0 && range.length == ipc::utf16_len(expected) as usize && valid_range(range)
+}
+
 fn mark_matches(
     expected: &str,
     cursor: usize,
     range: Option<NSRange>,
+    prior: Option<MarkEcho>,
     read: impl FnOnce(NSRange) -> Option<String>,
     selection: impl FnOnce() -> Option<NSRange>,
 ) -> bool {
     let Some(range) = range else {
         return true;
     };
-    if range.length == 0
-        || range.length != ipc::utf16_len(expected) as usize
-        || range
-            .location
-            .checked_add(range.length)
-            .is_none_or(|end| end >= NSNotFound as usize)
-    {
+    if !valid_mark(range, expected) || cursor > range.length {
         return false;
     }
     let Some(actual) = read(range) else {
         return true;
     };
-    // Chromium can expose the mark and caret before its substring cache
-    // includes any of the composition. Never ignore a nonempty mismatch.
-    if !actual.is_empty() {
-        return actual == expected;
+    if actual == expected {
+        return true;
     }
-    cursor <= range.length && selection() == Some(NSRange::new(range.location + cursor, 0))
+    if !actual.is_empty() && prior.is_none() {
+        return false;
+    }
+    let Some(selected) = selection() else {
+        return false;
+    };
+    if actual.is_empty() && selected == NSRange::new(range.location + cursor, 0) {
+        return true;
+    }
+    prior.is_some_and(|echo| MarkEcho::new(range, &actual, selected) == Some(echo))
 }
 
 impl NativeDocument<'_> {
+    fn active(&self) -> bool {
+        self.is_current() && !unsafe { IsSecureEventInputEnabled() }
+    }
+    fn mark_range(&self) -> Option<NSRange> {
+        guarded(|| unsafe { Some(msg_send![self.sender, markedRange]) })
+    }
+    fn read_mark(&self, range: NSRange) -> Option<String> {
+        if !self.active() {
+            return None;
+        }
+        guarded(|| unsafe {
+            let text: Option<Retained<NSAttributedString>> =
+                msg_send![self.sender, attributedSubstringFromRange:range];
+            Some(text?.string().to_string())
+        })
+    }
+    fn selection(&self) -> Option<NSRange> {
+        if !self.active() {
+            return None;
+        }
+        guarded(|| unsafe { Some(msg_send![self.sender, selectedRange]) })
+    }
+    fn observe_mark(&self, expected: &str) -> Option<MarkEcho> {
+        if !self.active() {
+            return None;
+        }
+        let range = self.mark_range()?;
+        if !valid_mark(range, expected) {
+            return None;
+        }
+        let actual = self.read_mark(range)?;
+        if actual == expected {
+            return None;
+        }
+        MarkEcho::new(range, &actual, self.selection()?)
+    }
     fn can_write(&self) -> bool {
-        let active = || self.is_current() && !unsafe { IsSecureEventInputEnabled() };
-        if !active() {
+        if !self.active() {
             return false;
         }
-        let (expected, cursor) = {
-            let Ok(preedit) = self.controller.ivars().preedit.try_borrow() else {
-                return false;
-            };
-            (ipc::surface(&preedit), preedit.cursor_utf16 as usize)
-        };
-        if expected.is_empty() {
+        let Some(mark) = self.controller.ivars().mark.borrow().clone() else {
             return true;
+        };
+        if !std::ptr::eq(&*mark.sender, self.sender) {
+            return false;
         }
-        // Neither borrow the preedit across host callbacks nor read beyond
-        // our own marked text. Each callback can transfer focus.
-        let range = guarded(|| unsafe { Some(msg_send![self.sender, markedRange]) });
-        active()
-            && mark_matches(
-                &expected,
-                cursor,
-                range,
-                |range| {
-                    guarded(|| unsafe {
-                        let text: Option<Retained<NSAttributedString>> =
-                            msg_send![self.sender, attributedSubstringFromRange:range];
-                        Some(text?.string().to_string())
-                    })
-                },
-                || {
-                    if !active() {
-                        return None;
-                    }
-                    guarded(|| unsafe { Some(msg_send![self.sender, selectedRange]) })
-                },
-            )
-            && active()
+        mark_matches(
+            &mark.text,
+            mark.cursor,
+            self.mark_range(),
+            mark.echo,
+            |range| self.read_mark(range),
+            || self.selection(),
+        ) && self.active()
     }
 }
 
@@ -691,17 +755,15 @@ impl CandidateDocument for NativeDocument<'_> {
         self.controller.ivars().context_epoch.get() == self.epoch
     }
     fn discard_mark(&mut self) {
-        if let Ok(mut preedit) = self.controller.ivars().preedit.try_borrow_mut() {
-            *preedit = Preedit::default();
-        }
+        self.controller.ivars().mark.take();
     }
     fn hide_candidates(&mut self) {
         self.controller.hide();
     }
 }
 
-fn marked_text(preedit: &Preedit) -> Retained<NSAttributedString> {
-    let text = NSString::from_str(&ipc::surface(preedit));
+fn marked_text(preedit: &Preedit, surface: &str) -> Retained<NSAttributedString> {
+    let text = NSString::from_str(surface);
     // Build the attributes before calling the client. If AppKit rejects one,
     // fall back to the plain reading style without repeating a document edit.
     if preedit.segments.iter().any(|segment| segment.focused)
@@ -760,17 +822,18 @@ impl Document for NativeDocument<'_> {
         {
             return true;
         }
+        let surface = reply.preedit.as_ref().map(ipc::surface);
         let result = catch_unwind(AssertUnwindSafe(|| {
             objc2::exception::catch(AssertUnwindSafe(|| unsafe {
                 if let Some(commit) = &reply.commit {
                     let text = NSString::from_str(&commit.value);
                     let _: () = msg_send![self.sender,insertText:&*text,replacementRange:NSRange::new(NSNotFound as usize,0)];
                 }
-                if let Some(preedit) = &reply.preedit {
+                if let (Some(preedit), Some(text)) = (&reply.preedit, &surface) {
                     if !self.is_current() || IsSecureEventInputEnabled() {
                         return;
                     }
-                    let attributed = marked_text(preedit);
+                    let attributed = marked_text(preedit, text);
                     let _: () = msg_send![self.sender,setMarkedText:&*attributed,selectionRange:NSRange::new(preedit.cursor_utf16 as usize,0),replacementRange:NSRange::new(NSNotFound as usize,0)];
                 }
             }))
@@ -778,13 +841,30 @@ impl Document for NativeDocument<'_> {
         if !matches!(result, Ok(Ok(()))) {
             return false;
         }
+        let mark = reply
+            .preedit
+            .as_ref()
+            .zip(surface)
+            .and_then(|(preedit, text)| {
+                if text.is_empty() || !self.active() {
+                    return None;
+                }
+                Some(Rc::new(DisplayedMark {
+                    sender: self.sender.retain(),
+                    echo: self.observe_mark(&text),
+                    text,
+                    cursor: preedit.cursor_utf16 as usize,
+                }))
+            });
         // The old document accepted the edit, but its page must stay closed.
         if !self.is_current() {
             return true;
         }
-        if let Ok(mut preedit) = self.controller.ivars().preedit.try_borrow_mut() {
-            *preedit = reply.preedit.clone().unwrap_or_default();
+        if unsafe { IsSecureEventInputEnabled() } {
+            self.controller.clear_context();
+            return true;
         }
+        self.controller.ivars().mark.replace(mark);
         guarded(|| {
             if let Some(page) = &reply.candidates {
                 self.controller.show(page, self.sender);
@@ -1025,7 +1105,7 @@ fn marked_text_tracks_segment_focus_in_utf16() {
                     .collect(),
                 cursor_utf16: 9,
             };
-            let marked = marked_text(&preedit);
+            let marked = marked_text(&preedit, &ipc::surface(&preedit));
             assert_eq!(marked.string().to_string(), ipc::surface(&preedit));
             for (index, span) in [NSRange::new(0, 5), NSRange::new(5, 4)]
                 .into_iter()
