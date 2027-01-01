@@ -55,6 +55,8 @@ fn play(case: &str) -> ! {
         "ask first" => {
             let mut block = Vec::<u8>::new();
             black_box(block.try_reserve(black_box(TOO_MUCH)).is_err());
+            // Keep the allocation observable even when the release build inlines try_reserve.
+            black_box(block.as_ptr());
         }
         "leave" => memory::leave(),
         _ => exit(2),

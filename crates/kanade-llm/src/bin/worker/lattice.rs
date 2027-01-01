@@ -21,11 +21,23 @@ pub(super) struct Step {
     pub token: i32,
 }
 
+/// A token that a later call will probably append to what a step or an
+/// earlier guess wrote. `after` counts the steps and then the guesses.
+pub(super) struct Guess {
+    pub after: usize,
+    pub token: i32,
+}
+
 /// What the search needs from the runtime. A sequence is a written text; the
 /// runtime shares what sequences have in common.
 pub(super) trait Decoder {
+    /// Tokens that one call decodes at the cost of fewer. Only a call with
+    /// fewer steps is given guesses.
+    fn room(&self) -> usize;
     /// Returns, for each step in order, the new sequence and what follows it.
-    fn extend(&mut self, steps: &[Step]) -> Result<Vec<(i32, Next)>, Fault>;
+    /// A guess that is decoded along with the steps saves a later call. It
+    /// changes no answer.
+    fn extend(&mut self, steps: &[Step], guesses: &[Guess]) -> Result<Vec<(i32, Next)>, Fault>;
     /// A second sequence with the same text.
     fn copy(&mut self, sequence: i32) -> Result<i32, Fault>;
     fn release(&mut self, sequence: i32);
@@ -142,6 +154,104 @@ fn trie(edges: &[Edge]) -> Vec<Node> {
     nodes
 }
 
+// A place in the spellings that a text has reached.
+#[derive(Clone, Copy)]
+struct Place {
+    boundary: usize,
+    node: usize,
+    /// Only the displayed text leads here.
+    shown: bool,
+}
+
+// The spellings of a window with those that leave each boundary merged.
+struct Spellings<'a> {
+    graph: &'a [Vec<Edge>],
+    tries: Vec<Vec<Node>>,
+}
+
+impl Spellings<'_> {
+    // The tokens that lead on from a place, also past a segment boundary.
+    fn following(&self, place: Place) -> Vec<(i32, Place)> {
+        let mut out = Vec::new();
+        let mut leave = |boundary: usize, node: usize, shown: bool| {
+            let trie = &self.tries[boundary];
+            out.extend(trie[node].children.iter().map(|&(token, _, node)| {
+                let shown = shown && trie[node].shown;
+                (
+                    token,
+                    Place {
+                        boundary,
+                        node,
+                        shown,
+                    },
+                )
+            }));
+        };
+        leave(place.boundary, place.node, place.shown);
+        for &edge in &self.tries[place.boundary][place.node].ends {
+            let to = self.graph[place.boundary][edge].to;
+            if to < self.graph.len() {
+                leave(to, 0, place.shown && edge == 0);
+            }
+        }
+        out
+    }
+
+    // What the search will probably ask for after the steps to `taken`, the
+    // surest first. Each place comes with how many nats its text is below the
+    // best. The displayed text is always continued. Of the others, those that
+    // are likelier so far go on longer, and the engine lists the spellings that
+    // it prefers first.
+    fn guesses(&self, taken: &[(Place, f64)], most: usize) -> Vec<Guess> {
+        // What a guessed token and each spelling listed before it count for, in
+        // nats. Larger values save about as many calls and smaller ones fewer.
+        const DEEPER: f64 = 4.0;
+        const LATER: f64 = 12.0;
+        struct Open {
+            doubt: f64,
+            after: usize,
+            token: i32,
+            place: Place,
+        }
+        let mut open: Vec<Open> = Vec::new();
+        let mut guesses = Vec::new();
+        let reach = |open: &mut Vec<Open>, after: usize, place: Place, doubt: f64| {
+            let known = open.len();
+            for (rank, (token, place)) in self.following(place).into_iter().enumerate() {
+                // Characters that share their first token need it once.
+                if open[known..].iter().any(|o| o.token == token) {
+                    continue;
+                }
+                open.push(Open {
+                    doubt: if place.shown {
+                        0.0
+                    } else {
+                        doubt + DEEPER + LATER * rank as f64
+                    },
+                    after,
+                    token,
+                    place,
+                });
+            }
+        };
+        for (after, &(place, below)) in taken.iter().enumerate() {
+            reach(&mut open, after, place, below);
+        }
+        while guesses.len() < most {
+            let surest = (0..open.len()).min_by(|a, b| open[*a].doubt.total_cmp(&open[*b].doubt));
+            let Some(surest) = surest else { break };
+            let next = open.remove(surest);
+            let after = taken.len() + guesses.len();
+            guesses.push(Guess {
+                after: next.after,
+                token: next.token,
+            });
+            reach(&mut open, after, next.place, next.doubt);
+        }
+        guesses
+    }
+}
+
 // Texts with the same characters are one text, however they were reached.
 // A boundary holds the displayed text and the `keep` likeliest others: no more
 // are continued or returned, and each one held costs a sequence.
@@ -173,7 +283,8 @@ fn arrive<D: Decoder>(decoder: &mut D, hyps: &mut Vec<Hyp>, new: Hyp, keep: usiz
 fn expand<D: Decoder>(
     decoder: &mut D,
     hyps: &[Hyp],
-    edges: &[Edge],
+    spellings: &Spellings,
+    boundary: usize,
     bounds: &Bounds,
     arrivals: &mut [Vec<Hyp>],
     decoded: &mut usize,
@@ -187,7 +298,8 @@ fn expand<D: Decoder>(
         score: f64,
         shown: bool,
     }
-    let trie = trie(edges);
+    let edges = &spellings.graph[boundary];
+    let trie = &spellings.tries[boundary];
     let mut frontier: Vec<Item> = hyps
         .iter()
         .enumerate()
@@ -285,7 +397,27 @@ fn expand<D: Decoder>(
         let branches = if steps.is_empty() {
             Vec::new()
         } else {
-            decoder.extend(&steps)?
+            let room = decoder.room();
+            let guesses = if steps.len() < room {
+                let places: Vec<_> = taken
+                    .iter()
+                    .map(|&index| {
+                        let want = &wants[index];
+                        let place = Place {
+                            boundary,
+                            // A dot stays in place.
+                            node: want.child.unwrap_or(frontier[want.item].node),
+                            shown: want.shown,
+                        };
+                        (place, best - want.score)
+                    })
+                    .collect();
+                // Some of them may be decoded already.
+                spellings.guesses(&places, 2 * room)
+            } else {
+                Vec::new()
+            };
+            decoder.extend(&steps, &guesses)?
         };
         if branches.len() != steps.len() {
             return Err(Fault::Internal);
@@ -388,7 +520,11 @@ pub(super) fn search<D: Decoder>(
         last,
     });
     let mut decoded = 0;
-    for (node, edges) in graph.iter().enumerate() {
+    let spellings = Spellings {
+        graph,
+        tries: graph.iter().map(|edges| trie(edges)).collect(),
+    };
+    for node in 0..graph.len() {
         let mut hyps = std::mem::take(&mut arrivals[node]);
         hyps.sort_by(|a, b| b.score.total_cmp(&a.score));
         let mut kept = Vec::new();
@@ -400,7 +536,15 @@ pub(super) fn search<D: Decoder>(
             }
         }
         // After a fault the runtime forgets every sequence when the search ends.
-        expand(decoder, &kept, edges, bounds, &mut arrivals, &mut decoded)?;
+        expand(
+            decoder,
+            &kept,
+            &spellings,
+            node,
+            bounds,
+            &mut arrivals,
+            &mut decoded,
+        )?;
     }
     let mut found = Vec::new();
     let mut shown = None;
@@ -429,7 +573,7 @@ pub(super) fn search<D: Decoder>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     const VOCAB: usize = 48;
     const END: i32 = 1;
@@ -445,6 +589,10 @@ mod tests {
         calls: usize,
         /// The most sequences held at once.
         peak: usize,
+        /// Tokens that a call decodes, guesses included.
+        room: usize,
+        /// Texts written by guesses that no step has asked for.
+        ahead: HashSet<Vec<i32>>,
     }
     impl Toy {
         fn new(favorites: Vec<(Vec<i32>, i32, f32)>) -> Self {
@@ -455,6 +603,8 @@ mod tests {
                 extended: 0,
                 calls: 0,
                 peak: 0,
+                room: 0,
+                ahead: HashSet::new(),
             }
         }
         fn following(&self, text: &[i32]) -> Next {
@@ -487,20 +637,38 @@ mod tests {
         }
     }
     impl Decoder for Toy {
-        fn extend(&mut self, steps: &[Step]) -> Result<Vec<(i32, Next)>, Fault> {
-            self.calls += 1;
+        fn room(&self) -> usize {
+            self.room
+        }
+        fn extend(&mut self, steps: &[Step], guesses: &[Guess]) -> Result<Vec<(i32, Next)>, Fault> {
             self.extended += steps.len();
             let mut out = Vec::new();
+            let mut written = Vec::new();
+            let mut rows = 0;
             for step in steps {
                 let mut text = self.texts.get(&step.parent).ok_or(Fault::Internal)?.clone();
                 assert_eq!(text.len(), step.at, "a token continues its own text");
                 text.push(step.token);
+                rows += usize::from(!self.ahead.remove(&text));
                 let following = self.following(&text);
                 let id = self.next;
                 self.next += 1;
-                self.texts.insert(id, text);
+                self.texts.insert(id, text.clone());
                 self.peak = self.peak.max(self.texts.len());
                 out.push((id, following));
+                written.push(text);
+            }
+            self.calls += usize::from(rows > 0);
+            assert!(guesses.is_empty() || steps.len() < self.room);
+            for guess in guesses {
+                if rows == 0 || rows >= self.room {
+                    break;
+                }
+                // A guess follows a step or a guess that comes before it.
+                let mut text: Vec<i32> = written[guess.after].clone();
+                text.push(guess.token);
+                rows += usize::from(self.ahead.insert(text.clone()));
+                written.push(text);
             }
             Ok(out)
         }
@@ -691,6 +859,80 @@ mod tests {
         assert!(toy.texts.is_empty());
         // The display costs its own characters; everything else stays within the width.
         assert!(toy.extended <= toy.calls * (3 + 1));
+    }
+
+    #[test]
+    fn guesses_save_calls_and_change_no_answer() {
+        let favorites = vec![
+            (vec![], 30, 6.0),
+            (vec![30], 32, 6.0),
+            (vec![32], 38, 6.0),
+            (vec![38], 39, 6.0),
+            (vec![39], 43, 6.0),
+        ];
+        let graph = graph();
+        let run = |room: usize, bounds: &Bounds| {
+            let mut toy = Toy::new(favorites.clone());
+            toy.room = room;
+            let first = toy.following(&[]);
+            let (found, decoded) = search(&mut toy, first, None, &graph, bounds).unwrap();
+            assert!(toy.texts.is_empty());
+            let found: Vec<_> = found
+                .into_iter()
+                .map(|path| (path.text, path.steps, path.neural.to_bits()))
+                .collect();
+            (found, decoded, toy.calls)
+        };
+        let mut narrow = bounds(2, 3);
+        narrow.paths = 4;
+        narrow.slack = 12.0;
+        for (bounds, room) in [(narrow, 8), (bounds(4, 12), 24)] {
+            let (found, decoded, calls) = run(0, &bounds);
+            let (same, asked, fewer) = run(room, &bounds);
+            assert_eq!(same, found);
+            assert_eq!(asked, decoded, "guesses do not count as decoded");
+            assert!(fewer < calls, "{fewer} {calls}");
+        }
+        // With nothing but the display, one call decodes all there is room for.
+        let mut alone = bounds(1, 0);
+        alone.slack = 0.0;
+        let (_, decoded, calls) = run(0, &alone);
+        assert_eq!((decoded, calls), (6, 6));
+        assert_eq!(run(4, &alone).2, 2);
+        assert_eq!(run(8, &alone).2, 1);
+    }
+
+    #[test]
+    fn the_displayed_text_is_guessed_first_and_past_every_boundary() {
+        let graph = graph();
+        let spellings = Spellings {
+            graph: &graph,
+            tries: graph.iter().map(|edges| trie(edges)).collect(),
+        };
+        let root = |shown| Place {
+            boundary: 0,
+            node: 0,
+            shown,
+        };
+        let guesses = |taken: &[(Place, f64)], most| -> Vec<(usize, i32)> {
+            spellings
+                .guesses(taken, most)
+                .iter()
+                .map(|guess| (guess.after, guess.token))
+                .collect()
+        };
+        // 30 31 | 37 | 41 42 | 44, each after the one before.
+        let display = [30, 31, 37, 41, 42, 44].into_iter().enumerate();
+        assert_eq!(
+            guesses(&[(root(true), 0.0)], 6),
+            display.collect::<Vec<_>>()
+        );
+        // Of two other texts the likelier goes on first. The first spellings
+        // of a boundary share the token 30.
+        let others = guesses(&[(root(false), 9.0), (root(false), 0.5)], 3);
+        assert_eq!(others[0], (1, 30));
+        assert!(others.iter().all(|guess| guess.0 != 0), "{others:?}");
+        assert!(guesses(&[(root(true), 0.0)], 100).len() <= 100);
     }
 
     #[test]

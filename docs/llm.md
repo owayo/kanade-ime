@@ -74,6 +74,8 @@ U+E080 context U+E081 KATAKANA-READING U+E082 surface END
 
 The worker sums continuation log probabilities, including end token 259. For segment ranking it shares the context across candidate sequences and evaluates their continuations in one batch if both the batch and the cache have room. Larger sets use the sequential path. It omits the context marker for empty context and adds no start token. Request fields reserve U+E080–U+E08F.
 
+On Apple Silicon the worker splits continuation batches into groups of 8 to 63 rows. This keeps the order and precision of the runtime's calculations consistent between search and whole-candidate scoring. When a search step needs fewer than eight rows, the worker can use spare rows to compute likely continuations. It reuses a result only for the same token after the same history. [ADR 0037](adr/0037-apple-silicon-scores.md) records the measurements and the limits on cache reuse.
+
 ## Privacy and bounds
 
 A job is queued only when all of the following hold. Otherwise nothing leaves the key loop.
@@ -188,6 +190,8 @@ The worker must reproduce 373 independent tokenizer examples. On the 85 context-
 ```bash
 KANADE_LLM_MODEL=/path/to/tsumugi.gguf cargo test --release -p kanade-llm --features llama --test real_model -- --ignored --test-threads 1
 ```
+
+The real-model tests compare scores from the two paths. Run them on Apple Silicon after updating the runtime. The row limits depend on the pinned runtime's CPU kernels. The tests require a difference below 0.001 on Apple Silicon and below 0.05 elsewhere.
 
 ## After an update
 

@@ -38,3 +38,4 @@
 | 0034 | [配布辞書の検証に使った一時領域を起動時に解放する](0034-dictionary-scratch.md) | 採用 |
 | 0035 | [入力開始から文書への反映までの制限を学習に適用する](0035-learning-scope.md) | 採用 |
 | 0036 | [既存の連語が候補にない場合だけ補助の連語を使う](0036-supplementary-phrases.md) | 採用 |
+| 0037 | [Apple Silicon で探索と全文採点の計算順をそろえる](0037-apple-silicon-scores.md) | 採用 |

@@ -504,6 +504,7 @@ mod llama {
     use llama_cpp_sys_2 as sys;
     use std::{
         ffi::{CString, c_char, c_void},
+        ops::Range,
         ptr,
         sync::atomic::{AtomicU64, Ordering},
     };
@@ -548,9 +549,10 @@ mod llama {
     struct Batch {
         tokens: Vec<sys::llama_token>,
         positions: Vec<sys::llama_pos>,
-        /// How many sequences an entry belongs to: always one.
+        /// How many sequences an entry belongs to: its own, and those of the
+        /// entries that go on from it in the same batch.
         counts: Vec<i32>,
-        sequences: Vec<sys::llama_seq_id>,
+        sequences: Vec<[sys::llama_seq_id; SHARED]>,
         /// For each entry, where its sequence stands in `sequences`; filled
         /// in when the batch is handed over. One more entry, always null,
         /// ends the list as the runtime's own does.
@@ -563,7 +565,7 @@ mod llama {
                 tokens: vec![0; entries],
                 positions: vec![0; entries],
                 counts: vec![1; entries],
-                sequences: vec![0; entries],
+                sequences: vec![[0; SHARED]; entries],
                 places: vec![ptr::null_mut(); entries + 1],
                 wanted: vec![0; entries],
             }
@@ -572,8 +574,16 @@ mod llama {
         fn set(&mut self, index: usize, token: i32, position: usize, sequence: i32, wanted: bool) {
             self.tokens[index] = token;
             self.positions[index] = position as i32;
-            self.sequences[index] = sequence;
+            self.sequences[index][0] = sequence;
+            self.counts[index] = 1;
             self.wanted[index] = wanted as i8;
+        }
+        /// Makes the token at `index` part of another sequence, whose own
+        /// token comes later in the batch.
+        fn share(&mut self, index: usize, sequence: i32) {
+            let count = &mut self.counts[index];
+            self.sequences[index][*count as usize] = sequence;
+            *count += 1;
         }
         /// Sequence zero holds the shared prompt. Each candidate starts at
         /// the same position, but its logits occupy consecutive batch rows.
@@ -605,23 +615,22 @@ mod llama {
             }
             Some(entries)
         }
-        /// The first `entries` tokens as the runtime reads them. What is
-        /// returned points into this batch and is for the call that follows.
-        fn first(&mut self, entries: usize) -> sys::llama_batch {
-            assert!(entries <= self.tokens.len());
-            let sequences = self.sequences.as_mut_ptr();
-            for (index, place) in self.places[..entries].iter_mut().enumerate() {
-                // SAFETY: `index` is inside the allocation of `sequences`.
-                *place = unsafe { sequences.add(index) };
+        /// The tokens at `rows` as the runtime reads them. What is returned
+        /// points into this batch and is for the call that follows.
+        fn rows(&mut self, rows: Range<usize>) -> sys::llama_batch {
+            assert!(rows.start <= rows.end && rows.end <= self.tokens.len());
+            for (place, sequences) in self.places.iter_mut().zip(&mut self.sequences[..rows.end]) {
+                *place = sequences.as_mut_ptr();
             }
+            self.places[rows.end] = ptr::null_mut();
             sys::llama_batch {
-                n_tokens: entries as i32,
-                token: self.tokens.as_mut_ptr(),
+                n_tokens: rows.len() as i32,
+                token: self.tokens[rows.start..].as_mut_ptr(),
                 embd: ptr::null_mut(),
-                pos: self.positions.as_mut_ptr(),
-                n_seq_id: self.counts.as_mut_ptr(),
-                seq_id: self.places.as_mut_ptr(),
-                logits: self.wanted.as_mut_ptr(),
+                pos: self.positions[rows.start..].as_mut_ptr(),
+                n_seq_id: self.counts[rows.start..].as_mut_ptr(),
+                seq_id: self.places[rows.start..].as_mut_ptr(),
+                logits: self.wanted[rows.start..].as_mut_ptr(),
             }
         }
         /// Forgets the tokens of the request that used the batch last.
@@ -630,12 +639,54 @@ mod llama {
         }
     }
 
+    /// Rows with which one decode writes texts. The runtime chooses its
+    /// kernels by the number of rows. On Apple silicon they add up products
+    /// in half precision: fewer than eight rows are multiplied in another
+    /// order than more, and from sixty-four rows attention is summed in
+    /// single precision. A rounding that differs once spreads through the
+    /// layers, and the same text got another score in a search than among
+    /// whole candidates. Within these bounds a row is computed alike
+    /// whatever stands beside it. The kernels for x64 add up in single
+    /// precision, where the number of rows hardly matters.
+    const ROWS: (usize, usize) = if cfg!(all(target_vendor = "apple", target_arch = "aarch64")) {
+        (8, 63)
+    } else {
+        (1, limits::CONTEXT_TOKENS as usize)
+    };
+    /// Splits `entries` rows into even parts within the upper bound.
+    fn parts(entries: usize) -> impl Iterator<Item = Range<usize>> {
+        let count = entries.div_ceil(ROWS.1);
+        (0..count).map(move |part| entries * part / count..entries * (part + 1) / count)
+    }
+
+    /// Sequences that one token of a batch can belong to. Only a decode that
+    /// is filled up to the lower bound of `ROWS` has tokens of several.
+    const SHARED: usize = 8;
+    const _: () = assert!(ROWS.0 <= SHARED && 2 * ROWS.0 <= ROWS.1);
+
     /// Sequences of one context. A search holds one for every text it is
     /// still writing; they share the cells of what they have in common.
     const SEQUENCES: u32 = 128;
+    /// Holds the rows that only fill up a decode, and nothing between two.
+    const FILLER: i32 = SEQUENCES as i32 - 1;
+    /// Holds every token of a search, so that no cell becomes free before its
+    /// end. The next token would take a free cell in front of the token that
+    /// it follows, and attention sums a text in the order of its cells.
+    const KEPT: i32 = SEQUENCES as i32 - 2;
     /// Cells of the context: the conditioning and every token that a search
-    /// decodes, even if none of them were released.
+    /// asks for, even if none of them were released. Where tokens decoded ahead
+    /// would exceed them, the search stops keeping and decoding those.
     const CELLS: u32 = 1024;
+
+    /// A token that a search has not asked for yet, decoded where a decode had
+    /// rows to fill.
+    struct Ready {
+        /// The number of the token that it follows.
+        after: u32,
+        token: i32,
+        sequence: i32,
+        logits: Vec<f32>,
+    }
 
     pub struct Runtime {
         pub(super) prior: Option<char_prior::Prior>,
@@ -648,6 +699,13 @@ mod llama {
         end: i32,
         /// Sequences that hold nothing.
         free: Vec<i32>,
+        /// For each sequence of a search, the number of its last token.
+        tips: Vec<Option<u32>>,
+        ready: Vec<Ready>,
+        /// Cells that the search has filled, as long as it keeps them all.
+        kept: Option<usize>,
+        /// Tokens that the search has decoded.
+        numbered: u32,
         /// Tokens of the conditioning of the search in progress.
         base: usize,
         /// The token of the middle dot and the lead that writes one.
@@ -746,6 +804,10 @@ mod llama {
                     vocab_size: sys::llama_vocab_n_tokens(vocab).max(0) as usize,
                     end: profile.end as i32,
                     free: Vec::new(),
+                    tips: vec![None; SEQUENCES as usize],
+                    ready: Vec::new(),
+                    kept: None,
+                    numbered: 0,
                     base: 0,
                     dot: None,
                     beam: usize::from(preview.beam),
@@ -904,19 +966,19 @@ mod llama {
             conditioning: &[i32],
             deadline: Instant,
         ) -> Result<lattice::Next, Fault> {
-            if conditioning.is_empty() || conditioning.len() > limits::PROMPT_TOKENS {
-                return Err(Fault::TooLong);
-            }
             let limit = deadline
                 .saturating_duration_since(self.clock.base)
                 .as_micros() as u64;
             self.clock.limit.store(limit, Ordering::Relaxed);
             // SAFETY: the memory handle belongs to the live context.
             unsafe { sys::llama_memory_clear(sys::llama_get_memory(self.context), true) };
-            self.free = (1..SEQUENCES as i32).rev().collect();
+            self.free = (1..KEPT).rev().collect();
+            self.tips.fill(None);
+            self.tips[0] = Some(0);
+            self.kept = (ROWS.0 > 1).then_some(conditioning.len());
+            self.numbered = 0;
             self.base = conditioning.len();
-            self.decode(conditioning, 0, false)?;
-            Ok(self.log_probabilities(-1)?.into())
+            Ok(self.condition(conditioning)?.into())
         }
         /// Ends a request. No later request reuses this context: the KV data
         /// and the input batch are cleared after success, refusal and aborted
@@ -924,6 +986,7 @@ mod llama {
         pub fn close(&mut self) {
             self.clock.limit.store(u64::MAX, Ordering::Relaxed);
             self.free.clear();
+            self.ready.clear();
             self.base = 0;
             // SAFETY: the live context owns its memory.
             unsafe { sys::llama_memory_clear(sys::llama_get_memory(self.context), true) };
@@ -934,15 +997,11 @@ mod llama {
             conditioning: &[i32],
             continuations: &[Option<Vec<i32>>],
         ) -> Result<(Vec<Option<f32>>, u32), Fault> {
-            if conditioning.is_empty() || conditioning.len() > limits::PROMPT_TOKENS {
-                return Err(Fault::TooLong);
-            }
             let base = conditioning.len();
             let mut evaluated = base as u32;
             // SAFETY: the memory handle belongs to the live context.
             unsafe { sys::llama_memory_clear(sys::llama_get_memory(self.context), true) };
-            self.decode(conditioning, 0, false)?;
-            let first = self.log_probabilities(-1)?;
+            let first = self.condition(conditioning)?;
             let mut scores = vec![None; continuations.len()];
             // SAFETY: the live context owns the unified KV buffer.
             let cells = unsafe { sys::llama_n_ctx(self.context) } as usize;
@@ -976,27 +1035,35 @@ mod llama {
                 };
                 let mut prefix_sum = 0.0;
                 let mut branch = &first;
-                let distribution;
-                if common >= 2 {
-                    self.trim(base)?;
-                    self.decode(&reference[..common], base, true)?;
-                    evaluated += common as u32;
-                    prefix_sum = first[reference[0] as usize] as f64;
-                    for (i, t) in reference[1..common].iter().enumerate() {
-                        prefix_sum += self.log_probability(i as i32, *t)? as f64;
-                    }
-                    distribution = self.log_probabilities(-1)?;
+                let mut distribution = Vec::new();
+                let shared = if common >= 2 { common } else { 0 };
+                if shared > 0 {
+                    let prefix = &reference[..shared];
+                    prefix_sum = f64::from(first[prefix[0] as usize]);
+                    self.write(prefix, base, |runtime, row, output| {
+                        match prefix.get(row + 1) {
+                            Some(token) => {
+                                prefix_sum += f64::from(runtime.log_probability(output, *token)?);
+                            }
+                            None => distribution = runtime.log_probabilities(output)?,
+                        }
+                        Ok(())
+                    })?;
+                    evaluated += shared as u32;
                     branch = &distribution;
                 }
-                let shared = if common >= 2 { common } else { 0 };
+                let end = self.end;
                 for &(i, tokens) in group {
                     let tail = &tokens[shared..];
-                    if !tail.is_empty() {
-                        self.trim(base + shared)?;
-                        self.decode(tail, base + shared, true)?;
-                        evaluated += tail.len() as u32;
-                    }
-                    scores[i] = Some(self.score_tail(branch, prefix_sum, tail, 0)?);
+                    let head = tail.first().copied().unwrap_or(end);
+                    let mut total = prefix_sum + f64::from(branch[head as usize]);
+                    self.write(tail, base + shared, |runtime, row, output| {
+                        let token = tail.get(row + 1).copied().unwrap_or(end);
+                        total += f64::from(runtime.log_probability(output, token)?);
+                        Ok(())
+                    })?;
+                    evaluated += tail.len() as u32;
+                    scores[i] = Some(checked_score(total)?);
                 }
             }
             Ok((scores, evaluated))
@@ -1023,35 +1090,27 @@ mod llama {
                     }
                 }
             }
-            self.decode_batch(entries, false)?;
-            let mut offset = 0;
-            for (score, tokens) in scores.iter_mut().zip(continuations) {
-                if let Some(tokens) = tokens {
-                    *score = Some(self.score_tail(first, 0.0, tokens, offset)?);
-                    offset += tokens.len();
+            // What follows each row: the next token of its text, or the end.
+            let end = self.end;
+            let mut totals = vec![0.0; continuations.len()];
+            let mut following = Vec::with_capacity(entries);
+            for (index, tokens) in continuations.iter().enumerate() {
+                if let Some((&head, rest)) = tokens.as_deref().and_then(<[i32]>::split_first) {
+                    totals[index] = f64::from(first[head as usize]);
+                    following.extend(rest.iter().chain([&end]).map(|token| (index, *token)));
+                }
+            }
+            self.decode_rows(entries, |runtime, row, output| {
+                let (index, token) = following[row];
+                totals[index] += f64::from(runtime.log_probability(output, token)?);
+                Ok(())
+            })?;
+            for ((score, tokens), total) in scores.iter_mut().zip(continuations).zip(totals) {
+                if tokens.is_some() {
+                    *score = Some(checked_score(total)?);
                 }
             }
             Ok(())
-        }
-        /// The prompt or shared prefix predicts the first token. The last
-        /// row of this candidate predicts END, even for a single token.
-        fn score_tail(
-            &mut self,
-            branch: &[f32],
-            mut total: f64,
-            tail: &[i32],
-            offset: usize,
-        ) -> Result<f32, Fault> {
-            let end = self.end;
-            if let Some((&head, rest)) = tail.split_first() {
-                total += branch[head as usize] as f64;
-                for (j, &token) in rest.iter().chain(std::iter::once(&end)).enumerate() {
-                    total += self.log_probability((offset + j) as i32, token)? as f64;
-                }
-            } else {
-                total += branch[end as usize] as f64;
-            }
-            checked_score(total)
         }
         fn trim(&mut self, position: usize) -> Result<(), Fault> {
             // SAFETY: the context owns its KV memory. Sequence zero is the sole active sequence.
@@ -1068,20 +1127,79 @@ mod llama {
                 Err(Fault::Decode)
             }
         }
-        fn decode(
-            &mut self,
-            tokens: &[i32],
-            position: usize,
-            all_logits: bool,
-        ) -> Result<(), Fault> {
-            if position + tokens.len() > limits::CONTEXT_TOKENS as usize {
+        /// Decodes the conditioning into sequence zero and returns the
+        /// log-probabilities of what follows it. A search and whole candidates
+        /// begin with the same call, so its rows need no bounds.
+        fn condition(&mut self, tokens: &[i32]) -> Result<Vec<f32>, Fault> {
+            if tokens.is_empty() || tokens.len() > limits::PROMPT_TOKENS {
                 return Err(Fault::TooLong);
             }
             for (index, token) in tokens.iter().enumerate() {
-                let wanted = all_logits || index + 1 == tokens.len();
-                self.batch.set(index, *token, position + index, 0, wanted);
+                let last = index + 1 == tokens.len();
+                self.batch.set(index, *token, index, 0, last);
             }
-            self.decode_batch(tokens.len(), position == 0)
+            if let Some(threads) = self.backoff.begin(Instant::now()) {
+                self.set_threads(threads);
+            }
+            self.decode(0..tokens.len())?;
+            self.log_probabilities(-1)
+        }
+        /// Writes `tokens` into sequence zero in place of what it holds from
+        /// `position`. `read` is called as by `decode_rows`.
+        fn write(
+            &mut self,
+            tokens: &[i32],
+            position: usize,
+            read: impl FnMut(&mut Self, usize, i32) -> Result<(), Fault>,
+        ) -> Result<(), Fault> {
+            if tokens.is_empty() {
+                return Ok(());
+            }
+            if position + tokens.len() > limits::CONTEXT_TOKENS as usize {
+                return Err(Fault::TooLong);
+            }
+            self.trim(position)?;
+            for (index, token) in tokens.iter().enumerate() {
+                self.batch.set(index, *token, position + index, 0, true);
+            }
+            self.decode_rows(tokens.len(), read)
+        }
+        /// Decodes the first `entries` rows of the batch, each of which wants
+        /// its output, within the bounds of `ROWS`. Before the next decode
+        /// replaces the outputs, `read` gets every row with the index of its
+        /// output.
+        fn decode_rows(
+            &mut self,
+            entries: usize,
+            mut read: impl FnMut(&mut Self, usize, i32) -> Result<(), Fault>,
+        ) -> Result<(), Fault> {
+            for part in parts(entries) {
+                // Only a batch that is not split can be short of rows. What
+                // fills it up stands last, so that no cell between two rows of
+                // a text becomes free.
+                let filler = ROWS.0.saturating_sub(part.len());
+                for index in 0..filler {
+                    self.batch
+                        .set(part.end + index, self.end, index, FILLER, true);
+                }
+                self.decode(part.start..part.end + filler)?;
+                if filler > 0 {
+                    // SAFETY: the sequence is below SEQUENCES. Removing a
+                    // whole sequence never fails.
+                    unsafe {
+                        sys::llama_memory_seq_rm(
+                            sys::llama_get_memory(self.context),
+                            FILLER,
+                            -1,
+                            -1,
+                        );
+                    }
+                }
+                for (output, row) in part.enumerate() {
+                    read(self, row, output as i32)?;
+                }
+            }
+            Ok(())
         }
         fn set_threads(&mut self, threads: u8) {
             // SAFETY: the context is live and exclusively owned. Change both
@@ -1089,14 +1207,12 @@ mod llama {
             let count = i32::from(threads);
             unsafe { sys::llama_set_n_threads(self.context, count, count) };
         }
-        fn decode_batch(&mut self, entries: usize, first: bool) -> Result<(), Fault> {
-            if first && let Some(threads) = self.backoff.begin(Instant::now()) {
-                self.set_threads(threads);
-            }
-            let batch = self.batch.first(entries);
+        fn decode(&mut self, rows: Range<usize>) -> Result<(), Fault> {
+            let entries = rows.len();
+            let batch = self.batch.rows(rows);
             let start = Instant::now();
-            // SAFETY: all callers initialized the first `entries` in the
-            // owned arrays and checked that they fit.
+            // SAFETY: all callers initialized `rows` in the owned arrays and
+            // checked that they fit.
             let result = unsafe { sys::llama_decode(self.context, batch) };
             if let Some(threads) = self.backoff.observe(start, Instant::now(), entries) {
                 self.set_threads(threads);
@@ -1118,70 +1234,206 @@ mod llama {
             }
         }
         fn log_probabilities(&mut self, index: i32) -> Result<Vec<f32>, Fault> {
-            let logits = self.logits(index)?;
-            let norm = log_sum_exp(logits);
-            Ok(logits.iter().map(|l| (*l as f64 - norm) as f32).collect())
+            self.logits(index).map(normalize)
         }
         fn log_probability(&mut self, index: i32, token: i32) -> Result<f32, Fault> {
             let logits = self.logits(index)?;
             Ok((logits[token as usize] as f64 - log_sum_exp(logits)) as f32)
         }
     }
-    impl lattice::Decoder for Runtime {
-        fn extend(&mut self, steps: &[lattice::Step]) -> Result<Vec<(i32, lattice::Next)>, Fault> {
-            if steps.len() > limits::CONTEXT_TOKENS as usize || steps.len() > self.free.len() {
-                return Err(Fault::TooLong);
-            }
-            let mut sequences = Vec::with_capacity(steps.len());
-            for (index, step) in steps.iter().enumerate() {
-                let position = self.base + step.at;
-                if position >= limits::CONTEXT_TOKENS as usize
-                    || step.at + 1 >= limits::CONTINUATION_TOKENS
-                {
-                    return Err(Fault::TooLong);
-                }
-                let sequence = self.free.pop().ok_or(Fault::TooLong)?;
-                // SAFETY: both sequences are below SEQUENCES.
-                unsafe {
-                    sys::llama_memory_seq_cp(
-                        sys::llama_get_memory(self.context),
-                        step.parent,
-                        sequence,
-                        -1,
-                        -1,
-                    );
-                }
-                self.batch.set(index, step.token, position, sequence, true);
-                sequences.push(sequence);
-            }
-            self.decode_batch(steps.len(), false)?;
-            let mut out = Vec::with_capacity(sequences.len());
-            for (index, sequence) in sequences.into_iter().enumerate() {
-                out.push((sequence, self.log_probabilities(index as i32)?.into()));
-            }
-            Ok(out)
-        }
-        fn copy(&mut self, sequence: i32) -> Result<i32, Fault> {
-            let copy = self.free.pop().ok_or(Fault::TooLong)?;
+    impl Runtime {
+        /// Makes `to` hold what `from` does, or only its token at `position`.
+        fn join(&mut self, from: i32, to: i32, position: Option<usize>) {
+            let (first, last) = position.map_or((-1, -1), |p| (p as i32, p as i32 + 1));
             // SAFETY: both sequences are below SEQUENCES.
             unsafe {
-                sys::llama_memory_seq_cp(
-                    sys::llama_get_memory(self.context),
-                    sequence,
-                    copy,
-                    -1,
-                    -1,
-                );
+                let memory = sys::llama_get_memory(self.context);
+                sys::llama_memory_seq_cp(memory, from, to, first, last);
             }
-            Ok(copy)
         }
-        fn release(&mut self, sequence: i32) {
+        fn forget(&mut self, sequence: i32) {
             // SAFETY: the sequence is below SEQUENCES. Removing a whole
             // sequence never fails.
             unsafe {
                 sys::llama_memory_seq_rm(sys::llama_get_memory(self.context), sequence, -1, -1);
             }
-            self.free.push(sequence);
+        }
+        /// A sequence that holds nothing. What no step has asked for yet
+        /// gives way.
+        fn vacant(&mut self) -> Result<i32, Fault> {
+            while self.free.is_empty()
+                && let Some(ready) = self.ready.pop()
+            {
+                lattice::Decoder::release(self, ready.sequence);
+            }
+            self.free.pop().ok_or(Fault::TooLong)
+        }
+        /// Stops keeping every cell when `rows` more would not fit. From then
+        /// on tokens take the cells of the texts that were given up.
+        fn keep(&mut self, rows: usize) {
+            if self.kept.is_some_and(|cells| cells + rows > CELLS as usize) {
+                self.kept = None;
+                while let Some(ready) = self.ready.pop() {
+                    lattice::Decoder::release(self, ready.sequence);
+                }
+                self.forget(KEPT);
+            }
+        }
+        fn found(&self, parent: i32, token: i32) -> Option<usize> {
+            let tip = self.tips[parent as usize];
+            self.ready
+                .iter()
+                .position(|ready| Some(ready.after) == tip && ready.token == token)
+        }
+    }
+    /// What a step or a guess wrote.
+    #[derive(Clone, Copy)]
+    struct Written {
+        sequence: i32,
+        position: usize,
+        /// Its entry in the batch, unless it was decoded before.
+        entry: Option<usize>,
+    }
+    impl lattice::Decoder for Runtime {
+        fn room(&self) -> usize {
+            // Guesses take cells that only the end of the search frees.
+            if self.kept.is_some() { ROWS.0 } else { 0 }
+        }
+        fn extend(
+            &mut self,
+            steps: &[lattice::Step],
+            guesses: &[lattice::Guess],
+        ) -> Result<Vec<(i32, lattice::Next)>, Fault> {
+            if steps.len() > limits::CONTEXT_TOKENS as usize {
+                return Err(Fault::TooLong);
+            }
+            self.keep(steps.len().max(ROWS.0));
+            let fits = |base: usize, position: usize| {
+                position < limits::CONTEXT_TOKENS as usize
+                    && position - base + 1 < limits::CONTINUATION_TOKENS
+            };
+            let mut written: Vec<Option<Written>> = Vec::with_capacity(steps.len() + guesses.len());
+            let mut answers: Vec<Option<lattice::Next>> = Vec::with_capacity(steps.len());
+            // For each entry of the batch, the sequence that it goes on from,
+            // the step that it answers, and what it wrote.
+            let mut entries: Vec<(i32, Option<usize>, Written)> = Vec::new();
+            for (index, step) in steps.iter().enumerate() {
+                let position = self.base + step.at;
+                if !fits(self.base, position) {
+                    return Err(Fault::TooLong);
+                }
+                if let Some(ready) = self.found(step.parent, step.token) {
+                    let ready = self.ready.swap_remove(ready);
+                    answers.push(Some(normalize(&ready.logits).into()));
+                    written.push(Some(Written {
+                        sequence: ready.sequence,
+                        position,
+                        entry: None,
+                    }));
+                    continue;
+                }
+                let sequence = self.vacant()?;
+                self.join(step.parent, sequence, None);
+                let own = Written {
+                    sequence,
+                    position,
+                    entry: Some(entries.len()),
+                };
+                self.batch
+                    .set(entries.len(), step.token, position, sequence, true);
+                entries.push((step.parent, Some(index), own));
+                answers.push(None);
+                written.push(Some(own));
+            }
+            let room = if entries.is_empty() { 0 } else { self.room() };
+            for guess in guesses {
+                if entries.len() >= room || self.free.is_empty() {
+                    break;
+                }
+                let Some(parent) = written[guess.after] else {
+                    written.push(None);
+                    continue;
+                };
+                let position = parent.position + 1;
+                if let Some(ready) = self.found(parent.sequence, guess.token) {
+                    written.push(Some(Written {
+                        sequence: self.ready[ready].sequence,
+                        position,
+                        entry: None,
+                    }));
+                    continue;
+                }
+                if !fits(self.base, position) {
+                    written.push(None);
+                    continue;
+                }
+                let sequence = self.vacant()?;
+                self.join(parent.sequence, sequence, None);
+                let own = Written {
+                    sequence,
+                    position,
+                    entry: Some(entries.len()),
+                };
+                self.batch
+                    .set(entries.len(), guess.token, position, sequence, true);
+                // The tokens before it in this batch are part of its text.
+                let mut before = parent.entry;
+                while let Some(entry) = before {
+                    self.batch.share(entry, sequence);
+                    let from = entries[entry].0;
+                    before = entries[..entry].iter().position(|e| e.2.sequence == from);
+                }
+                entries.push((parent.sequence, None, own));
+                written.push(Some(own));
+            }
+            self.decode_rows(entries.len(), |runtime, row, output| {
+                let (parent, step, own) = entries[row];
+                runtime.numbered += 1;
+                runtime.tips[own.sequence as usize] = Some(runtime.numbered);
+                if let Some(cells) = &mut runtime.kept {
+                    *cells += 1;
+                    runtime.join(own.sequence, KEPT, Some(own.position));
+                }
+                if let Some(step) = step {
+                    answers[step] = Some(runtime.log_probabilities(output)?.into());
+                } else {
+                    let ready = Ready {
+                        after: runtime.tips[parent as usize].ok_or(Fault::Internal)?,
+                        token: runtime.batch.tokens[row],
+                        sequence: own.sequence,
+                        logits: runtime.logits(output)?.to_vec(),
+                    };
+                    runtime.ready.push(ready);
+                }
+                Ok(())
+            })?;
+            written
+                .into_iter()
+                .zip(answers)
+                .map(|(own, next)| Some((own?.sequence, next?)))
+                .collect::<Option<_>>()
+                .ok_or(Fault::Internal)
+        }
+        fn copy(&mut self, sequence: i32) -> Result<i32, Fault> {
+            let copy = self.vacant()?;
+            self.join(sequence, copy, None);
+            self.tips[copy as usize] = self.tips[sequence as usize];
+            Ok(copy)
+        }
+        fn release(&mut self, sequence: i32) {
+            let mut gone = vec![sequence];
+            while let Some(sequence) = gone.pop() {
+                self.forget(sequence);
+                self.free.push(sequence);
+                // What was decoded ahead of a text goes with the last
+                // sequence that holds the text.
+                let tip = self.tips[sequence as usize].take();
+                if !self.tips.contains(&tip) {
+                    while let Some(index) = self.ready.iter().position(|r| Some(r.after) == tip) {
+                        gone.push(self.ready.swap_remove(index).sequence);
+                    }
+                }
+            }
         }
     }
     fn checked_score(total: f64) -> Result<f32, Fault> {
@@ -1190,6 +1442,10 @@ mod llama {
             return Err(Fault::Internal);
         }
         Ok(score)
+    }
+    fn normalize(logits: &[f32]) -> Vec<f32> {
+        let norm = log_sum_exp(logits);
+        logits.iter().map(|l| (*l as f64 - norm) as f32).collect()
     }
     fn log_sum_exp(logits: &[f32]) -> f64 {
         let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
@@ -1221,10 +1477,47 @@ mod llama {
             assert_eq!(batch.pack_candidates(20, 26, &continuations), Some(6));
             assert_eq!(&batch.tokens[..6], &[5, 6, 5, 7, 8, 9]);
             assert_eq!(&batch.positions[..6], &[20, 21, 20, 20, 21, 22]);
-            assert_eq!(&batch.sequences[..6], &[1, 1, 3, 4, 4, 4]);
+            assert_eq!(
+                batch.sequences[..6]
+                    .iter()
+                    .map(|s| s[0])
+                    .collect::<Vec<_>>(),
+                [1, 1, 3, 4, 4, 4]
+            );
+            assert_eq!(&batch.counts[..6], &[1; 6]);
             assert_eq!(&batch.wanted[..6], &[1; 6]);
             assert_eq!(batch.pack_candidates(20, 25, &continuations), None);
             assert_eq!(batch.pack_candidates(20, 25, &[None, None]), Some(0));
+        }
+
+        #[test]
+        fn a_token_belongs_to_the_texts_that_go_on_from_it_until_it_is_replaced() {
+            let mut batch = Batch::new(4);
+            batch.set(0, 5, 20, 1, true);
+            batch.set(1, 6, 21, 2, true);
+            batch.set(2, 7, 22, 3, true);
+            batch.share(0, 2);
+            batch.share(1, 3);
+            batch.share(0, 3);
+            assert_eq!(&batch.counts[..3], &[3, 2, 1]);
+            assert_eq!(&batch.sequences[0][..3], &[1, 2, 3]);
+            assert_eq!(&batch.sequences[1][..2], &[2, 3]);
+            batch.set(0, 8, 20, 4, true);
+            assert_eq!((batch.counts[0], batch.sequences[0][0]), (1, 4));
+        }
+
+        #[test]
+        fn parts_cover_every_row_and_only_a_whole_batch_is_short_of_rows() {
+            for entries in 0..=limits::CONTEXT_TOKENS as usize {
+                let parts: Vec<_> = parts(entries).collect();
+                let least = if parts.len() > 1 { ROWS.0 } else { 1 };
+                assert!(
+                    parts
+                        .iter()
+                        .all(|part| (least..=ROWS.1).contains(&part.len()))
+                );
+                assert!(parts.into_iter().flatten().eq(0..entries));
+            }
         }
 
         #[test]

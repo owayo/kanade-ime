@@ -35,6 +35,9 @@ use std::{
 const WORKER: &str = env!("CARGO_BIN_EXE_kanade-llm-worker");
 /// Never appears in any corpus; searched for in everything the worker emits.
 const CANARY: &str = "鍵束七三九一";
+/// Weight of the neural score where the bundled file combines it with the
+/// character model, as it does for the spellings of a whole text.
+const NEURAL: f32 = 4.0;
 
 fn model_path() -> PathBuf {
     std::env::var_os("KANADE_LLM_MODEL")
@@ -86,37 +89,69 @@ fn qualification_measures_the_real_runtime_and_model() {
     );
 }
 
-/// Force the sequential path with extra spellings, leaving the conditioning,
-/// the spellings under test and the end token identical in both requests.
+/// Nine spellings are decoded as one batch. A tenth forces the sequential
+/// path, leaving the conditioning, the spellings under test and the end token
+/// identical in both requests.
+///
+/// The worker's budget applies to every request and no caller can extend it,
+/// so the reference must cost little more than the batch. Nine spellings of
+/// more than 320 tokens take the sequential path too, but one thread of a slow
+/// host needs the whole budget for them. The worker's unit tests check that
+/// limit without a model.
 #[test]
 #[ignore = "needs KANADE_LLM_MODEL and the worker built with --features llama"]
 fn batched_candidates_match_sequential_scores_and_order() {
+    /// Fails at the line of the request.
+    #[track_caller]
+    fn score(worker: &mut Worker, job: &Job) -> Vec<f32> {
+        let scores = worker
+            .score_conversion(job, limits::BUDGET_MS, Duration::from_secs(5), true)
+            .unwrap();
+        // The worker can leave a tenth spelling out. The other nine would then
+        // be one batch again, and there would be nothing to compare.
+        assert!(scores.iter().all(|s| s.is_some_and(f32::is_finite)));
+        scores.into_iter().map(Option::unwrap).collect()
+    }
     let mut worker = Worker::spawn(Path::new(WORKER)).unwrap();
     // Compare grouping at a fixed thread count, independent of startup backoff.
     worker.load(&model_path(), model(), 1).unwrap();
-    let timeout = Duration::from_secs(5);
-    let mut sample = job("明日は市民ホールで有名な作家の");
+    let mut sample = Job {
+        reading: katakana("こうえん"),
+        suffix: String::new(),
+        ..job("市内の")
+    };
+    // Character costs decide whether a tenth spelling is scored, and the lowest
+    // of them is the zero of the combined scores. After this context 講演 costs
+    // 1.625 nats more than 公演 and more than 公園 as well, as the exported costs
+    // below show: little enough to be scored, too much to move the zero.
+    let tenth = sample.candidates.remove(1);
+    assert_eq!(tenth, "講演");
+    // こうえん and こう園 begin alike. The sequential path decodes that once.
     sample
         .candidates
-        .extend(["口演", "好演", "こうえん", "高円", "コウエン"].map(String::from));
+        .extend(["口演", "好演", "こうえん", "こう園", "高円", "コウエン"].map(String::from));
     assert_eq!(sample.candidates.len(), limits::CANDIDATES);
-    let batched: Vec<_> = worker
-        .score(&sample, limits::BUDGET_MS, timeout)
-        .unwrap()
-        .into_iter()
-        .map(Option::unwrap)
-        .collect();
+    // A token is at least one byte, so the nine fit one batch.
+    assert!(sample.candidates.concat().len() <= limits::CONTEXT_TOKENS as usize);
+    let batched = score(&mut worker, &sample);
+    sample.candidates.push(tenth);
+    let sequential = score(&mut worker, &sample);
+    for (a, b) in batched.iter().zip(&sequential) {
+        assert!((a - b).abs() / NEURAL <= 0.02, "{a} {b}");
+    }
+    let order = |scores: &[f32]| {
+        let mut indices: Vec<_> = (0..scores.len()).collect();
+        indices.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+        indices
+    };
+    assert_eq!(order(&batched), order(&sequential[..batched.len()]));
 
     // Six long, distinct spellings exceed the batch limit together, while
     // each is short enough to be scored. Verify this with the actual tokenizer.
     let padding: Vec<_> = (0..6)
-        .map(|i| format!("{}{i}", model().profile.oversize.repeat(26)))
+        .map(|i| format!("{}{i}", model().profile.oversize.repeat(27)))
         .collect();
-    let padded: Vec<_> = padding
-        .iter()
-        .map(|s| format!("{s}{}", sample.suffix))
-        .collect();
-    let tokens = worker.tokenize(&padded, timeout).unwrap();
+    let tokens = worker.tokenize(&padding, Duration::from_secs(5)).unwrap();
     let count: usize = tokens
         .iter()
         .map(|t| {
@@ -126,28 +161,9 @@ fn batched_candidates_match_sequential_scores_and_order() {
         })
         .sum();
     assert!(count > limits::CONTEXT_TOKENS as usize, "{count} tokens");
-    let mut sequential = Vec::new();
-    for chunk in sample.candidates.chunks(limits::CANDIDATES - padding.len()) {
-        let reference = Job {
-            candidates: chunk.iter().chain(&padding).cloned().collect(),
-            ..sample.clone()
-        };
-        let scores = worker
-            .score(&reference, limits::BUDGET_MS, timeout)
-            .unwrap();
-        assert!(scores.iter().all(|s| s.is_some_and(f32::is_finite)));
-        sequential.extend(scores.into_iter().take(chunk.len()).map(Option::unwrap));
-    }
-    assert_eq!(batched.len(), sequential.len());
-    for (a, b) in batched.iter().zip(&sequential) {
-        assert!((a - b).abs() <= 0.02, "{a} {b}");
-    }
-    let order = |scores: &[f32]| {
-        let mut indices: Vec<_> = (0..scores.len()).collect();
-        indices.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
-        indices
-    };
-    assert_eq!(order(&batched), order(&sequential));
+    // Among ten spellings the worker decodes the beginning they share once.
+    sample.candidates.splice(3..limits::CANDIDATES, padding);
+    score(&mut worker, &sample);
 }
 
 /// A search decodes what its texts share once. Every text it returns must
@@ -191,6 +207,14 @@ fn a_search_scores_its_texts_like_whole_candidates() {
             }],
         },
     ];
+    // The kernels for Apple silicon add up in half precision, where a text has
+    // one score only if a search and whole candidates compute it alike. That
+    // holds exactly; the order of rows or cells must not show at all.
+    let tolerance = if cfg!(all(target_vendor = "apple", target_arch = "aarch64")) {
+        0.001
+    } else {
+        0.05
+    };
     let timeout = Duration::from_secs(5);
     for lattice in &lattices {
         assert!(lattice.valid());
@@ -230,7 +254,7 @@ fn a_search_scores_its_texts_like_whole_candidates() {
             respelled(1),
             paths.iter().filter(|path| path.text.contains('・')).count(),
         );
-        assert!(worst < 0.05, "{worst}");
+        assert!(worst < tolerance, "{worst}");
     }
     // The first lattice needs two segments respelled at once, which one
     // respelled segment at a time does not reach.
@@ -273,7 +297,6 @@ fn a_search_scores_its_texts_like_whole_candidates() {
 #[test]
 #[ignore = "needs the bundled Tsumugi and its worker"]
 fn distilled_conversion_scores_match_the_exported_model() {
-    const NEURAL: f32 = 4.0;
     const CHARACTER: f32 = 1.5;
     let mut worker = Worker::spawn(Path::new(WORKER)).unwrap();
     worker
