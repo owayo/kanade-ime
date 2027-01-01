@@ -33,12 +33,26 @@ class RustOnlyTests(unittest.TestCase):
 
     def test_notices_and_history_may_name_the_source_of_the_dictionary(self):
         """The converter's public dictionary data keeps its attribution."""
+        self.write("crates/kanade-engine/build.rs", "// Dictionary data from Mozc\n")
         entries = [
             ("100644", "data/LICENSE.mozc"),
             ("100644", "docs/adr/0031-retire-mozc.md"),
             ("100644", "crates/kanade-engine/build.rs"),
         ]
         self.assertEqual(check_rust_only.findings(self.root, entries), [])
+
+    def test_platform_tests_cannot_require_the_retired_worker(self):
+        """Catch dependencies even when the current OS skips the test."""
+        path = "crates/kanade-tip/src/native/host.rs"
+        for marker in (
+            "KANADE_MOZC_WORKER",
+            "kanade-mozc-worker.exe",
+            "../../artifacts/mozc/worker",
+        ):
+            with self.subTest(marker=marker):
+                self.write(path, f'#![cfg(windows)]\nconst PATH: &str = "{marker}";\n')
+                (found,) = check_rust_only.findings(self.root, [("100644", path)])
+                self.assertTrue(found.startswith(f"{path}: "))
 
     def test_submodules_sources_and_bazel_files_are_refused(self):
         """One returning file is enough, whatever else the checkout has."""

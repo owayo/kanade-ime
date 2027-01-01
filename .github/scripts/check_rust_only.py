@@ -47,6 +47,17 @@ def findings(root: Path, entries: list[tuple[str, str]]) -> list[str]:
             found.append(f"{path}: source of the retired engine")
         elif name in BAZEL or ".bazel" in name or name.endswith(".bzl"):
             found.append(f"{path}: Bazel definition")
+        elif mode in {"100644", "100755"} and name.endswith(".rs"):
+            # Include platform-specific and ignored tests. They may compile
+            # successfully but try to launch the old worker at runtime.
+            source = (root / path).read_text(encoding="utf-8").lower()
+            for marker in (
+                "kanade_mozc_worker",
+                "kanade-mozc-worker",
+                "artifacts/mozc/",
+            ):
+                if marker in source:
+                    found.append(f"{path}: {marker}")
 
     def table(file):
         return tomllib.loads((root / file).read_text(encoding="utf-8"))

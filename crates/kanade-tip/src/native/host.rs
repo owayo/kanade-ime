@@ -6773,7 +6773,7 @@ fn keypad_translation_tags_printable_virtual_keys_only() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires cargo build -p kanade-engine and the pinned Mozc worker"]
+#[ignore = "requires cargo build -p kanade-engine and the pinned dictionary"]
 fn keypad_forms_reach_the_tsf_document_through_the_real_engine() -> Result<()> {
     use std::process::{Child, Command};
     use std::time::Instant;
@@ -6794,10 +6794,6 @@ fn keypad_forms_reach_the_tsf_document_through_the_real_engine() -> Result<()> {
         })
         .ok_or_else(failure)?
         .join("kanade-engine.exe");
-    let worker = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../artifacts/mozc/kanade-mozc-worker.exe")
-        .canonicalize()
-        .map_err(|_| failure())?;
     for (form, composed, expected) in [
         ("platform_default", false, "1+2"),
         ("input_mode", true, "１＋２"),
@@ -6820,13 +6816,11 @@ fn keypad_forms_reach_the_tsf_document_through_the_real_engine() -> Result<()> {
             Command::new(&engine)
                 .env("KANADE_INSTANCE", &label)
                 .env("KANADE_DATA_DIR", data.path())
-                .env("KANADE_MOZC_WORKER", &worker)
                 .spawn()
                 .map_err(|_| failure())?,
         );
         with_host(|host| {
-            // The server binds its pipe before the worker is ready to handle
-            // Hello. Wait for startup exactly as the process tests do.
+            // The pipe can exist before the engine is ready to handle Hello.
             let deadline = Instant::now() + Duration::from_secs(60);
             let log = data.path().join("logs/engine-events.log");
             let program = Program::Win32(engine.clone());

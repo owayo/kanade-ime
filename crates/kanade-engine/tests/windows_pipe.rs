@@ -519,9 +519,25 @@ fn typing_continues_after_the_engine_was_frozen() {
     let engine = Engine::start("frozen");
     let mut client = engine.client().unwrap();
     let mut editor = Editor::default();
+    let suspend_idle = |client: &mut Client<Pipe>| {
+        // A key returns after writing its one-way edit ACK. A reply to a
+        // stale poll on the same pipe proves the engine has processed that
+        // ACK without advancing the key sequence or changing the reading.
+        let stale = CandidatePage {
+            candidate_revision: u64::MAX,
+            refinement_pending: true,
+            ..Default::default()
+        };
+        let reply = client
+            .poll_candidates(&stale)
+            .unwrap()
+            .expect("poll skipped");
+        assert!(!reply.refinement_pending);
+        Frozen::suspend(&[engine.id()])
+    };
     for round in 0..3 {
         assert!(letters(&mut client, &mut editor, "ka"));
-        let frozen = Frozen::suspend(&[engine.id()]);
+        let frozen = suspend_idle(&mut client);
         std::thread::sleep(KEY_TIMEOUT + Duration::from_millis(500));
         drop(frozen);
         // Nothing was in flight, so the same connection and session continue.
@@ -533,7 +549,7 @@ fn typing_continues_after_the_engine_was_frozen() {
     // A key that was waiting for its reply while everything was frozen is
     // used up; the frontend holds the reading and continues on a new session.
     assert!(letters(&mut client, &mut editor, "ka"));
-    let frozen = Frozen::suspend(&[engine.id()]);
+    let frozen = suspend_idle(&mut client);
     let started = Instant::now();
     assert!(letters(&mut client, &mut editor, "n"));
     assert!(started.elapsed() >= KEY_TIMEOUT - Duration::from_millis(100));
