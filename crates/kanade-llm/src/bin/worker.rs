@@ -17,7 +17,7 @@ mod lattice;
 #[path = "worker/threads.rs"]
 mod threads;
 use kanade_llm::{
-    Job, Lattice, Path, SPAN_STEP,
+    Job, Lattice, Path, SPAN_STEP, cpu,
     frame::{self, Fault, Loaded, Reply, Request},
     limits,
     memory::{self, LeaveWhenExhausted},
@@ -38,6 +38,12 @@ static ALLOCATOR: LeaveWhenExhausted = LeaveWhenExhausted;
 fn main() {
     #[cfg(windows)]
     kanade_ipc::windows::leave_no_crash_record();
+    // The runtime does not look at the processor and would be ended by the
+    // system. Nothing of it may run before this, nor afterwards: what it
+    // registered for an exit is compiled like the rest of it.
+    if !cpu::supported() {
+        memory::leave_with(cpu::EXIT_UNSUPPORTED);
+    }
     // The runtime's allocations get the same end as this program's.
     memory::leave_when_the_runtime_is_exhausted();
     let mut input = io::stdin().lock();
@@ -497,6 +503,120 @@ fn search(
         });
     }
     Ok((paths, tokens + conditioning.len() as u32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The engine and `main` look for the extensions that `cpu::features`
+    /// lists. The runtime tells what it was compiled for.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn the_processor_is_asked_for_all_that_the_runtime_is_compiled_for() {
+        use llama_cpp_sys_2 as sys;
+        let asked: Vec<_> = cpu::features().iter().map(|(name, _)| *name).collect();
+        // SAFETY: each only returns a constant of the build.
+        let (listed, others) = unsafe {
+            (
+                [
+                    ("avx", sys::ggml_cpu_has_avx()),
+                    ("avx2", sys::ggml_cpu_has_avx2()),
+                    ("fma", sys::ggml_cpu_has_fma()),
+                    ("f16c", sys::ggml_cpu_has_f16c()),
+                    ("bmi2", sys::ggml_cpu_has_bmi2()),
+                ],
+                [
+                    sys::ggml_cpu_has_avx_vnni(),
+                    sys::ggml_cpu_has_avx512(),
+                    sys::ggml_cpu_has_avx512_vbmi(),
+                    sys::ggml_cpu_has_avx512_vnni(),
+                    sys::ggml_cpu_has_avx512_bf16(),
+                    sys::ggml_cpu_has_amx_int8(),
+                ],
+            )
+        };
+        for (name, compiled) in listed {
+            assert!(compiled == 1 && asked.contains(&name), "{name}");
+        }
+        assert_eq!(others, [0; 6]);
+    }
+
+    /// Candidates decoded in one batch and candidates decoded one after the
+    /// other get the same scores. They are compared below the request loop,
+    /// which allows a request `limits::BUDGET_MS` whatever it asks for: the
+    /// second way decodes more tokens than one batch holds, and a slow
+    /// machine needs longer than that for them.
+    #[test]
+    #[ignore = "needs KANADE_LLM_MODEL"]
+    fn batched_and_sequential_scores_agree_however_long_they_take() {
+        let path = std::env::var("KANADE_LLM_MODEL").expect("KANADE_LLM_MODEL");
+        // As `main` does before anything else of the runtime.
+        assert_eq!(llama::accelerators(), 0);
+        // One thread, like the comparison in `tests/real_model.rs`.
+        let (mut runtime, profile, _) = load(&path, 1, profile::CATALOG[0].id).unwrap();
+        // No machine takes this long. The deadline plays no part.
+        let patient = Duration::from_secs(600);
+        let sample = Job {
+            context: "明日は市民ホールで有名な作家の".into(),
+            reading: kanade_llm::katakana("こうえんをきく"),
+            prefix: String::new(),
+            suffix: "を聞く".into(),
+            candidates: [
+                "公園",
+                "講演",
+                "公演",
+                "後援",
+                "口演",
+                "好演",
+                "こうえん",
+                "高円",
+                "コウエン",
+            ]
+            .map(String::from)
+            .to_vec(),
+        };
+        assert_eq!(sample.candidates.len(), limits::CANDIDATES);
+        // What a request decodes besides its spellings.
+        let shared = conditioning(&runtime, profile, &sample.context, &sample.reading)
+            .unwrap()
+            .unwrap()
+            .len();
+        let mut score = |job: &Job| {
+            let (scores, decoded) = score(&mut runtime, profile, job, patient).unwrap();
+            let scores: Vec<f32> = scores.into_iter().map(Option::unwrap).collect();
+            assert!(scores.iter().all(|score| score.is_finite()));
+            (scores, decoded as usize - shared)
+        };
+        let batch = limits::CONTEXT_TOKENS as usize;
+        let (batched, decoded) = score(&sample);
+        assert!(decoded <= batch, "{decoded} tokens");
+
+        // Six long spellings beside three of the sample are more than a
+        // batch holds, so these requests take the other way.
+        let padding: Vec<_> = (0..6)
+            .map(|i| format!("{}{i}", profile.oversize.repeat(26)))
+            .collect();
+        let mut sequential = Vec::new();
+        for chunk in sample.candidates.chunks(limits::CANDIDATES - padding.len()) {
+            let (scores, decoded) = score(&Job {
+                candidates: chunk.iter().chain(&padding).cloned().collect(),
+                ..sample.clone()
+            });
+            assert!(decoded > batch, "{decoded} tokens");
+            sequential.extend_from_slice(&scores[..chunk.len()]);
+        }
+        assert_eq!(batched.len(), sequential.len());
+        for (a, b) in batched.iter().zip(&sequential) {
+            assert!((a - b).abs() <= 0.02, "{a} {b}");
+        }
+        let order = |scores: &[f32]| {
+            let mut indices: Vec<_> = (0..scores.len()).collect();
+            indices.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
+            indices
+        };
+        assert_eq!(order(&batched), order(&sequential));
+    }
 }
 
 mod llama {

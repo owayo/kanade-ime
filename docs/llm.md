@@ -36,6 +36,16 @@ With reranking enabled and a qualified model available, a key in an eligible nor
 
 When a sentence preview is possible, the service validates the focused segment immediately and reserves its ticket. The search thread waits for a score or cancellation. If the search leaves the conversion unchanged it asks the service to run the reserved job immediately. A list-only poll can also start the job. When the queue is full a later poll can retry. Native frontends check every 30 ms for up to 24 polls. The 700 ms result lifetime still applies. A preview that replaces the conversion needs no segment score. A reservation keeps its original expiry and cannot displace a full queue. Cancel, reset and worker failure also discard reservations. See [ADR 0004](adr/0004-segment-fallback.md).
 
+### Processor requirements
+
+The inference runtime is compiled for a fixed set of instructions and does not look at the processor it runs on. The Windows x64 build uses AVX, AVX2, FMA, F16C, BMI1, BMI2 and LZCNT. On a processor without AVX the worker used to end at its first such instruction before it greeted, and on one with AVX alone while it loaded the model. The other programs of Kanade are compiled for every x86-64 processor.
+
+The worker looks for these extensions before it touches the runtime and leaves with exit code 8 when one is missing. The engine takes this code, and the one the system gives a program that it ended for an illegal instruction, for one failure: the job ends with `runtime_unsupported`. The engine starts the worker once at the beginning of an import and before it saves a requested activation. If that start fails this way it saves neither the setting nor the consent and copies no model.
+
+The engine looks for the same extensions itself. Where one is missing it starts no worker to measure an installed model and serves none, `models status` reports the runtime as `unsupported`, and the settings name the processor and do not offer to switch the model on. Nothing of this is stored. Data that moves to another computer and an update that needs other extensions are judged anew at the next start. A worker that ends for an instruction outside the list is tried once by each engine, because a fault of its own can end it the same way. See [the decision](adr/0044-inference-cpu.md).
+
+A unit test of the worker compares the list with what the runtime was compiled for. The Apple silicon build names no extension, so the compiler assumes what every Apple silicon Mac has.
+
 ### Building the worker on Windows
 
 For `x86_64-pc-windows-msvc` the llama.cpp runtime is compiled with clang-cl under Ninja, whichever Visual Studio is installed. `.cargo/config.toml` hands `CMAKE_GENERATOR_x86_64_pc_windows_msvc` and `CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_msvc` to the build script of `llama-cpp-sys-2`, and the [toolchain file](../crates/kanade-llm/toolchain/x86_64-pc-windows-msvc.cmake) chooses the compiler. Other targets read neither. The Microsoft headers, libraries and linker are still those of the installed Visual Studio.
@@ -188,10 +198,12 @@ python3 .github/scripts/bundled_model.py --fetch
 The worker must reproduce 373 independent tokenizer examples. On the 85 context-dependent ranking fixtures it must score every candidate, produce deterministic results, respect request bounds, choose at least 77 expected spellings and finish 95 percent of requests within 300 ms.
 
 ```bash
-KANADE_LLM_MODEL=/path/to/tsumugi.gguf cargo test --release -p kanade-llm --features llama --test real_model -- --ignored --test-threads 1
+KANADE_LLM_MODEL=/path/to/tsumugi.gguf cargo test --release -p kanade-llm --features llama --bin kanade-llm-worker --test real_model -- --ignored --test-threads 1
 ```
 
 The real-model tests compare scores from the two paths. Run them on Apple Silicon after updating the runtime. The row limits depend on the pinned runtime's CPU kernels. The tests require a difference below 0.001 on Apple Silicon and below 0.05 elsewhere.
+
+The worker's own test compares the scores of one batch with those of the sequential path without a deadline. The same comparison through the protocol uses spellings that cost little more than one batch, so a slow machine does not run out of the 500 ms of a request.
 
 ## After an update
 
@@ -212,3 +224,5 @@ Reranking can be switched on while nothing is served and only the user can chang
 The window says so for a conversion that would have been scored: one whose focused segment forms a job, or one whose whole text would be compared, as at the beginning of a field. For such a conversion no search is started and no further job is offered to the service. A calendar year needs no model and is still shown. A conversion that is not scored anyway, as in a private context, keeps the ordinary status.
 
 While an import or a qualification is running, the user is not asked for anything, and the window says `AI 評価できず・通常候補`.
+
+On a processor that [cannot run the worker](#processor-requirements) nothing the user does would help. The window then shows the ordinary status, as with reranking switched off, also where an earlier version left it switched on. The input menu says `AI：停止中`.

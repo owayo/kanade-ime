@@ -31,6 +31,20 @@ SUITES = {
         "--bin",
         "kanade-llm-worker",
     ],
+    # One of these measures how fast the worker is: run them in turn.
+    "profiles": [
+        "-p",
+        "kanade-llm",
+        "--features",
+        "llama,fixture-profiles",
+        "--test",
+        "real_model",
+        "--",
+        "--ignored",
+        "--test-threads",
+        "1",
+        "fixtures::",
+    ],
     "learning": [
         "-p",
         "kanade-engine",
@@ -40,6 +54,15 @@ SUITES = {
         "--ignored",
         "--exact",
         "dictionary_correction_persists_after_ack_and_is_revoked_after_deletion",
+    ],
+    "bundled-dictionary": [
+        "-p",
+        "kanade-learn",
+        "--lib",
+        "--",
+        "--ignored",
+        "--exact",
+        "service::tests::a_bundled_dictionary_records_corrections_without_a_user_copy",
     ],
 }
 
@@ -70,8 +93,8 @@ def check(name):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=SUITES)
-    args = parser.parse_args()
-    check(args.suite)
-    if args.suite == "settings" and sys.platform == "win32":
-        check("windows-icon")
+    parser.add_argument("suites", nargs="+", choices=SUITES, metavar="suite")
+    for suite in parser.parse_args().suites:
+        check(suite)
+        if suite == "settings" and sys.platform == "win32":
+            check("windows-icon")

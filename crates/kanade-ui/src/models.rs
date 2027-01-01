@@ -49,6 +49,8 @@ impl InstalledModel {
 pub struct Status {
     pub ready: bool,
     pub enabled: bool,
+    /// `available`, `missing` or `unsupported`. Only the first lets the
+    /// model be switched on.
     pub runtime: String,
     pub state: String,
     pub reason: String,
@@ -90,6 +92,10 @@ impl Status {
         }
         if self.state == "loading" {
             return "AI変換の設定を読み込んでいます。";
+        }
+        // Neither trying again nor an update helps, whatever else is wrong.
+        if self.runtime == "unsupported" {
+            return "このPCのCPUはAI変換に対応していません。AVX2などの命令が必要です。通常の変換はそのまま使えます。";
         }
         if self.runtime == "missing" {
             return "推論プログラムが見つかりません。Kanadeを更新してください。";
@@ -543,6 +549,44 @@ mod tests {
         state.installed.as_mut().unwrap().consent_current = false;
         assert!(state.needs_import());
         assert!(!state.has_consent(&state.catalog[1]));
+    }
+    #[test]
+    fn a_processor_that_cannot_run_the_model_is_named_whatever_else_is_wrong() {
+        let mut status = state();
+        status.runtime = "unsupported".into();
+        let named = |status: &Status| {
+            let message = status.message();
+            assert!(message.contains("CPU") && message.contains("対応していません"));
+            // It has to be told from a failure that may pass.
+            assert!(!message.contains("もう一度") && !message.contains("更新"));
+        };
+        // Nothing was tried yet, and a version before this one left the
+        // setting on with a model that was replaced since.
+        named(&status);
+        status.enabled = true;
+        for reason in ["runtime_unsupported", "model_changed", "consent_changed"] {
+            status.state = "installed".into();
+            status.reason = reason.into();
+            named(&status);
+        }
+        // The user asked all the same.
+        status.job = Some(Job {
+            phase: "failed".into(),
+            error: "runtime_unsupported".into(),
+            copied: 0,
+        });
+        named(&status);
+        // Any other failure keeps the advice to try again.
+        status.runtime = "available".into();
+        status.job.as_mut().unwrap().error = "worker_failed".into();
+        assert!(status.message().contains("もう一度"));
+        // Reading the records comes first, and so does a file left behind.
+        status.runtime = "unsupported".into();
+        status.state = "loading".into();
+        assert!(status.message().contains("読み込んでいます"));
+        status.state = "faulted".into();
+        status.reason = "removal_failed".into();
+        assert!(status.message().contains("削除を再試行"));
     }
     #[test]
     fn removal_retry_does_not_require_a_readable_install_record_or_a_worker() {

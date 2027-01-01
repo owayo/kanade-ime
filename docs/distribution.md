@@ -71,6 +71,8 @@ Windows にサインインすると、タスク スケジューラの「Kanade I
 
 Microsoft Visual C++ Redistributableのx64版とx86版が必要です。[Microsoftの配布ページ](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)から最新の対応版を導入してください。ランタイムの登録がなければ、MSIは入力DLLを登録せずに停止します。Microsoftのランタイムは再配布しません。
 
+AI 変換（Tsumugi）には、AVX・AVX2・FMA・F16C・BMI1・BMI2・LZCNT に対応した CPU が必要です。対応していない CPU では、セットアップでモデルの利用条件に同意しても AI 変換は有効になりません。理由は Kanade の設定の「入力・変換」に出ます。通常の変換は、こうした CPU でも使えます。
+
 1. 入力を確定してKanadeを終了し、ダウンロードしたEXEをダブルクリックします。
 2. Kanade のライセンスを確認します。AI 変換も使う場合は、モデルのライセンスを開き、端末内処理の説明を読んで同意欄にチェックを入れます。「インストール」を選ぶと管理者権限の確認が出ます。
 3. 同意した場合は「AI 変換を準備して完了」を押し、「AI 変換の準備ができました」と表示されるまで待ちます。再起動が必要と表示された場合は、再起動後に Kanade の設定の「入力・変換」から AI 変換を有効にできます。
@@ -138,7 +140,7 @@ gh release delete-asset <前の Release のタグ> tsumugi-<モデルの版>.ggu
 
 採番は`cargo xtask bump-version`を使います。日本時間の`yy.m.counter`で、ワークスペースと両方のmacOSアプリを一括更新します。インストーラーの版は本体から生成します。同じタグがある場合は止めます。ブランチとタグは`git push --atomic`で一度に送信します。
 
-ビルドではキャッシュを使いません。通常のCIでは、macOS で `make ci` に続けて `make contract project-contract evaluate input-regression learning-contract` を実行し、エンジンの結合テスト、プロジェクト辞書、変換の評価、訂正学習を確かめてからインストーラーを作ります。Mozc のソースや Bazel が紛れ込んでいないかは、最初に `.github/scripts/check_rust_only.py` で検査します。
+ビルドではキャッシュを使いません。通常のCIでは、macOS で `make ci` に続けて `make contract project-contract evaluate input-regression learning-contract` を実行し、エンジンの結合テスト、プロジェクト辞書、変換の評価、訂正学習を確かめてからインストーラーを作ります。Windows でも、エンジンの結合テスト、プロジェクト辞書、変換の評価を確かめてから作ります。Mozc のソースや Bazel が紛れ込んでいないかは、最初に `.github/scripts/check_rust_only.py` で検査します。
 
 通常のCIと正式版のReleaseでは、PKGを作成した後、署名用の一時証明書を信頼したことのない別のMacで導入を検証します。現在のユーザーにPKGをインストールし、アプリの署名と版、同梱ファイルのハッシュ、変換エンジンへの接続を確認します。初回はAI変換が無効であることを確かめ、いったん削除してからモデルの利用に同意して再インストールし、AI変換が使えることを確認します。すべての検査に合格したPKGだけを公開します。[導入テストに別のMacを使う理由](adr/0012-pkg-install-runner.md)
 

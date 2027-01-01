@@ -81,6 +81,10 @@ make ci      # CI と同じ検査 (書き換えない)
 
 通常の CI では、Linux のジョブの最初に `.github/scripts/check_rust_only.py` を実行します。以前の変換エンジンのソース、Bazel の定義、Git のサブモジュールのどれかが戻っていると失敗します。Windows と macOS では、設定画面と推論ワーカーの単体テストも実行します。推論モデルは不要です。macOS では変換用の辞書と訂正学習用の辞書を用意し、訂正学習が編集の成功後にだけ残ることも確認します。対象のテストが 0 件なら検査は失敗します。
 
+エンジンの結合テスト（`make contract`）と変換精度の照合は、Linux、Windows、macOS の各ジョブで実行します。macOS のジョブは最後に始まり、次の push で取り消されることが多いためです。プロジェクト辞書の索引は Windows と macOS で、ファイルの変更通知は macOS で検証します。同梱モデルを使うテストは、Windows のジョブと、macOS でインストーラーを作った後に実行します。[すべてのジョブで実行する理由](adr/0045-contracts-in-ci.md)
+
+`#[ignore]` を付けたテストは、指定したときだけ動きます。CI のどのステップも選ばないテストがあると、`cargo xtask check` は失敗します。[判定する処理](../tools/xtask/src/contract.rs)は、`ci.yml` と、そこから呼ぶ `Makefile` と `feature_tests.py` のコマンドを読みます。手で実行する計測は、名前を `benchmark_` で始めてください。導入済みの製品が必要なテストなどは、同じファイルの `MANUAL` に名前を加えます。`kanade-tip` と `kanade-ipc` は判定の対象外です。
+
 `main` 宛てのプルリクエストで、ルートの README と `docs/` だけを変更した場合は通常の CI を省きます。ただし、配布物に使う `docs/distribution.md`、`docs/third-party.md`、`docs/tsumugi-license.md` のどれかが変われば実行します。`main` への push では文書だけの変更でも実行します。[正式版とプレビュー版の公開](distribution.md#インストーラーの公開)には、公開元のコミットで push 時の CI が成功している必要があります。
 
 | 手元で実行するコマンド | 初回 | 再実行 |
@@ -126,9 +130,9 @@ mise exec -- cargo test --locked -p kanade-engine --test live_model -- --ignored
 
 ### 変換精度の低下を検出する
 
-`make input-regression` は macOS の CI と同じく、[合成入力 152 件](../eval/input-regression.jsonl)を学習しない入力欄として変換し、[基準](../eval/input-regression-baseline.json)と照合します。件数が異なるか、基準で正解だった行が第 1 候補または上位 9 件で外れると失敗します。別の行で正解が増えても、悪化した行の番号を指標ごとに表示します。変換した直後は全文が 1 つの文節なので、上位 9 件には全文の候補が並びます。
+`make input-regression` は CI と同じく、[合成入力 152 件](../eval/input-regression.jsonl)を学習しない入力欄として変換し、[基準](../eval/input-regression-baseline.json)と照合します。件数が異なるか、基準で正解だった行が第 1 候補または上位 9 件で外れると失敗します。別の行で正解が増えても、悪化した行の番号を指標ごとに表示します。変換した直後は全文が 1 つの文節なので、上位 9 件には全文の候補が並びます。
 
-CI では結合テストを含む 90 分のステップ内で、評価の所要時間をミリ秒で記録します。Mozc を使っていた版の記録では、Windows x64 とデバッグ版の `kanade-eval` で、ワーカー起動から照合までが 1.53 秒と 1.80 秒でした（2 回の測定。ビルド時間は含みません）。
+CI のログには、評価の所要時間がミリ秒で残ります。Mozc を使っていた版の記録では、Windows x64 とデバッグ版の `kanade-eval` で、ワーカー起動から照合までが 1.53 秒と 1.80 秒でした（2 回の測定。ビルド時間は含みません）。
 
 意図した変更で基準を更新するときは、次の手順を使います。
 

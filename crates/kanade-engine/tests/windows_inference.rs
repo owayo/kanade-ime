@@ -272,10 +272,14 @@ fn an_inference_worker_without_memory_is_recorded_and_waited_for_and_conversion_
     assert!(started.starts_with("inference-worker-started elapsed_ms="));
     assert!(!started.contains("attempt="), "{started}");
     // The call that met the worker which was ended from outside, and the
-    // exit code that it was given.
-    let met = ["write-io", "read-eof"]
-        .map(|how| gone.starts_with(&format!("inference-call-failed call=score result={how} ")));
-    assert!(met.contains(&true), "{gone}");
+    // exit code that it was given. A conversion has its candidates scored or
+    // the whole text searched, whichever comes first.
+    let met = ["score", "search"].iter().any(|call| {
+        ["write-io", "read-eof"].iter().any(|how| {
+            gone.starts_with(&format!("inference-call-failed call={call} result={how} "))
+        })
+    });
+    assert!(met, "{gone}");
     assert_eq!(ended, "inference-worker-exited code=1");
     // The worker that could not get its memory closed its pipe while it
     // loaded the model, and left with the exit code kept for that.

@@ -78,9 +78,16 @@ pub trait Rerank: Send {
         false
     }
     /// No job is accepted for now, and nothing the user does changes that:
-    /// the worker failed and the service waits before it starts another. A
-    /// caller spares itself the work of preparing a job.
+    /// the worker failed and the service waits before it starts another, or
+    /// no worker can run on this machine. A caller spares itself the work of
+    /// preparing a job.
     fn paused(&self) -> bool {
+        false
+    }
+    /// No worker can run on this machine, although the settings switched the
+    /// model on. Conversions are shown as with the model off: a word about
+    /// the model in each of them would never be of use.
+    fn unsupported(&self) -> bool {
         false
     }
 }
@@ -380,6 +387,9 @@ struct State {
     /// The manager's part of `Rerank::setup_required`: nothing is served, and
     /// only the user can change that.
     setup_required: bool,
+    /// The manager's word for `Rerank::unsupported`: nothing is served, and
+    /// not even the user can change that.
+    unsupported: bool,
     /// After a failure: until when no worker is started and no job is
     /// accepted. The first job after it starts a worker.
     retry_at: Option<Instant>,
@@ -450,6 +460,7 @@ impl Service {
                 stop: false,
                 scored: 0,
                 setup_required: false,
+                unsupported: false,
                 retry_at: None,
             }),
             wake: Condvar::new(),
@@ -478,6 +489,7 @@ impl Service {
         state.health = Health::Starting;
         // A model that is served does not wait for the user.
         state.setup_required = false;
+        state.unsupported = false;
         if !state.running && state.spawner.is_some() {
             let shared = self.0.shared.clone();
             state.running = std::thread::Builder::new()
@@ -533,6 +545,11 @@ impl Service {
     /// stopped by itself needs no such word: see `Rerank::setup_required`.
     pub fn set_setup_required(&self, required: bool) {
         self.0.shared.lock().setup_required = required;
+    }
+    /// Set by the manager, which learns whether this machine can run the
+    /// worker.
+    pub fn set_unsupported(&self, unsupported: bool) {
+        self.0.shared.lock().unsupported = unsupported;
     }
     /// Changes whenever serving starts or stops.
     pub(crate) fn generation(&self) -> u64 {
@@ -746,7 +763,11 @@ impl Rerank for Service {
         state.setup_required || matches!(state.health, Health::Faulted(_))
     }
     fn paused(&self) -> bool {
-        self.0.shared.lock().waiting()
+        let state = self.0.shared.lock();
+        state.waiting() || state.unsupported
+    }
+    fn unsupported(&self) -> bool {
+        self.0.shared.lock().unsupported
     }
 }
 
@@ -1908,6 +1929,18 @@ mod tests {
         assert!(serving.setup_required());
         serving.activate("model".into(), tsumugi());
         assert!(!serving.setup_required());
+    }
+    #[test]
+    fn a_machine_that_cannot_run_the_worker_takes_no_job_and_asks_for_nothing() {
+        let service = Service::with(Script::default(), tuning());
+        assert!(!service.unsupported() && !service.paused());
+        service.set_unsupported(true);
+        assert!(service.unsupported() && service.paused());
+        assert!(!service.setup_required() && !service.note_input());
+        assert_eq!(service.submit(job("a")), None);
+        // A model that is served shows that the word no longer holds.
+        service.activate("model".into(), tsumugi());
+        assert!(!service.unsupported() && !service.paused());
     }
     fn idle_with_cached_score(script: &Script) -> Service {
         let service = Service::with(

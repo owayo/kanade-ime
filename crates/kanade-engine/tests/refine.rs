@@ -355,6 +355,8 @@ struct Script {
     setup_required: bool,
     /// The service waits before it starts a worker again.
     paused: bool,
+    /// No worker can run on this machine.
+    unsupported: bool,
     /// Jobs offered, including the refused ones.
     offered: u32,
     /// Windows handed over for a search, when searches are served.
@@ -380,7 +382,11 @@ impl Rerank for Reranker {
         self.0.lock().unwrap().setup_required
     }
     fn paused(&self) -> bool {
-        self.0.lock().unwrap().paused
+        let script = self.0.lock().unwrap();
+        script.paused || script.unsupported
+    }
+    fn unsupported(&self) -> bool {
+        self.0.lock().unwrap().unsupported
     }
     fn submit(&self, job: Job) -> Option<u64> {
         let mut script = self.0.lock().unwrap();
@@ -968,6 +974,80 @@ fn a_calendar_year_is_shown_while_the_model_waits_for_the_settings() {
     assert!(page(&initial).refinement_pending);
     assert_eq!(previewed(&mut f, &initial).as_deref(), Some("2001年の雨"));
     assert_eq!(f.llm.jobs(), 0);
+}
+
+#[test]
+fn a_machine_that_cannot_run_the_model_converts_as_with_the_model_off() {
+    let unsupported = |f: &Fixture| {
+        let mut script = f.llm.0.lock().unwrap();
+        script.refuse = true;
+        script.unsupported = true;
+    };
+    for (name, reading, preceding) in [
+        ("focused segment", "こうえん", CONTEXT),
+        ("beginning of a field", "かめらでとります", ""),
+        ("single choice in focus", "かめらでとります", CONTEXT),
+    ] {
+        let convert = |llm: bool| {
+            let mut f = fixture(settings(llm));
+            f.context.preceding_text = preceding.into();
+            unsupported(&f);
+            let reply = f.convert(reading);
+            (f, reply)
+        };
+        let (_, off) = convert(false);
+        let (mut f, reply) = convert(true);
+        // The window shows the same list with the same words below it.
+        assert_eq!(values(page(&reply)), values(page(&off)), "{name}");
+        assert!(!page(&reply).refinement_pending, "{name}");
+        assert_eq!(
+            page(&reply).status_line(),
+            page(&off).status_line(),
+            "{name}"
+        );
+        assert!(page(&off).status_line().ends_with("通常候補"));
+        assert!(!page(&off).status_line().contains("AI"));
+        // A frontend that polls all the same learns nothing else, and no
+        // search is made for it.
+        let response::Body::Candidates(update) = preview_poll(&mut f, &reply) else {
+            panic!("{name}: nothing may be previewed");
+        };
+        assert!(update.candidates.is_none() && !update.pending, "{name}");
+        assert_eq!(
+            update.refinement_outcome(),
+            RefinementOutcome::Unspecified,
+            "{name}"
+        );
+        assert_eq!(f.calls.lock().unwrap().searches, 0, "{name}");
+    }
+
+    // A worker that was found out after a job was accepted.
+    let mut f = fixture(settings(true));
+    let reply = f.convert("こうえん");
+    assert!(page(&reply).refinement_pending);
+    unsupported(&f);
+    f.llm.0.lock().unwrap().answer = Some(Poll::Gone);
+    let gone = f.poll(page(&reply));
+    assert!(gone.candidates.is_none() && !gone.pending);
+    assert_eq!(gone.refinement_outcome(), RefinementOutcome::Unspecified);
+
+    // A calendar year needs no model and is still shown.
+    let mut config = settings(true);
+    config.calculated_dates = true;
+    let mut f = fixture(config);
+    unsupported(&f);
+    let initial = f.convert("にせんいちねんのあめ");
+    assert_eq!(previewed(&mut f, &initial).as_deref(), Some("2001年の雨"));
+
+    // A live conversion keeps its one edit and waits for nothing.
+    let mut f = live_fixture();
+    unsupported(&f);
+    let live = wait_for_live(&mut f);
+    assert!(
+        live.candidates
+            .as_ref()
+            .is_none_or(|page| !page.refinement_pending)
+    );
 }
 
 #[test]

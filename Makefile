@@ -68,7 +68,7 @@ llm-worker: prepare ## CPU用のモデルワーカーをビルドする (CMake�
 llm-contract: prepare ## 手動導入したモデルを検証する (KANADE_LLM_MODELに絶対パスを指定)
 	@test -n "$(KANADE_LLM_MODEL)" || { echo 'Set KANADE_LLM_MODEL to the supported GGUF file. python3 .github/scripts/bundled_model.py --fetch prints the path of the bundled one.' >&2; exit 1; }
 	$(RUN) cargo test $(CARGO_FLAGS) -p kanade-llm --features llama --bin kanade-llm-worker
-	KANADE_LLM_MODEL="$(KANADE_LLM_MODEL)" $(RUN) cargo test $(CARGO_FLAGS) -p kanade-llm --features llama --test real_model -- --ignored --nocapture --test-threads 1
+	KANADE_LLM_MODEL="$(KANADE_LLM_MODEL)" $(RUN) cargo test $(CARGO_FLAGS) -p kanade-llm --features llama --bin kanade-llm-worker --test real_model -- --ignored --nocapture --test-threads 1
 	KANADE_LLM_MODEL="$(KANADE_LLM_MODEL)" $(RUN) cargo test $(CARGO_FLAGS) -p kanade-llm --features llama,fixture-profiles --test real_model -- --ignored --nocapture --test-threads 1
 	$(RUN) cargo build $(CARGO_FLAGS) -p kanade-llm --features llama --bin kanade-llm-worker
 	KANADE_LLM_MODEL="$(KANADE_LLM_MODEL)" KANADE_LLM_WORKER="$(CURDIR)/target/debug/kanade-llm-worker" KANADE_ALLOW_UNSIGNED=1 $(RUN) cargo test $(CARGO_FLAGS) -p kanade-engine --test llm_socket -- --ignored --test-threads 1
@@ -160,7 +160,7 @@ contract: prepare ## エンジンの変換・反映・復旧を検証する
 	$(XTASK) contract
 
 learning-contract: dictionary ## 辞書を使う訂正学習を検証する
-	KANADE_TEST_DICT="$(KANADE_DATA_DIR)/dict/ipadic.hsd" $(RUN) python .github/scripts/feature_tests.py learning
+	KANADE_TEST_DICT="$(KANADE_DATA_DIR)/dict/ipadic.hsd" $(RUN) python .github/scripts/feature_tests.py learning bundled-dictionary
 
 evaluate: prepare ## 変換の基本的な評価を実行する
 	$(RUN) cargo run $(CARGO_FLAGS) -p kanade-eval -- evaluate
@@ -169,7 +169,7 @@ input-regression: prepare ## 合成入力の各行で第1候補と上位9件の�
 	$(RUN) cargo run $(CARGO_FLAGS) -p kanade-eval -- evaluate eval/input-regression.jsonl --baseline eval/input-regression-baseline.json
 
 project-contract: prepare ## 固定した解析器でプロジェクト索引・監視・エンジン連携を検証する
-	$(RUN) sh -c 'KANADE_ASTRO_SIGHT="$${KANADE_ASTRO_SIGHT:-$$(command -v astro-sight)}" exec cargo test $(CARGO_FLAGS) -p kanade-indexer --lib --test indexing --test watching -- --include-ignored --test-threads 1'
+	$(RUN) sh -c 'KANADE_ASTRO_SIGHT="$${KANADE_ASTRO_SIGHT:-$$(command -v astro-sight)}" exec cargo test $(CARGO_FLAGS) -p kanade-indexer --lib --test indexing --test watching --test management -- --include-ignored --test-threads 1'
 
 	$(RUN) sh -c 'KANADE_ASTRO_SIGHT="$${KANADE_ASTRO_SIGHT:-$$(command -v astro-sight)}" exec cargo test $(CARGO_FLAGS) -p kanade-engine --test dictionary project_approval_and_rebuild -- --ignored --test-threads 1'
 

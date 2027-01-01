@@ -6,7 +6,7 @@
 //! long it was allowed, and a process that had ended by itself is recorded
 //! with its exit code. Nothing of a request, a path or a message is kept.
 use crate::{
-    Job, Lattice, Path as Found,
+    Job, Lattice, Path as Found, cpu,
     frame::{self, Fault, Loaded, Reply, Request},
     limits,
     memory::EXIT_OUT_OF_MEMORY,
@@ -43,6 +43,9 @@ pub enum Failure {
     Identity,
     /// The process ended itself because it could not get memory.
     OutOfMemory,
+    /// The worker cannot run on this processor: it looked and left, or the
+    /// system ended it for an instruction. No later start ends otherwise.
+    Unsupported,
     /// The worker answered, and refused the request.
     Refused(Fault),
     /// This side refused the request before any of it was written. The
@@ -76,7 +79,7 @@ impl Failure {
             Self::Timeout => Outcome::TimedOut,
             // Why a process ended is said by its exit code, in a record of
             // its own. What the call saw of it is a pipe that closed.
-            Self::Closed | Self::OutOfMemory => Outcome::ReadEof,
+            Self::Closed | Self::OutOfMemory | Self::Unsupported => Outcome::ReadEof,
             Self::Malformed | Self::Protocol => Outcome::InvalidReply,
             Self::Runtime | Self::Identity => Outcome::Mismatch,
             Self::Refused(fault) | Self::Unsent(fault) => Outcome::Refused(match fault {
@@ -507,9 +510,9 @@ impl Worker {
     }
     /// Ends the process and records the call that failed, as the call saw
     /// it, before anything waits for the process. A process that had ended
-    /// by itself is then recorded with its exit code, and one that left
-    /// because it could not get memory turns the failure into that for the
-    /// caller.
+    /// by itself is then recorded with its exit code. One that left because
+    /// it could not get memory, or that cannot run on this processor, turns
+    /// the failure into that for the caller.
     fn end(&mut self, call: Call, failure: Failure, outcome: Outcome) -> Failure {
         let detail = Detail::call(call.step, outcome, call.began.elapsed(), call.limit);
         diagnostics::record_with(Event::InferenceCallFailed, detail);
@@ -519,6 +522,7 @@ impl Worker {
         let leaving = matches!(outcome, Outcome::ReadEof | Outcome::WriteIo);
         match self.reap(leaving) {
             Some(code) if code == EXIT_OUT_OF_MEMORY as u32 => Failure::OutOfMemory,
+            Some(code) if cpu::ended_unsupported(code) => Failure::Unsupported,
             _ => failure,
         }
     }
@@ -638,9 +642,11 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), refusals.len());
         assert!(names.iter().all(|name| name.starts_with("refused-")));
-        // What a call saw of a process that left for want of memory is a
-        // pipe that closed. Why is in the record of its exit code.
+        // What a call saw of a process that left for want of memory, or on
+        // a processor it cannot run on, is a pipe that closed. Why is in the
+        // record of its exit code.
         assert_eq!(Failure::OutOfMemory.outcome(), Failure::Closed.outcome());
+        assert_eq!(Failure::Unsupported.outcome(), Failure::Closed.outcome());
         assert_eq!(Failure::Closed.outcome().code(), "read-eof");
         assert_eq!(Failure::Timeout.outcome().code(), "timed-out");
         // A refusal of the worker that leaves it usable is an answer: the
@@ -672,6 +678,7 @@ mod tests {
             Failure::Runtime,
             Failure::Identity,
             Failure::OutOfMemory,
+            Failure::Unsupported,
         ] {
             assert!(!failure.answered() && !failure.recoverable(), "{failure:?}");
         }

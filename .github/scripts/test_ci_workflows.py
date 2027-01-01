@@ -67,6 +67,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertLess(steps.index("actions/checkout@"), guard)
         self.assertLess(guard, steps.index("jdx/mise-action@"))
 
+    def test_the_contracts_run_on_every_system(self):
+        """The macOS job starts last, and the next push often cancels it."""
+        self.assertIn("run: make contract ", job_steps("ci.yml", "quality"))
+        build = " ".join(job_steps("ci.yml", "build").split())
+        self.assertIn("run: make contract project-contract ", build)
+        # PowerShell would hide a failure of any but the last of several lines.
+        self.assertIn("run: >- cargo xtask contract && cargo run ", build)
+
     def test_the_conversion_dictionary_is_prepared_before_its_first_use(self):
         """Git tracks it compressed. A clean runner has no expanded copy."""
         prepare = "cargo xtask prepare"
