@@ -181,9 +181,12 @@ impl Job {
     pub fn message(&self) -> &'static str {
         match self.state {
             Stage::Queued | Stage::Preparing => "変更を準備しています。",
-            Stage::WaitingForIdle => "入力の確定後、操作が落ち着いてから保存します。",
+            Stage::WaitingForIdle => "キー入力が2秒ほど止まると保存します。",
             Stage::Loading => "保存しました。入力エンジンに反映しています。",
             Stage::Ready => "保存して入力エンジンに反映しました。",
+            Stage::Cancelled if self.reason.as_deref() == Some("wait_expired") => {
+                "キー入力が10分間途切れなかったため保存しませんでした。一覧から編集を開き直してください。"
+            }
             Stage::Cancelled => "変更をキャンセルしました。",
             Stage::Failed if self.saved_revision.is_some() => {
                 "保存済みですが、入力エンジンへの反映を確認できませんでした。再登録せず、状態を更新してください。"
@@ -412,6 +415,12 @@ mod tests {
         job.saved_revision = None;
         job.reason = Some("revision_conflict".into());
         assert!(job.message().contains("保存しませんでした"));
+        // An edit that waited in vain was not cancelled by the user.
+        job.state = Stage::Cancelled;
+        job.reason = Some("wait_expired".into());
+        assert!(job.finished() && job.message().contains("保存しませんでした"));
+        job.reason = None;
+        assert_eq!(job.message(), "変更をキャンセルしました。");
         job.id = "0".into();
         assert!(job.request_id().is_err());
     }

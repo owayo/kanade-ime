@@ -211,8 +211,9 @@ pub fn settings_document() -> Result<(SettingsFields, Stores)> {
 pub enum Reach {
     /// In force.
     Applied,
-    /// A composition is displayed somewhere. The input settings follow once
-    /// it has ended.
+    /// The input settings follow once the compositions on display have ended.
+    /// Only engines up to v26.12.109 wait for that. One of them can still run
+    /// after an update.
     Deferred,
     /// The worker did not take the input settings. The engine replaces it,
     /// and the replacement starts with them.

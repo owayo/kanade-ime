@@ -48,10 +48,6 @@ pub mod exit {
 pub enum InputChange {
     /// The worker types as the settings say: it did already, or was told now.
     Applied,
-    /// A composition is displayed or a document edit awaits its
-    /// acknowledgement. Telling the worker ends what its sessions can undo,
-    /// which a rejected edit still needs, so it is told once neither is left.
-    Deferred,
     /// The worker did not take them and may type either way. It must be
     /// replaced before it is given input.
     Failed,
@@ -215,7 +211,7 @@ pub struct Engine<C> {
     projects: std::sync::Arc<kanade_indexer::Catalog>,
     settings: config::Config,
     /// How the worker types a space, punctuation and symbols now. It differs
-    /// from `settings` while a change waits for input to end. Frontends are
+    /// from `settings` only if the worker did not take them. Frontends are
     /// told of this one, and what counts as punctuation follows it.
     input: kanade_session::InputSettings,
     #[cfg(windows)]
@@ -292,8 +288,7 @@ impl<C: ConversionEngine> Engine<C> {
     pub fn set_learning(&mut self, learning: LearningService) {
         self.learning = Some(learning);
     }
-    /// Takes the saved settings into force. Everything but the input
-    /// settings holds from the next key on; see `settle_input` for those.
+    /// Takes the saved settings into force. They hold from the next key on.
     pub fn configure(&mut self, settings: config::Config) -> InputChange {
         for session in self.sessions.values_mut() {
             // A displayed preview still needs to be unwound on the next edit.
@@ -338,25 +333,19 @@ impl<C: ConversionEngine> Engine<C> {
         }
         self.settings = settings;
         self.update_probe_listener();
-        self.settle_input()
+        self.apply_input()
     }
     /// Tells the worker the saved input settings if it does not type that way
     /// yet. Nothing is sent for settings it holds, so a change of anything
-    /// else costs no worker call. While a composition is displayed or a
-    /// document edit awaits its acknowledgement the change waits: call this
-    /// again once a request or a closed connection may have ended that. It is
-    /// never called for a key, whose time limit a configuration would use up.
-    pub fn settle_input(&mut self) -> InputChange {
-        self.settle_input_by(Instant::now() + WORKER_TIMEOUT)
-    }
-    fn settle_input_by(&mut self, until: Instant) -> InputChange {
+    /// else costs no worker call. A composition on display keeps what was
+    /// typed, and an edit that awaits its acknowledgement can still be taken
+    /// back. Neither is waited for: its application may have stopped.
+    fn apply_input(&mut self) -> InputChange {
         let wanted = self.settings.input();
         if wanted == self.input {
             return InputChange::Applied;
         }
-        if self.composing() {
-            return InputChange::Deferred;
-        }
+        let until = Instant::now() + WORKER_TIMEOUT;
         match self.with_worker_deadline(until, |engine| engine.backend.set_input(wanted)) {
             Ok(()) => {
                 self.applied_input(wanted);

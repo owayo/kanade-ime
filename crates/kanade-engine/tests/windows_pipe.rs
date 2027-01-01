@@ -355,6 +355,46 @@ fn many_frontends_convert_at_once_without_losing_a_connection() {
 
 #[test]
 #[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn frontends_that_connect_at_the_same_moment_are_all_served() {
+    // How long opening the pipe waits for an instance. A refusal after that
+    // long means that the engine's listener got no processor meanwhile.
+    const BUSY: Duration = Duration::from_millis(50);
+    let engine = Engine::start("together");
+    let connect = || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let started = Instant::now();
+            match engine.pipe() {
+                Err(error)
+                    if error.raw_os_error() == Some(231)
+                        && started.elapsed() >= BUSY
+                        && Instant::now() < deadline => {}
+                result => break result,
+            }
+        }
+    };
+    for peers in 2..=8 {
+        for round in 0..20 {
+            let barrier = Barrier::new(peers);
+            std::thread::scope(|scope| {
+                for _ in 0..peers {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        let pipe = connect();
+                        let mut pipe = pipe.unwrap_or_else(|error| {
+                            panic!("{peers} at once, round {round}: {error}")
+                        });
+                        RuntimeStatus::query(&mut pipe).unwrap();
+                    });
+                }
+            });
+        }
+    }
+    assert!(fresh_frontend_converts(&engine));
+}
+
+#[test]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
 fn a_frontend_that_leaves_during_a_request_frees_its_session() {
     let engine = Engine::start("midway");
     for round in 0..96 {
@@ -595,6 +635,68 @@ fn a_frontend_notices_a_replaced_engine_before_its_next_key() {
     client.reattach(engine.pipe().unwrap()).unwrap();
     assert!(convert(&mut client, &mut editor));
     assert_eq!(editor.committed, "日本日本");
+}
+
+#[test]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn readings_come_back_with_every_character_after_the_engine_is_replaced() {
+    // What is typed on the letter keys and then on the keypad, whether it is
+    // converted, and what the next key gives on a new connection.
+    let readings = [
+        ("kyou", "", true, "きょうあ"),
+        ("kan", "", true, "かんあ"),
+        ("2024nen", "", true, "2024ねんあ"),
+        ("100en", "", true, "100えんあ"),
+        ("3.14", "", true, "3。14あ"),
+        ("1,000", "", true, "1、000あ"),
+        ("nani?", "", true, "なに？あ"),
+        ("sugoi!", "", true, "すごい！あ"),
+        ("kan", "", false, "かな"),
+        ("2024nen", "", false, "２０２４ねな"),
+        ("a", "1", false, "あ1あ"),
+    ];
+    let western = [("kyou,", "", true, "きょう，あ")];
+    for (settings, readings) in [
+        ("numpad_character_form = \"half_width\"\n", &readings[..]),
+        ("punctuation_method = \"comma_period\"\n", &western[..]),
+    ] {
+        let files = [("kanade/settings.toml", settings)];
+        let mut engine = Engine::start_with_files("readings", &files);
+        let mut frontends: Vec<_> = readings
+            .iter()
+            .map(|&(keys, keypad, convert, _)| {
+                let mut client = engine.client().unwrap();
+                let mut editor = Editor::default();
+                assert!(letters(&mut client, &mut editor, keys));
+                for digit in keypad.chars() {
+                    let digit = Key {
+                        text: digit.into(),
+                        keypad: KeypadFallback::ToApplication as i32,
+                        ..Default::default()
+                    };
+                    assert!(client.key(digit, context(), false, &mut editor));
+                }
+                assert!(!convert || press(&mut client, &mut editor, SpecialKey::Space));
+                (client, editor)
+            })
+            .collect();
+        engine.restart();
+        for ((client, editor), &(keys, _, _, expected)) in frontends.iter_mut().zip(readings) {
+            // The frontend keeps what it displays and asks the new session
+            // for the reading with the next key.
+            let displayed = editor.preedit.clone();
+            assert!(client.needs_transport() && client.is_held());
+            client.reattach(engine.pipe().unwrap()).unwrap();
+            assert_eq!(editor.preedit, displayed);
+            assert!(letters(client, editor, "a"));
+            assert!(!client.is_held(), "{keys}: {:?}", engine.events());
+            assert_eq!(editor.preedit, expected);
+            assert!(editor.committed.is_empty());
+        }
+        let events = engine.events();
+        let refused = |event: &String| event.starts_with("request-rejected request=restore");
+        assert!(!events.iter().any(refused), "{events:?}");
+    }
 }
 
 #[test]

@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: MIT
 //! Engine contracts for keeping sessions alive and for rebuilding a lost
 //! composition, with a scripted backend and the Rust converter.
-use kanade_engine::{Engine, rust_backend::RustBackend};
-use kanade_ipc::*;
-use kanade_session::{ConversionEngine, Error, FocusCandidate, Result, SessionId, Snapshot};
+use kanade_engine::{Engine, InputChange, config::Config, rust_backend::RustBackend};
+use kanade_ipc::{
+    frontend::{Client, Document, Transport},
+    *,
+};
+use kanade_session::{
+    ConversionEngine, Error, FocusCandidate, InputSettings, NumpadCharacterForm, PunctuationMethod,
+    Result, SessionId, Snapshot,
+};
 use std::{
+    cell::{Cell, RefCell},
     collections::HashMap,
+    io,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -17,6 +25,7 @@ type Calls = Arc<Mutex<Vec<String>>>;
 #[derive(Default)]
 struct Backend {
     calls: Calls,
+    input: InputSettings,
     next: u64,
     refuse_undo: bool,
     readings: HashMap<SessionId, String>,
@@ -93,6 +102,13 @@ impl ConversionEngine for Backend {
     fn set_privacy(&mut self, privacy: Privacy) -> Result<()> {
         self.log(format!("privacy:{privacy:?}"));
         Ok(())
+    }
+    fn set_input(&mut self, input: InputSettings) -> Result<()> {
+        self.input = input;
+        Ok(())
+    }
+    fn input(&self) -> InputSettings {
+        self.input
     }
     fn key_with_suggestions(
         &mut self,
@@ -399,53 +415,53 @@ fn restore_rebuilds_the_reading_without_a_commit_and_follows_event_rules() {
     assert_eq!(count(&calls, "undo"), 0);
 }
 
+/// A frontend's connection to an engine in this process. It ends with its
+/// session.
+struct Link<'a> {
+    engine: &'a RefCell<Engine<RustBackend>>,
+    connection: u64,
+    open: &'a Cell<bool>,
+}
+impl Transport for Link<'_> {
+    fn exchange(&mut self, request: &Request) -> io::Result<Response> {
+        let mut engine = self.engine.borrow_mut();
+        if let Some(request::Body::Hello(hello)) = &request.body {
+            let welcome = engine.open(hello).unwrap();
+            self.connection = welcome.connection;
+            return Ok(Response {
+                body: Some(response::Body::Welcome(welcome)),
+            });
+        }
+        // The server answers a refused request with its code and hangs up.
+        Ok(match engine.handle(self.connection, request.clone()) {
+            Ok(reply) => reply.unwrap(),
+            Err(code) => Response {
+                body: Some(response::Body::Failure(Failure { code: code as i32 })),
+            },
+        })
+    }
+    fn notify(&mut self, request: &Request) -> io::Result<()> {
+        assert_eq!(
+            self.engine
+                .borrow_mut()
+                .handle(self.connection, request.clone()),
+            Ok(None)
+        );
+        Ok(())
+    }
+    fn is_open(&mut self) -> bool {
+        self.open.get()
+    }
+}
+impl Drop for Link<'_> {
+    fn drop(&mut self) {
+        self.engine.borrow_mut().close(self.connection);
+    }
+}
+
 #[test]
 #[ignore = "requires the pinned dictionary; cargo xtask contract"]
 fn reconnect_edits_the_acknowledged_reading_at_the_same_cursor() {
-    use frontend::{Client, Document, Transport};
-    use std::{
-        cell::{Cell, RefCell},
-        io,
-    };
-
-    struct Link<'a> {
-        engine: &'a RefCell<Engine<RustBackend>>,
-        connection: u64,
-        open: &'a Cell<bool>,
-    }
-    impl Transport for Link<'_> {
-        fn exchange(&mut self, request: &Request) -> io::Result<Response> {
-            let mut engine = self.engine.borrow_mut();
-            if let Some(request::Body::Hello(hello)) = &request.body {
-                let welcome = engine.open(hello).unwrap();
-                self.connection = welcome.connection;
-                return Ok(Response {
-                    body: Some(response::Body::Welcome(welcome)),
-                });
-            }
-            Ok(engine
-                .handle(self.connection, request.clone())
-                .unwrap()
-                .unwrap())
-        }
-        fn notify(&mut self, request: &Request) -> io::Result<()> {
-            assert_eq!(
-                self.engine
-                    .borrow_mut()
-                    .handle(self.connection, request.clone()),
-                Ok(None)
-            );
-            Ok(())
-        }
-        fn is_open(&mut self) -> bool {
-            self.open.get()
-        }
-    }
-    impl Drop for Link<'_> {
-        fn drop(&mut self) {
-            self.engine.borrow_mut().close(self.connection);
-        }
-    }
     #[derive(Default)]
     struct Edits(Vec<(String, u32)>);
     impl Document for Edits {
@@ -502,6 +518,129 @@ fn reconnect_edits_the_acknowledged_reading_at_the_same_cursor() {
             assert!(!client.is_held());
         }
     }
+}
+
+/// What a document shows and has received.
+#[derive(Default)]
+struct Shown {
+    reading: String,
+    surface: String,
+    committed: String,
+}
+impl Document for Shown {
+    fn apply(&mut self, edit: &KeyReply) -> bool {
+        if let Some(commit) = &edit.commit {
+            self.committed.push_str(&commit.value);
+        }
+        let preedit = edit.preedit.as_ref().unwrap();
+        (self.reading, self.surface) = (reading(preedit), surface(preedit));
+        true
+    }
+    fn finish_reading(&mut self, _: &str) -> bool {
+        panic!("a restored reading stays marked")
+    }
+}
+/// A reading typed on the letter keys, and digits that follow on the keypad.
+struct Typing {
+    keys: &'static str,
+    keypad: &'static str,
+    convert: bool,
+}
+/// Loses the session while the reading is displayed and presses `next` on a
+/// new connection. Returns what was displayed before and after that.
+fn lost_before(engine: &RefCell<Engine<RustBackend>>, typing: &Typing, next: Key) -> [Shown; 2] {
+    let open = Cell::new(true);
+    let link = || Link {
+        engine,
+        connection: 0,
+        open: &open,
+    };
+    let mut client = Client::connect(link()).unwrap();
+    let mut shown = Shown::default();
+    let keypad = typing.keypad.chars().map(|digit| Key {
+        keypad: KeypadFallback::ToApplication as i32,
+        ..typed(&digit.to_string())
+    });
+    let keys = typing.keys.chars().map(|letter| typed(&letter.to_string()));
+    let space = typing.convert.then(|| special(SpecialKey::Space));
+    for key in keys.chain(keypad).chain(space) {
+        assert!(client.key(key, private(), false, &mut shown));
+    }
+    open.set(false);
+    assert!(client.needs_transport() && client.is_held());
+    open.set(true);
+    client.reattach(link()).unwrap();
+    let mut after = Shown::default();
+    assert!(client.key(next, private(), false, &mut after));
+    assert!(!client.is_held(), "{}: still held", typing.keys);
+    // Neither the restoration nor the key that followed it inserted text.
+    assert!(shown.committed.is_empty() && after.committed.is_empty());
+    [shown, after]
+}
+
+/// Digits, punctuation and symbols are part of a reading. It comes back with
+/// every one of them, goes on with the next key and converts as before.
+fn check_lost_readings(backend: RustBackend) {
+    let engine = RefCell::new(Engine::new(backend, None));
+    for (western, keys, keypad, convert, expected) in [
+        (false, "kyou", "", true, "きょうあ"),
+        // The conversion settled the last letter as ん. It stays one.
+        (false, "kan", "", true, "かんあ"),
+        (false, "2024nen", "", true, "2024ねんあ"),
+        (false, "100en", "", true, "100えんあ"),
+        (false, "3.14", "", true, "3。14あ"),
+        (false, "1,000", "", true, "1、000あ"),
+        (false, "nani?", "", true, "なに？あ"),
+        (false, "sugoi!", "", true, "すごい！あ"),
+        (true, "kyou,", "", true, "きょう，あ"),
+        (true, "3.14", "", true, "3．14あ"),
+        // A consonant without its vowel, also at the end of an English word.
+        (false, "kyouk", "", true, "きょうか"),
+        (false, "monday", "", true, "もんだや"),
+        // Not converted: a letter that waits for a vowel still does.
+        (false, "kyou", "", false, "きょうあ"),
+        (false, "kan", "", false, "かな"),
+        (false, "2024nen", "", false, "２０２４ねな"),
+        (false, "nani?", "", false, "なに？あ"),
+        (false, "a", "1", false, "あ1あ"),
+        (false, "a", "1", true, "あ1あ"),
+    ] {
+        let applied = engine.borrow_mut().configure(Config {
+            punctuation_method: if western {
+                PunctuationMethod::CommaPeriod
+            } else {
+                PunctuationMethod::ToutenKuten
+            },
+            numpad_character_form: NumpadCharacterForm::HalfWidth,
+            ..Default::default()
+        });
+        assert_eq!(applied, InputChange::Applied);
+        let typing = Typing {
+            keys,
+            keypad,
+            convert,
+        };
+        let [_, typed_on] = lost_before(&engine, &typing, typed("a"));
+        assert_eq!(typed_on.reading, expected, "{keys}");
+        let [lost, converted] = lost_before(&engine, &typing, special(SpecialKey::Space));
+        if convert {
+            assert_eq!(converted.reading, lost.reading, "{keys}");
+            assert_eq!(converted.surface, lost.surface, "{keys}");
+        }
+    }
+}
+
+#[test]
+fn a_lost_reading_comes_back_with_its_digits_punctuation_and_symbols() {
+    let words = "きょう\t0\t0\t2\t今日\nかん\t0\t0\t2\t感\nねん\t0\t0\t2\t年\n";
+    let dictionary = kanade_converter::Dictionary::parse("1\n0\n", &[words]).unwrap();
+    check_lost_readings(RustBackend::new(dictionary));
+}
+
+#[test]
+#[ignore = "requires the pinned dictionary; cargo xtask contract"]
+fn a_lost_reading_converts_as_before_with_the_pinned_dictionary() {
+    check_lost_readings(RustBackend::open_default().unwrap());
 }
 
 #[test]
@@ -803,7 +942,7 @@ fn a_failure_in_one_session_keeps_the_worker_and_other_compositions() {
 fn suggestion_requests_follow_each_peer_after_applying_privacy() {
     const EXCLUDED: &str = "org.example.excluded";
     let (mut engine, calls) = engine();
-    let config = kanade_engine::config::Config {
+    let config = Config {
         learning_excluded_apps: vec![EXCLUDED.into()],
         ..Default::default()
     };
@@ -854,12 +993,14 @@ fn suggestion_requests_follow_each_peer_after_applying_privacy() {
         type_normal(&mut engine, "suggest:true");
     }
 
-    // The new sources wait for the compositions to end. An old source list
-    // cannot be shown, even on the same normal connection.
-    engine.configure(kanade_engine::config::Config {
+    // Switched off, they are not asked for again, even for the composition
+    // that showed them.
+    let change = engine.configure(Config {
+        use_history_suggest: false,
         use_dictionary_suggest: false,
         ..config
     });
+    assert_eq!(change, InputChange::Applied);
     type_normal(&mut engine, "suggest:false");
 }
 

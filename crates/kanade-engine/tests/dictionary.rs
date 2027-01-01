@@ -770,7 +770,7 @@ fn temp() -> tempfile::TempDir {
 
 #[test]
 #[ignore = "requires the pinned dictionary; cargo xtask contract"]
-fn editing_waits_for_document_ack_and_composition_and_supports_cancellation() {
+fn editing_waits_for_a_pause_in_typing_but_not_for_a_stopped_application() {
     let server = Server::start(temp());
     let original = kanade_session::dictionary::read(&server.profile(), 0).unwrap();
     assert_eq!(
@@ -781,29 +781,36 @@ fn editing_waits_for_document_ack_and_composition_and_supports_cancellation() {
     );
     let mut input = Input::connect(&server.socket());
     input.key("a", SpecialKey::None, Privacy::Private);
-    let first = server.submit(fixture(&original.revision));
-    server.wait(first, "waiting_for_idle");
-    std::thread::sleep(Duration::from_millis(2250));
-    assert_eq!(server.status(first)["state"], "waiting_for_idle");
-    assert_eq!(
-        kanade_session::dictionary::read(&server.profile(), 0).unwrap(),
-        original
-    );
     input.ack();
-    std::thread::sleep(Duration::from_millis(300));
+    let first = server.submit(fixture(&original.revision));
+    // Keys that follow each other closely: while the edit is made, which a busy
+    // disk can hold up for longer than the pause, and then for longer than it.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut waiting = 0;
+    while waiting < 12 {
+        assert!(Instant::now() < deadline, "{}", server.status(first));
+        std::thread::sleep(Duration::from_millis(200));
+        input.key("a", SpecialKey::None, Privacy::Private);
+        input.ack();
+        if server.status(first)["state"] == "waiting_for_idle" {
+            waiting += 1;
+        }
+    }
     assert_eq!(server.status(first)["state"], "waiting_for_idle");
     for _ in 0..2 {
         server
             .manage(manage::Action::CancelDictionaryJob, Value::Null, first, 0)
             .unwrap();
     }
-    server.wait(first, "cancelled");
+    assert_eq!(server.wait(first, "cancelled")["reason"], Value::Null);
     assert_eq!(
         kanade_session::dictionary::read(&server.profile(), 0).unwrap(),
         original
     );
+    // The application stops here. Its composition stays on display, and it
+    // never says what became of the last edit.
+    let displayed = input.key("a", SpecialKey::None, Privacy::Private);
     let second = server.submit(fixture(&original.revision));
-    server.wait(second, "waiting_for_idle");
     assert!(
         server
             .manage(
@@ -814,12 +821,6 @@ fn editing_waits_for_document_ack_and_composition_and_supports_cancellation() {
             )
             .is_err()
     );
-    let commit = input.key("", SpecialKey::Enter, Privacy::Private);
-    assert!(commit.commit.is_some());
-    assert!(commit.preedit.unwrap().segments.is_empty());
-    std::thread::sleep(Duration::from_millis(2250));
-    assert_eq!(server.status(second)["state"], "waiting_for_idle");
-    input.ack();
     let ready = server.wait(second, "ready");
     let saved = kanade_session::dictionary::read(&server.profile(), 0).unwrap();
     assert_eq!(saved.total, 1);
@@ -829,13 +830,24 @@ fn editing_waits_for_document_ack_and_composition_and_supports_cancellation() {
     assert!(
         !Input::connect(&server.socket()).contains(Privacy::Private, "KanadeDictionaryFixture")
     );
+    // Saved input settings are in force for the next key elsewhere.
+    let settings = json!({"changes":{"punctuation_method":"comma_period"}});
+    assert_eq!(
+        server
+            .manage(manage::Action::SetSettings, settings, 0, 0)
+            .unwrap(),
+        json!({"saved":true,"input":"applied"})
+    );
+    let mut other = Input::connect(&server.socket());
+    let comma = other.key(",", SpecialKey::None, Privacy::Private);
+    assert_eq!(surface(comma.preedit.as_ref().unwrap()), "，");
+    other.ack();
     let stale = server.submit(fixture(&original.revision));
     assert_eq!(server.wait(stale, "failed")["reason"], "revision_conflict");
     assert_eq!(
         kanade_session::dictionary::read(&server.profile(), 0).unwrap(),
         saved
     );
-    drop(input);
     let removal = server.submit(json!({"operation":"delete","revision":saved.revision,"dictionary_index":0,"entry_index":0}));
     server.wait(removal, "ready");
     assert_eq!(
@@ -845,6 +857,14 @@ fn editing_waits_for_document_ack_and_composition_and_supports_cancellation() {
         0
     );
     assert!(!Input::connect(&server.socket()).contains(Privacy::Normal, "KanadeDictionaryFixture"));
+    // Once it runs again, the application goes on where it was.
+    input.ack();
+    let committed = input.key("", SpecialKey::Enter, Privacy::Private);
+    input.ack();
+    assert_eq!(
+        committed.commit.unwrap().value,
+        surface(displayed.preedit.as_ref().unwrap())
+    );
 }
 
 #[test]

@@ -43,7 +43,6 @@ type Reach = Option<InputChange>;
 fn reach_name(reach: Reach) -> &'static str {
     match reach {
         Some(InputChange::Applied) => "applied",
-        Some(InputChange::Deferred) => "deferred",
         Some(InputChange::Failed) => "failed",
         None => "unconfirmed",
     }

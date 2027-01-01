@@ -1499,6 +1499,22 @@ fn composing_suggestions_respect_versions_privacy_source_changes_and_separate_si
         ..Default::default()
     };
     editor.engine.configure(config.clone());
+    // A change of anything else leaves the displayed suggestions alone.
+    editor.type_reading();
+    let suggested = editor.suggestion().items[0].value.clone();
+    let config = kanade_engine::config::Config {
+        punctuation_method: kanade_session::PunctuationMethod::CommaPeriod,
+        ..config
+    };
+    assert_eq!(
+        editor.engine.configure(config.clone()),
+        kanade_engine::InputChange::Applied
+    );
+    editor.key("", SpecialKey::Tab);
+    assert_eq!(editor.suggestion().highlighted_row(), Some(0));
+    editor.key("", SpecialKey::Enter);
+    assert_eq!(editor.last.commit.as_ref().unwrap().value, suggested);
+    // Those of a source that was switched off can no longer be chosen.
     editor.type_reading();
     assert_eq!(editor.suggestion().items.len(), 1);
     let handle = editor.suggestion().items[0].handle.unwrap();
@@ -1508,7 +1524,7 @@ fn composing_suggestions_respect_versions_privacy_source_changes_and_separate_si
             use_dictionary_suggest: false,
             ..config
         }),
-        kanade_engine::InputChange::Deferred
+        kanade_engine::InputChange::Applied
     );
     let stale = editor.selection_request(handle, true);
     assert_eq!(
@@ -1516,10 +1532,6 @@ fn composing_suggestions_respect_versions_privacy_source_changes_and_separate_si
         Err(failure::Code::Stale)
     );
     editor.key("", SpecialKey::Enter);
-    assert_eq!(
-        editor.engine.settle_input(),
-        kanade_engine::InputChange::Applied
-    );
     editor.type_reading();
     assert!(editor.last.candidates.is_none());
     editor.key("", SpecialKey::Space);

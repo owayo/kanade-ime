@@ -826,6 +826,9 @@ impl PipeDisconnect {
     }
 }
 
+/// How long opening a pipe waits while every instance is taken.
+const BUSY_LIMIT: Duration = Duration::from_millis(50);
+
 pub struct Pipe {
     handle: Owned,
     completion: Completion,
@@ -896,25 +899,38 @@ impl Pipe {
         absent: impl FnOnce(),
     ) -> io::Result<Self> {
         let name = wide(endpoint);
-        unsafe {
-            WaitNamedPipeW(name.as_ptr(), 50);
-        }
-        let handle = owned(unsafe {
-            CreateFileW(
-                name.as_ptr(),
-                0xc0000000,
-                0,
-                null(),
-                3,
-                0x40000000,
-                null_mut(),
-            )
-        })
-        .inspect_err(|error| {
-            if error.raw_os_error() == Some(2) {
-                absent();
+        // The listener offers one instance at a time. Opening reports
+        // ERROR_PIPE_BUSY until it offers the next one, and also to a peer
+        // that loses the same instance to another. The wait says only that
+        // an instance was free, so open again after each wait, for no longer
+        // than the limit. A missing pipe is reported at once.
+        let started = Instant::now();
+        let handle = loop {
+            let error = match owned(unsafe {
+                CreateFileW(
+                    name.as_ptr(),
+                    0xc0000000,
+                    0,
+                    null(),
+                    3,
+                    0x40000000,
+                    null_mut(),
+                )
+            }) {
+                Ok(handle) => break handle,
+                Err(error) => error,
+            };
+            let code = error.raw_os_error();
+            let left = BUSY_LIMIT.saturating_sub(started.elapsed());
+            if code != Some(231) || left.is_zero() {
+                if code == Some(2) {
+                    absent();
+                }
+                return Err(error);
             }
-        })?;
+            // Rounded up: zero would stand for the pipe's own default.
+            unsafe { WaitNamedPipeW(name.as_ptr(), left.as_millis() as u32 + 1) };
+        };
         verify(handle.0, true, Some(expected_server))?;
         Ok(Self {
             handle,
@@ -1540,6 +1556,81 @@ mod tests {
             Some(231)
         );
         assert_eq!(starts.get(), 1);
+    }
+    #[test]
+    fn peers_that_open_the_pipe_at_the_same_moment_are_all_connected() {
+        use std::sync::{Arc, Barrier, Mutex};
+        const PEERS: usize = 4;
+        const ROUNDS: usize = 50;
+        let name = private_endpoint();
+        let mut listener = Listener::bind_to(&name).unwrap();
+        // Offers one instance at a time, as the engine does, and keeps what
+        // it accepted until the peers have checked it.
+        let accepted = Arc::new(Mutex::new(Vec::new()));
+        let kept = accepted.clone();
+        std::thread::spawn(move || {
+            loop {
+                if let Ok(pipe) = listener.accept() {
+                    kept.lock().unwrap().push(pipe);
+                }
+            }
+        });
+        // A loaded machine can leave the listener without a processor for
+        // the whole limit. Only then may a peer be refused and ask again.
+        let connect = |name: &str| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let started = Instant::now();
+                match Pipe::connect_to(name, &this_process()) {
+                    Ok(pipe) => break Ok(pipe),
+                    Err(error)
+                        if error.raw_os_error() == Some(231)
+                            && started.elapsed() >= BUSY_LIMIT
+                            && Instant::now() < deadline => {}
+                    Err(error) => break Err((error.raw_os_error(), started.elapsed())),
+                }
+            }
+        };
+        let mut refused = Vec::new();
+        for _ in 0..ROUNDS {
+            let barrier = Barrier::new(PEERS);
+            let opened: Vec<_> = std::thread::scope(|scope| {
+                let peers: Vec<_> = (0..PEERS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            connect(&name)
+                        })
+                    })
+                    .collect();
+                peers.into_iter().map(|peer| peer.join().unwrap()).collect()
+            });
+            refused.extend(
+                opened
+                    .iter()
+                    .filter_map(|pipe| pipe.as_ref().err().copied()),
+            );
+            drop(opened);
+            accepted.lock().unwrap().clear();
+        }
+        assert!(refused.is_empty(), "{} refused: {refused:?}", refused.len());
+    }
+    #[test]
+    fn a_pipe_that_stays_busy_is_given_up_after_the_same_limit_as_before() {
+        let name = private_endpoint();
+        let _listener = Listener::bind_to(&name).unwrap();
+        // The listener never accepts this peer, so it offers no instance.
+        let _first = Pipe::connect_to(&name, &this_process()).unwrap();
+        let started = Instant::now();
+        let busy = Pipe::connect_to(&name, &this_process()).err().unwrap();
+        let waited = started.elapsed();
+        assert_eq!(busy.raw_os_error(), Some(231));
+        // A key waits for this. The upper bound leaves room for a loaded
+        // machine and is far below the frontend's limit.
+        assert!(
+            (BUSY_LIMIT..crate::KEY_TIMEOUT / 2).contains(&waited),
+            "{waited:?}"
+        );
     }
 
     #[test]

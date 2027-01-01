@@ -411,34 +411,42 @@ impl Fixture {
             .prefix("kanade-keep-")
             .tempdir_in("/tmp")
             .unwrap();
+        let socket = temp.path().join("kanade-ime/engine.sock");
+        Self {
+            server: Self::serve(temp.path(), &socket),
+            _temp: temp,
+            socket,
+        }
+    }
+    fn serve(temp: &std::path::Path, socket: &std::path::Path) -> Server {
         let mut server = Server(
             Command::new(env!("CARGO_BIN_EXE_kanade-engine"))
-                .env("TMPDIR", temp.path())
-                .env("KANADE_DATA_DIR", temp.path().join("data"))
+                .env("TMPDIR", temp)
+                .env("KANADE_DATA_DIR", temp.join("data"))
                 .env("KANADE_ALLOW_UNSIGNED", "1")
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
                 .unwrap(),
         );
-        let socket = temp.path().join("kanade-ime/engine.sock");
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             assert!(
                 server.0.try_wait().unwrap().is_none(),
                 "engine exited before accepting connections"
             );
-            if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
-                break;
+            if std::os::unix::net::UnixStream::connect(socket).is_ok() {
+                break server;
             }
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
-        Self {
-            _temp: temp,
-            server,
-            socket,
-        }
+    }
+    /// Ends this engine and starts another on the same socket and data.
+    fn restart(&mut self) {
+        self.server.0.kill().unwrap();
+        self.server.0.wait().unwrap();
+        self.server = Self::serve(self._temp.path(), &self.socket);
     }
     fn stream(&self) -> std::io::Result<DeadlineStream> {
         DeadlineStream::new(
@@ -502,6 +510,71 @@ fn an_idle_connection_and_its_composition_stay_usable() {
     assert!(press(&mut client, &mut editor, SpecialKey::Enter));
     assert_eq!(editor.committed, "かな");
     assert!(client.is_connected());
+}
+
+#[test]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn readings_come_back_with_every_character_after_the_engine_is_replaced() {
+    // What is typed on the letter keys and then on the keypad, whether it is
+    // converted, and what the next key gives on a new connection.
+    let readings = [
+        ("kyou", "", true, "きょうあ"),
+        ("kan", "", true, "かんあ"),
+        ("2024nen", "", true, "2024ねんあ"),
+        ("100en", "", true, "100えんあ"),
+        ("3.14", "", true, "3。14あ"),
+        ("1,000", "", true, "1、000あ"),
+        ("nani?", "", true, "なに？あ"),
+        ("sugoi!", "", true, "すごい！あ"),
+        ("kan", "", false, "かな"),
+        ("2024nen", "", false, "２０２４ねな"),
+        ("a", "1", false, "あ1あ"),
+    ];
+    let western = [("kyou,", "", true, "きょう，あ")];
+    let mut fixture = Fixture::start();
+    let directory = fixture._temp.path().join("data/kanade");
+    std::fs::create_dir_all(&directory).unwrap();
+    for (settings, readings) in [
+        ("numpad_character_form = \"half_width\"\n", &readings[..]),
+        ("punctuation_method = \"comma_period\"\n", &western[..]),
+    ] {
+        std::fs::write(directory.join("settings.toml"), settings).unwrap();
+        fixture.restart();
+        let mut frontends: Vec<_> = readings
+            .iter()
+            .map(|&(keys, keypad, convert, _)| {
+                let mut client = fixture.client();
+                let mut editor = Editor::default();
+                typing(&mut client, &mut editor, keys);
+                for digit in keypad.chars() {
+                    let digit = Key {
+                        text: digit.into(),
+                        keypad: KeypadFallback::ToApplication as i32,
+                        ..Default::default()
+                    };
+                    assert!(client.key(digit, context(), false, &mut editor));
+                }
+                assert!(!convert || press(&mut client, &mut editor, SpecialKey::Space));
+                (client, editor)
+            })
+            .collect();
+        fixture.restart();
+        for ((client, editor), &(keys, _, _, expected)) in frontends.iter_mut().zip(readings) {
+            // The frontend keeps what it displays and asks the new session
+            // for the reading with the next key.
+            let displayed = editor.preedit.clone();
+            assert!(client.needs_transport() && client.is_held());
+            client.reattach(fixture.stream().unwrap()).unwrap();
+            assert_eq!(editor.preedit, displayed);
+            typing(client, editor, "a");
+            assert!(!client.is_held(), "{keys}: {:?}", fixture.events());
+            assert_eq!(editor.preedit, expected);
+            assert!(editor.committed.is_empty());
+        }
+        let events = fixture.events();
+        let refused = |event: &String| event.starts_with("request-rejected request=restore");
+        assert!(!events.iter().any(refused), "{events:?}");
+    }
 }
 
 #[test]

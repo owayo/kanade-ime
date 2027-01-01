@@ -319,22 +319,6 @@ fn recover(
     *last_sync = Instant::now();
     Ok(())
 }
-/// Hands the worker input settings that were saved while a composition was
-/// displayed or a document edit awaited its acknowledgement, once neither is
-/// left. This runs after the reply to the request that ended them was sent,
-/// never within a key. A worker that did not take them may type either way,
-/// so it is replaced before it is given input.
-fn settle(
-    engine: &mut Engine<RustBackend>,
-    connections: &Mutex<Connections>,
-    until: Instant,
-    last_sync: &mut Instant,
-) -> anyhow::Result<()> {
-    if !engine.worker_healthy() || engine.settle_input_by(until) == InputChange::Failed {
-        recover(engine, connections, last_sync)?;
-    }
-    Ok(())
-}
 /// One admitted connection. A panic while serving it also returns the slot.
 struct Slot(Arc<AtomicUsize>);
 impl Slot {
@@ -753,7 +737,7 @@ fn serve_backend(
     let mut storm = Storm::default();
     loop {
         let work = rx.recv_timeout(Duration::from_secs(5));
-        if matches!(work, Err(mpsc::RecvTimeoutError::Timeout)) && !engine.composing() {
+        if matches!(work, Err(mpsc::RecvTimeoutError::Timeout)) {
             let _ = quiet.try_send(());
         }
         match contain(
@@ -841,13 +825,15 @@ fn turn(
             // it ends every composition, so a failure confined to one
             // session must not do that to the others.
             let _ = reply.send(result);
-            // The request may have ended the last composition or
-            // acknowledged the last edit that saved settings waited for.
-            settle(engine, connections, until, last_sync)?;
+            if !engine.worker_healthy() {
+                recover(engine, connections, last_sync)?;
+            }
         }
         Ok(Work::Close(id)) => {
             engine.close_by(id, until);
-            settle(engine, connections, until, last_sync)?;
+            if !engine.worker_healthy() {
+                recover(engine, connections, last_sync)?;
+            }
         }
         Ok(Work::ListenerLost) => {
             let _ = engine.sync();
@@ -878,8 +864,8 @@ fn turn(
             return Ok(Flow::Stop);
         }
     }
-    // Applying input settings, immediately or after a composition, syncs
-    // the worker. A settings edit that leaves the input unchanged does not.
+    // Applying input settings syncs the worker. A settings edit that leaves
+    // the input unchanged does not.
     if engine.input != input {
         *last_sync = Instant::now();
     }
@@ -1687,31 +1673,30 @@ mod tests {
             assert!(loaded.get());
         }
     }
+    /// An application that stopped with a composition on display, or before it
+    /// acknowledged an edit, does not keep the words from the others.
     #[test]
-    fn registered_words_read_late_wait_for_the_end_of_a_composition() {
+    fn registered_words_read_late_are_taken_beside_a_composition() {
         let data = tempfile::tempdir().unwrap();
         register(data.path(), "相");
         let loaded = dictionary::Loaded::new(false);
         let mut driven = Driven::start(small_engine());
-        let offer = |driven: &mut Driven| {
-            let (tx, rx) = mpsc::sync_channel::<Work>(1);
-            let words = dictionary::read(data.path()).unwrap();
-            std::thread::scope(|scope| {
-                scope.spawn(|| loaded.hand_over(words, &tx, Duration::from_secs(30)));
-                driven.turn(rx.recv().unwrap());
-            });
-            (loaded.get(), registered(&driven.engine))
-        };
-        driven.typed("a");
-        assert_eq!(offer(&mut driven), (false, vec![]));
-        // The commit still has to reach the document.
-        let enter = driven.send(Key {
-            special: SpecialKey::Enter as i32,
+        let waiting = driven.send(Key {
+            text: "a".into(),
             ..Default::default()
         });
-        assert_eq!(offer(&mut driven), (false, vec![]));
-        driven.acknowledge(&enter);
-        assert_eq!(offer(&mut driven), (true, vec!["相".into()]));
+        assert!(driven.engine.composing());
+        let (tx, rx) = mpsc::sync_channel::<Work>(1);
+        let words = dictionary::read(data.path()).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| loaded.hand_over(words, &tx, Duration::from_secs(30)));
+            driven.turn(rx.recv().unwrap());
+        });
+        assert!(loaded.get());
+        assert_eq!(registered(&driven.engine), ["相"]);
+        // That composition goes on where it was.
+        driven.acknowledge(&waiting);
+        assert_eq!(displayed(&driven.typed("i")), "あい");
     }
     #[test]
     fn registered_words_that_cannot_be_used_stay_as_they_are_until_somebody_looks() {
@@ -2289,12 +2274,10 @@ mod tests {
     }
     #[test]
     fn saving_settings_names_how_far_the_input_settings_reached_the_worker() {
-        use InputChange::{Applied, Deferred, Failed};
-        let managed = Managed::new(&[Applied, Deferred, Failed]);
+        let managed = Managed::new(&[InputChange::Applied, InputChange::Failed]);
         let mut spaces = vec![];
         for (space, reach) in [
             ("full_width", "applied"),
-            ("input_mode", "deferred"),
             ("half_width", "failed"),
             // The engine does not answer within the wait.
             ("full_width", "unconfirmed"),
@@ -2535,7 +2518,7 @@ mod tests {
         reply.commit.as_ref().map(|commit| commit.value.as_str())
     }
     #[test]
-    fn saved_input_settings_reach_the_worker_between_compositions_and_survive_its_replacement() {
+    fn saved_input_settings_hold_from_the_next_key_and_survive_a_replacement() {
         use kanade_session::{PunctuationMethod, SpaceCharacterForm, SymbolMethod};
         let worker = RustBackend::new(
             kanade_converter::Dictionary::parse("1\n0\n", &["あ\t0\t0\t1\t亜\n"]).unwrap(),
@@ -2552,55 +2535,55 @@ mod tests {
             symbol_method: SymbolMethod::SquareBracketSlash,
             ..Default::default()
         };
-        // Saved during a composition: nothing is typed differently until it
-        // has ended and its last edit was acknowledged.
-        assert_eq!(displayed(&driven.typed("a")), "あ");
-        assert_eq!(driven.configure(chosen.clone()), InputChange::Deferred);
-        assert_eq!(displayed(&driven.typed(",")), "あ、");
-        assert_eq!(displayed(&driven.typed("[")), "あ、「");
-        assert!(!driven.idle_space);
-        let enter = driven.send(Key {
-            special: SpecialKey::Enter as i32,
+        // Saved during a composition whose last edit was not acknowledged.
+        // What was typed stays, a letter still gets its vowel, and the marks
+        // that follow are those of the new settings.
+        assert_eq!(displayed(&driven.typed(",")), "、");
+        assert_eq!(displayed(&driven.typed("[")), "、「");
+        let waiting = driven.send(Key {
+            text: "k".into(),
             ..Default::default()
         });
-        assert_eq!(inserted(&enter), Some("あ、「"));
-        assert_eq!(driven.engine.settle_input(), InputChange::Deferred);
-        // The turn that takes the acknowledgement also hands the settings
-        // over. The connection stays open and hears of them with its next
-        // reply.
-        driven.acknowledge(&enter);
+        assert_eq!(displayed(&waiting), "、「k");
+        assert_eq!(driven.configure(chosen.clone()), InputChange::Applied);
         assert_eq!(driven.engine.input, chosen.input());
-        assert_eq!(displayed(&driven.typed(",")), "，");
+        driven.acknowledge(&waiting);
+        assert_eq!(displayed(&driven.typed("a")), "、「か");
         assert!(driven.idle_space);
-        assert_eq!(displayed(&driven.typed("[")), "，［");
-        assert_eq!(displayed(&driven.typed("/")), "，［／");
-        assert_eq!(inserted(&driven.special(SpecialKey::Enter)), Some("，［／"));
+        assert_eq!(displayed(&driven.typed(",")), "、「か，");
+        assert_eq!(displayed(&driven.typed("]")), "、「か，］");
+        assert_eq!(displayed(&driven.typed("/")), "、「か，］／");
+        assert_eq!(
+            inserted(&driven.special(SpecialKey::Enter)),
+            Some("、「か，］／")
+        );
         let space = driven.special(SpecialKey::Space);
         assert!(space.consumed);
         assert_eq!(inserted(&space), Some("\u{3000}"));
         assert!(displayed(&space).is_empty());
-        // With a reading the same key converts.
+        // With a reading the same key converts. A conversion on display is
+        // kept as well, and the mark typed after it is a new one.
         driven.typed("a");
         let converted = driven.special(SpecialKey::Space);
         assert!(converted.consumed && converted.commit.is_none());
         assert!(converted.candidates.is_some());
-        driven.special(SpecialKey::Enter);
-        // Saved with nothing composed: in force at once.
+        assert_eq!(displayed(&converted), "亜");
         let japanese = config::Config {
             punctuation_method: PunctuationMethod::ToutenKuten,
             ..chosen.clone()
         };
         assert_eq!(driven.configure(japanese.clone()), InputChange::Applied);
-        assert_eq!(driven.configure(japanese), InputChange::Applied);
-        assert_eq!(displayed(&driven.typed(",")), "、");
+        let mark = driven.typed(",");
+        assert_eq!(inserted(&mark), Some("亜"));
+        assert_eq!(displayed(&mark), "、");
         driven.special(SpecialKey::Enter);
-        // A replacement of the worker starts with what is saved by then,
-        // including a change that was still waiting.
-        driven.typed("a");
-        assert_eq!(driven.configure(chosen.clone()), InputChange::Deferred);
+        // Saved with nothing composed, and saved again.
+        assert_eq!(driven.configure(chosen.clone()), InputChange::Applied);
+        assert_eq!(driven.configure(chosen.clone()), InputChange::Applied);
+        assert_eq!(displayed(&driven.typed(",")), "，");
+        // A replacement of the worker starts with what is in force.
         driven.engine.recover_worker();
         assert_eq!(driven.engine.input, chosen.input());
-        assert_eq!(driven.engine.settle_input(), InputChange::Applied);
         driven.connect();
         assert!(driven.idle_space);
         assert_eq!(

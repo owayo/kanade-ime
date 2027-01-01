@@ -231,7 +231,6 @@ impl<C: ConversionEngine> Engine<C> {
     }
 
     pub(super) fn punctuation_marks(&self, input: &Key) -> Option<[char; 2]> {
-        // Use the worker's applied punctuation while a settings change waits.
         (self.settings.punctuation_commit && !self.configured_keypad(input))
             .then(|| self.input.punctuation.marks())
     }

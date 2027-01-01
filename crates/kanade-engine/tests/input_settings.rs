@@ -222,7 +222,6 @@ fn settings(space: SpaceCharacterForm, punctuation: PunctuationMethod) -> Config
 }
 const WIDE: SpaceCharacterForm = SpaceCharacterForm::FullWidth;
 const NARROW: SpaceCharacterForm = SpaceCharacterForm::HalfWidth;
-const JAPANESE: PunctuationMethod = PunctuationMethod::ToutenKuten;
 const WESTERN: PunctuationMethod = PunctuationMethod::CommaPeriod;
 impl Fixture {
     fn open(&mut self) -> Peer {
@@ -549,9 +548,8 @@ fn settings_that_change_nothing_typed_send_the_worker_nothing() {
         Config::default(),
     ] {
         assert_eq!(f.engine.configure(changed), InputChange::Applied);
-        assert_eq!(f.engine.settle_input(), InputChange::Applied);
     }
-    // The same during a composition: there is nothing to wait for.
+    // The same during a composition.
     f.press(&mut peer, typed("k"));
     let display = Config {
         font_size: 30.0,
@@ -571,12 +569,11 @@ fn a_change_with_nothing_composed_is_written_once_and_told_to_every_frontend() {
         InputChange::Applied
     );
     assert_eq!(f.written(), ["input:FullWidth/CommaPeriod"]);
-    // Saved again, and settled again: the worker already types that way.
+    // Saved again: the worker already types that way.
     assert_eq!(
         f.engine.configure(settings(WIDE, WESTERN)),
         InputChange::Applied
     );
-    assert_eq!(f.engine.settle_input(), InputChange::Applied);
     assert_eq!(f.written().len(), 1);
     // A new connection hears of it before its first key.
     let mut fresh = f.open();
@@ -614,127 +611,62 @@ fn a_change_with_nothing_composed_is_written_once_and_told_to_every_frontend() {
     assert!(!fresh.idle_space);
 }
 
+/// An application can stop with a composition on display, or before it says
+/// what became of an edit. Neither keeps a change from any frontend.
 #[test]
-fn a_change_waits_for_the_composition_and_the_acknowledgement_then_is_written_once() {
+fn a_change_holds_from_the_next_key_beside_a_composition_and_an_unanswered_edit() {
     let mut f = fixture();
     let mut composing = f.open();
+    let mut unanswered = f.open();
     let mut idle = f.open();
-    // The edit of this key is not acknowledged yet.
-    let first = f.send(&mut composing, typed("k"), false);
+    f.press(&mut composing, typed("k"));
+    assert_eq!(shown(&f.press(&mut composing, typed(","))), "k、");
+    f.press(&mut unanswered, typed("k"));
+    let enter = f.send(&mut unanswered, special(SpecialKey::Enter), false);
     assert_eq!(
         f.engine.configure(settings(WIDE, WESTERN)),
-        InputChange::Deferred
+        InputChange::Applied
     );
-    assert_eq!(f.engine.settle_input(), InputChange::Deferred);
-    assert_eq!(f.ack(&composing, &first, true), Ok(None));
-    // Acknowledged, and the composition is still displayed.
-    assert_eq!(f.engine.settle_input(), InputChange::Deferred);
-    assert!(f.written().is_empty());
-    // Input goes on as before the change, for every frontend.
+    assert_eq!(f.written(), ["input:FullWidth/CommaPeriod"]);
+    assert!(f.open().idle_space);
+    assert_eq!(shown(&f.press(&mut idle, typed(","))), "，");
+    assert!(idle.idle_space);
+    // The composition keeps what was typed and goes on with the new marks.
     let comma = f.press(&mut composing, typed(","));
-    assert_eq!(shown(&comma), "k、");
-    assert!(!composing.idle_space && !f.open().idle_space);
-    let passed = f.send(&mut idle, special(SpecialKey::Space), true);
-    assert!(!idle.idle_space);
-    assert_eq!(f.ack(&idle, &passed, true), Ok(None));
-    assert_eq!(f.engine.settle_input(), InputChange::Deferred);
-    // The commit is in the reply; the document has not confirmed it.
-    let enter = f.send(&mut composing, special(SpecialKey::Enter), false);
-    assert_eq!(committed(&enter), Some("k、"));
-    assert_eq!(f.engine.settle_input(), InputChange::Deferred);
-    assert!(f.written().is_empty());
-    let before = f.calls.lock().unwrap().len();
-    assert_eq!(f.ack(&composing, &enter, true), Ok(None));
-    // Nothing is left to wait for. One write, after everything else.
-    assert_eq!(f.engine.settle_input(), InputChange::Applied);
-    assert_eq!(
-        f.calls.lock().unwrap()[before..],
-        ["input:FullWidth/CommaPeriod"]
-    );
-    assert_eq!(f.engine.settle_input(), InputChange::Applied);
-    assert_eq!(f.written().len(), 1);
-    // Both frontends hear of it with their next reply.
-    let comma = f.press(&mut composing, typed(","));
-    assert_eq!(shown(&comma), "，");
-    assert!(composing.idle_space);
-    let passed = f.send(&mut idle, special(SpecialKey::Space), true);
-    assert!(idle.idle_space && !passed.consumed);
+    assert_eq!(shown(&comma), "k、，");
+    assert!(comma.commit.is_none() && composing.idle_space);
+    let committed_text = f.press(&mut composing, special(SpecialKey::Enter));
+    assert_eq!(committed(&committed_text), Some("k、，"));
+    // The edit that was under way is acknowledged as if nothing had changed.
+    assert_eq!(committed(&enter), Some("k"));
+    assert_eq!(f.ack(&unanswered, &enter, true), Ok(None));
+    assert_eq!(shown(&f.press(&mut unanswered, typed("."))), "．");
+    assert_eq!((f.count("undo"), f.written().len()), (0, 1));
 }
 
 #[test]
-fn a_rejected_or_abandoned_edit_is_undone_before_the_change_is_written() {
+fn an_edit_rejected_or_abandoned_after_a_change_is_still_taken_back() {
     for abandoned in [false, true] {
         let mut f = fixture();
         let mut peer = f.open();
         f.press(&mut peer, typed("k"));
         let enter = f.send(&mut peer, special(SpecialKey::Enter), false);
         assert_eq!(committed(&enter), Some("k"));
-        f.calls.lock().unwrap().clear();
-        // Saved while the document has not confirmed the commit. The worker
-        // is told nothing: the write would end what its session can undo.
+        // Saved while the document has not confirmed the commit.
         assert_eq!(
             f.engine.configure(settings(NARROW, WESTERN)),
-            InputChange::Deferred
+            InputChange::Applied
         );
-        assert!(f.calls.lock().unwrap().is_empty());
+        assert_eq!(f.count("undo"), 0);
         if abandoned {
             // The frontend went away without acknowledging.
             f.engine.close(peer.connection);
         } else {
             assert_eq!(f.ack(&peer, &enter, false), Err(failure::Code::Unavailable));
         }
-        assert_eq!(f.engine.settle_input(), InputChange::Applied);
-        let calls = f.calls.lock().unwrap().clone();
-        let undone = calls.iter().position(|call| call == "undo").unwrap();
-        let written = calls
-            .iter()
-            .position(|call| call.starts_with("input:"))
-            .unwrap();
-        assert!(undone < written, "{calls:?}");
-        assert_eq!(calls.last().unwrap(), "input:HalfWidth/CommaPeriod");
+        assert_eq!(f.count("undo"), 1);
+        assert_eq!(f.written(), ["input:HalfWidth/CommaPeriod"]);
     }
-}
-
-#[test]
-fn changes_saved_while_waiting_are_written_once_as_the_last_one() {
-    let mut f = fixture();
-    let mut peer = f.open();
-    f.press(&mut peer, typed("k"));
-    for (space, punctuation) in [(WIDE, JAPANESE), (WIDE, WESTERN), (NARROW, WESTERN)] {
-        assert_eq!(
-            f.engine.configure(settings(space, punctuation)),
-            InputChange::Deferred
-        );
-    }
-    assert!(f.written().is_empty());
-    f.press(&mut peer, special(SpecialKey::Enter));
-    assert_eq!(f.engine.settle_input(), InputChange::Applied);
-    assert_eq!(f.written(), ["input:HalfWidth/CommaPeriod"]);
-    // A change taken back before it could be written is never written.
-    f.press(&mut peer, typed("k"));
-    assert_eq!(
-        f.engine.configure(settings(WIDE, JAPANESE)),
-        InputChange::Deferred
-    );
-    assert_eq!(
-        f.engine.configure(settings(NARROW, WESTERN)),
-        InputChange::Applied
-    );
-    f.press(&mut peer, special(SpecialKey::Enter));
-    assert_eq!(f.engine.settle_input(), InputChange::Applied);
-    assert_eq!(f.written().len(), 1);
-    // Ending the composition by a reset of its context counts as well.
-    f.press(&mut peer, typed("k"));
-    assert_eq!(
-        f.engine.configure(settings(WIDE, WESTERN)),
-        InputChange::Deferred
-    );
-    let reset = Request {
-        body: Some(request::Body::Reset(Reset { context: 2 })),
-    };
-    f.engine.handle(peer.connection, reset).unwrap();
-    assert_eq!(f.engine.settle_input(), InputChange::Applied);
-    assert_eq!(f.written().len(), 2);
 }
 
 #[test]
@@ -748,12 +680,18 @@ fn a_write_the_worker_did_not_take_is_reported_and_frontends_are_not_told_of_it(
     // What the worker types is not known; nobody is told of the new
     // settings. The engine process replaces the worker before more input.
     assert!(!f.open().idle_space);
-    assert_eq!(f.engine.settle_input(), InputChange::Failed);
+    assert_eq!(
+        f.engine.configure(settings(WIDE, WESTERN)),
+        InputChange::Failed
+    );
     assert_eq!(f.written().len(), 2);
     // Once a write succeeds, as the first configuration of a replacement
     // does, they are in force.
     f.refuse_input.store(false, Ordering::Relaxed);
-    assert_eq!(f.engine.settle_input(), InputChange::Applied);
+    assert_eq!(
+        f.engine.configure(settings(WIDE, WESTERN)),
+        InputChange::Applied
+    );
     assert!(f.open().idle_space);
     assert_eq!(f.written().len(), 3);
 }
@@ -808,7 +746,7 @@ fn punctuation_commit_follows_the_marks_the_worker_types() {
 }
 
 #[test]
-fn punctuation_commit_keeps_the_old_marks_until_the_change_is_written() {
+fn punctuation_commit_follows_a_change_made_during_a_composition() {
     let mut f = fixture();
     let japanese = Config {
         punctuation_commit: true,
@@ -821,14 +759,13 @@ fn punctuation_commit_keeps_the_old_marks_until_the_change_is_written() {
         punctuation_method: WESTERN,
         ..japanese
     };
-    assert_eq!(f.engine.configure(western), InputChange::Deferred);
-    // The worker still types the old mark, and it still commits.
-    let reply = f.press(&mut peer, typed(","));
-    assert_eq!(committed(&reply), Some("k、"));
-    assert_eq!(f.engine.settle_input(), InputChange::Applied);
-    f.press(&mut peer, typed("k"));
+    assert_eq!(f.engine.configure(western), InputChange::Applied);
+    // The worker types the new mark for the next key, and it commits.
     let reply = f.press(&mut peer, typed(","));
     assert_eq!(committed(&reply), Some("k，"));
+    f.press(&mut peer, typed("k"));
+    let reply = f.press(&mut peer, typed("、"));
+    assert!(reply.commit.is_none());
 }
 
 #[test]
@@ -949,7 +886,7 @@ fn keypad_uses_applied_settings_and_observations_do_not_edit_candidates() {
             numpad_character_form: DirectInput,
             ..Default::default()
         }),
-        InputChange::Deferred
+        InputChange::Applied
     );
     let key_calls = f.count("key");
     for (key, passed) in [
@@ -974,16 +911,14 @@ fn keypad_uses_applied_settings_and_observations_do_not_edit_candidates() {
         assert_eq!(shown(&observation), "一");
         assert_eq!(
             observation.key_policy.unwrap().keypad_policy(),
-            KeypadPolicy::Compose
+            KeypadPolicy::Direct
         );
         f.ack(&peer, &observation, true).unwrap();
     }
     assert_eq!(f.count("key"), key_calls);
     let digit = f.send(&mut peer, typed("2"), false);
     assert_eq!(committed(&digit), Some("二")); // number-row shortcut
-    assert_eq!(f.engine.settle_input(), InputChange::Deferred);
     f.ack(&peer, &digit, true).unwrap();
-    assert_eq!(f.engine.settle_input(), InputChange::Applied);
     let direct = f.press(&mut peer, pad);
     assert!(!direct.consumed && direct.commit.is_none());
     assert_eq!(
