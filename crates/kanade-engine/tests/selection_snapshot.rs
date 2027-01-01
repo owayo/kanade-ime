@@ -1,7 +1,10 @@
 //! Selection snapshots and rollback with a scripted backend.
 use kanade_engine::{Engine, InputChange, config::Config, dates::Date};
 use kanade_ipc::*;
-use kanade_learn::{Correction, Evidence, Store, service::LearningService};
+use kanade_learn::{
+    Correction, Evidence, Store,
+    service::{AdminAction, LearningService, Managed},
+};
 use kanade_session::{ConversionEngine, Error, FocusCandidate, Result, SessionId, Snapshot};
 use std::{cell::Cell, rc::Rc};
 
@@ -673,9 +676,8 @@ fn navigation_reflects_cleared_vocabulary_without_a_reading_change() {
             .iter()
             .any(|c| c.source == CandidateSource::Learned as i32)
     );
-    learning
-        .manage(kanade_learn::service::AdminAction::Clear)
-        .unwrap();
+    let cleared = learning.manage_with_timeout(AdminAction::Clear, PATIENT);
+    assert_eq!(cleared.unwrap(), Managed::Saved);
     let moved = editor.press("", SpecialKey::Up, "").candidates.unwrap();
     assert!(
         moved

@@ -262,7 +262,8 @@ fn what_the_user_removes_goes_from_a_skipped_journal_too() {
     // Lifting an exclusion removes nothing. A request that is refused does
     // not either.
     let files = Files::new(&["校正"]);
-    manage(&files.start(), AdminAction::Block("べつ".into())).unwrap();
+    let blocked = manage(&files.start(), AdminAction::Block("べつ".into()));
+    assert_eq!(blocked.unwrap(), Managed::Saved);
     let learning = files.start();
     for (source, value) in (30..).zip(APPENDED) {
         assert!(learning.learned(source, vec![], vec![word(value)], 3));
@@ -272,7 +273,10 @@ fn what_the_user_removes_goes_from_a_skipped_journal_too() {
     let learning = files.start();
     assert!(manage(&learning, AdminAction::Delete(1_000)).is_err());
     assert!(!files.skipped.exists() && files.journal.exists());
-    manage(&learning, AdminAction::Unblock("べつ".into())).unwrap();
+    assert_eq!(
+        manage(&learning, AdminAction::Unblock("べつ".into())).unwrap(),
+        Managed::Saved
+    );
     assert!(files.skipped.exists() && learning.health().journal_skipped);
 }
 

@@ -3628,8 +3628,9 @@ mod tests {
             }
             assert_eq!(last.commit.as_ref().unwrap().value, CHOSEN);
             if cleared {
-                let clear = kanade_learn::service::AdminAction::Clear;
-                learning.manage_with_timeout(clear, PATIENT).unwrap();
+                use kanade_learn::service::{AdminAction, Managed};
+                let cleared = learning.manage_with_timeout(AdminAction::Clear, PATIENT);
+                assert_eq!(cleared.unwrap(), Managed::Saved);
             }
             let acknowledged = request::Body::Ack(Ack {
                 revision: last.revision,

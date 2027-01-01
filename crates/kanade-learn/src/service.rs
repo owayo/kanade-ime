@@ -431,9 +431,6 @@ impl LearningService {
     }
     /// Applies and saves one management request. An error means that nothing
     /// has changed.
-    pub fn manage(&self, action: AdminAction) -> io::Result<Managed> {
-        self.manage_with_timeout(action, REPLY_WAIT)
-    }
     pub fn manage_with_timeout(
         &self,
         action: AdminAction,
@@ -514,6 +511,7 @@ impl LearningService {
 const REPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// What became of a management request that was not refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "the change may still be waiting for its turn"]
 pub enum Managed {
     /// The change is saved and in force.
     Saved,

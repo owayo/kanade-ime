@@ -4,7 +4,7 @@ use kanade_ipc::{
     Word,
     diagnostics::{self, Component},
 };
-use kanade_learn::service::{AdminAction, LearningService};
+use kanade_learn::service::{AdminAction, LearningService, Managed};
 use std::{
     fs::File,
     time::{Duration, SystemTime},
@@ -46,9 +46,8 @@ fn a_journal_that_was_not_applied_is_recorded_once() {
     let learning = start();
     assert!(learning.health().journal_skipped);
     learn(&learning, 1, "厚生");
-    learning
-        .manage_with_timeout(AdminAction::Clear, PATIENT)
-        .unwrap();
+    let cleared = learning.manage_with_timeout(AdminAction::Clear, PATIENT);
+    assert_eq!(cleared.unwrap(), Managed::Saved);
     drop(learning);
 
     diagnostics::flush(Duration::from_secs(5));
