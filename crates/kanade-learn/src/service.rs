@@ -2,16 +2,33 @@ use super::*;
 use kanade_ipc::diagnostics::{Detail, Event, SaveStep, record, record_with};
 use std::sync::{
     Arc, OnceLock, RwLock,
-    atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
     mpsc::{self, SyncSender},
 };
+/// How many choices wait while a save does not end. Keys do not wait for it,
+/// so whatever is chosen after these is lost.
+const CHOICES: usize = 64;
+/// Room beside them for what the user takes back or has removed meanwhile.
+/// Losing that would keep what is not to be kept.
+const OTHERS: usize = 64;
 enum Job {
     /// With the moment that the request began.
     Manage(AdminAction, Moment, SyncSender<io::Result<()>>),
-    Learned(Moment, u64, Vec<Correction>, Vec<Word>, u64),
+    Learned(Choice),
     Undo(u64),
     Flush(SyncSender<io::Result<()>>),
 }
+/// What the user chose or corrected, once the document has it.
+struct Choice {
+    made: Moment,
+    source: u64,
+    corrections: Vec<Correction>,
+    selections: Vec<Word>,
+    time: u64,
+}
+/// A job on its way to the learning thread, with how many changes were lost
+/// before it.
+struct Sent(Job, u64);
 enum Save<'a> {
     /// The whole store. `forget`: the user had something removed, and no
     /// journal that was skipped may go on holding it.
@@ -70,8 +87,9 @@ pub struct Moment(u64);
 /// How the files of a store that could be read fare since.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Health {
-    /// The latest change could not be saved and was dropped. This ends with
-    /// the next one that is saved.
+    /// The latest change was dropped: it could not be saved, or too many were
+    /// waiting for a save that did not end. This ends with the next one that
+    /// is saved.
     pub save_failed: bool,
     /// A journal written for the very bytes of the snapshot was skipped,
     /// because the snapshot has another time than the journal names. It lies
@@ -87,12 +105,30 @@ pub struct Health {
 struct State {
     /// How many requests to remove something there have been.
     removals: AtomicU64,
+    /// How many choices wait for the learning thread.
+    waiting: AtomicUsize,
+    /// How many changes found no room to wait in.
+    losses: AtomicU64,
+    /// How many of these came before a change that is saved by now.
+    settled: AtomicU64,
     save_failed: AtomicBool,
     full: AtomicBool,
     /// The skipped journal still has the name of the one in use.
     skipped: AtomicBool,
     /// Where the first save moves it.
     kept: PathBuf,
+}
+impl State {
+    /// Notes that a change found no room to wait in. The thread that answers
+    /// keys comes here, so this is recorded when it begins and not each time.
+    fn lose(&self) {
+        if self.losses.fetch_add(1, Relaxed) == self.settled.load(Relaxed) {
+            record_with(Event::LearningSaveFailed, Detail::Save(SaveStep::Queue));
+        }
+    }
+    fn lost(&self) -> bool {
+        self.losses.load(Relaxed) > self.settled.load(Relaxed)
+    }
 }
 /// The files of a store, which only the learning thread writes.
 struct Files {
@@ -169,7 +205,7 @@ pub struct LearningService {
     worker: Arc<Worker>,
 }
 struct Worker {
-    tx: Option<SyncSender<Job>>,
+    tx: Option<SyncSender<Sent>>,
     snapshot: Arc<RwLock<Store>>,
     dictionary_available: Arc<OnceLock<bool>>,
     state: Arc<State>,
@@ -242,7 +278,7 @@ impl LearningService {
     pub fn health(&self) -> Health {
         let state = &self.worker.state;
         Health {
-            save_failed: state.save_failed.load(Relaxed),
+            save_failed: state.save_failed.load(Relaxed) || state.lost(),
             // Somebody may have removed the file meanwhile.
             journal_skipped: state.skipped.load(Relaxed) || state.kept.exists(),
             full: state.full.load(Relaxed),
@@ -260,7 +296,7 @@ impl LearningService {
         let dictionary_available = Arc::new(OnceLock::new());
         let available = dictionary_available.clone();
         let told = state.clone();
-        let (tx, rx) = mpsc::sync_channel::<Job>(64);
+        let (tx, rx) = mpsc::sync_channel::<Sent>(CHOICES + OTHERS);
         let thread = std::thread::Builder::new()
             .name("kanade-learning".into())
             .spawn(move || {
@@ -280,7 +316,7 @@ impl LearningService {
                 let mut trimming = false;
                 // The latest request that removed something.
                 let mut removed = Moment::default();
-                while let Ok(job) = rx.recv() {
+                while let Ok(Sent(job, losses)) = rx.recv() {
                     let mut persist = |store: &mut Store,
                                        delta: Option<Delta>,
                                        forget: bool,
@@ -305,6 +341,7 @@ impl LearningService {
                         } else {
                             publish(&shared, store);
                         }
+                        told.settled.fetch_max(losses, Relaxed);
                         Ok(())
                     };
                     match job {
@@ -331,10 +368,20 @@ impl LearningService {
                             }
                             let _ = reply.send(Ok(()));
                         }
-                        // What the user has had removed since does not
-                        // come back with a choice that was made before.
-                        Job::Learned(made, ..) if made < removed => {}
-                        Job::Learned(_, source, corrections, selections, time) => {
+                        Job::Learned(choice) => {
+                            told.waiting.fetch_sub(1, Relaxed);
+                            // What the user has had removed since does not
+                            // come back with a choice that was made before.
+                            if choice.made < removed {
+                                continue;
+                            }
+                            let Choice {
+                                source,
+                                corrections,
+                                selections,
+                                time,
+                                ..
+                            } = choice;
                             let corrections = corrections.into_iter().filter_map(|correction| {
                                 let vocabulary = classifier.as_mut()?(&correction)?;
                                 Some((correction, vocabulary))
@@ -441,12 +488,9 @@ impl LearningService {
         }
         let moment = self.moment();
         let (tx, rx) = mpsc::sync_channel(1);
-        self.worker
-            .tx
-            .as_ref()
-            .ok_or(io::ErrorKind::BrokenPipe)?
-            .try_send(Job::Manage(action, moment, tx))
-            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        if !self.send(Job::Manage(action, moment, tx)) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         match rx.recv_timeout(timeout) {
             Ok(result) => result.map(|()| Managed::Saved),
             // A thread that ended without an answer may have saved before.
@@ -473,6 +517,8 @@ impl LearningService {
     }
     /// The same as `learned` for a choice that was `made` earlier. It is not
     /// learned if the user has had something removed from the store since.
+    /// Returns whether the learning thread will get to it. One for which there
+    /// is no room is dropped, and `health` tells so.
     pub fn learned_since(
         &self,
         made: Moment,
@@ -481,28 +527,50 @@ impl LearningService {
         selections: Vec<Word>,
         time: u64,
     ) -> bool {
-        self.worker.tx.as_ref().is_some_and(|tx| {
-            tx.try_send(Job::Learned(made, source, corrections, selections, time))
-                .is_ok()
-        })
+        let state = &self.worker.state;
+        let room = |waiting| (waiting < CHOICES).then_some(waiting + 1);
+        if state.waiting.try_update(Relaxed, Relaxed, room).is_err() {
+            state.lose();
+            return false;
+        }
+        let taken = self.hand_over(Job::Learned(Choice {
+            made,
+            source,
+            corrections,
+            selections,
+            time,
+        }));
+        if !taken {
+            state.waiting.fetch_sub(1, Relaxed);
+        }
+        taken
     }
+    /// Takes back what was learned with that source, or is still to be.
     pub fn undo(&self, source: u64) -> bool {
-        self.worker
-            .tx
-            .as_ref()
-            .is_some_and(|tx| tx.try_send(Job::Undo(source)).is_ok())
+        self.hand_over(Job::Undo(source))
+    }
+    /// For a change whose loss nobody is told of by an answer.
+    fn hand_over(&self, job: Job) -> bool {
+        let taken = self.send(job);
+        if !taken {
+            self.worker.state.lose();
+        }
+        taken
+    }
+    /// Never waits. Returns whether there was room.
+    fn send(&self, job: Job) -> bool {
+        let sent = Sent(job, self.worker.state.losses.load(Relaxed));
+        let tx = self.worker.tx.as_ref();
+        tx.is_some_and(|tx| tx.try_send(sent).is_ok())
     }
     pub fn flush(&self) -> io::Result<()> {
         self.flush_with_timeout(REPLY_WAIT)
     }
     pub fn flush_with_timeout(&self, timeout: std::time::Duration) -> io::Result<()> {
         let (tx, rx) = mpsc::sync_channel(1);
-        self.worker
-            .tx
-            .as_ref()
-            .ok_or(io::ErrorKind::BrokenPipe)?
-            .try_send(Job::Flush(tx))
-            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        if !self.send(Job::Flush(tx)) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         rx.recv_timeout(timeout)
             .map_err(|_| io::ErrorKind::TimedOut)?
     }
@@ -718,6 +786,96 @@ mod tests {
             store.encode().map(|bytes| bytes.len())
         });
         (service, calls)
+    }
+
+    #[test]
+    fn a_choice_that_finds_no_room_behind_a_stalled_save_is_reported_as_lost() {
+        let (release, held) = mpsc::channel::<()>();
+        let learning = worker(Store::default(), move |store, _| {
+            // Ends once `release` is dropped.
+            let _ = held.recv();
+            store.encode().map(|bytes| bytes.len())
+        });
+        // Dropped before the service, which waits for its thread.
+        let release = release;
+        let choose = |source: u64| {
+            let word = Word {
+                value: format!("語{source}"),
+                ..term()
+            };
+            learning.learned(source, vec![], vec![word], source)
+        };
+        // One may be with the thread already.
+        let taken = (1..1000).take_while(|&source| choose(source)).count();
+        assert!((CHOICES..=CHOICES + 1).contains(&taken), "{taken}");
+        assert!(learning.health().save_failed);
+        // What the user takes back or has removed meanwhile is not lost.
+        assert!(learning.undo(1));
+        let delete = AdminAction::Delete(2);
+        let deleted = learning.manage_with_timeout(delete, std::time::Duration::ZERO);
+        assert_eq!(deleted.unwrap(), Managed::Unconfirmed);
+        drop(release);
+        learning.flush_patiently().unwrap();
+        let values = || {
+            let read = |store: &Store| {
+                let values = store.records().map(|r| r.correction.accepted.clone());
+                values.collect::<Vec<_>>()
+            };
+            learning.read(read).unwrap()
+        };
+        let kept: Vec<_> = (3..=taken).map(|source| format!("語{source}")).collect();
+        assert_eq!(values(), kept);
+        // What was handed over before the loss does not end it, and neither
+        // does a change after it that leaves nothing to save. The next one
+        // that is saved does.
+        let lost = || learning.health().save_failed;
+        // The removal came after the loss.
+        assert!(!lost());
+        learning.worker.state.lose();
+        assert!(lost());
+        assert!(learning.undo(u64::MAX));
+        learning.flush_patiently().unwrap();
+        assert!(lost());
+        assert!(choose(1000));
+        learning.flush_patiently().unwrap();
+        assert_eq!(values().len(), kept.len() + 1);
+        assert!(!lost());
+    }
+
+    #[test]
+    fn a_loss_is_settled_only_by_a_change_that_came_after_it() {
+        let (release, held) = mpsc::channel::<()>();
+        let learning = worker(Store::default(), move |store, _| {
+            let _ = held.recv();
+            store.encode().map(|bytes| bytes.len())
+        });
+        // Dropped before the service, which waits for its thread.
+        let release = release;
+        let choose = |source| learning.learned(source, vec![], vec![term()], source);
+        let saved = |count: u32| {
+            let deadline = std::time::Instant::now() + PATIENT;
+            let chosen = |store: &Store| store.records().map(|r| r.selection_count).sum::<u32>();
+            while learning.read(chosen) != Some(count) {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        assert!(choose(1));
+        learning.worker.state.lose();
+        assert!(choose(2));
+        learning.worker.state.lose();
+        assert!(choose(3));
+        for (count, lost) in [(1, true), (2, true), (3, false)] {
+            release.send(()).unwrap();
+            saved(count);
+            // The thread notes this right after it has published the change.
+            let deadline = std::time::Instant::now() + PATIENT;
+            while !lost && learning.health().save_failed {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(learning.health().save_failed, lost, "{count}");
+        }
     }
 
     #[test]

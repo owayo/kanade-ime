@@ -447,6 +447,10 @@ pub enum SaveStep {
     /// Keeping a journal that was not applied under another name, or
     /// removing that copy, before the store is written.
     SetAside,
+    /// Waiting for the saves before it, which did not end. So many changes
+    /// waited already that this one was dropped. Recorded when that begins,
+    /// not for every change.
+    Queue,
 }
 impl SaveStep {
     pub fn code(self) -> &'static str {
@@ -454,6 +458,7 @@ impl SaveStep {
             Self::Append => "append",
             Self::Snapshot => "snapshot",
             Self::SetAside => "set-aside",
+            Self::Queue => "queue",
         }
     }
 }
@@ -1906,6 +1911,7 @@ mod tests {
             (SaveStep::Append, "append"),
             (SaveStep::Snapshot, "snapshot"),
             (SaveStep::SetAside, "set-aside"),
+            (SaveStep::Queue, "queue"),
         ] {
             let line = Line {
                 at: 7,
