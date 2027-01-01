@@ -2646,6 +2646,105 @@ mod tests {
         }
     }
     #[test]
+    fn a_cleanup_that_waits_for_a_folder_keeps_no_other_approval_from_being_revoked() {
+        use kanade_indexer::{Registry, fault};
+        use manage::Action::EditProject;
+        use serde_json::json;
+        let managed = Managed::with_projects();
+        let folder = managed.approve_project();
+        let data = folder.parent().unwrap();
+        let mut registry = Registry::load(data).unwrap();
+        for id in ["far", "third"] {
+            let root = managed.data.path().join(id);
+            std::fs::create_dir(&root).unwrap();
+            let mut project = registry.projects[0].clone();
+            project.id = id.into();
+            project.root = root.canonicalize().unwrap();
+            registry.projects.push(project);
+        }
+        registry.save(data).unwrap();
+        for id in ["sample", "third"] {
+            write_generation(&data.join(id), 1, id);
+        }
+        let approved = || {
+            let projects = Registry::load(data).unwrap().projects;
+            projects.into_iter().map(|p| p.id).collect::<Vec<_>>()
+        };
+        let revoke = |id: &str| {
+            let revision = Registry::load(data).unwrap().revision;
+            json!({
+                "revision": revision, "id": id, "approval": 91, "operation": {"kind": "revoke"}
+            })
+        };
+        let ask = managed.asker();
+        // Each cleanup looks at the folders of all other approvals.
+        let held = fault::hold(&registry.projects[1].root);
+        std::thread::scope(|scope| {
+            // Let go of when this fails as well: the edits are waited for.
+            let held = held;
+            let mut waiting = vec![];
+            for (id, left) in [("sample", 2), ("third", 1)] {
+                let edit = revoke(id);
+                waiting.push(scope.spawn(move || ask(EditProject, edit)));
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while approved().len() != left {
+                    let done = waiting.last().unwrap().is_finished();
+                    assert!(!done, "{id}: {}", waiting.pop().unwrap().join().unwrap());
+                    assert!(Instant::now() < deadline, "{id} is still approved");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            assert_eq!(approved(), ["far"]);
+            assert!(waiting.iter().all(|edit| !edit.is_finished()));
+            drop(held);
+            for edit in waiting {
+                let reply = edit.join().unwrap();
+                assert_eq!(reply["result"], "applied");
+                assert_eq!(reply["cleanup_complete"], true);
+            }
+        });
+        for id in ["sample", "third"] {
+            assert!(!data.join(id).exists());
+        }
+    }
+    #[test]
+    fn a_revocation_is_answered_although_a_folder_does_not_answer() {
+        use kanade_indexer::{Registry, fault};
+        use serde_json::json;
+        let patience = Duration::from_millis(50);
+        let managed = Managed::waiting(&[InputChange::Applied], patience);
+        managed.change(json!({"project_dictionary": true})).unwrap();
+        let folder = managed.approve_project();
+        let data = folder.parent().unwrap();
+        let root = managed.data.path().join("far");
+        std::fs::create_dir(&root).unwrap();
+        let mut registry = Registry::load(data).unwrap();
+        let mut far = registry.projects[0].clone();
+        far.id = "far".into();
+        far.root = root.canonicalize().unwrap();
+        registry.projects.push(far);
+        registry.save(data).unwrap();
+        write_generation(&folder, 1, "First");
+        let held = fault::hold(&registry.projects[1].root);
+        let edit = json!({
+            "revision": registry.revision, "id": "sample", "approval": 91,
+            "operation": {"kind": "revoke"}
+        });
+        let reply = managed.ask(manage::Action::EditProject, edit).unwrap();
+        assert_eq!(reply["result"], "applied");
+        assert_eq!(reply["listing"]["projects"].as_array().unwrap().len(), 1);
+        assert_eq!(reply["cleanup_complete"], false);
+        held.reached();
+        assert!(folder.exists());
+        // Nobody has to ask again once the folder answers.
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while folder.exists() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    #[test]
     fn project_monitoring_edit_keeps_candidates_until_a_successful_reload() {
         use kanade_indexer::{Registry, directory_binding, write_json};
         use manage::Action::{EditProject, ReloadProjects};

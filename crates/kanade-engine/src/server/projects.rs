@@ -584,10 +584,10 @@ mod tests {
             assert!(self.rx.try_recv().is_err());
         }
         /// Asks for a load that a held folder keeps from ending.
-        fn begin(&self) {
+        fn begin(&self, held: &fault::Held) {
             self.request();
-            let waited = self.projects.settled(Duration::from_millis(50));
-            assert_eq!(waited, None);
+            held.reached();
+            assert_eq!(self.projects.settled(Duration::ZERO), None);
             assert!(self.rx.try_recv().is_err());
         }
     }
@@ -601,7 +601,7 @@ mod tests {
     fn requests_made_during_a_load_share_the_next_one() {
         let fixture = Fixture::new(&["far", "near"], Pace::NEVER);
         let held = fault::hold(&fixture.root("far"));
-        fixture.begin();
+        fixture.begin(&held);
         for _ in 0..5 {
             fixture.request();
         }
@@ -618,7 +618,7 @@ mod tests {
         let fixture = Fixture::new(&["first", "second"], Pace::NEVER);
         let first = fault::hold(&fixture.root("first"));
         let second = fault::hold(&fixture.root("second"));
-        fixture.begin();
+        fixture.begin(&first);
         let empty = fixture.switch(false).expect("an empty catalogue");
         assert!(empty.lookup(APP, "サンプル").is_empty());
         // Nobody waits for it any more, though a folder still does not answer.
@@ -641,7 +641,7 @@ mod tests {
     fn a_load_from_before_a_switch_is_dropped_even_if_it_is_on_again() {
         let fixture = Fixture::new(&["sample"], Pace::NEVER);
         let held = fault::hold(&fixture.root("sample"));
-        fixture.begin();
+        fixture.begin(&held);
         fixture.switch(false);
         fixture.switch(true);
         assert_eq!(fixture.projects.settled(Duration::ZERO), None);
@@ -693,7 +693,7 @@ mod tests {
     fn approvals_that_change_during_a_load_are_read_again() {
         let fixture = Fixture::new(&["kept", "revoked"], Pace::NEVER);
         let held = fault::hold(&fixture.root("revoked"));
-        fixture.begin();
+        fixture.begin(&held);
         fixture.edit(|all| drop(all.pop()));
         drop(held);
         // Neither the terms of the revoked project nor an empty catalogue
@@ -726,7 +726,7 @@ mod tests {
         assert!(catalog.lookup(other, "サンプル").is_empty());
         // So does what an edit only adds. Nothing is handed over for that.
         fixture.edit(|all| all[1].enabled = true);
-        fixture.begin();
+        fixture.begin(&held);
         drop(held);
         // The load from before the edits brings nothing back.
         let catalog = fixture.catalog();

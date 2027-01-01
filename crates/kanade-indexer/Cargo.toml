@@ -24,6 +24,7 @@ libc.workspace = true
 windows-sys = { version = "0.101.0", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+kanade-indexer = { path = ".", features = ["fault-injection"] }
 tempfile.workspace = true
 
 [lints]

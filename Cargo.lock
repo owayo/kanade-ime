@@ -2994,6 +2994,7 @@ version = "26.12.109"
 dependencies = [
  "anyhow",
  "hasami",
+ "kanade-indexer",
  "libc",
  "notify",
  "serde",

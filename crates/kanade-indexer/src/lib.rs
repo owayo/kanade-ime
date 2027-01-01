@@ -37,10 +37,25 @@ pub mod fault {
         std::fs::write(&gate, "").expect("a file beside the folder");
         Held(gate)
     }
+    impl Held {
+        /// Waits until somebody looks at the folder.
+        pub fn reached(&self) {
+            let reached = reached(&self.0);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while !reached.exists() {
+                assert!(std::time::Instant::now() < deadline, "nobody looks there");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
     impl Drop for Held {
         fn drop(&mut self) {
+            let _ = std::fs::remove_file(reached(&self.0));
             let _ = std::fs::remove_file(&self.0);
         }
+    }
+    fn reached(gate: &Path) -> PathBuf {
+        gate.with_added_extension("reached")
     }
     fn gate(root: &Path) -> PathBuf {
         let mut name = root.as_os_str().to_owned();
@@ -49,6 +64,9 @@ pub mod fault {
     }
     pub(crate) fn wait(root: &Path) {
         let gate = gate(root);
+        if gate.exists() {
+            let _ = std::fs::write(reached(&gate), "");
+        }
         while gate.exists() {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -349,7 +367,8 @@ impl Drop for StorageLock {
         let _ = self.0.unlock();
     }
 }
-fn storage_lock(data: &Path, name: &str) -> Result<StorageLock> {
+/// Makes the folder of the locks, and with it the one of the project data.
+fn lock_folder(data: &Path) -> Result<PathBuf> {
     let directory = data.join(".locks");
     std::fs::create_dir_all(&directory)?;
     #[cfg(unix)]
@@ -357,6 +376,10 @@ fn storage_lock(data: &Path, name: &str) -> Result<StorageLock> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
     }
+    Ok(directory)
+}
+fn storage_lock(data: &Path, name: &str) -> Result<StorageLock> {
+    let directory = lock_folder(data)?;
     let mut options = std::fs::File::options();
     options.create(true).truncate(false).read(true).write(true);
     #[cfg(unix)]

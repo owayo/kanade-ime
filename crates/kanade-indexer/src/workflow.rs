@@ -267,7 +267,9 @@ impl Service {
         notify: impl Fn() -> bool + Send + 'static,
         report: impl Fn(Failed) + Send + 'static,
     ) -> Result<Self> {
-        drop(crate::storage_lock(&data, "registry")?);
+        // Every change of the approvals takes its lock for itself. Whoever
+        // holds one now does not keep the service from starting.
+        crate::lock_folder(&data)?;
         let state = Arc::new(Mutex::new(State {
             next: identity().max(1),
             plans: BTreeMap::new(),
@@ -682,6 +684,14 @@ mod tests {
         let encoded = serde_json::to_string(&status).unwrap();
         assert!(!encoded.contains("com.example.Editor"));
         assert!(!encoded.contains(request.root.to_str().unwrap()));
+    }
+    #[test]
+    fn a_service_starts_while_somebody_changes_the_approvals() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let _held = crate::storage_lock(&data, "registry").unwrap();
+        // It would fail if it needed the lock.
+        Service::start(data, temp.path().join("missing-analyzer"), || true).unwrap();
     }
     #[test]
     fn preview_count_and_source_storage_overlap_are_bounded() {

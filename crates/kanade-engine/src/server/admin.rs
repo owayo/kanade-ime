@@ -7,8 +7,38 @@ use kanade_llm::manager::{Activation, ImportRequest, Started};
 use serde::Deserialize;
 use std::{
     path::PathBuf,
-    sync::{Mutex, OnceLock},
+    sync::{Mutex, OnceLock, PoisonError},
 };
+/// What is started by the first request that needs it. Only a start that
+/// succeeded is kept. What was in the way of one that failed need not be there
+/// any more, so the next request tries again.
+struct OnceStarted<T> {
+    kept: OnceLock<T>,
+    /// Held during a start: others wait for that one instead of a second.
+    starting: Mutex<()>,
+}
+impl<T> OnceStarted<T> {
+    fn new() -> Self {
+        Self {
+            kept: OnceLock::new(),
+            starting: Mutex::default(),
+        }
+    }
+    fn get(&self) -> Option<&T> {
+        self.kept.get()
+    }
+    fn get_or_start(&self, start: impl FnOnce() -> io::Result<T>) -> io::Result<&T> {
+        if let Some(kept) = self.kept.get() {
+            return Ok(kept);
+        }
+        let _starting = self.starting.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(kept) = self.kept.get() {
+            return Ok(kept);
+        }
+        let started = start()?;
+        Ok(self.kept.get_or_init(|| started))
+    }
+}
 pub(super) struct Administration {
     data: PathBuf,
     settings: Mutex<Settings>,
@@ -19,9 +49,12 @@ pub(super) struct Administration {
     /// Without meaning once `learning` is filled.
     learning_unread: Mutex<Unread>,
     project_catalog: Projects,
-    project_jobs: OnceLock<io::Result<Arc<kanade_indexer::workflow::Service>>>,
-    project_monitor: OnceLock<io::Result<kanade_indexer::monitor::Manager>>,
-    dictionary: OnceLock<io::Result<dictionary::Service>>,
+    project_jobs: OnceStarted<Arc<kanade_indexer::workflow::Service>>,
+    project_monitor: OnceStarted<kanade_indexer::monitor::Manager>,
+    /// Held by each thread that removes the dictionary of an approval which
+    /// was taken back.
+    cleanups: Arc<()>,
+    dictionary: OnceStarted<dictionary::Service>,
     dictionary_pages: kanade_session::dictionary::PageCache,
     /// Whether the registered words in use are those of the file.
     words: dictionary::Loaded,
@@ -34,6 +67,8 @@ pub(super) struct Administration {
     patience: Duration,
     /// How long it waits for the project dictionaries it asked to be loaded.
     project_patience: Duration,
+    /// Finds the program that looks for identifiers.
+    analyzer: fn() -> anyhow::Result<PathBuf>,
     pub(super) frontend_panics: reports::FrontendPanics,
 }
 impl Drop for Administration {
@@ -145,15 +180,17 @@ impl Administration {
             learning: learning.map(OnceLock::from).unwrap_or_default(),
             learning_unread: Mutex::new(unread(StoredFile::Learning)),
             project_catalog,
-            project_jobs: OnceLock::new(),
-            project_monitor: OnceLock::new(),
-            dictionary: OnceLock::new(),
+            project_jobs: OnceStarted::new(),
+            project_monitor: OnceStarted::new(),
+            cleanups: Arc::default(),
+            dictionary: OnceStarted::new(),
             dictionary_pages: Default::default(),
             words: dictionary::Loaded::new(true),
             words_unread: Mutex::default(),
             llm,
             patience: Duration::from_secs(5),
             project_patience: REQUEST_WAIT,
+            analyzer: kanade_indexer::workflow::analyzer_path,
             frontend_panics: Default::default(),
         }
     }
@@ -238,7 +275,7 @@ impl Administration {
         let value = match action {
             Action::ProjectMonitorStatus => {
                 let _ = self.projects(tx);
-                serde_json::to_value(self.project_monitor.get().and_then(|result|result.as_ref().ok()).map(|manager|manager.status()).unwrap_or_default())?
+                serde_json::to_value(self.project_monitor.get().map(|manager|manager.status()).unwrap_or_default())?
             }
             Action::ListProjectReadings => {
                 let query = serde_json::from_str(&request.json).map_err(|_| io::ErrorKind::InvalidInput)?;
@@ -254,8 +291,8 @@ impl Administration {
             }
             Action::ProjectJobStatus | Action::CancelProjectJob => {
                 match self.project_jobs.get() {
-                    Some(Ok(service)) if action == Action::CancelProjectJob => serde_json::to_value(service.cancel(request.job_id).map_err(|_| io::ErrorKind::InvalidData)?)?,
-                    Some(Ok(service)) => serde_json::to_value(service.status(request.job_id).map_err(|_| io::ErrorKind::InvalidData)?)?,
+                    Some(service) if action == Action::CancelProjectJob => serde_json::to_value(service.cancel(request.job_id).map_err(|_| io::ErrorKind::InvalidData)?)?,
+                    Some(service) => serde_json::to_value(service.status(request.job_id).map_err(|_| io::ErrorKind::InvalidData)?)?,
                     _ if action == Action::ProjectJobStatus && request.job_id == 0 => serde_json::json!([]),
                     _ => return Err(io::ErrorKind::NotFound.into()),
                 }
@@ -279,21 +316,29 @@ impl Administration {
                 }
             }
             Action::EditProject => {
-                use kanade_indexer::management::{EditError, EditState, Listing, Reply};
-                let edit = serde_json::from_str(&request.json).map_err(|_| io::ErrorKind::InvalidInput)?;
+                use kanade_indexer::management::{Edit, EditError, EditState, Listing, Operation, Reply};
+                let edit: Edit = serde_json::from_str(&request.json).map_err(|_| io::ErrorKind::InvalidInput)?;
                 let data = self.project_catalog.folder();
-                // What is taken back ends here, before anything looks at a folder.
-                let saved = || self.project_catalog.request(tx);
-                let reply = match kanade_indexer::management::apply_with(data, edit, saved) {
-                    Ok(outcome) => Reply {
-                        result: EditState::Applied,
-                        listing: Some(outcome.listing),
-                        cleanup_complete: outcome.cleanup_complete,
-                        reloaded: self
-                            .project_catalog
-                            .settled(self.project_patience)
-                            .is_some_and(Outcome::reloaded),
-                    },
+                if matches!(edit.operation, Operation::SetMonitoring { enabled: true }) {
+                    // It may not have started yet, and is to see the change.
+                    let _ = self.projects(tx);
+                }
+                let reply = match kanade_indexer::management::change(data, edit) {
+                    Ok(applied) => {
+                        // What is taken back ends here, before anything looks
+                        // at a folder.
+                        self.project_catalog.request(tx);
+                        // One folder can hold up both, and whoever asked does
+                        // not wait twice.
+                        let until = Instant::now() + self.project_patience;
+                        let left = || until.saturating_duration_since(Instant::now());
+                        Reply {
+                            result: EditState::Applied,
+                            listing: Some(Listing::of(data, &applied.registry)),
+                            cleanup_complete: applied.cleanup.is_none_or(|cleanup| self.clean_up(cleanup, left())),
+                            reloaded: self.project_catalog.settled(left()).is_some_and(Outcome::reloaded),
+                        }
+                    }
                     Err(error) => Reply {
                         result: match error { EditError::Stale => EditState::Stale, EditError::NotFound => EditState::NotFound, EditError::Busy => EditState::Busy, EditError::Invalid => EditState::Invalid, EditError::Unavailable => EditState::Unavailable },
                         listing: kanade_indexer::Registry::load(data).ok().map(|r| Listing::of(data, &r)),
@@ -447,7 +492,7 @@ impl Administration {
             }
             Action::DictionaryJobStatus | Action::CancelDictionaryJob => {
                 match self.dictionary.get() {
-                    Some(Ok(service)) => {
+                    Some(service) => {
                         if action == Action::CancelDictionaryJob {
                             serde_json::to_value(service.cancel(request.job_id)?)?
                         } else {
@@ -596,22 +641,38 @@ impl Administration {
         &self,
         tx: &SyncSender<Work>,
     ) -> io::Result<&Arc<kanade_indexer::workflow::Service>> {
-        self.project_jobs
-            .get_or_init(|| {
-                let analyzer = kanade_indexer::workflow::analyzer_path()
-                    .map_err(|_| io::ErrorKind::NotFound)?;
-                let service = Arc::new(self.project_catalog.jobs(analyzer, tx)?);
-                let _ = self.project_monitor.get_or_init(|| {
-                    kanade_indexer::monitor::Manager::start(
-                        self.project_catalog.folder().to_owned(),
-                        service.clone(),
-                    )
-                    .map_err(|_| io::ErrorKind::Other.into())
-                });
-                Ok(service)
-            })
-            .as_ref()
-            .map_err(|_| io::ErrorKind::Other.into())
+        let service = self.project_jobs.get_or_start(|| {
+            let analyzer = (self.analyzer)().map_err(|_| io::ErrorKind::NotFound)?;
+            Ok(Arc::new(self.project_catalog.jobs(analyzer, tx)?))
+        })?;
+        // Everything but the scans that nobody asks for goes without it.
+        let _ = self.project_monitor.get_or_start(|| {
+            let folder = self.project_catalog.folder().to_owned();
+            kanade_indexer::monitor::Manager::start(folder, service.clone())
+                .map_err(|_| io::ErrorKind::Other.into())
+        });
+        Ok(service)
+    }
+    /// Removes the dictionary of an approval that was taken back, and returns
+    /// whether it is gone by then. A folder that does not answer keeps the
+    /// dictionary there for as long, but neither the request nor its
+    /// connection: a thread of its own waits, and finishes this once the
+    /// folder answers.
+    fn clean_up(&self, cleanup: kanade_indexer::management::Cleanup, patience: Duration) -> bool {
+        // As many as there can be approvals. A removal by hand does the rest.
+        const LIMIT: usize = 32;
+        let held = self.cleanups.clone();
+        if Arc::strong_count(&held) > 1 + LIMIT {
+            return false;
+        }
+        let (done, waited) = mpsc::sync_channel(1);
+        let thread = std::thread::Builder::new()
+            .name("kanade-project-cleanup".into())
+            .spawn(move || {
+                let _ = done.send(cleanup.run().is_ok());
+                drop(held);
+            });
+        thread.is_ok() && waited.recv_timeout(patience).unwrap_or(false)
     }
     /// The file that keeps the learning store from being used, if one does.
     fn learning_unread(&self) -> Option<Unread> {
@@ -816,6 +877,12 @@ impl Administration {
         self.project_patience = patience;
         self
     }
+    /// Names an analyzer, which a test has none beside its own program.
+    #[cfg(test)]
+    fn with_analyzer(mut self, analyzer: fn() -> anyhow::Result<PathBuf>) -> Self {
+        self.analyzer = analyzer;
+        self
+    }
     #[cfg(test)]
     pub(super) fn project_catalog(&self) -> &Projects {
         &self.project_catalog
@@ -848,12 +915,9 @@ impl Administration {
         self.learning.get().ok_or(io::ErrorKind::Unsupported.into())
     }
     fn dictionary(&self, tx: &SyncSender<Work>) -> io::Result<&dictionary::Service> {
-        self.dictionary
-            .get_or_init(|| {
-                dictionary::Service::start(self.data.join("mozc"), tx.clone(), self.words.clone())
-            })
-            .as_ref()
-            .map_err(|_| io::ErrorKind::Other.into())
+        self.dictionary.get_or_start(|| {
+            dictionary::Service::start(self.data.join("mozc"), tx.clone(), self.words.clone())
+        })
     }
 }
 
@@ -1150,6 +1214,64 @@ mod learning_tests {
         let (page, reply) = value(ask(&admin, Action::ListLearning, ""));
         assert_eq!(page, json!({"records":[],"total":0,"offset":0}));
         assert_eq!(reply.learning(), StoreState::Unreadable);
+    }
+
+    #[test]
+    fn a_project_service_that_could_not_start_is_started_by_a_later_request() {
+        let data = tempfile::tempdir().unwrap();
+        let Some(admin) = Arc::into_inner(administration(data.path(), None, PATIENT)) else {
+            panic!("somebody else holds the administration");
+        };
+        // No dictionary is built here.
+        let admin = Arc::new(admin.with_analyzer(|| Ok("no-analyzer".into())));
+        let projects = data.path().join("kanade/projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let root = data.path().join("source");
+        std::fs::create_dir(&root).unwrap();
+        let request = json!({
+            "revision": 0, "id": "sample", "root": root, "apps": ["com.example.Editor"]
+        })
+        .to_string();
+        // Nothing can be made below a file.
+        let locks = projects.join(".locks");
+        std::fs::write(&locks, "").unwrap();
+        for _ in 0..2 {
+            assert!(ask(&admin, Action::PrepareProject, &request).is_err());
+            assert!(admin.project_monitor.get().is_none());
+        }
+        std::fs::remove_file(&locks).unwrap();
+        let (preview, _) = value(ask(&admin, Action::PrepareProject, &request));
+        assert_eq!(preview["id"], "sample");
+        // It is the one service from here on, and is watched with.
+        let started = admin.project_jobs.get().map(Arc::as_ptr);
+        let (jobs, _) = value(ask(&admin, Action::ProjectJobStatus, ""));
+        assert_eq!(jobs, json!([]));
+        let (monitor, _) = value(ask(&admin, Action::ProjectMonitorStatus, ""));
+        assert_eq!(monitor["supported"], !cfg!(windows));
+        assert_eq!(admin.project_jobs.get().map(Arc::as_ptr), started);
+    }
+
+    #[test]
+    fn a_start_that_failed_is_tried_again_and_one_that_succeeded_is_kept() {
+        let started = OnceStarted::new();
+        let refused = || Err(io::ErrorKind::StorageFull.into());
+        assert!(started.get_or_start(refused).is_err());
+        assert!(started.get().is_none());
+        // All of these need it at the same time, and one of them starts it.
+        let starts = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let kept = started.get_or_start(|| {
+                        std::thread::sleep(Duration::from_millis(20));
+                        Ok(starts.fetch_add(1, Ordering::Relaxed))
+                    });
+                    assert_eq!(*kept.unwrap(), 0);
+                });
+            }
+        });
+        assert_eq!(starts.into_inner(), 1);
+        assert_eq!(*started.get_or_start(refused).unwrap(), 0);
     }
 
     #[test]

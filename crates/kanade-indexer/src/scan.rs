@@ -402,13 +402,15 @@ fn publish_controlled(
     let unchanged =
         matching_generation(&folder, previous, project.approval, indexed.readings_digest)
             .is_some_and(|stored| stored.files == indexed.snapshot.files);
+    // A look at the folder takes as long as its volume does. Everybody who
+    // changes an approval would wait for it with the shared lock, which does
+    // not keep the folder in its place either.
+    const CHANGED: &str = "project approval changed during analysis; generation not published";
+    ensure!(identity.matches(&project.root), CHANGED);
     let _registry_lock = storage_lock(data, "registry")?;
     let approved = Registry::load(data)?;
     approved.ensure_exclusive_storage(data, &project.id)?;
-    ensure!(
-        approved.projects.iter().any(|p| p == project) && identity.matches(&project.root),
-        "project approval changed during analysis; generation not published"
-    );
+    ensure!(approved.projects.iter().any(|p| p == project), CHANGED);
     if let Some(control) = control {
         control.publish()?;
     }
@@ -616,6 +618,27 @@ mod tests {
         ));
         let added = scan(2, &["One", "Two"], &Control::new()).unwrap();
         assert_eq!(added.generation, 3);
+    }
+
+    #[test]
+    fn a_folder_that_does_not_answer_when_a_scan_is_published_holds_up_nobody_else() {
+        let temp = tempfile::tempdir().unwrap();
+        let (data, registry) = approved_sample(temp.path());
+        let project = &registry.projects[0];
+        let identity = RootIdentity::capture(&project.root).unwrap();
+        let held = crate::fault::hold(&project.root);
+        std::thread::scope(|scope| {
+            // Let go of when this fails as well: the scan is waited for.
+            let held = held;
+            let scan = scope.spawn(|| publish(&data, project, &identity, 0, Default::default()));
+            held.reached();
+            // Whoever waits for a lock in vain gets an error.
+            drop(storage_lock(&data, "registry").unwrap());
+            assert!(!scan.is_finished());
+            drop(held);
+            assert_eq!(scan.join().unwrap().unwrap(), 0);
+        });
+        assert!(data.join("sample/generation-1.json").is_file());
     }
 
     #[test]

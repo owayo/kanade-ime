@@ -1,11 +1,13 @@
 //! Revision-bound management of existing approvals. New directories must be
 //! approved separately; application scopes change only through an explicit edit.
-use crate::{Registry, storage_lock, valid_id};
+use crate::{Registry, StorageLock, storage_lock, valid_id};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     io::ErrorKind,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -178,22 +180,34 @@ fn storage_error(error: anyhow::Error) -> EditError {
         EditError::Unavailable
     }
 }
+/// Changes an approval, and removes the dictionary of one that is taken back.
 pub fn apply(data: &Path, edit: Edit) -> std::result::Result<Outcome, EditError> {
-    apply_with(data, edit, || ())
-}
-/// Like `apply`, and calls `saved` as soon as the change holds. What a
-/// revocation does after that looks at every approved folder, and one of them
-/// may not answer.
-pub fn apply_with(
-    data: &Path,
-    edit: Edit,
-    saved: impl FnOnce(),
-) -> std::result::Result<Outcome, EditError> {
-    let (listing, cleanup) = apply_edit(data, edit, saved)?;
+    let Applied { registry, cleanup } = change(data, edit)?;
     Ok(Outcome {
-        listing,
-        cleanup_complete: cleanup.is_ok(),
+        listing: Listing::of(data, &registry),
+        cleanup_complete: cleanup.is_none_or(|cleanup| cleanup.run().is_ok()),
     })
+}
+/// A change that holds from now on.
+pub struct Applied {
+    /// The approvals right after it. What is taken back is to end before
+    /// anything else is looked at, also for a list of these.
+    pub registry: Registry,
+    /// What a revocation leaves to be done.
+    pub cleanup: Option<Cleanup>,
+}
+/// The dictionary of an approval that was taken back. To remove it takes a look
+/// at every folder that is still approved, and one of them may not answer.
+#[must_use = "the dictionary stays until this runs"]
+pub struct Cleanup {
+    data: PathBuf,
+    id: String,
+}
+impl Cleanup {
+    /// Removes it, unless it may hold files of the user.
+    pub fn run(self) -> Result<()> {
+        cleanup(&self.data, &self.id)
+    }
 }
 
 /// A failed cleanup never rolls back revocation. The CLI can retry it without
@@ -208,10 +222,9 @@ pub fn remove_project(data: &Path, id: &str) -> Result<()> {
             approval: project.approval,
             operation: Operation::Revoke,
         };
-        apply_edit(data, edit, || ())?.1
+        change(data, edit)?.cleanup.map_or(Ok(()), Cleanup::run)
     } else {
-        let _lock = storage_lock(data, "registry")?;
-        cleanup(data, id, &Registry::load(data)?, None)
+        cleanup(data, id)
     };
     result.with_context(|| {
         format!(
@@ -221,11 +234,8 @@ pub fn remove_project(data: &Path, id: &str) -> Result<()> {
     })
 }
 
-fn apply_edit(
-    data: &Path,
-    edit: Edit,
-    saved: impl FnOnce(),
-) -> Result<(Listing, Result<()>), EditError> {
+/// Changes an approval and leaves the rest to the caller.
+pub fn change(data: &Path, edit: Edit) -> std::result::Result<Applied, EditError> {
     if !valid_id(&edit.id) {
         return Err(EditError::Invalid);
     }
@@ -277,15 +287,25 @@ fn apply_edit(
             revoked = Some(registry.projects.remove(position));
         }
     }
-    // Recheck the revision under the writer lock. Keep it through cleanup so
-    // another remove cannot begin a retry before the source checks finish.
+    // Recheck the revision under the writer lock.
     let lock = storage_lock(data, "registry").map_err(storage_error)?;
+    if let Some(project) = &revoked {
+        // An approval whose source cannot be noted stays. Without it nobody
+        // would know of files of the user in a dictionary directory.
+        let holder = holder(data, &project.root).map_err(storage_error)?;
+        for id in [Some(&edit.id), holder.as_ref()].into_iter().flatten() {
+            note_source(data, id, &project.root, &lock).map_err(storage_error)?;
+        }
+    }
     registry.save_locked(data, &lock).map_err(storage_error)?;
-    saved();
-    let result = revoked.map_or(Ok(()), |project| {
-        cleanup(data, &edit.id, &registry, Some(&project.root))
-    });
-    Ok((Listing::of(data, &registry), result))
+    drop(lock);
+    Ok(Applied {
+        registry,
+        cleanup: revoked.map(|_| Cleanup {
+            data: data.to_owned(),
+            id: edit.id,
+        }),
+    })
 }
 
 /// Why the dictionary directory of a revoked approval was kept. Without the
@@ -339,71 +359,183 @@ impl Marker {
 enum Source {
     Elsewhere,
     Overlapping,
-    Unverified(std::io::Error),
+    Unverified(Arc<std::io::Error>),
+}
+/// What a look at each source found: where it is, or why that is not known.
+type Located = BTreeMap<PathBuf, Result<PathBuf, Arc<std::io::Error>>>;
+
+/// The dictionary directory of a project ID as it is now. Only the holder of
+/// the registry lock can rely on that, and only the holder changes the marker.
+struct Folder {
+    path: PathBuf,
+    resolved: PathBuf,
+    binding: String,
+    marker: PathBuf,
+}
+impl Folder {
+    fn find(data: &Path, id: &str) -> Result<Option<Self>> {
+        let path = data.join(id);
+        let marker = data.join(".locks").join(format!("protected-{id}.json"));
+        let metadata = match path.symlink_metadata() {
+            Ok(metadata) => metadata,
+            // A marker has nothing left to protect, and a later directory
+            // could come to have the same binding.
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Marker::remove(&marker).map(|()| None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(metadata.is_dir(), "expected an ordinary directory");
+        let resolved = path.canonicalize()?;
+        let binding = crate::directory_binding(&resolved)?;
+        Ok(Some(Self {
+            path,
+            resolved,
+            binding,
+            marker,
+        }))
+    }
+    /// What keeps the directory from being removed. Sources that were revoked
+    /// and not checked since stay named, also if there is none.
+    fn protection(&self) -> Result<Reason> {
+        Ok(match Marker::read(&self.marker)? {
+            Some(marker) if marker.binding() == self.binding => match marker {
+                Marker::Explained(Protection { reason, .. }) => reason,
+                Marker::Unexplained(_) => Reason::Overlap,
+            },
+            // Another directory has taken the place of the protected one.
+            _ => Reason::Unverified { sources: vec![] },
+        })
+    }
+    fn protect(&self, reason: Reason) -> Result<()> {
+        let binding = self.binding.clone();
+        crate::write_json(&self.marker, &Protection { binding, reason })
+    }
+    fn locate(&self, found: &Result<PathBuf, Arc<std::io::Error>>) -> Source {
+        match found {
+            Ok(root) if root.starts_with(&self.resolved) || self.resolved.starts_with(root) => {
+                Source::Overlapping
+            }
+            Ok(_) => Source::Elsewhere,
+            // A source that is not there has no files to protect, and the
+            // dictionary directory, which is there, does not lie in it.
+            Err(error) if error.kind() == ErrorKind::NotFound => Source::Elsewhere,
+            Err(error) => Source::Unverified(error.clone()),
+        }
+    }
 }
 
-fn cleanup(data: &Path, id: &str, registry: &Registry, removed_root: Option<&Path>) -> Result<()> {
-    cleanup_with(data, id, registry, removed_root, &|root| {
+/// The directory of a project ID if a cleanup could remove it.
+fn removable(data: &Path, id: &str) -> Result<Option<Folder>> {
+    match data.join(id).symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() => Folder::find(data, id),
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
+        // There is no dictionary, and no cleanup removes anything else.
+        _ => Ok(None),
+    }
+}
+
+/// The project ID whose dictionary directory `source` is, or lies in. An
+/// approval of an earlier version can have been given to such a folder, and the
+/// ID need not be its own. The cleanup of the other one finds that out only as
+/// long as this approval is there.
+///
+/// A folder is approved by the path that it resolves to. So this is told from
+/// the paths alone, and nobody waits for the folder. A source around the whole
+/// storage is not meant: what is in it there, the indexer has made.
+fn holder(data: &Path, source: &Path) -> Result<Option<String>> {
+    let data = data.canonicalize()?;
+    let inside = source.strip_prefix(&data).ok();
+    let id = inside.and_then(|path| path.iter().next()?.to_str());
+    Ok(id.filter(|id| valid_id(id)).map(str::to_owned))
+}
+
+/// Keeps a dictionary directory from being removed before `source` was checked,
+/// whose approval is taken back. Once that is gone nothing else says where it
+/// was, neither to whoever removes the directory nor after a crash. So this
+/// comes first. It does no harm to an approval that stays.
+fn note_source(data: &Path, id: &str, source: &Path, _lock: &StorageLock) -> Result<()> {
+    let Some(folder) = removable(data, id)? else {
+        return Ok(());
+    };
+    let mut sources = match folder.protection() {
+        Ok(Reason::Overlap) => return Ok(()),
+        Ok(Reason::Unverified { sources }) => sources,
+        // A marker that says nothing keeps every cleanup from going on.
+        Err(error) if error.is::<serde_json::Error>() => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if sources.iter().any(|known| known == source) {
+        return Ok(());
+    }
+    sources.push(source.to_owned());
+    folder.protect(Reason::Unverified { sources })
+}
+
+fn cleanup(data: &Path, id: &str) -> Result<()> {
+    cleanup_with(data, id, &|root| {
         #[cfg(feature = "fault-injection")]
         crate::fault::wait(root);
         root.canonicalize()
     })
 }
 
+/// Removes the dictionary directory of an ID that is not approved, unless a
+/// source lies in or around it. A look at a source takes as long as its volume
+/// does. So nobody waits for that: the lock is held only to see what has to be
+/// looked at, and then to act on it if nothing has been added since.
 fn cleanup_with(
     data: &Path,
     id: &str,
-    registry: &Registry,
-    removed_root: Option<&Path>,
     resolve: &dyn Fn(&Path) -> std::io::Result<PathBuf>,
 ) -> Result<()> {
-    let folder = data.join(id);
-    let marker = data.join(".locks").join(format!("protected-{id}.json"));
-    let metadata = match folder.symlink_metadata() {
-        Ok(metadata) => metadata,
-        // A marker has nothing left to protect, and a later directory could
-        // come to have the same binding.
-        Err(error) if error.kind() == ErrorKind::NotFound => return Marker::remove(&marker),
-        Err(error) => return Err(error.into()),
-    };
-    ensure!(metadata.is_dir(), "expected an ordinary directory");
-    let resolved = folder.canonicalize()?;
-    let locate = |root: &Path| match resolve(root) {
-        Ok(root) if root.starts_with(&resolved) || resolved.starts_with(&root) => {
-            Source::Overlapping
+    let mut located = Located::new();
+    loop {
+        let lock = storage_lock(data, "registry")?;
+        let unknown = remove_if_known(data, id, &located, &lock)?;
+        drop(lock);
+        if unknown.is_empty() {
+            return Ok(());
         }
-        Ok(_) => Source::Elsewhere,
-        // A source that is not there has no files to protect, and the
-        // dictionary directory, which is there, does not lie in it.
-        Err(error) if error.kind() == ErrorKind::NotFound => Source::Elsewhere,
-        Err(error) => Source::Unverified(error),
+        for source in unknown {
+            let found = resolve(&source).map_err(Arc::new);
+            located.insert(source, found);
+        }
+    }
+}
+
+/// One attempt. Returns the sources that have to be looked at first, or none
+/// once the directory is gone.
+fn remove_if_known(
+    data: &Path,
+    id: &str,
+    located: &Located,
+    _lock: &StorageLock,
+) -> Result<Vec<PathBuf>> {
+    let Some(folder) = Folder::find(data, id)? else {
+        return Ok(vec![]);
     };
     // A legacy source may itself be the dictionary directory. Preserve this
     // protection across retries.
-    let binding = crate::directory_binding(&resolved)?;
-    let mut sources = match Marker::read(&marker)? {
-        Some(marker) if marker.binding() == binding => match marker {
-            Marker::Explained(Protection {
-                reason: Reason::Unverified { sources },
-                ..
-            }) => sources,
-            _ => bail!("possible overlap with a revoked source directory"),
-        },
-        // Another directory has taken the place of the protected one.
-        _ => vec![],
+    let sources = match folder.protection()? {
+        Reason::Overlap => bail!("possible overlap with a revoked source directory"),
+        Reason::Unverified { sources } => sources,
     };
-    sources.extend(removed_root.map(Path::to_owned));
-    let protect = |reason| {
-        let binding = binding.clone();
-        crate::write_json(&marker, &Protection { binding, reason })
+    let unknown = |sources: &mut dyn Iterator<Item = &PathBuf>| -> Vec<PathBuf> {
+        let unknown = sources.filter(|source| !located.contains_key(*source));
+        unknown.cloned().collect()
     };
+    let first = unknown(&mut sources.iter());
+    if !first.is_empty() {
+        return Ok(first);
+    }
     let mut unverified = vec![];
     let mut failure = None;
     for source in sources {
-        match locate(&source) {
+        match folder.locate(&located[&source]) {
             Source::Elsewhere => {}
             Source::Overlapping => {
-                protect(Reason::Overlap)?;
+                folder.protect(Reason::Overlap)?;
                 bail!(OVERLAP);
             }
             Source::Unverified(error) => {
@@ -413,25 +545,30 @@ fn cleanup_with(
         }
     }
     if let Some(error) = failure {
-        protect(Reason::Unverified {
+        folder.protect(Reason::Unverified {
             sources: unverified,
         })?;
         return Err(error).context(UNVERIFIED);
     }
-    Marker::remove(&marker)?;
+    Marker::remove(&folder.marker)?;
+    let registry = Registry::load(data)?;
     ensure!(
         !registry.storage_in_use(data, id)?,
         "storage is still in use by an approved project"
     );
+    let others = unknown(&mut registry.projects.iter().map(|project| &project.root));
+    if !others.is_empty() {
+        return Ok(others);
+    }
     for project in &registry.projects {
-        match locate(&project.root) {
+        match folder.locate(&located[&project.root]) {
             Source::Elsewhere => {}
             Source::Overlapping => bail!(OVERLAP),
             Source::Unverified(error) => return Err(error).context(UNVERIFIED),
         }
     }
     let mut generated = Vec::new();
-    for entry in std::fs::read_dir(&folder)? {
+    for entry in std::fs::read_dir(&folder.path)? {
         let entry = entry?;
         ensure!(
             entry.file_type()?.is_file() && generated_filename(&entry.file_name()),
@@ -443,8 +580,8 @@ fn cleanup_with(
     for file in generated {
         std::fs::remove_file(file)?;
     }
-    std::fs::remove_dir(folder)?;
-    Ok(())
+    std::fs::remove_dir(folder.path)?;
+    Ok(vec![])
 }
 const OVERLAP: &str = "dictionary overlaps a source directory";
 const UNVERIFIED: &str = "cannot verify source directory";
@@ -643,14 +780,21 @@ mod tests {
         assert!(!folder.exists());
         assert_eq!(outcome.listing.projects.len(), 1);
     }
-    /// A cleanup for which the system answers `resolve` for every source.
+    /// A cleanup for which the system answers `resolve` for every source,
+    /// after the last approval was taken back.
     fn clean(
         data: &Path,
         removed: Option<&Path>,
         resolve: &dyn Fn(&Path) -> std::io::Result<PathBuf>,
     ) -> Result<(), String> {
-        let registry = Registry::default();
-        cleanup_with(data, "sample", &registry, removed, resolve).map_err(|e| e.to_string())
+        let mut registry = Registry::load(data).unwrap();
+        registry.projects.clear();
+        registry.save(data).unwrap();
+        if let Some(root) = removed {
+            let lock = storage_lock(data, "registry").unwrap();
+            note_source(data, "sample", root, &lock).unwrap();
+        }
+        cleanup_with(data, "sample", resolve).map_err(|e| e.to_string())
     }
     fn denied(_: &Path) -> std::io::Result<PathBuf> {
         Err(ErrorKind::PermissionDenied.into())
@@ -711,6 +855,226 @@ mod tests {
                 assert!(folder.join("generation-1.json").is_file());
             }
         }
+    }
+    #[test]
+    fn a_revoked_source_is_known_to_whoever_removes_the_dictionary_next() {
+        let (temp, registry) = fixture();
+        let data = temp.path().join("data");
+        let folder = dictionary(&data);
+        let root = registry.projects[0].root.clone();
+        let marker = data.join(".locks/protected-sample.json");
+        let mut stale = edit(&registry, Operation::Revoke);
+        stale.revision += 1;
+        assert!(change(&data, stale).is_err());
+        assert!(!marker.exists());
+        let applied = change(&data, edit(&registry, Operation::Revoke)).unwrap();
+        // The change holds, nothing was looked at yet, and the lock is free.
+        assert!(applied.registry.projects.is_empty());
+        assert!(Registry::load(&data).unwrap().projects.is_empty());
+        assert!(folder.is_dir());
+        drop(storage_lock(&data, "registry").unwrap());
+        // Whoever comes now, or after a crash at this point, has the same
+        // source to check.
+        let asked = std::cell::RefCell::new(vec![]);
+        let result = cleanup_with(&data, "sample", &|source| {
+            asked.borrow_mut().push(source.to_owned());
+            Ok(folder.canonicalize().unwrap())
+        });
+        assert_eq!(result.unwrap_err().to_string(), OVERLAP);
+        assert_eq!(*asked.borrow(), [root]);
+        // What the other one has found out holds for this one as well.
+        assert!(applied.cleanup.unwrap().run().is_err());
+        assert!(folder.join("generation-1.json").is_file());
+    }
+    #[test]
+    fn a_source_is_noted_before_the_approval_is_gone() {
+        let (temp, registry) = fixture();
+        let data = temp.path().join("data");
+        let folder = dictionary(&data);
+        let marker = data.join(".locks/protected-sample.json");
+        // The approval cannot be taken out of the file: the process might as
+        // well have ended here.
+        let file = data.join("registry.json");
+        let saved = std::fs::read(&file).unwrap();
+        let mut permissions = std::fs::metadata(&data).unwrap().permissions();
+        let writable = permissions.clone();
+        permissions.set_readonly(true);
+        if cfg!(windows) {
+            std::fs::set_permissions(&file, permissions).unwrap();
+        } else {
+            std::fs::set_permissions(&data, permissions).unwrap();
+        }
+        let refused = change(&data, edit(&registry, Operation::Revoke)).is_err();
+        std::fs::set_permissions(if cfg!(windows) { &file } else { &data }, writable).unwrap();
+        if refused {
+            assert_eq!(std::fs::read(&file).unwrap(), saved);
+            assert!(std::fs::read_to_string(&marker).unwrap().contains("source"));
+            let outcome = apply(&data, edit(&registry, Operation::Revoke)).unwrap();
+            assert!(outcome.cleanup_complete);
+        }
+        assert!(!folder.exists() || !refused);
+    }
+    #[test]
+    fn an_approval_stays_if_its_source_cannot_be_noted() {
+        let (temp, mut registry) = fixture();
+        let data = temp.path().join("data");
+        let folder = dictionary(&data);
+        // As a legacy approval can be: the files are the user's.
+        registry.projects[0].root = folder.canonicalize().unwrap();
+        registry.save(&data).unwrap();
+        // Nothing can take the place of a directory that is not empty.
+        let marker = data.join(".locks/protected-sample.json");
+        std::fs::create_dir(&marker).unwrap();
+        std::fs::write(marker.join("other"), "").unwrap();
+        let revoke = || apply(&data, edit(&registry, Operation::Revoke));
+        assert!(matches!(revoke(), Err(EditError::Unavailable)));
+        assert_eq!(Registry::load(&data).unwrap().projects.len(), 1);
+        assert!(crate::remove_project(&data, "sample").is_err());
+        assert!(folder.join("generation-1.json").is_file());
+        std::fs::remove_dir_all(&marker).unwrap();
+        assert!(!revoke().unwrap().cleanup_complete);
+        assert!(crate::remove_project(&data, "sample").is_err());
+        assert!(folder.join("generation-1.json").is_file());
+
+        // Where no cleanup removes anything there is nothing to note.
+        for not_a_directory in [false, true] {
+            let (temp, registry) = fixture();
+            let data = temp.path().join("data");
+            let folder = dictionary(&data);
+            if not_a_directory {
+                std::fs::remove_dir_all(&folder).unwrap();
+                std::fs::write(&folder, "").unwrap();
+            } else {
+                std::fs::write(data.join(".locks/protected-sample.json"), "{").unwrap();
+            }
+            let outcome = apply(&data, edit(&registry, Operation::Revoke)).unwrap();
+            assert!(outcome.listing.projects.is_empty() && !outcome.cleanup_complete);
+            assert!(crate::remove_project(&data, "sample").is_err());
+            assert!(folder.exists());
+        }
+    }
+    /// As a legacy approval can be: its folder is, or lies in, the dictionary
+    /// directory of another one. The files there are the user's.
+    #[test]
+    fn files_of_another_approval_stay_whichever_of_the_two_is_taken_back_first() {
+        #[derive(Debug, PartialEq)]
+        enum Order {
+            OtherFirst,
+            DuringTheCleanup,
+            AfterTheCleanup,
+        }
+        for inside in [false, true] {
+            for order in [
+                Order::OtherFirst,
+                Order::DuringTheCleanup,
+                Order::AfterTheCleanup,
+            ] {
+                let (temp, mut registry) = fixture();
+                let data = temp.path().join("data");
+                let folder = dictionary(&data);
+                let mut root = folder.canonicalize().unwrap();
+                if inside {
+                    root.push("source");
+                    std::fs::create_dir(&root).unwrap();
+                }
+                registry
+                    .projects
+                    .push(another("other", 9, &temp.path().join("other")));
+                registry.projects[1].root.clone_from(&root);
+                registry.save(&data).unwrap();
+                let revoke = |id: &str| {
+                    let registry = Registry::load(&data).unwrap();
+                    let project = registry.projects.iter().find(|p| p.id == id).unwrap();
+                    let edit = Edit {
+                        revision: registry.revision,
+                        id: id.into(),
+                        approval: project.approval,
+                        operation: Operation::Revoke,
+                    };
+                    change(&data, edit).unwrap()
+                };
+                if order == Order::OtherFirst {
+                    revoke("other").cleanup.unwrap().run().unwrap();
+                }
+                let applied = revoke("sample");
+                let result = match order {
+                    // While its own source is looked at, which comes first.
+                    Order::DuringTheCleanup => cleanup_with(&data, "sample", &|source| {
+                        if source != root {
+                            revoke("other").cleanup.unwrap().run().unwrap();
+                        }
+                        Ok(source.to_owned())
+                    }),
+                    _ => applied.cleanup.unwrap().run(),
+                };
+                assert!(result.is_err(), "{order:?}");
+                if order == Order::AfterTheCleanup {
+                    revoke("other").cleanup.unwrap().run().unwrap();
+                }
+                assert!(crate::remove_project(&data, "sample").is_err(), "{order:?}");
+                assert!(folder.join("generation-1.json").is_file(), "{order:?}");
+            }
+        }
+    }
+    #[test]
+    fn a_source_that_was_moved_out_of_a_dictionary_directory_does_not_keep_it() {
+        let (temp, mut registry) = fixture();
+        let data = temp.path().join("data");
+        let folder = dictionary(&data);
+        let root = folder.canonicalize().unwrap().join("source");
+        std::fs::create_dir(&root).unwrap();
+        let mut other = registry.projects[0].clone();
+        other.id = "other".into();
+        other.root.clone_from(&root);
+        registry.projects.push(other);
+        registry.save(&data).unwrap();
+        std::fs::rename(&root, temp.path().join("moved")).unwrap();
+        crate::remove_project(&data, "other").unwrap();
+        assert!(folder.is_dir());
+        crate::remove_project(&data, "sample").unwrap();
+        assert!(!folder.exists());
+        assert!(!data.join(".locks/protected-sample.json").exists());
+    }
+    #[test]
+    fn a_directory_that_is_approved_again_during_a_cleanup_is_left_alone() {
+        let (temp, mut registry) = fixture();
+        let data = temp.path().join("data");
+        let folder = dictionary(&data);
+        let other = temp.path().join("other");
+        registry.projects.push(another("other", 9, &other));
+        registry.save(&data).unwrap();
+        registry.projects.remove(0);
+        registry.save(&data).unwrap();
+        // While the remaining folder is looked at, the ID gets a new source
+        // and a new dictionary in the same place.
+        let second = temp.path().join("second");
+        let result = cleanup_with(&data, "sample", &|root| {
+            assert_eq!(root, other);
+            let mut registry = Registry::load(&data).unwrap();
+            registry.projects.push(another("sample", 10, &second));
+            registry.save(&data).unwrap();
+            dictionary(&data);
+            Ok(root.to_owned())
+        });
+        assert!(result.unwrap_err().to_string().contains("still in use"));
+        assert!(folder.join("generation-1.json").is_file());
+        // A folder that is approved during one look is looked at as well.
+        crate::remove_project(&data, "sample").unwrap();
+        dictionary(&data);
+        let asked = std::cell::RefCell::new(vec![]);
+        let third = temp.path().join("third");
+        cleanup_with(&data, "sample", &|root| {
+            asked.borrow_mut().push(root.to_owned());
+            if root == other {
+                let mut registry = Registry::load(&data).unwrap();
+                registry.projects.push(another("third", 11, &third));
+                registry.save(&data).unwrap();
+            }
+            Ok(root.to_owned())
+        })
+        .unwrap();
+        assert_eq!(*asked.borrow(), [other, third]);
+        assert!(!folder.exists());
     }
     #[test]
     fn a_marker_without_a_reason_ends_only_with_its_directory() {
@@ -868,26 +1232,6 @@ mod tests {
             )
             .is_err()
         );
-    }
-    #[test]
-    fn a_revocation_is_announced_before_its_cleanup_and_a_refused_edit_never() {
-        let (temp, registry) = fixture();
-        let data = temp.path().join("data");
-        let folder = dictionary(&data);
-        let announced = std::cell::Cell::new(0);
-        let announce = || {
-            announced.set(announced.get() + 1);
-            assert!(Registry::load(&data).unwrap().projects.is_empty());
-            assert!(folder.is_dir());
-        };
-        let mut stale = edit(&registry, Operation::Revoke);
-        stale.revision += 1;
-        assert!(apply_with(&data, stale, announce).is_err());
-        assert_eq!(announced.get(), 0);
-        let outcome = apply_with(&data, edit(&registry, Operation::Revoke), announce);
-        assert!(outcome.unwrap().cleanup_complete);
-        assert_eq!(announced.get(), 1);
-        assert!(!folder.exists());
     }
     #[test]
     fn a_list_tells_which_approvals_have_a_dictionary_to_old_programs_too() {
