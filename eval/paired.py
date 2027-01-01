@@ -106,23 +106,25 @@ def measure(
     *,
     confidence=interval,
     previous_misses=None,
+    previous_top9_misses=None,
 ):
     if not dataset or len(groups) != len(dataset):
         raise ValueError("Missing groups or empty dataset")
     first = set()
-    top_nine = 0
+    top_nine = set()
     for i, ((_, accepted), result) in enumerate(zip(dataset, rows, strict=True)):
         if result.get("truncated", True) or not result["candidates"]:
             raise ValueError(f"Incomplete Rust response on row {i}")
         choices = result["candidates"]
         if matches(accepted, choices[0]["value"]):
             first.add(i)
-        top_nine += any(matches(accepted, c["value"]) for c in choices[:9])
+        if any(matches(accepted, c["value"]) for c in choices[:9]):
+            top_nine.add(i)
     result = {
         "cases": len(rows),
         "reference": len(old),
         "rust": len(first),
-        "rust_top9": top_nine,
+        "rust_top9": len(top_nine),
         "improved": len(first - old),
         "regressed": len(old - first),
         "delta_pp_95": confidence(first, old, groups),
@@ -130,16 +132,17 @@ def measure(
         "lost_rows": sorted(i + 1 for i in old - first),
     }
 
-    if previous_misses is not None:
+    # New wins cannot compensate for losing a previously correct row.
+    for key, missed, correct in (
+        ("rust_lost_rows", previous_misses, first),
+        ("rust_lost_top9_rows", previous_top9_misses, top_nine),
+    ):
+        if missed is None:
+            continue
         indices = set(range(1, len(dataset) + 1))
-        if previous_misses != sorted(set(previous_misses)) or not indices.issuperset(
-            previous_misses
-        ):
+        if missed != sorted(set(missed)) or not indices.issuperset(missed):
             raise ValueError("Invalid Rust baseline rows")
-        # New wins cannot compensate for losing a previously correct first choice.
-        result["rust_lost_rows"] = sorted(
-            indices - set(previous_misses) - {i + 1 for i in first}
-        )
+        result[key] = sorted(indices - set(missed) - {i + 1 for i in correct})
     if development is not None:
         for key, ids in [
             ("development", development),
@@ -178,6 +181,8 @@ def main():
         "upstream": (263, 332),
         "independent": (120, 130),
         "held_out": (100, 119),
+        "everyday": (472, 594),
+        "topics": (916, 1171),
     }
     datasets = {
         "upstream": (
@@ -186,6 +191,8 @@ def main():
         ),
         "independent": examples("independent-kana.jsonl"),
         "held_out": examples("held-out-kana.jsonl"),
+        "everyday": examples("everyday-kana.jsonl"),
+        "topics": examples("topics-kana.jsonl"),
     }
     groups = datasets["independent"][1]
     # This split was made after measuring the initial aggregate, before
@@ -223,11 +230,13 @@ def main():
             domains,
             development if name == "independent" else None,
             previous_misses=baseline[name]["rust_missed_rows"],
+            previous_top9_misses=baseline[name]["rust_missed_top9_rows"],
         )
         print(json.dumps({name: score}))
         minimum, nine = thresholds[name]
         if (
             score["rust_lost_rows"]
+            or score["rust_lost_top9_rows"]
             or score["rust"] < minimum
             or score["rust"] <= len(old)
             or score["rust_top9"] < nine
