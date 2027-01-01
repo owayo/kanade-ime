@@ -94,7 +94,30 @@ pub fn read_idle_frame(stream: &UnixStream, limit: Duration) -> io::Result<Optio
                 }
                 None => None,
             };
-            self.stream.set_read_timeout(left)?;
+            if let Err(error) = self.stream.set_read_timeout(left) {
+                // On macOS a peer that closed just after sending its ACK can
+                // leave bytes to read but make SO_RCVTIMEO fail with EINVAL.
+                // Drain only bytes already available, never a blocking read
+                // with a stale timeout. A partial frame still ends in EOF.
+                #[cfg(target_os = "macos")]
+                if error.raw_os_error() == Some(libc::EINVAL) {
+                    // SAFETY: the stream and the entire writable slice stay
+                    // borrowed for the duration of this call.
+                    let read = unsafe {
+                        libc::recv(
+                            self.stream.as_raw_fd(),
+                            buffer.as_mut_ptr().cast(),
+                            buffer.len(),
+                            libc::MSG_DONTWAIT,
+                        )
+                    };
+                    if read >= 0 {
+                        return Ok(read as usize);
+                    }
+                    return Err(io::Error::last_os_error());
+                }
+                return Err(error);
+            }
             self.stream.read(buffer).map_err(|error| {
                 if error.kind() == io::ErrorKind::WouldBlock {
                     io::ErrorKind::TimedOut.into()
@@ -223,6 +246,27 @@ impl Write for DeadlineStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn closing_after_a_one_way_message_keeps_complete_frames_only() {
+        let limit = Duration::from_secs(1);
+        for partial in [false, true] {
+            let (server, mut client) = UnixStream::pair().unwrap();
+            crate::write_frame(&mut client, b"ack").unwrap();
+            if partial {
+                client.write_all(&[3, 0, 0, 0, b'a']).unwrap();
+            }
+            drop(client);
+
+            assert_eq!(read_idle_frame(&server, limit).unwrap().unwrap(), b"ack");
+            let next = read_idle_frame(&server, limit);
+            if partial {
+                assert_eq!(next.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+            } else {
+                assert!(next.unwrap().is_none());
+            }
+        }
+    }
+
     #[test]
     fn an_idle_connection_outlives_the_frame_limit() {
         let (server, mut client) = UnixStream::pair().unwrap();

@@ -1,6 +1,8 @@
 #![cfg(unix)]
+mod engine_events;
 mod generated_edits;
 
+use engine_events::troubled;
 use kanade_ipc::{
     frontend::{Client, Document},
     unix::DeadlineStream,
@@ -459,19 +461,6 @@ impl Fixture {
             .filter_map(|line| line.splitn(3, ' ').nth(2).map(str::to_owned))
             .collect()
     }
-}
-/// Whether a line of `Fixture::events` is the event `name`, with any details.
-fn named(event: &str, name: &str) -> bool {
-    event.split(' ').next() == Some(name)
-}
-/// Whether a record tells of a conversion session that failed or was
-/// replaced, or of an engine that could not continue. A start, and a call
-/// that answered late and in time, are no such record.
-fn troubled(event: &str) -> bool {
-    event.starts_with("fatal-")
-        || (event.starts_with("worker-")
-            && !named(event, "worker-started")
-            && !named(event, "worker-call-slow"))
 }
 fn typing(client: &mut Client<DeadlineStream>, editor: &mut Editor, text: &str) {
     for ch in text.chars() {

@@ -165,11 +165,9 @@ fn a_settings_program_inside_an_app_container_manages_nothing() {
     assert_eq!(typed, Some(0), "events: {:?}", engine.events());
 }
 
-/// Chooses the third candidate of a word in another application. Returns that
-/// application's connection and the word, which the stand-in's `look` finds
-/// there again. Keep the connection until it has looked, so that the other
-/// application is still typing there. `program` is what `engine` was started
-/// from.
+/// Keep the other application's connection alive while the sandbox looks.
+/// ACKs have no reply. First observe the learned order outside the sandbox,
+/// or a slow update could make a failure to isolate the two apps go unnoticed.
 fn choose_elsewhere(engine: &Engine, program: &Path) -> (Client<Pipe>, String) {
     struct Editor(KeyReply);
     impl Document for Editor {
@@ -181,24 +179,38 @@ fn choose_elsewhere(engine: &Engine, program: &Path) -> (Client<Pipe>, String) {
             panic!("the engine disconnected");
         }
     }
-    let pipe = Pipe::connect_to(&engine.endpoint, &Program::Win32(program.into())).unwrap();
-    let mut client = Client::connect(pipe).unwrap();
-    let mut editor = Editor(KeyReply::default());
-    for letter in "kami 3".chars() {
-        let mut key = Key::default();
-        if letter == ' ' {
-            key.special = SpecialKey::Space as i32;
-        } else {
-            key.text = letter.into();
+    let enter = |keys: &str| {
+        let pipe = Pipe::connect_to(&engine.endpoint, &Program::Win32(program.into())).unwrap();
+        let mut client = Client::connect(pipe).unwrap();
+        let mut editor = Editor(KeyReply::default());
+        for letter in keys.chars() {
+            let mut key = Key::default();
+            if letter == ' ' {
+                key.special = SpecialKey::Space as i32;
+            } else {
+                key.text = letter.into();
+            }
+            let context = Context {
+                privacy: Privacy::Normal as i32,
+                app: r"C:\apps\other.exe".into(),
+                ..Default::default()
+            };
+            assert!(client.key(key, context, false, &mut editor));
         }
-        let context = Context {
-            privacy: Privacy::Normal as i32,
-            app: r"C:\apps\other.exe".into(),
-            ..Default::default()
-        };
-        assert!(client.key(key, context, false, &mut editor));
-    }
-    (client, editor.0.commit.unwrap().value)
+        (client, editor.0)
+    };
+    let (client, reply) = enter("kami 3");
+    let chosen = reply.commit.unwrap().value;
+    let learned = || {
+        let page = enter("kami ").1.candidates.unwrap_or_default();
+        page.items.first().is_some_and(|item| item.value == chosen)
+    };
+    assert!(
+        windows_support::wait_until(Duration::from_secs(10), learned),
+        "the choice was not learned: {:?}",
+        engine.events()
+    );
+    (client, chosen)
 }
 
 /// What was chosen in another application comes first in the next

@@ -3,9 +3,11 @@
 //! Every test starts its own engine on a private endpoint with a temporary
 //! data directory, so an installed engine is never reached.
 #![cfg(windows)]
+mod engine_events;
 mod generated_edits;
 mod windows_support;
 
+use engine_events::troubled;
 use kanade_ipc::{
     frontend::{Client, Document},
     windows::Pipe,
@@ -16,7 +18,7 @@ use std::{
     sync::{Arc, Barrier},
     time::{Duration, Instant},
 };
-use windows_support::{Engine, Frozen, children, troubled, wait_until};
+use windows_support::{Engine, Frozen, children, wait_until};
 
 #[test]
 #[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
@@ -342,8 +344,7 @@ fn many_frontends_convert_at_once_without_losing_a_connection() {
         assert_eq!(frontend.join().unwrap(), "日本".repeat(ROUNDS));
     }
     assert!(engine.running());
-    // All of them were served: no call failed and no session was replaced.
-    // On a loaded machine some are answered late.
+    // All of them were served: no request failed, expired or was given up.
     let events = engine.events();
     assert!(!events.iter().any(|event| troubled(event)), "{events:?}");
 }
@@ -756,13 +757,10 @@ fn mixed_load_for_a_while_never_ends_the_engine() {
     }
     let events = engine.events();
     println!(
-        "{seconds} s: {} conversions, {} interrupted, per frontend {each:?}, {} session restarts",
+        "{seconds} s: {} conversions, {} interrupted, per frontend {each:?}, {} failure records",
         converted.load(Ordering::Relaxed),
         interrupted.load(Ordering::Relaxed),
-        events
-            .iter()
-            .filter(|event| event.starts_with("worker-restarted"))
-            .count()
+        events.iter().filter(|event| troubled(event)).count()
     );
     assert!(engine.running());
     assert_eq!(engine.id(), process);

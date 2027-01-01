@@ -279,14 +279,6 @@ pub fn events(path: &Path) -> Vec<String> {
         .filter_map(|line| line.splitn(3, ' ').nth(2).map(str::to_owned))
         .collect()
 }
-/// Whether a record tells of a worker that failed, ended or was replaced,
-/// or of an engine that ended for it. A worker that started, and one that
-/// answered late and in time, are no such record.
-pub fn troubled(event: &str) -> bool {
-    let fine = ["worker-started ", "worker-call-slow "];
-    event.starts_with("fatal-")
-        || (event.starts_with("worker-") && !fine.iter().any(|name| event.starts_with(name)))
-}
 pub fn label(name: &str) -> String {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     format!(

@@ -6,8 +6,10 @@
 //! a private endpoint with a temporary data directory, so an installed
 //! engine and its model are never reached.
 #![cfg(windows)]
+mod engine_events;
 mod windows_support;
 
+use engine_events::troubled;
 use kanade_ipc::{
     frontend::{Client, Document},
     windows::Pipe,
@@ -22,9 +24,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
-use windows_support::{
-    Engine, MemoryLimit, children, leaves_crash_records, terminate, troubled, wait_until,
-};
+use windows_support::{Engine, MemoryLimit, children, leaves_crash_records, terminate, wait_until};
 
 const INFERENCE: &str = "kanade-llm-worker.exe";
 /// More than the runtime takes to load the model, and less than the worker
@@ -299,11 +299,10 @@ fn an_inference_worker_without_memory_is_recorded_and_waited_for_and_conversion_
         !outcomes.contains(&RefinementOutcome::SetupRequired),
         "{outcomes:?}"
     );
-    // The engine and its conversion worker were never part of it.
+    // The engine must survive the inference failure.
     assert!(engine.running());
     let events = engine.events();
-    let other = |event: &&String| troubled(event) || event.starts_with("panicked");
-    assert_eq!(events.iter().filter(other).count(), 0, "{events:?}");
+    assert!(!events.iter().any(|event| troubled(event)), "{events:?}");
     let engines = |event: &&String| *event == "engine-started";
     assert_eq!(events.iter().filter(engines).count(), 1, "{events:?}");
 }
