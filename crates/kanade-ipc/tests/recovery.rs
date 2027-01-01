@@ -365,6 +365,8 @@ struct Wire {
     sent: Rc<RefCell<Vec<Request>>>,
     open: Rc<Cell<bool>>,
     lose_acks: bool,
+    /// The engine refuses the handshake, and says so.
+    refused: bool,
 }
 impl Wire {
     fn new(connection: u64, replies: Vec<io::Result<Response>>) -> Self {
@@ -375,6 +377,7 @@ impl Wire {
             sent: Default::default(),
             open: Rc::new(Cell::new(true)),
             lose_acks: false,
+            refused: false,
         }
     }
 }
@@ -382,6 +385,9 @@ impl Transport for Wire {
     fn exchange(&mut self, request: &Request) -> io::Result<Response> {
         if let Some(request::Body::Hello(hello)) = &request.body {
             assert!(hello.min_version <= self.version && self.version <= hello.max_version);
+            if self.refused {
+                return failure(failure::Code::Unavailable);
+            }
             return Ok(Response {
                 body: Some(response::Body::Welcome(Welcome {
                     version: self.version,
@@ -523,6 +529,38 @@ fn a_failed_exchange_holds_the_composition_and_inserts_nothing() {
         assert!(client.needs_transport());
         assert!(client.would_consume(&typed("a"), Privacy::Private));
     }
+}
+
+#[test]
+fn a_handshake_refused_in_words_fails_the_connection_and_leaves_the_hold() {
+    let refusing = || Wire {
+        refused: true,
+        ..Wire::new(2, vec![])
+    };
+    // Not a timeout, after which the Windows frontend stays away for a while.
+    let error = Client::connect(refusing()).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    // While the engine is on one long turn, every key meets such a refusal.
+    // These are no attempts to restore, of which only three may fail.
+    let (mut client, mut doc) = held_after(Err(io::ErrorKind::TimedOut.into()));
+    for _ in 0..10 {
+        assert!(client.needs_transport());
+        let error = client.reattach(refusing()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(client.key(typed("x"), private(), false, &mut doc));
+        assert!(client.is_held() && doc.commits.is_empty());
+        assert_eq!(doc.marked, "漢字");
+    }
+    restores(
+        &mut client,
+        vec![
+            on(2, response(1, 1, "かんじ", "かんじ", None)),
+            on(2, response(2, 1, "かんじあ", "かんじあ", None)),
+        ],
+    );
+    assert!(client.key(typed("a"), private(), false, &mut doc));
+    assert!(!client.is_held());
+    assert_eq!(doc.marked, "かんじあ");
 }
 
 #[test]

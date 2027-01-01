@@ -1170,3 +1170,107 @@ fn simultaneous_connections_keep_edits_and_commits_separate() {
         assert!(!fixture.events().iter().any(|event| troubled(event)));
     }
 }
+
+/// An engine with a dictionary of one word and a command changed by `prepare`.
+#[cfg(all(debug_assertions, feature = "fault-injection"))]
+fn small_engine(dir: &std::path::Path, prepare: impl FnOnce(&mut Command)) -> Server {
+    let dictionary = dir.join("dictionary.knd");
+    let words = kanade_converter::Dictionary::parse("1\n0\n", &["あい\t0\t0\t2\t愛\n"]).unwrap();
+    std::fs::write(&dictionary, words.image().unwrap()).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kanade-engine"));
+    command
+        .env("TMPDIR", dir)
+        .env("KANADE_DATA_DIR", dir.join("data"))
+        .env("KANADE_RUST_DICTIONARY", &dictionary)
+        .env("KANADE_ALLOW_UNSIGNED", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    prepare(&mut command);
+    Server(command.spawn().unwrap())
+}
+
+/// macOS has no supervisor, and the LaunchAgent sees only how the engine ends.
+/// One that does not get on therefore ends itself, with a failure. Nothing of
+/// it is in the way of the next.
+#[cfg(all(debug_assertions, feature = "fault-injection"))]
+#[test]
+fn an_engine_that_does_not_get_on_ends_with_a_failure_and_says_where() {
+    use kanade_engine::server::fault;
+    let endless = Duration::from_secs(3600);
+    let directory = || {
+        tempfile::Builder::new()
+            .prefix("kanade-stuck-")
+            .tempdir_in("/tmp")
+            .unwrap()
+    };
+    let exit_code = |mut engine: Server| {
+        let until = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(status) = engine.0.try_wait().unwrap() {
+                break status.code();
+            }
+            assert!(Instant::now() < until, "the engine did not end");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let stalled = |dir: &std::path::Path| -> Vec<String> {
+        std::fs::read_to_string(dir.join("data/logs/engine-events.log"))
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.splitn(3, ' ').nth(2).map(str::to_owned))
+            .filter(|event| event.starts_with("fatal-"))
+            .collect()
+    };
+    // Sixty looks at a start that does not end.
+    let dir = directory();
+    let engine = small_engine(dir.path(), |command| {
+        command
+            .env(fault::WATCH_INTERVAL, "50")
+            .env(fault::SLOW_START, endless.as_millis().to_string());
+    });
+    assert_eq!(exit_code(engine), Some(1));
+    assert_eq!(
+        stalled(dir.path()),
+        ["fatal-engine-stalled turn=start elapsed_ms=3000"]
+    );
+
+    // Twelve looks at a key whose conversion does not end.
+    let dir = directory();
+    let connect = |engine: &mut Server| {
+        let socket = dir.path().join("kanade-ime/engine.sock");
+        let until = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Ok(stream) = std::os::unix::net::UnixStream::connect(&socket) {
+                break DeadlineStream::new(stream, KEY_TIMEOUT).unwrap();
+            }
+            assert!(engine.0.try_wait().unwrap().is_none() && Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let mut engine = small_engine(dir.path(), |command| {
+        command.env(fault::WATCH_INTERVAL, "250");
+    });
+    let mut client = Client::connect(connect(&mut engine)).unwrap();
+    let mut editor = Editor::default();
+    typing(&mut client, &mut editor, "a");
+    let stuck = Key {
+        text: fault::slow_key("u", endless),
+        ..Default::default()
+    };
+    assert!(client.key(stuck, context(), false, &mut editor));
+    assert!(client.is_held() && editor.preedit == "あ");
+    assert_eq!(exit_code(engine), Some(1));
+    assert_eq!(
+        stalled(dir.path()),
+        ["fatal-engine-stalled turn=key elapsed_ms=3000"]
+    );
+    // The next one takes the same socket and data directory. The key that was
+    // not answered is not typed again by anyone but the user.
+    let mut next = small_engine(dir.path(), |_| {});
+    client.reattach(connect(&mut next)).unwrap();
+    typing(&mut client, &mut editor, "i");
+    assert_eq!(editor.preedit, "あい");
+    assert!(press(&mut client, &mut editor, SpecialKey::Enter));
+    assert_eq!(editor.committed, "あい");
+}

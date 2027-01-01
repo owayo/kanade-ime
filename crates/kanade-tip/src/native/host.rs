@@ -6421,6 +6421,47 @@ fn held_backspace_can_restore_even_though_it_cannot_start_conversion() -> Result
     })
 }
 
+/// A busy engine refuses a handshake at once, and says so. That is no timeout,
+/// after which the frontend would stay away for a while. The mark stays, every
+/// key asks again, and the first one that is let in goes on with the reading.
+#[test]
+fn a_refused_handshake_keeps_the_mark_and_the_next_key_asks_again() -> Result<()> {
+    with_host(|host| {
+        hold_reading(host, false)?;
+        let mut listener = listener()?;
+        let refusing = std::thread::spawn(move || {
+            // Two keys, each in Test and again in Down.
+            for _ in 0..4 {
+                let mut pipe = accept_session(&mut listener)?;
+                pipe.begin(ipc::KEY_TIMEOUT);
+                let hello: ipc::Request = ipc::receive(&mut pipe)?;
+                assert!(matches!(hello.body, Some(ipc::request::Body::Hello(_))));
+                let refusal = ipc::response::Body::Failure(ipc::Failure {
+                    code: ipc::failure::Code::Unavailable as i32,
+                });
+                let refusal = ipc::Response {
+                    body: Some(refusal),
+                };
+                ipc::send(&mut pipe, &refusal)?;
+            }
+            Ok(())
+        });
+        for _ in 0..2 {
+            press(&host.tip, &host.context, starter()?)?;
+            assert_eq!(host.store.compositions.get(), 1);
+        }
+        finish(refusing)?;
+        assert_eq!(HELLOS.get(), 5);
+        assert!(host.tip.shared.retry_after.get().is_none());
+        let fresh = serve(&[Reply::Restore, Reply::Cancel])?;
+        press(&host.tip, &host.context, usize::from(VK_BACK.0))?;
+        assert_eq!(HELLOS.get(), 6);
+        assert_eq!(host.store.compositions.get(), 0);
+        host.tip.shared.client.borrow_mut().take();
+        finish(fresh)
+    })
+}
+
 #[test]
 fn timed_out_test_handshake_is_not_repeated_on_delivery() -> Result<()> {
     with_host(|host| {

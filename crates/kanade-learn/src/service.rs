@@ -2,12 +2,13 @@ use super::*;
 use kanade_ipc::diagnostics::{Detail, Event, SaveStep, record, record_with};
 use std::sync::{
     Arc, OnceLock, RwLock,
-    atomic::{AtomicBool, Ordering::Relaxed},
+    atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     mpsc::{self, SyncSender},
 };
 enum Job {
-    Manage(AdminAction, SyncSender<io::Result<()>>),
-    Learned(u64, Vec<Correction>, Vec<Word>, u64),
+    /// With the moment that the request began.
+    Manage(AdminAction, Moment, SyncSender<io::Result<()>>),
+    Learned(Moment, u64, Vec<Correction>, Vec<Word>, u64),
     Undo(u64),
     Flush(SyncSender<io::Result<()>>),
 }
@@ -60,6 +61,12 @@ fn published(shared: &RwLock<Store>) -> Store {
     shared.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Where a choice stands among the requests to remove something from the store.
+/// The choice is learned once the document is known to have it, which can take
+/// longer than such a request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Moment(u64);
+
 /// How the files of a store that could be read fare since.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Health {
@@ -78,6 +85,8 @@ pub struct Health {
 }
 #[derive(Default)]
 struct State {
+    /// How many requests to remove something there have been.
+    removals: AtomicU64,
     save_failed: AtomicBool,
     full: AtomicBool,
     /// The skipped journal still has the name of the one in use.
@@ -269,6 +278,8 @@ impl LearningService {
                 // time on. That is recorded when it begins, and again once
                 // the user has removed some and the store has filled up anew.
                 let mut trimming = false;
+                // The latest request that removed something.
+                let mut removed = Moment::default();
                 while let Ok(job) = rx.recv() {
                     let mut persist = |store: &mut Store,
                                        delta: Option<Delta>,
@@ -297,7 +308,7 @@ impl LearningService {
                         Ok(())
                     };
                     match job {
-                        Job::Manage(action, reply) => {
+                        Job::Manage(action, moment, reply) => {
                             ranks = None;
                             let forget = action.removes();
                             if let Err(error) = action
@@ -314,12 +325,16 @@ impl LearningService {
                                 !changes.is_empty()
                             });
                             if forget {
+                                removed = removed.max(moment);
                                 trimming = false;
                                 told.full.store(false, Relaxed);
                             }
                             let _ = reply.send(Ok(()));
                         }
-                        Job::Learned(source, corrections, selections, time) => {
+                        // What the user has had removed since does not
+                        // come back with a choice that was made before.
+                        Job::Learned(made, ..) if made < removed => {}
+                        Job::Learned(_, source, corrections, selections, time) => {
                             let corrections = corrections.into_iter().filter_map(|correction| {
                                 let vocabulary = classifier.as_mut()?(&correction)?;
                                 Some((correction, vocabulary))
@@ -424,12 +439,16 @@ impl LearningService {
         action: AdminAction,
         timeout: std::time::Duration,
     ) -> io::Result<Managed> {
+        if action.removes() {
+            self.worker.state.removals.fetch_add(1, Relaxed);
+        }
+        let moment = self.moment();
         let (tx, rx) = mpsc::sync_channel(1);
         self.worker
             .tx
             .as_ref()
             .ok_or(io::ErrorKind::BrokenPipe)?
-            .try_send(Job::Manage(action, tx))
+            .try_send(Job::Manage(action, moment, tx))
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
         match rx.recv_timeout(timeout) {
             Ok(result) => result.map(|()| Managed::Saved),
@@ -449,8 +468,24 @@ impl LearningService {
         selections: Vec<Word>,
         time: u64,
     ) -> bool {
+        self.learned_since(self.moment(), source, corrections, selections, time)
+    }
+    /// The moment of a choice that is made now.
+    pub fn moment(&self) -> Moment {
+        Moment(self.worker.state.removals.load(Relaxed))
+    }
+    /// The same as `learned` for a choice that was `made` earlier. It is not
+    /// learned if the user has had something removed from the store since.
+    pub fn learned_since(
+        &self,
+        made: Moment,
+        source: u64,
+        corrections: Vec<Correction>,
+        selections: Vec<Word>,
+        time: u64,
+    ) -> bool {
         self.worker.tx.as_ref().is_some_and(|tx| {
-            tx.try_send(Job::Learned(source, corrections, selections, time))
+            tx.try_send(Job::Learned(made, source, corrections, selections, time))
                 .is_ok()
         })
     }
@@ -544,6 +579,71 @@ mod tests {
             rejected: Some("構成".into()),
             evidence: Evidence::Strong,
         }
+    }
+
+    #[test]
+    fn a_choice_made_before_a_removal_is_not_learned_after_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("learning.json");
+        let missing = temp.path().join("missing.hsd");
+        let learning = LearningService::start(path, missing).unwrap();
+        let values = || {
+            learning.flush_patiently().unwrap();
+            let read = |store: &Store| {
+                let records = store.records();
+                records
+                    .map(|record| record.correction.accepted.clone())
+                    .collect::<Vec<_>>()
+            };
+            learning.read(read).unwrap()
+        };
+        let choose = |made, source, value: &str| {
+            let word = Word {
+                value: value.into(),
+                ..term()
+            };
+            assert!(learning.learned_since(made, source, vec![], vec![word], source));
+        };
+        let first = learning.moment();
+        choose(first, 1, "消す語");
+        choose(first, 2, "残す語");
+        assert_eq!(values(), ["消す語", "残す語"]);
+        let id = |value: &str| {
+            let read = |store: &Store| {
+                let mut records = store.records();
+                records.find(|r| r.correction.accepted == value).unwrap().id
+            };
+            learning.read(read).unwrap()
+        };
+        let delete = |id| learning.manage_patiently(AdminAction::Delete(id));
+        // What does not remove anything leaves every choice as it is.
+        assert!(delete(u64::MAX).is_err());
+        learning
+            .manage_patiently(AdminAction::Block("べつ".into()))
+            .unwrap();
+        let second = learning.moment();
+        learning
+            .manage_patiently(AdminAction::Unblock("べつ".into()))
+            .unwrap();
+        choose(second, 3, "あとの語");
+        assert_eq!(values(), ["消す語", "残す語", "あとの語"]);
+
+        // One of them is removed while the document is not yet known to have
+        // it once more. The next choice of it is another matter.
+        delete(id("消す語")).unwrap();
+        choose(second, 4, "消す語");
+        assert_eq!(values(), ["残す語", "あとの語"]);
+        choose(learning.moment(), 5, "消す語");
+        assert_eq!(values(), ["残す語", "あとの語", "消す語"]);
+
+        let third = learning.moment();
+        learning.manage_patiently(AdminAction::Clear).unwrap();
+        for made in [first, second, third] {
+            choose(made, 6, "消す語");
+        }
+        assert!(values().is_empty());
+        choose(learning.moment(), 7, "次の語");
+        assert_eq!(values(), ["次の語"]);
     }
 
     #[test]

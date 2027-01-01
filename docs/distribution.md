@@ -67,7 +67,7 @@ DMGで配布する正式版はDeveloper IDで署名し、Appleの公証を受け
 
 Windows にサインインすると、タスク スケジューラの「Kanade IME」が、サインインしたユーザーの通常権限で変換エンジンの準備を始めます。ログオン トリガーに遅延は設定していません。バッテリー駆動中も起動し、複数のユーザーがサインインした場合はセッションごとに起動します。
 
-タスクは `kanade-engine.exe --supervise` を直接実行します。使用中にエンジンが終了すると監視プロセスが再起動します。短時間に終了が続いた場合は、次の起動までの間隔を最大30秒まで延ばします。終了コードと再起動の回数は `%LOCALAPPDATA%\kanade-ime\logs\engine-events.log` に残ります。読み方は[利用方法](usage.md)にあります。
+タスクは `kanade-engine.exe --supervise` を直接実行します。使用中にエンジンが終了するか、約40秒にわたって動きを示さなくなると、監視プロセスが起動し直します。短時間に終了が続いた場合は、次の起動までの間隔を最大30秒まで延ばします。終了コードと再起動の回数は `%LOCALAPPDATA%\kanade-ime\logs\engine-events.log` に残ります。読み方は[利用方法](usage.md)にあります。
 
 Microsoft Visual C++ Redistributableのx64版とx86版が必要です。[Microsoftの配布ページ](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)から最新の対応版を導入してください。ランタイムの登録がなければ、MSIは入力DLLを登録せずに停止します。Microsoftのランタイムは再配布しません。
 

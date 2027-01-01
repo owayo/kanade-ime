@@ -1,4 +1,4 @@
-use crate::{Engine, InputChange, Origin, config, rust_backend::RustBackend};
+use crate::{Engine, InputChange, Origin, config, progress::Progress, rust_backend::RustBackend};
 mod admin;
 mod dictionary;
 mod projects;
@@ -9,7 +9,9 @@ use kanade_ipc::unix::{Listener, Refusal, secure_directory, verify_peer};
 use kanade_ipc::windows::{Listener, Pipe as NativeStream, PipeDisconnect as Disconnect, Refusal};
 use kanade_ipc::{
     self as ipc,
-    diagnostics::{Detail, Event, Reason, StoredFile, Thread, record, record_with},
+    diagnostics::{
+        Detail, Event, Reason, RequestKind, StoredFile, Thread, Turn, record, record_with,
+    },
     *,
 };
 pub use kanade_learn::block_reading_key;
@@ -48,16 +50,54 @@ impl std::error::Error for AlreadyRunning {}
 /// only with the `fault-injection` feature, which no shipped build enables.
 #[cfg(feature = "fault-injection")]
 pub mod fault {
+    use kanade_ipc::{Request, request::Body};
+    use std::time::Duration;
+
     /// A key with this text panics on the thread that handles every request.
     pub const PANIC_KEY: &str = "\u{1}panic";
     /// Stands for text a real panic could quote. It must never be recorded.
     pub const PANIC_MESSAGE: &str = "injected fault quoting ひみつのよみ";
-    pub(super) fn check(request: &kanade_ipc::Request) {
-        if let Some(kanade_ipc::request::Body::Key(key)) = &request.body
-            && key.key.as_ref().is_some_and(|key| key.text == PANIC_KEY)
+    /// Makes the start of the engine take this many milliseconds longer.
+    pub const SLOW_START: &str = "KANADE_FAULT_SLOW_START";
+    /// The milliseconds from one look at the engine's thread to the next, and
+    /// from one heartbeat to the next. The limits counted in looks become
+    /// shorter with it. The supervisor keeps its own interval.
+    pub const WATCH_INTERVAL: &str = "KANADE_FAULT_WATCH_INTERVAL";
+    const SLOW_KEY: &str = "\u{1}slow:";
+
+    /// The text of a key that is `text`, and keeps the thread that handles
+    /// every request for `delay` before it is handled.
+    pub fn slow_key(text: &str, delay: Duration) -> String {
+        format!("{SLOW_KEY}{}:{text}", delay.as_millis())
+    }
+    pub(super) fn meet(mut request: Request) -> Request {
+        if let Some(Body::Key(key)) = &mut request.body
+            && let Some(key) = &mut key.key
         {
-            panic!("{PANIC_MESSAGE}");
+            if key.text == PANIC_KEY {
+                panic!("{PANIC_MESSAGE}");
+            }
+            let slow = key.text.strip_prefix(SLOW_KEY);
+            if let Some((delay, text)) = slow.and_then(|slow| slow.split_once(':')) {
+                std::thread::sleep(milliseconds(delay).expect("a delay in milliseconds"));
+                key.text = text.to_owned();
+            }
         }
+        request
+    }
+    pub(super) fn hold_start() {
+        if let Some(delay) = planned(SLOW_START) {
+            std::thread::sleep(delay);
+        }
+    }
+    pub(crate) fn watch_interval() -> Option<Duration> {
+        planned(WATCH_INTERVAL)
+    }
+    fn planned(name: &str) -> Option<Duration> {
+        milliseconds(&std::env::var(name).ok()?)
+    }
+    fn milliseconds(text: &str) -> Option<Duration> {
+        text.parse().ok().map(Duration::from_millis)
     }
 }
 
@@ -93,6 +133,23 @@ enum Work {
     Close(u64),
     /// The listener gave up; nobody can connect to this process any more.
     ListenerLost,
+}
+/// The name by which a turn is recorded if it does not end.
+fn turn_of(work: &Result<Work, mpsc::RecvTimeoutError>) -> Turn {
+    use request::Body;
+    match work {
+        Ok(Work::Open(..)) => Turn::Open,
+        Ok(Work::Close(_)) => Turn::Close,
+        Ok(Work::Request(_, request, ..)) => match &request.body {
+            Some(Body::Key(_)) => Turn::Key,
+            Some(Body::Select(_)) => Turn::Select,
+            Some(Body::Poll(_)) => Turn::Poll,
+            Some(Body::Restore(_)) => Turn::Restore,
+            Some(Body::Ack(_)) => Turn::Ack,
+            _ => Turn::Other,
+        },
+        _ => Turn::Other,
+    }
 }
 /// Records why the process is about to exit. The error itself may name a
 /// path, so only the stage reaches the log.
@@ -491,13 +548,19 @@ fn contain(
     }
 }
 
-pub fn serve(path: &Path, data: &Path) -> anyhow::Result<()> {
-    serve_backend(path, data, RustBackend::open_default)
+/// `progress` shows what this thread, which becomes the engine's, is on.
+pub fn serve(path: &Path, data: &Path, progress: Arc<Progress>) -> anyhow::Result<()> {
+    serve_backend(path, data, progress, || {
+        #[cfg(feature = "fault-injection")]
+        fault::hold_start();
+        RustBackend::open_default()
+    })
 }
 
 fn serve_backend(
     path: &Path,
     data: &Path,
+    progress: Arc<Progress>,
     start: impl FnOnce() -> io::Result<RustBackend>,
 ) -> anyhow::Result<()> {
     #[cfg(unix)]
@@ -550,6 +613,9 @@ fn serve_backend(
     let project_changes = kanade_indexer::watch::catalog_changes(&data.join("kanade/projects"));
     let (tx, rx) = mpsc::sync_channel::<Work>(64);
     let (backend, learning, projects) = prepare(data, &in_force, until, &tx, start);
+    // A slow disk can have taken most of the time that a start is given. What
+    // is left of it has its own.
+    progress.begin(Turn::Start);
     let learning = learning?;
     let mut backend = backend.inspect_err(|_| record(Event::RustDictionaryRejected))?;
     backend.set_input(in_force.input())?;
@@ -577,6 +643,7 @@ fn serve_backend(
     );
     let administration = Arc::new(administration);
     let mut engine = Engine::new(backend, learning.ok());
+    engine.progress = progress;
     #[cfg(windows)]
     {
         engine.space_event =
@@ -669,12 +736,16 @@ fn serve_backend(
     }
     let connections = Arc::new(Mutex::new(Connections::default()));
     let editing = connections.clone();
+    // The start is over. However long it took, the first peer is no later than
+    // any other, and it can be there as soon as the next thread runs.
+    engine.progress.rest();
+    let progress = engine.progress.clone();
     std::thread::Builder::new()
         .name(Thread::LISTENER.into())
         .spawn(move || {
             let engine = tx.clone();
             let mut pool = ConnectionThreads::new(move |stream| {
-                let _ = serve_connection(stream, &engine, &administration, &connections);
+                let _ = serve_connection(stream, &engine, &administration, &connections, &progress);
             });
             let mut admit = |stream| {
                 if let Err(event) = pool.admit(stream) {
@@ -721,7 +792,12 @@ fn serve_backend(
     let mut last_sync = Instant::now();
     let mut storm = Storm::default();
     loop {
+        // Only here does the thread rest. What ends this function, and what is
+        // done after it, still belongs to the last turn: a process that does
+        // not get to its end is as useless as one that is stuck before.
+        engine.progress.rest();
         let work = rx.recv_timeout(Duration::from_secs(5));
+        engine.progress.begin(turn_of(&work));
         if matches!(work, Err(mpsc::RecvTimeoutError::Timeout)) {
             let _ = quiet.try_send(());
         }
@@ -786,6 +862,7 @@ fn turn(
                 return Ok(Flow::Continue);
             }
             let result = engine.open_from(&hello, origin);
+            engine.progress.answered();
             if let Err(mpsc::SendError(Ok(welcome))) = reply.send(result) {
                 // The handshake timed out while waiting for the engine.
                 // No connection took ownership of the session.
@@ -797,15 +874,19 @@ fn turn(
             }
         }
         Ok(Work::Request(id, request, deadline, reply)) => {
-            if Instant::now() > deadline {
+            // Only what somebody waits for can come too late. Nobody waits for
+            // an acknowledgement, and it tells what the document already shows.
+            // One for a session that is over finds none, as ever.
+            if !acknowledges(&request) && Instant::now() > deadline {
                 // Refused before any of it ran; the session is unchanged.
                 record(Event::RequestExpiredInQueue);
                 let _ = reply.send(Err(failure::Code::Unavailable));
                 return Ok(Flow::Continue);
             }
             #[cfg(feature = "fault-injection")]
-            fault::check(&request);
+            let request = fault::meet(request);
             let result = engine.handle(id, request);
+            engine.progress.answered();
             // Only a worker that stopped answering is replaced. Replacing
             // it ends every composition, so a failure confined to one
             // session must not do that to the others.
@@ -856,11 +937,38 @@ fn turn(
     }
     Ok(Flow::Continue)
 }
+/// The only request whose peer expects no reply.
+fn acknowledges(request: &Request) -> bool {
+    matches!(request.body, Some(request::Body::Ack(_)))
+}
+/// Ends a connection whose handshake or request was refused, and says so
+/// unless the peer expects no reply. A frontend from before the refusal of a
+/// handshake takes every reply but a welcome for a failed one.
+fn refuse(
+    stream: &mut NativeStream,
+    request: RequestKind,
+    code: failure::Code,
+    one_way: bool,
+) -> io::Result<()> {
+    record_with(Event::RequestRejected, Detail::Rejected { request, code });
+    if !one_way {
+        #[cfg(windows)]
+        stream.begin(ipc::KEY_TIMEOUT);
+        ipc::send(
+            stream,
+            &Response {
+                body: Some(response::Body::Failure(Failure { code: code as i32 })),
+            },
+        )?;
+    }
+    Err(io::ErrorKind::InvalidData.into())
+}
 fn serve_connection(
     mut stream: NativeStream,
     tx: &SyncSender<Work>,
     admin: &Arc<admin::Administration>,
     connections: &Mutex<Connections>,
+    progress: &Progress,
 ) -> io::Result<()> {
     #[cfg(unix)]
     verify_peer(&stream).inspect_err(|_| record(Event::ConnectionRejected))?;
@@ -871,6 +979,7 @@ fn serve_connection(
     #[cfg(windows)]
     stream.begin(ipc::FRAME_TIMEOUT);
     let first: Request = ipc::receive(&mut stream)?;
+    let kind = first.diagnostic_kind();
     let hello = match first.body {
         Some(request::Body::RuntimeStatus(_)) => {
             return ipc::send(
@@ -926,6 +1035,12 @@ fn serve_connection(
     };
     #[cfg(unix)]
     let origin = Origin::default();
+    // A frontend holds up its host until the welcome comes, and tries again
+    // with every key. While the engine's thread is on one long turn, only the
+    // handshake that came early in it waits.
+    if progress.overdue() {
+        return refuse(&mut stream, kind, failure::Code::Unavailable, false);
+    }
     // Transfer ownership directly to the waiting connection. A buffered
     // welcome could be dropped after recv_timeout without closing its session.
     let (reply, response) = mpsc::sync_channel(0);
@@ -936,12 +1051,19 @@ fn serve_connection(
         reply,
     ))
     .map_err(|_| io::ErrorKind::WouldBlock)?;
-    let welcome = response
+    match response
         .recv_timeout(ipc::REQUEST_TIMEOUT)
         .map_err(|_| io::ErrorKind::TimedOut)?
-        .map_err(|_| io::ErrorKind::InvalidData)?;
-    serve_session(stream, welcome, tx, admin, connections)
+    {
+        Ok(welcome) => serve_session(stream, welcome, tx, admin, connections, progress),
+        Err(code) => refuse(&mut stream, kind, code, false),
+    }
 }
+
+/// How long a connection waits for the engine to take up an acknowledgement
+/// before it reads on. Its peer does not wait for the answer. What the peer
+/// sends next would, for as long as the engine is on something else.
+const ACKNOWLEDGED_WITHIN: Duration = Duration::from_millis(100);
 
 fn serve_session(
     stream: NativeStream,
@@ -949,6 +1071,7 @@ fn serve_session(
     tx: &SyncSender<Work>,
     admin: &Arc<admin::Administration>,
     connections: &Mutex<Connections>,
+    progress: &Progress,
 ) -> io::Result<()> {
     let id = welcome.connection;
     let _leaving = Leaving(tx, id);
@@ -969,6 +1092,8 @@ fn serve_session(
                 body: Some(response::Body::Welcome(welcome)),
             },
         )?;
+        // The answer to an acknowledgement that the engine is late to take up.
+        let mut unanswered = None;
         loop {
             // No limit while the peer is quiet. Once a frame begins, all of it
             // must arrive in time, so a stalled sender cannot hold this
@@ -990,8 +1115,18 @@ fn serve_session(
                 serve_management(&mut stream, manage, tx, admin)?;
                 continue;
             }
-            let one_way = matches!(request.body, Some(request::Body::Ack(_)));
+            let one_way = acknowledges(&request);
             let kind = request.diagnostic_kind();
+            // As for a handshake: it would wait to be refused. Nobody waits for
+            // an acknowledgement, and the engine takes it up when it can.
+            if !one_way && progress.overdue() {
+                return refuse(&mut stream, kind, failure::Code::Unavailable, false);
+            }
+            // One follows a reply, and no reply comes before the engine has
+            // taken up the last one. So each connection has one waiting at most.
+            if one_way && unanswered.is_some() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             let (reply, response) = mpsc::sync_channel(1);
             tx.try_send(Work::Request(
                 id,
@@ -1000,47 +1135,44 @@ fn serve_session(
                 reply,
             ))
             .map_err(|_| io::ErrorKind::WouldBlock)?;
-            // Longer than the queue limit plus the request's worker budget, so
-            // an answer or a refusal normally arrives first. A reply that was
-            // dropped unsent means the turn handling it was interrupted;
-            // that is recorded where it happened, and the frontend learns of
-            // it at once from its closed connection.
-            let answer = response
-                .recv_timeout(ipc::REQUEST_TIMEOUT)
-                .map_err(|error| {
-                    if error == mpsc::RecvTimeoutError::Timeout {
-                        record(Event::RequestAbandonedByConnection);
-                        io::ErrorKind::TimedOut
-                    } else {
-                        io::ErrorKind::ConnectionAborted
-                    }
-                })?;
+            let limit = if one_way {
+                ACKNOWLEDGED_WITHIN
+            } else {
+                // Longer than the queue limit plus the request's worker budget,
+                // so an answer or a refusal normally arrives first.
+                ipc::REQUEST_TIMEOUT
+            };
+            let mut answer = match response.recv_timeout(limit) {
+                Ok(answer) => answer,
+                Err(mpsc::RecvTimeoutError::Timeout) if one_way => {
+                    unanswered = Some(response);
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    record(Event::RequestAbandonedByConnection);
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                // A reply that was dropped unsent means the turn handling it
+                // was interrupted. That is recorded where it happened, and the
+                // frontend learns of it at once from its closed connection.
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
+            };
+            // The engine takes the requests of a connection in turn. One that
+            // came before this has its answer, and the session ends with it.
+            if let Some(Ok(Err(code))) = unanswered.take().map(|late| late.try_recv()) {
+                answer = Err(code);
+            }
             #[cfg(windows)]
             stream.begin(ipc::KEY_TIMEOUT);
             match answer {
                 Ok(Some(reply)) => ipc::send(&mut stream, &reply)?,
                 Ok(None) if one_way => {}
                 Ok(None) => return Err(io::ErrorKind::InvalidData.into()),
-                Err(code) => {
-                    // The session ends even if the peer expects no reply or
-                    // has already disconnected before the failure can be sent.
-                    record_with(
-                        Event::RequestRejected,
-                        Detail::Rejected {
-                            request: kind,
-                            code,
-                        },
-                    );
-                    if !one_way {
-                        ipc::send(
-                            &mut stream,
-                            &Response {
-                                body: Some(response::Body::Failure(Failure { code: code as i32 })),
-                            },
-                        )?;
-                    }
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
+                // The session ends even if the peer expects no reply or
+                // has already disconnected before the failure can be sent.
+                Err(code) => return refuse(&mut stream, kind, code, one_way),
             }
         }
         Ok(())
@@ -1080,8 +1212,10 @@ mod tests {
         std::fs::write(&settings, broken).unwrap();
         let endpoint = data.path().join("run/engine.sock");
         let missing = data.path().join("missing.knd");
-        let error =
-            serve_backend(&endpoint, data.path(), || RustBackend::load(&missing)).unwrap_err();
+        let error = serve_backend(&endpoint, data.path(), Arc::default(), || {
+            RustBackend::load(&missing)
+        })
+        .unwrap_err();
         assert_eq!(
             error.downcast_ref::<io::Error>().unwrap().kind(),
             io::ErrorKind::NotFound
@@ -3140,6 +3274,339 @@ mod tests {
         }
     }
 
+    /// The code with which the engine refused this peer, or nothing if it
+    /// ended the connection without a word.
+    fn refusal(client: &mut NativeStream) -> Option<failure::Code> {
+        match ipc::receive::<Response, _>(client).ok()?.body {
+            Some(response::Body::Failure(failure)) => Some(failure.code()),
+            other => panic!("expected a refusal: {other:?}"),
+        }
+    }
+    /// Longer than queued work may wait.
+    const LONG: Duration = Duration::from_secs(2);
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_handshake_is_refused_in_words_and_during_a_long_turn_at_once() {
+        let managed = Managed::new(&[]);
+        for long in [true, false] {
+            let progress = Progress::busy_for(Turn::Key, LONG);
+            if !long {
+                progress.rest();
+            }
+            let (tx, rx) = mpsc::sync_channel(4);
+            let (server, mut client) = stream_pair();
+            let admin = managed.admin.clone();
+            let connection = std::thread::spawn(move || {
+                serve_connection(server, &tx, &admin, &Mutex::default(), &progress)
+            });
+            let hello = Request {
+                body: Some(request::Body::Hello(Hello::for_input())),
+            };
+            ipc::send(&mut client, &hello).unwrap();
+            if !long {
+                // Taken up too late, or there is no room for one more.
+                let Ok(Work::Open(_, _, _, reply)) = rx.recv_timeout(KEY_TIMEOUT) else {
+                    panic!("expected the handshake");
+                };
+                reply.send(Err(failure::Code::Unavailable)).unwrap();
+            }
+            assert_eq!(refusal(&mut client), Some(failure::Code::Unavailable));
+            assert!(connection.join().unwrap().is_err());
+            // During the long turn nothing was queued behind it.
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    /// A connection with session 7, while the test stands for the engine.
+    struct Opened {
+        client: NativeStream,
+        rx: mpsc::Receiver<Work>,
+        progress: Arc<Progress>,
+        thread: std::thread::JoinHandle<io::Result<()>>,
+    }
+    impl Opened {
+        /// During a turn that is already long.
+        fn start() -> Self {
+            let progress = Arc::new(Progress::busy_for(Turn::Other, LONG));
+            let (tx, rx) = mpsc::sync_channel(4);
+            let (server, mut client) = stream_pair();
+            let admin = Managed::new(&[]).admin.clone();
+            let seen = progress.clone();
+            let thread = std::thread::spawn(move || {
+                let welcome = Welcome {
+                    connection: 7,
+                    ..Default::default()
+                };
+                serve_session(server, welcome, &tx, &admin, &Mutex::default(), &seen)
+            });
+            let welcome: Response = ipc::receive(&mut client).unwrap();
+            assert!(matches!(welcome.body, Some(response::Body::Welcome(_))));
+            Self {
+                client,
+                rx,
+                progress,
+                thread,
+            }
+        }
+        fn send(&mut self, body: request::Body) {
+            ipc::send(&mut self.client, &Request { body: Some(body) }).unwrap();
+        }
+        fn acknowledge(&mut self) {
+            self.send(request::Body::Ack(Ack::default()));
+        }
+        fn key(&mut self) {
+            self.send(request::Body::Key(KeyRequest::default()));
+        }
+        /// The next request that the engine is handed, and where its answer
+        /// goes.
+        fn handed(&self) -> (Request, SyncSender<Answer>) {
+            match self.rx.recv_timeout(KEY_TIMEOUT) {
+                Ok(Work::Request(7, request, _, reply)) => (request, reply),
+                _ => panic!("expected a request"),
+            }
+        }
+        /// The connection is over, and the engine hears nothing else.
+        fn over(self) -> io::Result<()> {
+            let result = self.thread.join().unwrap();
+            assert!(matches!(self.rx.try_recv(), Ok(Work::Close(7))));
+            assert!(self.rx.try_recv().is_err());
+            result
+        }
+    }
+    type Answer = Result<Option<Response>, failure::Code>;
+    fn key_answer() -> Answer {
+        Ok(Some(Response {
+            body: Some(response::Body::Key(KeyReply::default())),
+        }))
+    }
+
+    #[test]
+    fn a_request_on_an_open_connection_is_refused_at_once_during_a_long_turn() {
+        let mut opened = Opened::start();
+        opened.key();
+        assert_eq!(
+            refusal(&mut opened.client),
+            Some(failure::Code::Unavailable)
+        );
+        assert!(opened.over().is_err());
+    }
+
+    /// Nobody waits for an acknowledgement. It is not refused for a long turn,
+    /// and what its peer sends next does not wait for its answer.
+    #[test]
+    fn an_acknowledgement_is_handed_over_during_a_long_turn_and_its_connection_goes_on() {
+        let mut opened = Opened::start();
+        opened.acknowledge();
+        let (request, acknowledged) = opened.handed();
+        assert!(acknowledges(&request));
+        // The turn has ended, and the engine is on its way.
+        opened.progress.rest();
+        opened.key();
+        let (request, reply) = opened.handed();
+        assert!(!acknowledges(&request));
+        acknowledged.send(Ok(None)).unwrap();
+        reply.send(key_answer()).unwrap();
+        let answer: Response = ipc::receive(&mut opened.client).unwrap();
+        assert!(matches!(answer.body, Some(response::Body::Key(_))));
+        // The next one is answered in time, as usual.
+        opened.acknowledge();
+        opened.handed().1.send(Ok(None)).unwrap();
+        opened.send(request::Body::Close(true));
+        assert!(opened.over().is_ok());
+    }
+
+    /// A key that is refused ends its connection, but not what came before it:
+    /// the engine finds the acknowledgement first and the end after it.
+    #[test]
+    fn an_acknowledgement_stays_queued_when_the_next_key_is_refused() {
+        let mut opened = Opened::start();
+        opened.acknowledge();
+        let (_, acknowledged) = opened.handed();
+        opened.key();
+        let refused = Some(failure::Code::Unavailable);
+        assert_eq!(refusal(&mut opened.client), refused);
+        assert!(opened.over().is_err());
+        // Nobody is left to hear of it.
+        assert!(acknowledged.send(Ok(None)).is_err());
+    }
+
+    #[test]
+    fn a_late_acknowledgement_that_fails_ends_the_session_with_the_next_request() {
+        let mut opened = Opened::start();
+        opened.acknowledge();
+        let (_, acknowledged) = opened.handed();
+        opened.progress.rest();
+        opened.key();
+        let (_, reply) = opened.handed();
+        acknowledged.send(Err(failure::Code::Stale)).unwrap();
+        reply.send(key_answer()).unwrap();
+        assert_eq!(refusal(&mut opened.client), Some(failure::Code::Stale));
+        assert!(opened.over().is_err());
+    }
+
+    #[test]
+    fn a_connection_has_one_acknowledgement_waiting_at_most() {
+        let mut opened = Opened::start();
+        opened.acknowledge();
+        let (_, _acknowledged) = opened.handed();
+        opened.acknowledge();
+        assert_eq!(refusal(&mut opened.client), None);
+        assert!(opened.over().is_err());
+    }
+
+    /// The first choice for a reading is another word, so this one is learned.
+    const CHOSEN: &str = "阿";
+
+    /// The engine takes up an acknowledgement however late. The choice that
+    /// the document shows is learned and the session goes on. One for a
+    /// session that is over is dropped, and no later session takes it. What
+    /// the user has cleared meanwhile does not come back with it.
+    #[test]
+    fn a_late_acknowledgement_is_learned_from_unless_its_session_is_over() {
+        for (over, cleared) in [(false, false), (true, false), (false, true)] {
+            let data = tempfile::tempdir().unwrap();
+            let learning = kanade_learn::service::LearningService::start(
+                data.path().join("learning.json"),
+                data.path().join("none.hsd"),
+            )
+            .unwrap();
+            let words = ["あ\t0\t0\t1\t亜\n", "あ\t0\t0\t2\t阿\n"];
+            let dictionary = kanade_converter::Dictionary::parse("1\n0\n", &words).unwrap();
+            let engine = Engine::new(RustBackend::new(dictionary), Some(learning.clone()));
+            let mut driven = Driven::start(engine);
+            let late = |driven: &mut Driven, body: request::Body| {
+                let (reply, answer) = mpsc::sync_channel(1);
+                let request = Request { body: Some(body) };
+                let passed = Instant::now() - Duration::from_millis(1);
+                driven.turn(Work::Request(driven.connection, request, passed, reply));
+                answer.try_recv().unwrap()
+            };
+            let in_an_ordinary_field = |driven: &mut Driven, key: Key| {
+                let mut body = driven.next_key(key);
+                let request::Body::Key(key) = &mut body else {
+                    unreachable!();
+                };
+                key.context = Some(Context {
+                    privacy: Privacy::Normal as i32,
+                    app: "com.example.Editor".into(),
+                    ..Default::default()
+                });
+                body
+            };
+            let special = |special: SpecialKey| Key {
+                special: special as i32,
+                ..Default::default()
+            };
+            let letter = Key {
+                text: "a".into(),
+                ..Default::default()
+            };
+            let [space, enter] = [SpecialKey::Space, SpecialKey::Enter].map(special);
+            let mut last = KeyReply::default();
+            for key in [letter.clone(), space.clone(), space, enter] {
+                if last.event_seq != 0 {
+                    driven.acknowledge(&last);
+                }
+                let body = in_an_ordinary_field(&mut driven, key);
+                let Ok(Some(Response {
+                    body: Some(response::Body::Key(reply)),
+                })) = driven.request(body)
+                else {
+                    panic!("expected a key reply");
+                };
+                driven.revision = reply.revision.unwrap();
+                last = reply;
+            }
+            assert_eq!(last.commit.as_ref().unwrap().value, CHOSEN);
+            if cleared {
+                let clear = kanade_learn::service::AdminAction::Clear;
+                learning.manage_with_timeout(clear, PATIENT).unwrap();
+            }
+            let acknowledged = request::Body::Ack(Ack {
+                revision: last.revision,
+                event_seq: last.event_seq,
+                applied: true,
+            });
+            if over {
+                driven.turn(Work::Close(driven.connection));
+                let stale = Err(failure::Code::Stale);
+                assert_eq!(late(&mut driven, acknowledged.clone()), stale);
+                // The frontend has a new session by now.
+                driven.connect();
+                assert!(late(&mut driven, acknowledged).is_err());
+            } else {
+                assert_eq!(late(&mut driven, acknowledged), Ok(None));
+                // A key that comes as late is not taken up, and changes
+                // nothing. Its peer has given up on it.
+                let key = in_an_ordinary_field(&mut driven, letter);
+                let refused = Err(failure::Code::Unavailable);
+                assert_eq!(late(&mut driven, key.clone()), refused);
+                assert!(matches!(driven.request(key), Ok(Some(_))));
+            }
+            learning.flush_with_timeout(PATIENT).unwrap();
+            let learned: Vec<_> = learning
+                .read(|store| {
+                    let records = store.records();
+                    records
+                        .map(|record| record.correction.accepted.clone())
+                        .collect()
+                })
+                .unwrap();
+            let expected: &[&str] = if over || cleared { &[] } else { &[CHOSEN] };
+            assert_eq!(learned, expected);
+        }
+    }
+
+    /// Takes up `work` in a turn that has already been long, and returns what
+    /// its peer was answered. At that moment the turn is not over yet.
+    fn answered_late<T: Send + 'static>(
+        engine: &mut Engine<RustBackend>,
+        work: impl FnOnce(Instant, SyncSender<T>) -> Work,
+    ) -> T {
+        let progress = Arc::new(Progress::busy_for(Turn::Key, LONG));
+        engine.progress = progress.clone();
+        let (reply, answer) = mpsc::sync_channel(0);
+        let peer = std::thread::spawn(move || {
+            let answer = answer.recv().unwrap();
+            // What the peer sends next is not refused for its own turn.
+            assert!(!progress.overdue());
+            answer
+        });
+        let work = work(Instant::now() + QUEUE_TIMEOUT, reply);
+        turn(engine, Ok(work), &mut Instant::now(), &Mutex::default()).unwrap();
+        peer.join().unwrap()
+    }
+    #[test]
+    fn a_peer_that_was_answered_late_can_go_on_at_once() {
+        let dictionary = kanade_converter::Dictionary::parse("1\n0\n", &["あ\t0\t0\t1\t亜\n"]);
+        let mut engine = Engine::new(RustBackend::new(dictionary.unwrap()), None);
+        let welcome = answered_late(&mut engine, |deadline, reply| {
+            Work::Open(Hello::for_input(), Origin::default(), deadline, reply)
+        });
+        let connection = welcome.unwrap().connection;
+        let key = Request {
+            body: Some(request::Body::Key(KeyRequest {
+                revision: Some(Revision {
+                    connection,
+                    context: 1,
+                    composition: 0,
+                }),
+                event_seq: 1,
+                key: Some(Key {
+                    text: "a".into(),
+                    ..Default::default()
+                }),
+                context: Some(Context::default()),
+                passed_through: false,
+            })),
+        };
+        let reply = answered_late(&mut engine, |deadline, reply| {
+            Work::Request(connection, key, deadline, reply)
+        });
+        assert!(matches!(reply, Ok(Some(_))));
+    }
+
     // The macOS engine only accepts peers from the signed bundle. An
     // unsigned UnixStream::pair in this test binary cannot identify one.
     #[cfg(not(target_os = "macos"))]
@@ -3150,8 +3617,11 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(4);
         let editing = Arc::new(Mutex::new(Connections::default()));
         let connections = editing.clone();
+        // The thread that stands for the engine's is never on a long turn.
+        let progress = Progress::default();
+        progress.rest();
         let mut pool = ConnectionThreads::new(move |stream| {
-            serve_connection(stream, &tx, &admin, &connections).unwrap();
+            serve_connection(stream, &tx, &admin, &connections, &progress).unwrap();
         });
         assert_eq!(pool.spawned, ConnectionThreads::IDLE);
         for id in 1..=100 {

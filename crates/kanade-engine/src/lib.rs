@@ -19,8 +19,11 @@ mod candidates;
 pub mod config;
 pub mod dates;
 mod english;
+#[cfg(windows)]
+pub mod heartbeat;
 mod key;
 mod live;
+pub mod progress;
 mod refine;
 pub mod rust_backend;
 mod sentence;
@@ -80,6 +83,8 @@ struct Pending {
     preceding: String,
     automatic: bool,
     selections: Vec<Word>,
+    /// When these were chosen, for the learning store.
+    made: kanade_learn::service::Moment,
 }
 struct VisibleCommit {
     receipt: u64,
@@ -226,6 +231,8 @@ pub struct Engine<C> {
     unsent_deletes: VecDeque<SessionId>,
     next_epoch: u64,
     next_receipt: u64,
+    /// What the thread that owns this engine is on. The server keeps it.
+    progress: std::sync::Arc<progress::Progress>,
     started: Instant,
     last_activity: Instant,
     learning: Option<LearningService>,
@@ -407,6 +414,7 @@ impl<C: ConversionEngine> Engine<C> {
             unsent_deletes: VecDeque::new(),
             next_epoch: epoch.max(1),
             next_receipt: 0,
+            progress: Default::default(),
             started: Instant::now(),
             last_activity: Instant::now(),
             learning,
@@ -881,7 +889,7 @@ impl<C: ConversionEngine> Engine<C> {
                 && (!corrections.is_empty() || !pending.selections.is_empty())
                 && let Some(learning) = &self.learning
             {
-                learning.learned(receipt, corrections, pending.selections, now);
+                learning.learned_since(pending.made, receipt, corrections, pending.selections, now);
             }
             session.visible = if allowed && !commit.transient {
                 // 文書の照合には確定全体を使う。履歴には選んだ文節だけを登録し、
@@ -1018,6 +1026,11 @@ impl<C: ConversionEngine> Engine<C> {
             privacy: session.typed_in,
             automatic,
             selections,
+            made: self
+                .learning
+                .as_ref()
+                .map(LearningService::moment)
+                .unwrap_or_default(),
         });
         // Commits belong to this reply/pending ACK, never to the steady state used
         // by later synthetic previews or no-op commands. The retry cache keeps it.

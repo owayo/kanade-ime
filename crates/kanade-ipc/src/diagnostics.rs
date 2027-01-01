@@ -200,6 +200,10 @@ pub enum Event {
     FatalListenerLost,
     /// Panics kept recurring; the supervisor starts a new engine.
     FatalRepeatedPanic,
+    /// The thread that owns the engine was on one turn for far longer than any
+    /// turn takes. Carries the turn and how long it was seen to go on. The
+    /// engine exits, so that a new one is started.
+    FatalEngineStalled,
     // Engine supervisor.
     WatchStarted,
     /// The image is gone, so there is nothing left to start.
@@ -213,6 +217,9 @@ pub enum Event {
     /// application. This is what it says of itself: every application may
     /// connect. Carries the place where a report names one that can be.
     FrontendPanicked,
+    /// The engine had shown that it runs, and then did not for several
+    /// intervals in a row. The supervisor ends it and starts another.
+    EngineUnresponsive,
 }
 impl Event {
     pub fn code(self) -> &'static str {
@@ -296,12 +303,14 @@ impl Event {
             Self::FatalLearningFlush => "fatal-learning-flush",
             Self::FatalListenerLost => "fatal-listener-lost",
             Self::FatalRepeatedPanic => "fatal-repeated-panic",
+            Self::FatalEngineStalled => "fatal-engine-stalled",
             Self::WatchStarted => "watch-started",
             Self::WatchStopped => "watch-stopped",
             Self::EngineExited => "engine-exited",
             Self::EngineRestarted => "engine-restarted",
             Self::EngineLaunchFailed => "engine-launch-failed",
             Self::FrontendPanicked => "frontend-panicked",
+            Self::EngineUnresponsive => "engine-unresponsive",
         }
     }
 }
@@ -788,6 +797,51 @@ impl crate::Request {
     }
 }
 
+/// What the thread that owns the engine does in one turn. A turn that does not
+/// end is recorded by this name. Nothing of the request is kept.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Turn {
+    /// From the start of the process until it accepts connections.
+    Start,
+    Open,
+    Key,
+    Select,
+    Poll,
+    Restore,
+    Ack,
+    Close,
+    /// A change of settings or dictionaries, the calendar, and what is done
+    /// while there is no request.
+    Other,
+}
+impl Turn {
+    /// In the order of their numbers.
+    pub const ALL: [Self; 9] = [
+        Self::Start,
+        Self::Open,
+        Self::Key,
+        Self::Select,
+        Self::Poll,
+        Self::Restore,
+        Self::Ack,
+        Self::Close,
+        Self::Other,
+    ];
+    fn code(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Open => "open",
+            Self::Key => "key",
+            Self::Select => "select",
+            Self::Poll => "poll",
+            Self::Restore => "restore",
+            Self::Ack => "ack",
+            Self::Close => "close",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// What an event may carry besides its name: numbers and predefined names.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Detail {
@@ -835,8 +889,19 @@ pub enum Detail {
     Save(SaveStep),
     /// A line of the input DLL, from the fixed list of its files.
     Place(crate::frontend_panic::Place),
+    /// A turn that did not end, and how long it was seen to go on.
+    Stalled {
+        turn: Turn,
+        elapsed_ms: u32,
+    },
 }
 impl Detail {
+    pub fn stalled(turn: Turn, elapsed: Duration) -> Self {
+        Self::Stalled {
+            turn,
+            elapsed_ms: milliseconds(elapsed),
+        }
+    }
     pub fn call(step: Step, outcome: Outcome, elapsed: Duration, budget: Duration) -> Self {
         Self::Call {
             step,
@@ -1295,6 +1360,9 @@ impl Line {
             }
             Detail::Save(step) => write!(line, " stage={}", step.code()),
             Detail::Place(place) => write!(line, " at={}:{}", place.file(), place.line()),
+            Detail::Stalled { turn, elapsed_ms } => {
+                write!(line, " turn={} elapsed_ms={elapsed_ms}", turn.code())
+            }
         };
         if self.repeated != 0 {
             let _ = write!(line, " repeated={}", self.repeated);
@@ -2183,6 +2251,40 @@ mod tests {
         assert_eq!(ended("12"), 12);
         // A status value fills 32 bits and is not a negative number.
         assert_eq!(ended("-1073740791"), 0xc000_0409);
+    }
+    #[test]
+    fn an_engine_that_is_given_up_is_recorded_by_its_turn_and_the_time_it_took() {
+        let format = |event, detail| {
+            Line {
+                at: 7,
+                event,
+                detail,
+                repeated: 0,
+            }
+            .format(42)
+        };
+        let minute = Duration::from_secs(60);
+        assert_eq!(
+            format(
+                Event::FatalEngineStalled,
+                Detail::stalled(Turn::Key, minute)
+            ),
+            "7 pid=42 fatal-engine-stalled turn=key elapsed_ms=60000\n"
+        );
+        assert_eq!(
+            format(Event::EngineUnresponsive, Detail::None),
+            "7 pid=42 engine-unresponsive\n"
+        );
+        // The number of a turn finds it again, and no two share a name.
+        let mut names = Vec::new();
+        for (number, turn) in Turn::ALL.into_iter().enumerate() {
+            assert_eq!(turn as usize, number);
+            assert!(turn.code().bytes().all(|byte| byte.is_ascii_lowercase()));
+            names.push(turn.code());
+        }
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), Turn::ALL.len());
     }
     #[test]
     fn every_step_and_outcome_has_its_own_name_of_plain_letters() {

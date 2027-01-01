@@ -14,17 +14,25 @@
 //! attached to it at once, without a record: an engine started from a sign-in
 //! entry used to disappear that way.
 #![cfg_attr(windows, windows_subsystem = "windows")]
-use kanade_engine::exit;
+use kanade_engine::{
+    exit,
+    progress::{self, Progress},
+};
 use kanade_ipc::diagnostics::{self, Component, Event};
 #[cfg(windows)]
 use kanade_ipc::diagnostics::{Detail, Reason};
-use std::process::ExitCode;
+use std::{process::ExitCode, sync::Arc};
 
-fn run(data: &std::path::Path) -> anyhow::Result<()> {
+/// `alive` tells whoever started this process that it runs.
+fn run(data: &std::path::Path, alive: impl Fn() + Send + 'static) -> anyhow::Result<()> {
+    // From here on somebody notices if this thread does not get on.
+    let progress = Arc::new(Progress::default());
+    progress::watch(progress.clone(), alive)
+        .inspect_err(|_| diagnostics::record(Event::FatalThread))?;
     #[cfg(unix)]
     {
         let path = kanade_ipc::unix::socket_path()?;
-        kanade_engine::server::serve(&path, data)
+        kanade_engine::server::serve(&path, data, progress)
     }
     #[cfg(windows)]
     {
@@ -32,11 +40,11 @@ fn run(data: &std::path::Path) -> anyhow::Result<()> {
             let reason = Detail::Reason(Reason::of(error));
             diagnostics::record_with(Event::FatalConfiguration, reason);
         })?;
-        kanade_engine::server::serve(std::path::Path::new(&endpoint), data)
+        kanade_engine::server::serve(std::path::Path::new(&endpoint), data, progress)
     }
 }
-fn serve(data: &std::path::Path) -> u8 {
-    match run(data) {
+fn serve(data: &std::path::Path, alive: impl Fn() + Send + 'static) -> u8 {
+    match run(data, alive) {
         Ok(()) => {
             diagnostics::record(Event::EngineStopped);
             exit::STOPPED
@@ -54,6 +62,9 @@ fn serve(data: &std::path::Path) -> u8 {
 fn main() -> ExitCode {
     #[cfg(windows)]
     kanade_ipc::windows::leave_no_crash_record();
+    // No other thread runs yet, and no program was started from here.
+    #[cfg(windows)]
+    let heartbeat = kanade_engine::heartbeat::Sender::take();
     let Ok(data) = kanade_engine::config::data_directory() else {
         return ExitCode::from(exit::FAILED);
     };
@@ -63,7 +74,15 @@ fn main() -> ExitCode {
     diagnostics::start(Component::Engine, Some(logs.as_path()));
     diagnostics::record_panics();
     let code = match std::env::args_os().nth(1) {
-        None => serve(&data),
+        // The LaunchAgent looks only at how the engine ends.
+        #[cfg(unix)]
+        None => serve(&data, || {}),
+        #[cfg(windows)]
+        None => serve(&data, move || {
+            if let Some(heartbeat) = &heartbeat {
+                heartbeat.beat();
+            }
+        }),
         #[cfg(windows)]
         Some(mode) if mode == "--supervise" => kanade_engine::supervisor::run(),
         #[cfg(windows)]

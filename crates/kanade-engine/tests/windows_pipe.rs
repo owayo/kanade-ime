@@ -770,6 +770,241 @@ fn a_panic_while_handling_a_request_is_recorded_and_the_engine_stays() {
     assert_eq!(bystander_editor.committed, "");
 }
 
+/// A letter that keeps the engine's thread for `delay` before it is typed.
+#[cfg(feature = "fault-injection")]
+fn slow_letter(text: &str, delay: Duration) -> Key {
+    Key {
+        text: kanade_engine::server::fault::slow_key(text, delay),
+        ..Default::default()
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn a_key_that_takes_long_is_answered_and_every_other_session_stays_as_it_was() {
+    let engine = Engine::start("slow-key");
+    let mut typing = engine.client().unwrap();
+    let mut typed = Editor::default();
+    let mut converting = engine.client().unwrap();
+    let mut shown = Editor::default();
+    let mut idle = engine.client().unwrap();
+    let mut empty = Editor::default();
+    assert!(letters(&mut typing, &mut typed, "ka"));
+    assert!(letters(&mut converting, &mut shown, "nihon"));
+    assert!(press(&mut converting, &mut shown, SpecialKey::Space));
+    assert_eq!(shown.preedit, "日本");
+    // Longer than the steps of one key may take together. What the others
+    // send meanwhile waits, for less than queued work may.
+    let delay = Duration::from_millis(500);
+    std::thread::scope(|scope| {
+        let slow = scope.spawn(|| {
+            let started = Instant::now();
+            let consumed = typing.key(slow_letter("n", delay), context(), false, &mut typed);
+            (consumed, started.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let newcomer = scope.spawn(|| fresh_frontend_converts(&engine));
+        let other = scope.spawn(|| convert(&mut idle, &mut empty));
+        // What was converted is committed as it was shown.
+        assert!(press(&mut converting, &mut shown, SpecialKey::Enter));
+        assert_eq!(shown.committed, "日本");
+        let (consumed, waited) = slow.join().unwrap();
+        assert!(consumed && waited >= delay, "{waited:?}");
+        assert!(newcomer.join().unwrap() && other.join().unwrap());
+    });
+    assert!(typing.is_connected() && !typing.is_held());
+    assert!(letters(&mut typing, &mut typed, "i"));
+    assert_eq!(typed.preedit, "かに");
+    // A reply that comes later than queued work may wait is still delivered,
+    // and the acknowledgement that follows it is taken.
+    assert!(letters(&mut converting, &mut shown, "nihon"));
+    assert!(press(&mut converting, &mut shown, SpecialKey::Space));
+    let delay = QUEUE_TIMEOUT + Duration::from_millis(100);
+    assert!(typing.key(slow_letter("n", delay), context(), false, &mut typed));
+    assert!(letters(&mut typing, &mut typed, "a"));
+    assert!(typing.is_connected() && !typing.is_held());
+    assert!(press(&mut typing, &mut typed, SpecialKey::Enter));
+    assert_eq!(typed.committed, "かにな");
+    assert!(press(&mut converting, &mut shown, SpecialKey::Enter));
+    assert_eq!(shown.committed, "日本".repeat(2));
+    assert_eq!(empty.committed, "日本");
+    // Nobody was refused, and nothing gave up.
+    let events = engine.events();
+    let trouble = |event: &String| event.starts_with("request-") || troubled(event);
+    assert!(!events.iter().any(trouble), "{events:?}");
+}
+
+/// One turn takes several seconds, far longer than a connection waits for the
+/// engine. A frontend that connects meanwhile tries again with every key, and
+/// its host stands still for as long as each attempt takes. Only the handshake
+/// that came before the engine could know of the long turn is held up.
+#[cfg(feature = "fault-injection")]
+#[test]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn a_long_turn_holds_up_one_handshake_and_nobody_after_it() {
+    let engine = Engine::start("long-turn");
+    let mut stuck = engine.client().unwrap();
+    let mut composing = engine.client().unwrap();
+    let mut shown = Editor::default();
+    assert!(letters(&mut composing, &mut shown, "ka"));
+    let long = Duration::from_secs(6);
+    let mut waits = Vec::new();
+    let mut next = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // Its connection gives up. Nothing was composed, so the key goes
+            // to the application.
+            let mut editor = Editor::default();
+            assert!(!stuck.key(slow_letter("a", long), context(), false, &mut editor));
+        });
+        let began = Instant::now();
+        loop {
+            let started = Instant::now();
+            match engine.client() {
+                // The key has not arrived yet.
+                Ok(_) if waits.is_empty() => {}
+                Ok(client) => break client,
+                Err(_) => waits.push(started.elapsed()),
+            }
+            assert!(began.elapsed() < Duration::from_secs(40), "{waits:?}");
+            if waits.len() == 3 {
+                // A key on a connection that was open before is refused as
+                // fast. The reading stays on display.
+                let started = Instant::now();
+                assert!(letters(&mut composing, &mut shown, "n"));
+                assert!(started.elapsed() < REQUEST_TIMEOUT);
+                assert!(composing.is_held());
+            }
+            // The next key, a tenth of a second later.
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    // Were the others held up as well, there would be three and more of them,
+    // and the host would have stood still for most of the turn. A loaded
+    // machine may add a pause of its own.
+    let long_waits = waits.iter().filter(|wait| **wait >= QUEUE_TIMEOUT);
+    assert!(long_waits.count() <= 2, "{waits:?}");
+    let held_up: Duration = waits.iter().sum();
+    assert!(
+        held_up < REQUEST_TIMEOUT * 2,
+        "held up for {held_up:?}: {waits:?}"
+    );
+    // The turn did take long, and the others were told at once.
+    assert!(waits.len() > 10, "{waits:?}");
+    // The first handshake after it is accepted, and everybody goes on.
+    let mut editor = Editor::default();
+    assert!(convert(&mut next, &mut editor));
+    assert_eq!(editor.committed, "日本");
+    assert!(composing.needs_transport());
+    composing.reattach(engine.pipe().unwrap()).unwrap();
+    assert!(letters(&mut composing, &mut shown, "na"));
+    assert!(press(&mut composing, &mut shown, SpecialKey::Enter));
+    assert_eq!(shown.committed, "かな");
+    let events = engine.events();
+    for request in ["hello", "key"] {
+        let refused = format!("request-rejected request={request} code=unavailable");
+        assert!(
+            events.iter().any(|event| event.starts_with(&refused)),
+            "{events:?}"
+        );
+    }
+    // Nothing else went wrong: the engine itself goes on.
+    let failed = |event: &String| troubled(event) && !event.starts_with("request-");
+    assert!(!events.iter().any(failed), "{events:?}");
+}
+
+/// A document shows the chosen candidate while the key of another frontend has
+/// kept the engine busy for longer than queued work may wait. Nobody waits for
+/// the acknowledgement. It is taken up after that key: the choice is learned,
+/// and the frontend goes on in the same session.
+#[cfg(feature = "fault-injection")]
+#[test]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn a_choice_acknowledged_during_a_long_turn_is_learned() {
+    struct Shown<F> {
+        editor: Editor,
+        before_commit: F,
+    }
+    impl<F: FnMut()> Document for Shown<F> {
+        fn apply(&mut self, reply: &KeyReply) -> bool {
+            if reply.commit.is_some() {
+                (self.before_commit)();
+            }
+            self.editor.apply(reply)
+        }
+        fn finish_reading(&mut self, reading: &str) -> bool {
+            self.editor.finish_reading(reading)
+        }
+    }
+    /// Converts in an ordinary field, where choices are learned.
+    fn display(client: &mut Client<Pipe>, document: &mut impl Document) -> bool {
+        let letters = "nihon".chars().map(|letter| Key {
+            text: letter.into(),
+            ..Default::default()
+        });
+        let space = Key {
+            special: SpecialKey::Space as i32,
+            ..Default::default()
+        };
+        letters.chain([space]).all(|key| {
+            let context = Context {
+                privacy: Privacy::Normal as i32,
+                app: "com.example.Editor".into(),
+                ..Default::default()
+            };
+            client.key(key, context, false, document)
+        })
+    }
+    let engine = Engine::start("late-acknowledgement");
+    let mut client = engine.client().unwrap();
+    let mut other = engine.client().unwrap();
+    let (begin, begun) = std::sync::mpsc::channel();
+    let chosen = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            begun.recv().unwrap();
+            // The connection gives up on it after a while, the engine does not.
+            let long = slow_letter("a", Duration::from_secs(4));
+            other.key(long, context(), false, &mut Editor::default());
+        });
+        let mut document = Shown {
+            editor: Editor::default(),
+            before_commit: || {
+                begin.send(()).unwrap();
+                // A handshake that fails has waited in vain, so by then the
+                // engine has been busy for long enough.
+                let busy = || engine.client().is_err();
+                assert!(wait_until(Duration::from_secs(20), busy));
+            },
+        };
+        assert!(display(&mut client, &mut document));
+        let second = document.editor.page.as_ref().unwrap().items[1].clone();
+        assert_ne!(document.editor.preedit, second.value);
+        assert!(client.select(second.handle.unwrap(), Privacy::Normal, &mut document));
+        assert_eq!(document.editor.committed, second.value);
+        second.value
+    });
+    assert!(wait_until(Duration::from_secs(20), || engine
+        .client()
+        .is_ok()));
+    assert!(!client.needs_transport(), "{:?}", engine.events());
+    // It is learned in the background.
+    let learned = || {
+        let mut editor = Editor::default();
+        let mut fresh = engine.client().unwrap();
+        display(&mut fresh, &mut editor) && editor.preedit == chosen
+    };
+    assert!(wait_until(Duration::from_secs(10), learned));
+    let mut editor = Editor::default();
+    assert!(display(&mut client, &mut editor) && !client.is_held());
+    assert_eq!(editor.preedit, chosen);
+    let events = engine.events();
+    // Handshakes were refused meanwhile, and no acknowledgement was.
+    let failed = |event: &String| {
+        event.contains("request=ack") || troubled(event) && !event.starts_with("request-")
+    };
+    assert!(!events.iter().any(failed), "{events:?}");
+}
+
 /// Everything at once, for `KANADE_SOAK_SECONDS` (twenty by default):
 /// frontends that convert without a pause, peers that connect and leave, and
 /// an engine that is frozen for longer than any limit every few seconds.

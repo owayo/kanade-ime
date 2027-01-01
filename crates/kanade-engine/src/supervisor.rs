@@ -4,14 +4,19 @@
 //! The sign-in entry starts the supervisor. The Windows text service can also
 //! start it when the engine pipe is missing. The supervisor runs the same
 //! executable as its child, records the exit code and restarts the engine.
-//! It has no console and no window, does not read input and holds no
-//! conversion state, so there is little in it that can fail.
+//! An engine that is there and gives no sign of it any more is ended first.
+//! The supervisor has no console and no window, does not read input and holds
+//! no conversion state, so there is little in it that can fail.
+use crate::{
+    heartbeat::{Receiver, Waited},
+    progress,
+};
 use kanade_ipc::diagnostics::{Detail, Event};
 use std::{
     ffi::c_void,
     io,
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     time::{Duration, Instant},
 };
 
@@ -76,25 +81,90 @@ pub fn run() -> u8 {
 }
 /// The engine itself: the same image without a mode. It inherits the
 /// environment, so an isolated instance stays isolated.
-fn engine(image: &Path) -> io::Result<Child> {
-    Command::new(image)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+fn engine(image: &Path) -> io::Result<Launched> {
+    Launched::start(
+        Command::new(image)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+}
+
+/// An engine that this supervisor started.
+pub struct Launched {
+    child: Child,
+    heartbeat: Receiver,
+}
+impl Launched {
+    fn start(command: &mut Command) -> io::Result<Self> {
+        let heartbeat = Receiver::new()?;
+        heartbeat.offer(command);
+        Ok(Self {
+            child: command.spawn()?,
+            heartbeat,
+        })
+    }
+    /// Waits for the engine to end. One that fell silent is ended here. Its
+    /// process keeps the pipe, so no frontend would start another, and nothing
+    /// says that it will ever serve one again.
+    fn attend(
+        mut self,
+        interval: Duration,
+        report: &mut impl FnMut(Event, Detail),
+    ) -> io::Result<ExitStatus> {
+        let mut silence = Silence::default();
+        loop {
+            let beat = match self.heartbeat.wait(&self.child, interval) {
+                Waited::Ended => break,
+                waited => waited == Waited::Beat,
+            };
+            if silence.note(beat) {
+                report(Event::EngineUnresponsive, Detail::None);
+                // One that cannot be ended either is waited for. It still holds
+                // its pipe and its data directory, so another could not start.
+                let _ = self.child.kill();
+                break;
+            }
+        }
+        self.child.wait()
+    }
+}
+/// Counts the intervals in a row in which a running engine gave no sign. They
+/// are counted, not timed: after a sleep both processes go on where they were.
+#[derive(Default)]
+struct Silence {
+    heard: bool,
+    intervals: u32,
+}
+impl Silence {
+    /// Forty seconds. The engine beats once in every interval.
+    const LIMIT: u32 = 8;
+    /// Notes one interval. True once the engine has been silent for too long.
+    /// Nothing counts before its first beat. An engine from before the
+    /// heartbeat never gives one and is left alone, as it always was.
+    fn note(&mut self, beat: bool) -> bool {
+        if beat {
+            self.heard = true;
+            self.intervals = 0;
+        } else if self.heard {
+            self.intervals += 1;
+        }
+        self.intervals >= Self::LIMIT
+    }
 }
 
 /// The supervision loop, with everything it touches passed in.
 ///
 /// `present` is whether there still is an engine to start, `elsewhere`
 /// whether an engine this loop did not start serves the endpoint, `launch`
-/// starts one, `pause` waits and `report` records. An engine that ends is
-/// started again after a pause that grows while failures follow each other
-/// quickly, so a persistent failure cannot spin.
+/// starts one, `pause` waits and `report` records. An engine that ends, or is
+/// ended here because it fell silent, is started again after a pause that
+/// grows while failures follow each other quickly, so a persistent failure
+/// cannot spin.
 pub fn watch(
     mut present: impl FnMut() -> bool,
     mut elsewhere: impl FnMut() -> bool,
-    mut launch: impl FnMut() -> io::Result<Child>,
+    mut launch: impl FnMut() -> io::Result<Launched>,
     mut pause: impl FnMut(Duration),
     mut report: impl FnMut(Event, Detail),
 ) {
@@ -112,7 +182,7 @@ pub fn watch(
         }
         launches = launches.saturating_add(1);
         let started = Instant::now();
-        match launch().and_then(|mut child| child.wait()) {
+        match launch().and_then(|engine| engine.attend(progress::INTERVAL, &mut report)) {
             // A Windows exit code is unsigned; a status value fills 32 bits.
             Ok(status) => report(
                 Event::EngineExited,
@@ -133,13 +203,64 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
 
-    fn exits_with(code: u32) -> io::Result<Child> {
-        Command::new("cmd")
-            .args(["/d", "/c", "exit", &code.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+    fn exits_with(code: u32) -> io::Result<Launched> {
+        Launched::start(
+            Command::new("cmd")
+                .args(["/d", "/c", "exit", &code.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+    }
+    #[test]
+    fn eight_intervals_without_a_beat_are_counted_only_after_the_first_one() {
+        // An engine that has given no sign is starting, or is an older one.
+        let mut silence = Silence::default();
+        assert!((0..10_000).all(|_| !silence.note(false)));
+        // A beat that came a moment late costs one interval and no more.
+        for _ in 0..100 {
+            assert!(!silence.note(true));
+            assert!((1..Silence::LIMIT).all(|_| !silence.note(false)));
+        }
+        assert!(!silence.note(true));
+        let silent = (1..100).find(|_| silence.note(false));
+        assert_eq!(silent, Some(Silence::LIMIT));
+    }
+    #[test]
+    fn an_engine_that_falls_silent_is_ended_and_one_that_never_beat_is_not() {
+        // This program again, as an engine that knows nothing of the event.
+        // It takes two seconds, and an interval of 20 ms runs out many times.
+        const QUIET: &str = "KANADE_TEST_QUIET_ENGINE";
+        if std::env::var_os(QUIET).is_some() {
+            return std::thread::sleep(Duration::from_secs(2));
+        }
+        let quiet = || {
+            Launched::start(
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "supervisor::tests::an_engine_that_falls_silent_is_ended_and_one_that_never_beat_is_not",
+                    ])
+                    .env(QUIET, "1")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null()),
+            )
+            .unwrap()
+        };
+        let interval = Duration::from_millis(20);
+        let mut reports = Vec::new();
+        let started = Instant::now();
+        let status = quiet().attend(interval, &mut |event, detail| reports.push((event, detail)));
+        assert_eq!(status.unwrap().code(), Some(0));
+        assert!(started.elapsed() > interval * Silence::LIMIT * 2);
+        assert!(reports.is_empty(), "{reports:?}");
+        // The same program, after one beat in its name.
+        let engine = quiet();
+        engine.heartbeat.beat();
+        let status = engine.attend(interval, &mut |event, detail| reports.push((event, detail)));
+        // Ended from here, and reported before its exit is.
+        assert_eq!(status.unwrap().code(), Some(1));
+        assert_eq!(reports, [(Event::EngineUnresponsive, Detail::None)]);
     }
     #[test]
     fn every_exit_is_recorded_with_its_code_and_followed_by_a_counted_restart() {

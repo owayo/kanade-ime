@@ -12,7 +12,8 @@ use kanade_ipc::{
 };
 use std::time::Duration;
 use windows_support::{
-    Denied, Elsewhere, Engine, Small, files, label, leaves_crash_records, terminate, wait_until,
+    Denied, Elsewhere, Engine, Frozen, Small, files, label, leaves_crash_records, terminate,
+    wait_until,
 };
 
 #[derive(Default)]
@@ -29,22 +30,48 @@ impl Document for Editor {
         true
     }
 }
-fn convert(client: &mut Client<Pipe>, editor: &mut Editor) -> bool {
-    let context = || Context {
+fn press(client: &mut Client<Pipe>, editor: &mut Editor, key: Key) -> bool {
+    let context = Context {
         privacy: Privacy::Private as i32,
         ..Default::default()
     };
-    let letters = "nihon".chars().map(|letter| Key {
-        text: letter.into(),
+    client.key(key, context, false, editor)
+}
+fn special(key: SpecialKey) -> Key {
+    Key {
+        special: key as i32,
         ..Default::default()
-    });
-    let specials = [SpecialKey::Space, SpecialKey::Enter].map(|special| Key {
-        special: special as i32,
-        ..Default::default()
-    });
-    letters
-        .chain(specials)
-        .all(|key| client.key(key, context(), false, editor))
+    }
+}
+fn letters(client: &mut Client<Pipe>, editor: &mut Editor, text: &str) -> bool {
+    text.chars().all(|letter| {
+        let key = Key {
+            text: letter.into(),
+            ..Default::default()
+        };
+        press(client, editor, key)
+    })
+}
+fn convert(client: &mut Client<Pipe>, editor: &mut Editor) -> bool {
+    letters(client, editor, "nihon")
+        && press(client, editor, special(SpecialKey::Space))
+        && press(client, editor, special(SpecialKey::Enter))
+}
+/// A frontend that holds the reading か goes on with it on the next engine.
+fn continues_with_its_reading(
+    supervisor: &Engine,
+    client: &mut Client<Pipe>,
+    editor: &mut Editor,
+) -> bool {
+    client.needs_transport()
+        && wait_until(Duration::from_secs(10), || {
+            supervisor
+                .pipe()
+                .is_ok_and(|pipe| client.reattach(pipe).is_ok())
+        })
+        && letters(client, editor, "na")
+        && press(client, editor, special(SpecialKey::Enter))
+        && editor.0 == "かな"
 }
 fn count(events: &[String], event: &str) -> usize {
     events.iter().filter(|line| *line == event).count()
@@ -319,6 +346,148 @@ fn an_exit_is_recorded_after_the_log_folder_was_removed() {
     assert_eq!(count(&events, "engine-exited code=1"), 1, "{events:?}");
     assert_eq!(count(&events, "engine-restarted count=1"), 1, "{events:?}");
     assert_ne!(supervisor.supervised(), [engine]);
+}
+
+/// The process is there and does nothing, as if it could not get on. It keeps
+/// its pipe, so no frontend starts another engine. The supervisor has the
+/// limits of a release, so this takes the forty seconds that it waits. In the
+/// same time another engine takes longer than that to start.
+#[cfg(feature = "fault-injection")]
+#[test]
+#[ignore = "requires the pinned dictionary and a debug engine; takes more than half a minute"]
+fn an_engine_that_falls_silent_is_replaced_and_one_that_starts_slowly_is_not() {
+    std::thread::scope(|scope| {
+        scope.spawn(a_start_that_takes_long_is_waited_for);
+        an_engine_that_falls_silent_is_replaced_and_frontends_continue();
+    });
+}
+#[cfg(feature = "fault-injection")]
+fn a_start_that_takes_long_is_waited_for() {
+    use kanade_engine::server::fault;
+    // Forty-five seconds, and the supervisor gives up after forty without a
+    // sign. The engine gives one in each interval from its first moment on.
+    let supervisor = Engine::start_supervised_with("slow-start", |command| {
+        command.env(fault::SLOW_START, "45000");
+    });
+    let mut client = supervisor.client().unwrap();
+    let mut editor = Editor::default();
+    assert!(convert(&mut client, &mut editor));
+    let events = supervisor.events();
+    assert_eq!(
+        names(&events),
+        ["watch-started", "rust-core-started", "engine-started"],
+        "{events:?}"
+    );
+}
+fn an_engine_that_falls_silent_is_replaced_and_frontends_continue() {
+    let mut supervisor = Engine::start_supervised("silent");
+    let mut client = supervisor.client().unwrap();
+    let mut editor = Editor::default();
+    assert!(letters(&mut client, &mut editor, "ka"));
+    let [engine] = supervisor.supervised()[..] else {
+        panic!("expected one engine");
+    };
+    // Not while it writes its log, which would stay locked for as long.
+    let log = supervisor.data().join("logs/engine-events.log");
+    let frozen = loop {
+        let frozen = Frozen::suspend(&[engine]);
+        if std::fs::read(&log).is_ok() {
+            break frozen;
+        }
+        drop(frozen);
+    };
+    // The key that meets it is used up, and the reading stays on display.
+    assert!(letters(&mut client, &mut editor, "x"));
+    assert!(client.is_held());
+    // The next one has its own time to start, which a loaded machine needs.
+    assert!(
+        wait_until(Duration::from_secs(90), || {
+            count(&supervisor.events(), "engine-restarted count=1") == 1
+        }),
+        "{:?}",
+        supervisor.events()
+    );
+    supervisor.wait_for_start(2);
+    assert_ne!(supervisor.supervised(), [engine]);
+    drop(frozen);
+    assert!(continues_with_its_reading(
+        &supervisor,
+        &mut client,
+        &mut editor
+    ));
+    // From here on it is the same as for an engine that ended by itself.
+    let events = supervisor.events();
+    let end = events
+        .iter()
+        .skip_while(|event| *event != "engine-unresponsive")
+        .take(3);
+    assert!(
+        end.eq([
+            "engine-unresponsive",
+            "engine-exited code=1",
+            "engine-restarted count=1",
+        ]),
+        "{events:?}"
+    );
+    assert!(supervisor.running());
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn an_engine_whose_thread_is_stuck_ends_itself_and_frontends_continue() {
+    use kanade_engine::server::fault;
+    // Twelve looks, half a second apart, stand for the minute of a release. The
+    // supervisor goes on waiting for five seconds at a time.
+    let mut supervisor = Engine::start_supervised_with("stuck", |command| {
+        command.env(fault::WATCH_INTERVAL, "500");
+    });
+    let mut client = supervisor.client().unwrap();
+    let mut editor = Editor::default();
+    assert!(letters(&mut client, &mut editor, "ka"));
+    // The conversion of this key does not end. The rest of the process runs.
+    let endless = Key {
+        text: fault::slow_key("n", Duration::from_secs(3600)),
+        ..Default::default()
+    };
+    assert!(press(&mut client, &mut editor, endless));
+    assert!(client.is_held());
+    supervisor.wait_for_start(2);
+    assert!(continues_with_its_reading(
+        &supervisor,
+        &mut client,
+        &mut editor
+    ));
+    let events = supervisor.events();
+    for event in [
+        "fatal-engine-stalled turn=key elapsed_ms=6000",
+        "engine-exited code=1",
+        "engine-restarted count=1",
+    ] {
+        assert_eq!(count(&events, event), 1, "{event}: {events:?}");
+    }
+    // It ended itself; the supervisor had no reason to.
+    assert_eq!(count(&events, "engine-unresponsive"), 0, "{events:?}");
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
+#[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
+fn a_start_that_does_not_end_is_given_up() {
+    use kanade_engine::server::fault;
+    // Nobody supervises this one. Sixty looks stand for the five minutes.
+    let mut stuck = Engine::spawn_with(&label("stuck-start"), |command| {
+        command
+            .env(fault::WATCH_INTERVAL, "50")
+            .env(fault::SLOW_START, "3600000");
+    });
+    assert_eq!(stuck.exit_code(Duration::from_secs(60)), Some(1));
+    let events = stuck.events();
+    let recorded: Vec<_> = startup_events(&events).collect();
+    assert_eq!(
+        recorded,
+        ["fatal-engine-stalled turn=start elapsed_ms=3000"]
+    );
 }
 
 #[test]

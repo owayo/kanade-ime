@@ -6,6 +6,25 @@ The actionable backlog is tracked in [TODO](todo.md). The [input performance mea
 
 Kanade converts with its own Rust converter inside the engine. The [conversion page](rust-conversion.md) records its quality, latency and startup time, and the measurements that are still missing. On macOS, `make bundle-check` runs `kanade-eval core-session` against the signed engine in the bundle. This session check exercises the frontend transport, conversion, editing, selection and document acknowledgements with a temporary profile. It does not measure the host application's display time.
 
+## An engine that does not get on
+
+Checked on 2027-01-01 with debug builds of the Rust engine and the pinned dictionary on Windows 11 x64, while other builds kept the CPU busy, mostly above 90 percent. Each engine had its own endpoint and data directory. A test feature held up the thread that handles every request. The [decision](adr/0051-engine-liveness.md) explains the limits.
+
+| Check | Result |
+|---|---|
+| One key held up for 0.5 s and for 1.2 s | Both were answered, and their session went on. Meanwhile three other connections were served after the first one, and a displayed conversion was committed as shown. No request was refused. |
+| One turn of 6 s, with an attempt to connect every 0.1 s, five runs | The first handshake waited 1.76 to 1.77 s and the second 0.10 to 0.13 s. The 37 to 40 after them were refused in 0.5 ms at the median and 32 ms at most, and a key on an open connection within 0.1 ms. The first handshake after the turn was accepted. |
+| One turn of 4 s, while a document shows a chosen candidate | The acknowledgement was taken up after the turn. The choice was learned, and the frontend went on in the same session. |
+| An engine process suspended for 2.5 s right after a key | Typing went on in the same session in 130 of 130 runs, 120 of them in sixes at a time. Before acknowledgements were exempt from the queue limit, each of 12 runs lost its session. |
+| A suspended engine process under the supervisor, limits of a release | `engine-unresponsive`, and the next engine served 41 to 42 s after the suspension. The frontend restored its reading and committed it. |
+| A conversion and a start that never end, shortened limits | The engine recorded `fatal-engine-stalled` with the turn and ended with code 1. The next engine took over, also on Linux, where no supervisor takes part. |
+| A start of 45 s, where the supervisor allows 40 s without a signal | It was waited for. |
+| Ten supervised engines for 25 minutes, CPU load of 18 to 100 percent | None was ended or replaced. |
+| Programs started by the engine | Across three generations of processes, a program of the engine could not signal in its place. The same check hears a program of an engine that leaves the inherited handle as it is. |
+| The longest reading, 256 keys, six kinds, five conversions each | 14 ms at most. |
+
+Not checked: the LaunchAgent on a Mac, an installed release, a real sleep and sign-in, and whether the windows of real applications stay responsive during a long turn.
+
 > [!IMPORTANT]
 > The results below were recorded with releases up to v26.12.109, which converted with Mozc in a separate worker process. They are kept as history. Rows about the worker, its learning or its prediction history do not describe the current engine. The checks of native frontends, installers and settings also used those releases, and this page does not yet record them with the Rust engine.
 

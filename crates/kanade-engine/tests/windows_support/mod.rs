@@ -260,9 +260,10 @@ pub fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
     }
 }
 /// The event log as written. Its writer locks the file for each line, so a
-/// read that meets the lock is tried again. A log not written yet is empty.
+/// read that meets the lock is tried again. On a loaded disk a line takes
+/// seconds. A log not written yet is empty.
 pub fn log(path: &Path) -> String {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         match std::fs::read_to_string(path) {
             Ok(text) => return text,
@@ -580,7 +581,11 @@ impl Engine {
                 "the engine exited during startup: {:?}",
                 self.events()
             );
-            assert!(Instant::now() < deadline, "the engine did not start");
+            assert!(
+                Instant::now() < deadline,
+                "the engine did not start: {:?}",
+                self.events()
+            );
             std::thread::sleep(Duration::from_millis(20));
         }
     }

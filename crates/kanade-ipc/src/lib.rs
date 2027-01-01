@@ -54,8 +54,10 @@ pub const WORKER_KEY_TIMEOUT: std::time::Duration = std::time::Duration::from_mi
 /// Worker calls for session open or close, settings and administration.
 /// Input has a shorter limit. Only background history sync can take longer.
 pub const WORKER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
-/// A request the engine has not started by now is refused unprocessed. It may
-/// still expire during background history sync or a worker replacement.
+/// A request the engine has not started by now is refused unprocessed. Once the
+/// engine has been on the same piece of work for as long, whatever arrives is
+/// refused at once. Nobody waits for an acknowledgement, which is never refused
+/// for its age.
 pub const QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1100);
 /// How long a connection waits for the engine to answer its request.
 pub const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1750);
