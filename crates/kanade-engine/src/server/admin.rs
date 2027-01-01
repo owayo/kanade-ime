@@ -9,13 +9,22 @@ use std::{
 pub(super) struct Administration {
     data: PathBuf,
     settings: Mutex<Settings>,
-    /// `None` when the learning store could not be read at start.
-    learning: Option<LearningService>,
+    /// Empty while the learning store cannot be read. Filled once: two
+    /// services would write the same files.
+    learning: OnceLock<LearningService>,
+    /// Why the learning store could not be read. Held while it is read again.
+    /// Without meaning once `learning` is filled.
+    learning_unread: Mutex<Unread>,
     project_reload: Arc<Mutex<ProjectReload>>,
     project_jobs: OnceLock<io::Result<Arc<kanade_indexer::workflow::Service>>>,
     project_monitor: OnceLock<io::Result<kanade_indexer::monitor::Manager>>,
     dictionary: OnceLock<io::Result<dictionary::Service>>,
     dictionary_pages: kanade_session::dictionary::PageCache,
+    /// Whether the registered words in use are those of the file.
+    words: dictionary::Loaded,
+    /// Why they are not, as far as that was recorded. Held while the file is
+    /// read again. Without meaning once `words` is set.
+    words_unread: Mutex<Option<Unread>>,
     llm: kanade_llm::Manager,
     /// How long a request waits for the engine to answer settings handed to it.
     patience: Duration,
@@ -50,16 +59,32 @@ struct Settings {
     /// The settings file exists but could not be read, so `config` is
     /// `Config::unreadable()`. Nothing writes the file while this holds: it may
     /// carry settings from a newer version, or a repair in progress.
-    unreadable: bool,
+    unreadable: Option<Unread>,
 }
-impl Settings {
-    fn state(&self) -> StoreState {
-        if self.unreadable {
-            StoreState::Unreadable
+impl Unread {
+    fn problem(self) -> StoreProblem {
+        if self.may_pass() {
+            StoreProblem::Unavailable
         } else {
-            StoreState::Read
+            StoreProblem::Invalid
         }
     }
+    /// Keeps why another attempt failed. That is recorded once: attempts go
+    /// on while the file stays as it is. Contents known to be wrong are not
+    /// forgotten because somebody has the file open now.
+    fn change(&mut self, found: Self) {
+        if self.may_pass() && *self != found {
+            found.record();
+            *self = found;
+        }
+    }
+}
+/// What was read of a file that was there when the engine started. That none
+/// is there now does not make this a first start: whoever replaces the file
+/// may not have finished. The defaults would switch on what the settings may
+/// say is off, and a new learning store would be written over the old one.
+fn present<T>(read: Option<T>) -> io::Result<T> {
+    read.ok_or_else(|| io::ErrorKind::NotFound.into())
 }
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -112,13 +137,18 @@ impl Administration {
         let enabled = settings
             .as_ref()
             .is_some_and(|config| config.project_dictionary);
+        let unread = |file| Unread {
+            file,
+            reason: Reason::InvalidContents,
+        };
         Self {
             data,
             settings: Mutex::new(Settings {
-                unreadable: settings.is_none(),
+                unreadable: settings.is_none().then(|| unread(StoredFile::Settings)),
                 config: settings.unwrap_or_else(config::Config::unreadable),
             }),
-            learning,
+            learning: learning.map(OnceLock::from).unwrap_or_default(),
+            learning_unread: Mutex::new(unread(StoredFile::Learning)),
             project_reload: Arc::new(Mutex::new(ProjectReload {
                 enabled,
                 catalog: projects,
@@ -127,8 +157,35 @@ impl Administration {
             project_monitor: OnceLock::new(),
             dictionary: OnceLock::new(),
             dictionary_pages: Default::default(),
+            words: dictionary::Loaded::new(true),
+            words_unread: Mutex::default(),
             llm,
             patience: Duration::from_secs(5),
+        }
+    }
+    /// Tells why the files could not be read that `new` was given nothing
+    /// for. Without this their contents are taken to be at fault, and the
+    /// registered words to be in use.
+    pub(super) fn note_unread(
+        &mut self,
+        settings: Option<Unread>,
+        learning: Option<Unread>,
+        words: Option<Unread>,
+    ) {
+        if let (Some(unread), Ok(current)) = (settings, self.settings.get_mut()) {
+            current.unreadable = Some(unread);
+        }
+        if let (Some(unread), Ok(current)) = (learning, self.learning_unread.get_mut()) {
+            *current = unread;
+        }
+        if let (Some(unread), Ok(recorded)) = (words, self.words_unread.get_mut()) {
+            self.words = dictionary::Loaded::new(false);
+            // The start did not wait for a file in use. `read_words_soon` does,
+            // and records it if that takes too long.
+            if unread.reason != Reason::InUse {
+                unread.record();
+                *recorded = Some(unread);
+            }
         }
     }
     /// A missing record or exclusion is a rejected edit. Report it explicitly
@@ -166,6 +223,8 @@ impl Administration {
         // Read under the same lock as the settings it describes, so settings
         // kept off for a file that could not be read never pass as read.
         let mut settings_state = None;
+        self.read_learning_again(tx);
+        self.read_words_again(tx, false);
         use manage::Action;
         let action = Action::try_from(request.action).map_err(|_| io::ErrorKind::InvalidInput)?;
         let value = match action {
@@ -235,16 +294,15 @@ impl Administration {
                     serde_json::from_str(&request.json).map_err(|_| io::ErrorKind::InvalidInput)?
                 };
                 let mut current = self.settings.lock().map_err(|_| io::ErrorKind::Other)?;
-                // The file may have been repaired or removed since. Reading it
-                // again writes nothing; settings that can be read take effect.
-                // Settings the engine could not be handed are retried by the
-                // next request; until then they are still reported unreadable.
-                if current.unreadable
-                    && let Ok(settings) = config::Config::load(&self.settings_file())
-                {
-                    let _ = self.adopt(&mut current, settings, tx);
+                // The file may have been repaired, removed or let go since.
+                // Reading it again writes nothing; settings that can be read
+                // take effect. Settings the engine could not be handed are
+                // retried by the next request; until then they are still
+                // reported unreadable.
+                if current.unreadable.is_some() {
+                    self.take_up(&mut current, config::Config::load(&self.settings_file()), tx);
                 }
-                settings_state = Some(current.state());
+                settings_state = Some(current.unreadable);
                 serde_json::Value::Object(query.unwrap_or_default().select(&current.config)?)
             }
             Action::SetSettings => {
@@ -318,7 +376,7 @@ impl Administration {
                 }
                 serde_json::json!({"result": result})
             }
-            Action::ListLearning => self.learning.as_ref().and_then(|learning| learning.read(|store| {
+            Action::ListLearning => self.learning.get().and_then(|learning| learning.read(|store| {
                 serde_json::json!({
                     "records":store.records().skip(request.offset as usize).take(50).cloned().collect::<Vec<_>>(),
                     "total":store.records().count(), "offset":request.offset
@@ -332,10 +390,14 @@ impl Administration {
                     "blocked": &readings[start..end], "total": readings.len(), "offset": request.offset
                 })
             }).ok_or(io::ErrorKind::WouldBlock)?,
-            Action::ListMozcDictionary => serde_json::to_value(
-                self.dictionary_pages.read(&self.data.join("mozc"), request.offset)
-                    .map_err(|_| io::ErrorKind::InvalidData)?
-            )?,
+            Action::ListMozcDictionary => {
+                let page = self.dictionary_pages.read(&self.data.join("mozc"), request.offset)
+                    .map_err(|_| io::ErrorKind::InvalidData)?;
+                // Whoever repaired the file looks here, and the words that
+                // can be listed are to be offered as well.
+                self.read_words_again(tx, true);
+                serde_json::to_value(page)?
+            }
             Action::EditMozcDictionary => {
                 let edit = serde_json::from_str(&request.json)
                     .map_err(|_| io::ErrorKind::InvalidInput)?;
@@ -411,32 +473,43 @@ impl Administration {
                 return Err(io::ErrorKind::Unsupported.into());
             }
         };
-        let (settings, learning) = self.stores();
-        let settings = settings_state.unwrap_or(settings);
+        let settings = settings_state.or_else(|| {
+            let current = self.settings.lock().ok()?;
+            Some(current.unreadable)
+        });
+        let learning = Some(self.learning_unread());
+        let state = |known: Option<Option<Unread>>| match known {
+            Some(Some(_)) => StoreState::Unreadable,
+            Some(None) => StoreState::Read,
+            None => StoreState::Unspecified,
+        } as i32;
+        let problem = |unread: Option<Unread>| {
+            unread.map_or(StoreProblem::Unspecified, Unread::problem) as i32
+        };
         // The settings application may run with another data directory, so
         // it shows the file the engine opened rather than one of its own.
-        let named = |state, file: PathBuf| {
-            if state == StoreState::Unreadable {
-                file.to_string_lossy().into_owned()
-            } else {
-                String::new()
-            }
+        let named = |unread: Option<Unread>| {
+            unread.map_or_else(String::new, |unread| {
+                self.path(unread.file).to_string_lossy().into_owned()
+            })
         };
         Ok(Management {
             json: serde_json::to_string(&value)?,
-            settings: settings as i32,
-            learning: learning as i32,
+            settings: state(settings),
+            learning: state(learning),
             correction_dictionary: match self
                 .learning
-                .as_ref()
+                .get()
                 .and_then(LearningService::dictionary_available)
             {
                 Some(true) => StoreState::Read,
                 Some(false) => StoreState::Unreadable,
                 None => StoreState::Unspecified,
             } as i32,
-            settings_file: named(settings, self.settings_file()),
-            learning_file: named(learning, self.learning_file()),
+            settings_file: named(settings.flatten()),
+            learning_file: named(learning.flatten()),
+            settings_problem: problem(settings.flatten()),
+            learning_problem: problem(learning.flatten()),
         })
     }
     fn start_activating(
@@ -447,7 +520,7 @@ impl Administration {
         // Take the job slot before another settings operation can turn the
         // previous model off or remove it.
         let current = self.settings.lock().map_err(|_| io::ErrorKind::Other)?;
-        if current.unreadable {
+        if current.unreadable.is_some() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         if current.config.llm {
@@ -503,24 +576,145 @@ impl Administration {
             .as_ref()
             .map_err(|_| io::ErrorKind::Other.into())
     }
-    /// Whether the settings file and the learning store could be read.
-    fn stores(&self) -> (StoreState, StoreState) {
-        let settings = self
-            .settings
+    /// The file that keeps the learning store from being used, if one does.
+    fn learning_unread(&self) -> Option<Unread> {
+        let unread = self
+            .learning_unread
             .lock()
-            .map_or(StoreState::Unspecified, |current| current.state());
-        let learning = if self.learning.is_some() {
-            StoreState::Read
-        } else {
-            StoreState::Unreadable
-        };
-        (settings, learning)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.learning.get().is_none().then_some(*unread)
+    }
+    fn path(&self, file: StoredFile) -> PathBuf {
+        match file {
+            StoredFile::Settings => self.settings_file(),
+            StoredFile::Learning => self.learning_file(),
+            StoredFile::LearningJournal => self.learning_file().with_added_extension("journal"),
+            StoredFile::UserDictionary => dictionary::file(&self.data),
+        }
     }
     fn settings_file(&self) -> PathBuf {
         super::settings_file(&self.data)
     }
     fn learning_file(&self) -> PathBuf {
         super::learning_file(&self.data)
+    }
+    /// Whether a file could not be read for a reason that can end by itself.
+    pub(super) fn may_read_again(&self) -> bool {
+        let settings = self
+            .settings
+            .lock()
+            .is_ok_and(|current| current.unreadable.is_some_and(Unread::may_pass));
+        let words = !self.words.get()
+            && self
+                .words_unread
+                .lock()
+                .is_ok_and(|recorded| recorded.is_none_or(Unread::may_pass));
+        settings || words || self.learning_unread().is_some_and(Unread::may_pass)
+    }
+    /// Reads such files again, without being asked and while there is no
+    /// input. Returns whether any is left.
+    pub(super) fn read_again(&self, tx: &SyncSender<Work>) -> bool {
+        if let Ok(mut current) = self.settings.lock()
+            && current.unreadable.is_some_and(Unread::may_pass)
+        {
+            let read = config::Config::read(&self.settings_file());
+            self.take_up(&mut current, read.and_then(present), tx);
+        }
+        self.read_learning_again(tx);
+        self.read_words_again(tx, false);
+        self.may_read_again()
+    }
+    /// Reads registered words that another program had open at the start, which
+    /// went on without them. As a rule that is over in a moment. It is
+    /// recorded only if it is not.
+    pub(super) fn read_words_soon(&self, tx: &SyncSender<Work>) {
+        let Ok(mut recorded) = self.words_unread.lock() else {
+            return;
+        };
+        if !self.words.get() && recorded.is_none() {
+            let until = Instant::now() + BUSY_FILES;
+            let read = once_free(until, || dictionary::read_again(&self.data));
+            self.use_words(read, &mut recorded, tx);
+        }
+    }
+    /// Puts the registered words into use if their file can be read by now.
+    /// Contents that cannot be used are tried again only when somebody `asked`
+    /// for the words.
+    fn read_words_again(&self, tx: &SyncSender<Work>, asked: bool) {
+        // Another thread that holds this is reading the file.
+        let Ok(mut recorded) = self.words_unread.try_lock() else {
+            return;
+        };
+        if !self.words.get() && (asked || recorded.is_none_or(Unread::may_pass)) {
+            self.use_words(dictionary::read_again(&self.data), &mut recorded, tx);
+        }
+    }
+    fn use_words(
+        &self,
+        read: Result<kanade_session::dictionary::PersonalDictionary, Unread>,
+        recorded: &mut Option<Unread>,
+        tx: &SyncSender<Work>,
+    ) {
+        match (read, recorded) {
+            (Ok(words), _) => self.words.hand_over(words, tx, self.patience),
+            (Err(found), Some(known)) => known.change(found),
+            (Err(found), recorded) => {
+                found.record();
+                *recorded = Some(found);
+            }
+        }
+    }
+    /// Puts settings into force that could be read after all, or keeps why
+    /// they still cannot.
+    fn take_up(
+        &self,
+        current: &mut Settings,
+        read: io::Result<config::Config>,
+        tx: &SyncSender<Work>,
+    ) {
+        match read {
+            Ok(settings) => {
+                if self.adopt(current, settings, tx).is_ok() {
+                    record(Event::SettingsRecovered);
+                }
+            }
+            Err(error) => {
+                if let Some(unread) = &mut current.unreadable {
+                    unread.change(Unread::of(StoredFile::Settings, &error));
+                }
+            }
+        }
+    }
+    /// Starts learning if the store could not be opened before and can be read
+    /// now. The engine is handed the same service.
+    fn read_learning_again(&self, tx: &SyncSender<Work>) {
+        if self.learning.get().is_some() {
+            return;
+        }
+        let Ok(mut unread) = self.learning_unread.lock() else {
+            return;
+        };
+        // Another request may have read it while this one waited.
+        if self.learning.get().is_some() || !unread.may_pass() {
+            return;
+        }
+        let read = match Store::open(&self.learning_file()) {
+            Ok(store) => present(store).map_err(|error| Unread::of(StoredFile::Learning, &error)),
+            Err(failure) => Err(Unread::of(failure.file, &failure.error)),
+        };
+        match read {
+            Ok(store) => {
+                // A thread that cannot be started now is tried again as well.
+                if let Ok(learning) = start_learning(&self.data, store)
+                    && self.learning.set(learning.clone()).is_ok()
+                {
+                    drop(unread);
+                    record(Event::LearningStoreRecovered);
+                    let _ = tx.send(Work::Learning(learning));
+                }
+            }
+            Err(found) => unread.change(found),
+        }
     }
     /// Saves, applies to the engine and updates the model service, in that
     /// order. A settings file that could not be read is refused rather than
@@ -532,7 +726,7 @@ impl Administration {
         settings: config::Config,
         tx: &SyncSender<Work>,
     ) -> io::Result<Reach> {
-        if current.unreadable {
+        if current.unreadable.is_some() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         settings.save(&self.settings_file())?;
@@ -582,7 +776,7 @@ impl Administration {
         self.llm.set_enabled(settings.llm);
         *current = Settings {
             config: settings,
-            unreadable: false,
+            unreadable: None,
         };
         let reach = done.recv_timeout(self.patience).ok();
         if let Some((mut slot, catalog)) = change {
@@ -599,13 +793,13 @@ impl Administration {
         self
     }
     fn learner(&self) -> io::Result<&LearningService> {
-        self.learning
-            .as_ref()
-            .ok_or(io::ErrorKind::Unsupported.into())
+        self.learning.get().ok_or(io::ErrorKind::Unsupported.into())
     }
     fn dictionary(&self, tx: &SyncSender<Work>) -> io::Result<&dictionary::Service> {
         self.dictionary
-            .get_or_init(|| dictionary::Service::start(self.data.join("mozc"), tx.clone()))
+            .get_or_init(|| {
+                dictionary::Service::start(self.data.join("mozc"), tx.clone(), self.words.clone())
+            })
             .as_ref()
             .map_err(|_| io::ErrorKind::Other.into())
     }

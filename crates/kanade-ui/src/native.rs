@@ -1,15 +1,18 @@
-use crate::settings_save::{self, Edit, Outcome};
+use crate::{
+    notices,
+    settings_save::{self, Edit, Outcome},
+};
 use anyhow::Result;
 use gpui::{
     App, Bounds, Context, QuitMode, TitlebarOptions, Window, WindowBounds, WindowOptions, div,
     prelude::*, px, rgb, size,
 };
 use kanade_engine::config::Config;
-use kanade_ipc::StoreState;
 #[cfg(target_os = "macos")]
 use kanade_ipc::settings_log::{
     Component as LogComponent, Event as LogEvent, record as settings_log,
 };
+use kanade_ipc::{StoreProblem, StoreState};
 mod control;
 mod dictionary_panel;
 mod icon;
@@ -70,6 +73,8 @@ struct Settings {
     settings_loaded: bool,
     /// What the engine could read, as of the last refresh.
     stores: crate::Stores,
+    /// Why there may be no engine, as of a refresh that got no answer.
+    unwritable: Option<String>,
     loading: bool,
     records: records_panel::Records,
     status: String,
@@ -94,6 +99,7 @@ impl Settings {
             config: Config::default(),
             settings_loaded: false,
             stores: crate::Stores::UNKNOWN,
+            unwritable: None,
             loading: false,
             records: Default::default(),
             status: String::new(),
@@ -106,11 +112,17 @@ impl Settings {
         }
         self.loading = true;
         self.status = "設定を取得しています。".into();
-        let task = cx.background_spawn(async { settings_save::read(settings_save::exchange) });
+        let task = cx.background_spawn(async {
+            settings_save::read(settings_save::exchange).map_err(|_| {
+                let data = kanade_engine::config::data_directory().ok()?;
+                notices::unwritable(&data)
+            })
+        });
         cx.spawn(async move |view, cx| {
             let config = task.await;
             let _ = view.update(cx, |this, cx| {
                 this.loading = false;
+                this.unwritable = config.as_ref().err().cloned().flatten();
                 #[cfg(target_os = "macos")]
                 settings_log(
                     LogComponent::Settings,
@@ -354,24 +366,14 @@ impl Settings {
             && !self.learning_busy
             && self.stores.settings != StoreState::Unreadable
     }
-    /// Why the engine runs without its settings or its learning store, and
-    /// what brings them back. Shown until a refresh finds them readable.
+    /// What keeps the engine from its files, and what brings them back. Shown
+    /// until a refresh finds it gone.
     fn store_notice(&self) -> Option<gpui::Div> {
-        let settings = self.stores.settings == StoreState::Unreadable;
-        let learning = self.stores.learning == StoreState::Unreadable;
-        if !settings && !learning {
-            return None;
-        }
-        // The engine names the file it opened; this application may run with
-        // another data directory.
-        let file = |named: &str, name: &str| {
-            if named.is_empty() {
-                name.to_string()
-            } else {
-                named.to_string()
-            }
+        let notices = match &self.unwritable {
+            Some(notice) => vec![notice.clone()],
+            None => notices::unreadable(&self.stores),
         };
-        Some(
+        (!notices.is_empty()).then(|| {
             div()
                 .flex_none()
                 .flex()
@@ -379,20 +381,8 @@ impl Settings {
                 .gap_2()
                 .p_3()
                 .bg(rgb(0xffecee))
-                .when(settings, |notice| {
-                    notice.child(format!(
-                        "設定ファイル（{}）を読めないため、学習や Tsumugi などの機能を止めています。このファイルは書き換えません。直すか削除してから「更新」を押すと、読み直します。",
-                        file(&self.stores.settings_file, "settings.toml")
-                    ))
-                })
-                .when(learning, |notice| {
-                    notice.child(format!(
-                        "学習の記録（{}）を読めないため、Kanade の学習を止めています。このファイルは書き換えません。直すか削除してから{}し直すと、読み直します。",
-                        file(&self.stores.learning_file, "learning.json"),
-                        if cfg!(windows) { "サインイン" } else { "ログイン" }
-                    ))
-                }),
-        )
+                .children(notices)
+        })
     }
     fn toggle(
         &self,
@@ -900,7 +890,9 @@ impl Render for Settings {
                             .when(
                                 !self.loading
                                     && (!self.settings_loaded
-                                        || self.stores.settings == StoreState::Unreadable),
+                                        || self.stores.settings == StoreState::Unreadable
+                                        || self.stores.learning_problem
+                                            == StoreProblem::Unavailable),
                                 |row| {
                                     row.child(
                                         button("refresh-settings", "更新", "設定を読み直す")

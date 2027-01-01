@@ -285,6 +285,13 @@ impl<C: ConversionEngine> Engine<C> {
     pub fn set_projects(&mut self, projects: std::sync::Arc<kanade_indexer::Catalog>) {
         self.projects = projects;
     }
+    /// Learns from here on, and prefers what the store holds from the next
+    /// conversion on. For a store that could not be read when the engine
+    /// started. An edit that awaits its acknowledgement is learned with it. An
+    /// earlier one is not in the store, so taking it back changes nothing.
+    pub fn set_learning(&mut self, learning: LearningService) {
+        self.learning = Some(learning);
+    }
     /// Takes the saved settings into force. Everything but the input
     /// settings holds from the next key on; see `settle_input` for those.
     pub fn configure(&mut self, settings: config::Config) -> InputChange {

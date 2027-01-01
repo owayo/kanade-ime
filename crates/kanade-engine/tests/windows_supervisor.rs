@@ -11,7 +11,9 @@ use kanade_ipc::{
     *,
 };
 use std::time::Duration;
-use windows_support::{Engine, label, leaves_crash_records, terminate, wait_until};
+use windows_support::{
+    Denied, Elsewhere, Engine, Small, files, label, leaves_crash_records, terminate, wait_until,
+};
 
 #[derive(Default)]
 struct Editor(String);
@@ -119,6 +121,111 @@ fn an_engine_that_cannot_start_is_tried_again_and_each_exit_is_recorded() {
     assert_eq!(count(&supervisor.events(), "watch-started"), 1);
 }
 
+/// Nothing can be made in the data directory, so neither can its log. An
+/// engine that cannot start there still says why, in a folder of the user that
+/// is kept or, if that one cannot be used either, among the temporary files.
+#[test]
+fn an_engine_that_cannot_use_its_data_directory_says_why_elsewhere() {
+    for kept in [true, false] {
+        let elsewhere = Elsewhere::new();
+        let [local, _] = elsewhere.folders();
+        let _unkept = (!kept).then(|| Denied::on(&local));
+        let mut denied = None;
+        let mut engine = Engine::spawn_prepared(
+            &label("denied"),
+            |data| denied = Some(Denied::on(data)),
+            |command| elsewhere.given_to(command),
+        );
+        assert_eq!(engine.exit_code(Duration::from_secs(30)), Some(1));
+        assert!(files(engine.data()).is_empty());
+        assert_eq!(
+            elsewhere.events(),
+            [
+                "log-unwritable reason=permission-denied",
+                "fatal-configuration reason=permission-denied"
+            ]
+        );
+        let [log] = &elsewhere.logs()[..] else {
+            panic!("{:?}", elsewhere.logs());
+        };
+        let folder = if kept {
+            "local/kanade-ime-logs"
+        } else {
+            "temp"
+        };
+        assert!(log.starts_with(folder), "{log:?}");
+        // The name of its folder tells the directories apart, not what they
+        // are called.
+        let named = engine.data().file_name().unwrap().to_string_lossy();
+        assert!(!log.to_string_lossy().contains(&*named), "{log:?}");
+    }
+}
+
+/// The supervisor records how that engine ended. Its records belong with those
+/// of the engine, there and, once the directory can be used, in its own log.
+#[test]
+fn a_supervisor_records_such_an_engine_in_the_same_place_and_returns_with_it() {
+    let small = Small::new();
+    let elsewhere = Elsewhere::new();
+    let mut denied = None;
+    let supervisor = Engine::spawn_prepared(
+        &label("denied-supervised"),
+        |data| denied = Some(Denied::on(data)),
+        |command| {
+            elsewhere.given_to(command);
+            small.given_to(command);
+            command.arg("--supervise");
+        },
+    );
+    let recorded = |events: &[String], event: &str| events.iter().any(|line| line == event);
+    assert!(
+        wait_until(Duration::from_secs(30), || {
+            recorded(&elsewhere.events(), "engine-restarted count=2")
+        }),
+        "{:?}",
+        elsewhere.events()
+    );
+    assert!(files(supervisor.data()).is_empty());
+    let events = elsewhere.events();
+    let unwritable = "log-unwritable reason=permission-denied";
+    let fatal = "fatal-configuration reason=permission-denied";
+    assert_eq!(
+        events[..9],
+        [
+            unwritable,
+            "watch-started",
+            unwritable,
+            fatal,
+            "engine-exited code=1",
+            "engine-restarted count=1",
+            unwritable,
+            fatal,
+            "engine-exited code=1",
+        ]
+    );
+    assert_eq!(elsewhere.logs().len(), 1);
+    drop(denied);
+    // The next engine starts, and its own log has the records of both again.
+    assert!(
+        wait_until(Duration::from_secs(60), || {
+            recorded(&supervisor.events(), "engine-started")
+        }),
+        "{:?}",
+        supervisor.events()
+    );
+    let [engine] = supervisor.supervised()[..] else {
+        panic!("expected one engine");
+    };
+    terminate(engine);
+    assert!(
+        wait_until(Duration::from_secs(30), || {
+            recorded(&supervisor.events(), "engine-exited code=1")
+        }),
+        "{:?}",
+        supervisor.events()
+    );
+}
+
 #[test]
 fn an_unknown_mode_is_refused() {
     let mut engine = Engine::spawn_with(&label("usage"), |command| {
@@ -184,6 +291,34 @@ fn an_engine_that_ends_is_started_again_and_frontends_continue() {
         );
     }
     assert!(supervisor.running());
+}
+
+/// Somebody clears the logs before reproducing a problem, and removes the
+/// folder with them. What the supervisor records next is how the engine ended.
+#[test]
+fn an_exit_is_recorded_after_the_log_folder_was_removed() {
+    let small = Small::new();
+    let supervisor = Engine::start_supervised_with("cleared", |command| small.given_to(command));
+    let [engine] = supervisor.supervised()[..] else {
+        panic!("expected one engine");
+    };
+    // A writer may have the file open for the moment of one line.
+    let logs = supervisor.data().join("logs");
+    assert!(wait_until(Duration::from_secs(10), || {
+        std::fs::remove_dir_all(&logs).is_ok() && !logs.exists()
+    }));
+    terminate(engine);
+    // Nothing is left of the first start, so this is the second one.
+    let restarted = || count(&supervisor.events(), "engine-started") == 1;
+    assert!(
+        wait_until(Duration::from_secs(60), restarted),
+        "{:?}",
+        supervisor.events()
+    );
+    let events = supervisor.events();
+    assert_eq!(count(&events, "engine-exited code=1"), 1, "{events:?}");
+    assert_eq!(count(&events, "engine-restarted count=1"), 1, "{events:?}");
+    assert_ne!(supervisor.supervised(), [engine]);
 }
 
 #[test]

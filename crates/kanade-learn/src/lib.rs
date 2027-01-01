@@ -13,7 +13,7 @@ mod journal;
 pub mod service;
 use hasami::{Analyzer, ime::TermShape, kana::reading_key};
 use journal::{Delta, Journal};
-use kanade_ipc::{Commit, Privacy, Word, utf16_len};
+use kanade_ipc::{Commit, Privacy, Word, diagnostics::StoredFile, utf16_len};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -329,6 +329,12 @@ pub struct Store {
     #[serde(skip)]
     rebuilds: usize,
 }
+/// 記録を読めなかったファイルと、そのときのエラー。
+#[derive(Debug)]
+pub struct LoadError {
+    pub file: StoredFile,
+    pub error: io::Error,
+}
 #[derive(Clone, Default)]
 struct ReadingIndex {
     ids: Vec<u64>,
@@ -401,9 +407,29 @@ impl Store {
         }
     }
     pub fn load(path: &Path) -> io::Result<Self> {
+        Self::open(path)
+            .map(Option::unwrap_or_default)
+            .map_err(|failure| failure.error)
+    }
+    /// `load` と同じものを読み、読めないときは全件と追記のどちらだったかも返す。
+    /// `None` は、まだ記録のファイルがないことを表す。
+    pub fn open(path: &Path) -> Result<Option<Self>, LoadError> {
+        let failed = |file| move |error| LoadError { file, error };
+        let Some((mut store, data, modified)) =
+            Self::read_snapshot(path).map_err(failed(StoredFile::Learning))?
+        else {
+            return Ok(None);
+        };
+        Journal::recover(&mut store, path, &data, modified)
+            .map_err(failed(StoredFile::LearningJournal))?;
+        store.rebuild_index();
+        Ok(Some(store))
+    }
+    /// 全件のファイルと、追記の照合に使う内容と更新日時。
+    fn read_snapshot(path: &Path) -> io::Result<Option<(Self, Vec<u8>, std::time::SystemTime)>> {
         let file = match File::open(path) {
             Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
         // 上限ちょうどのファイルと、上限を超えたファイルを区別する。
@@ -414,8 +440,7 @@ impl Store {
         if data.len() > MAX_STORE_BYTES {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let mut store: Self =
-            serde_json::from_slice(&data).map_err(|_| io::ErrorKind::InvalidData)?;
+        let store: Self = serde_json::from_slice(&data).map_err(|_| io::ErrorKind::InvalidData)?;
         if store.records.len() > MAX_RECORDS || store.blocked.len() > MAX_BLOCKED_READINGS {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -427,9 +452,7 @@ impl Store {
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Journal::recover(&mut store, path, &data, modified)?;
-        store.rebuild_index();
-        Ok(store)
+        Ok(Some((store, data, modified)))
     }
     pub fn records(&self) -> impl Iterator<Item = &Record> {
         self.records.values()
@@ -752,6 +775,32 @@ mod tests {
             reading: "こうせい".into(),
             value: value.into(),
         }
+    }
+    #[test]
+    fn a_store_that_cannot_be_read_names_the_file_that_is_at_fault() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("learning.json");
+        let journal = path.with_added_extension("journal");
+        assert!(Store::open(&path).unwrap().is_none(), "nothing was saved");
+        let mut store = Store::default();
+        store.record_selection(selected("校正"), 0).unwrap();
+        store.save(&path).unwrap();
+        let read = Store::open(&path).unwrap().unwrap();
+        assert_eq!(read.records().count(), 1);
+        // A folder cannot be read as a file, on any system.
+        let at_fault = |file: &Path| {
+            let _ = std::fs::remove_file(file);
+            std::fs::create_dir(file).unwrap();
+            let failure = Store::open(&path).err().unwrap();
+            std::fs::remove_dir(file).unwrap();
+            failure.file
+        };
+        assert_eq!(at_fault(&journal), StoredFile::LearningJournal);
+        assert_eq!(at_fault(&path), StoredFile::Learning);
+        std::fs::write(&path, "{").unwrap();
+        let failure = Store::open(&path).err().unwrap();
+        assert_eq!(failure.file, StoredFile::Learning);
+        assert_eq!(failure.error.kind(), io::ErrorKind::InvalidData);
     }
     #[test]
     fn a_batch_charges_each_json_change_in_order_even_across_a_digit_boundary() {

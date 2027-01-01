@@ -1,12 +1,103 @@
 //! Explicit management work; no vocabulary is kept in job diagnostics.
 use super::*;
-use kanade_session::dictionary::{self as storage, Edit, Prepared};
+use kanade_session::dictionary::{self as storage, Edit, PersonalDictionary, Prepared};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{Mutex, atomic::AtomicU8},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU8},
+    },
 };
+
+/// The file that holds the registered words of a data directory.
+pub(super) fn file(data: &Path) -> PathBuf {
+    data.join("mozc").join("user_dictionary.db")
+}
+/// Reads the registered words and builds their index. Where there is no file,
+/// none are registered.
+pub(super) fn read(data: &Path) -> Result<PersonalDictionary, Unread> {
+    PersonalDictionary::open(&data.join("mozc")).map_err(|error| Unread {
+        file: StoredFile::UserDictionary,
+        reason: match error {
+            storage::Error::Io(error) => Reason::of(&error),
+            _ => Reason::InvalidContents,
+        },
+    })
+}
+
+/// The same for a file that was there when the engine started. That none is
+/// there now does not mean that no words are registered any more: whoever
+/// replaces the file may not have finished.
+pub(super) fn read_again(data: &Path) -> Result<PersonalDictionary, Unread> {
+    file(data)
+        .symlink_metadata()
+        .map_err(|error| Unread::of(StoredFile::UserDictionary, &error))?;
+    read(data)
+}
+
+/// Whether the registered words in use are those of the file. They are not
+/// after a start at which it could not be read, until it was read after all or
+/// an edit, which reads it as well, was published. Only the engine's thread
+/// turns this on, in the same turn as it changes the words. What was read
+/// before an edit can therefore never take the place of that edit.
+#[derive(Clone)]
+pub(super) struct Loaded(Arc<AtomicBool>);
+impl Loaded {
+    pub(super) fn new(loaded: bool) -> Self {
+        Self(Arc::new(AtomicBool::new(loaded)))
+    }
+    pub(super) fn get(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+    fn set(&self) {
+        if !self.0.swap(true, Ordering::AcqRel) {
+            record(Event::UserDictionaryRecovered);
+        }
+    }
+    /// Hands the engine words that were read after its start. It takes them
+    /// unless a composition is open or words of the file are in use by now.
+    pub(super) fn hand_over(
+        &self,
+        words: PersonalDictionary,
+        engine: &SyncSender<Work>,
+        patience: Duration,
+    ) {
+        let (reply, done) = mpsc::sync_channel(1);
+        let late = Late {
+            words,
+            loaded: self.clone(),
+            reply,
+        };
+        if engine.send(Work::Words(Box::new(late))).is_ok() {
+            // The index that is not needed is dropped here, off the key path.
+            let _ = done.recv_timeout(patience);
+        }
+    }
+}
+/// Registered words that were read after the start.
+pub(super) struct Late {
+    words: PersonalDictionary,
+    loaded: Loaded,
+    reply: SyncSender<PersonalDictionary>,
+}
+impl Late {
+    /// Like an edit these wait for the end of a composition. They need no
+    /// further pause in the input: no file is renamed on this thread.
+    pub(super) fn execute(self, engine: &mut Engine<RustBackend>) {
+        let Self {
+            mut words,
+            loaded,
+            reply,
+        } = self;
+        if !loaded.get() && !engine.composing() {
+            std::mem::swap(&mut words, &mut engine.backend.personal);
+            loaded.set();
+        }
+        let _ = reply.send(words);
+    }
+}
 
 const CANCELLABLE: u8 = 0;
 const PUBLISHING: u8 = 1;
@@ -54,7 +145,11 @@ struct Job {
     permit: Arc<AtomicU8>,
 }
 impl Service {
-    pub(super) fn start(profile: PathBuf, engine: SyncSender<Work>) -> io::Result<Self> {
+    pub(super) fn start(
+        profile: PathBuf,
+        engine: SyncSender<Work>,
+        loaded: Loaded,
+    ) -> io::Result<Self> {
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -69,7 +164,7 @@ impl Service {
             .name("kanade-dictionary".into())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    run(job, &profile, &engine, &shared);
+                    run(job, &profile, &engine, &shared, &loaded);
                 }
             })?;
         Ok(Self { state, tx })
@@ -157,6 +252,7 @@ type Publication = (Prepared, Admission);
 pub(super) struct Command {
     prepared: Prepared,
     permit: Arc<AtomicU8>,
+    loaded: Loaded,
     reply: SyncSender<Publication>,
 }
 
@@ -165,6 +261,7 @@ impl Command {
         let Self {
             mut prepared,
             permit,
+            loaded,
             reply,
         } = self;
         let admission = if permit.load(Ordering::Acquire) == CANCELLED {
@@ -180,6 +277,7 @@ impl Command {
             Admission::SaveFailed
         } else {
             prepared.exchange(&mut engine.backend.personal);
+            loaded.set();
             Admission::Published
         };
         let _ = reply.send((prepared, admission));
@@ -203,7 +301,7 @@ fn update(
         slot.status.reason = reason;
     }
 }
-fn run(job: Job, profile: &Path, engine: &SyncSender<Work>, state: &Mutex<State>) {
+fn run(job: Job, profile: &Path, engine: &SyncSender<Work>, state: &Mutex<State>, loaded: &Loaded) {
     let Job { id, edit, permit } = job;
     update(state, id, Stage::Preparing, None, None);
     let mut prepared = match storage::prepare(profile, edit) {
@@ -234,6 +332,7 @@ fn run(job: Job, profile: &Path, engine: &SyncSender<Work>, state: &Mutex<State>
         let work = Work::Dictionary(Box::new(Command {
             prepared,
             permit: permit.clone(),
+            loaded: loaded.clone(),
             reply,
         }));
         match engine.try_send(work) {

@@ -16,6 +16,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 use kanade_engine::exit;
 use kanade_ipc::diagnostics::{self, Component, Event};
+#[cfg(windows)]
+use kanade_ipc::diagnostics::{Detail, Reason};
 use std::process::ExitCode;
 
 fn run(data: &std::path::Path) -> anyhow::Result<()> {
@@ -26,8 +28,10 @@ fn run(data: &std::path::Path) -> anyhow::Result<()> {
     }
     #[cfg(windows)]
     {
-        let endpoint = kanade_engine::config::endpoint()
-            .inspect_err(|_| diagnostics::record(Event::FatalConfiguration))?;
+        let endpoint = kanade_engine::config::endpoint().inspect_err(|error| {
+            let reason = Detail::Reason(Reason::of(error));
+            diagnostics::record_with(Event::FatalConfiguration, reason);
+        })?;
         kanade_engine::server::serve(std::path::Path::new(&endpoint), data)
     }
 }
@@ -55,7 +59,7 @@ fn main() -> ExitCode {
     };
     // An instance with its own data directory keeps its events there, away
     // from the installed engine's log.
-    let logs = data.join("logs");
+    let logs = kanade_engine::config::log_directory(&data);
     diagnostics::start(Component::Engine, Some(logs.as_path()));
     diagnostics::record_panics();
     let code = match std::env::args_os().nth(1) {

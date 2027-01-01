@@ -24,6 +24,7 @@ struct SecurityAttributes {
 }
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn CreateDirectoryW(path: *const u16, security: *const SecurityAttributes) -> i32;
     fn CreateFileW(
         name: *const u16,
         access: u32,
@@ -156,6 +157,7 @@ unsafe extern "system" {
         dacl: *const c_void,
         sacl: *const c_void,
     ) -> u32;
+    fn GetAce(list: *const c_void, index: u32, entry: *mut *mut c_void) -> i32;
     fn SetEntriesInAclW(
         count: u32,
         entries: *const ExplicitAccess,
@@ -336,8 +338,12 @@ fn sid(process: Handle) -> io::Result<String> {
         return Err(io::Error::last_os_error());
     }
     let ptr = unsafe { std::ptr::read_unaligned(buffer.as_ptr().cast::<*mut c_void>()) };
+    sid_text(ptr)
+}
+/// A SID that the system handed out, in its text form.
+fn sid_text(sid: *const c_void) -> io::Result<String> {
     let mut string = null_mut();
-    if unsafe { ConvertSidToStringSidW(ptr, &mut string) } == 0 {
+    if unsafe { ConvertSidToStringSidW(sid, &mut string) } == 0 {
         return Err(io::Error::last_os_error());
     }
     let mut size = 0;
@@ -501,16 +507,133 @@ pub fn instance_endpoint(label: &str) -> io::Result<String> {
 }
 fn named(prefix: &str) -> io::Result<String> {
     let identity = sid(unsafe { GetCurrentProcess() })?;
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in identity.bytes() {
-        hash ^= byte as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
+    let hash = crate::fingerprint(identity.as_bytes());
     Ok(format!(
         "\\\\.\\pipe\\{prefix}.{hash:016x}.{}.engine",
         session(unsafe { GetCurrentProcessId() })?
     ))
 }
+/// Creates an object with the access list that `sddl` describes.
+fn with_access<T>(sddl: &str, create: impl FnOnce(&SecurityAttributes) -> T) -> io::Result<T> {
+    let mut descriptor = null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide(sddl).as_ptr(),
+            1,
+            &mut descriptor,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let created = create(&SecurityAttributes {
+        length: std::mem::size_of::<SecurityAttributes>() as u32,
+        descriptor,
+        inherit: 0,
+    });
+    unsafe {
+        LocalFree(descriptor);
+    }
+    Ok(created)
+}
+
+/// The system and the administrators, who can use any file of this user.
+const SYSTEM: &str = "S-1-5-18";
+const ADMINISTRATORS: &str = "S-1-5-32-544";
+
+/// Creates a folder that only this user, the system and the administrators can
+/// use, or checks that the one there is such a folder. Refused are a folder
+/// that another user made or may use, a link, and any other folder that the
+/// system looks up elsewhere.
+pub(crate) fn private_directory(path: &Path) -> io::Result<()> {
+    use std::os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    };
+    let user = sid(unsafe { GetCurrentProcess() })?;
+    // What is made in the folder inherits the list.
+    let sddl =
+        format!("D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;{SYSTEM})(A;OICI;FA;;;{ADMINISTRATORS})");
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let created = with_access(&sddl, |attributes| {
+        match unsafe { CreateDirectoryW(name.as_ptr(), attributes) } {
+            0 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    })?;
+    match created {
+        // ERROR_ALREADY_EXISTS
+        Err(error) if error.raw_os_error() == Some(183) => {}
+        created => return created,
+    }
+    // READ_CONTROL and FILE_READ_ATTRIBUTES. FILE_FLAG_BACKUP_SEMANTICS opens
+    // a folder and FILE_FLAG_OPEN_REPARSE_POINT a link, not what it leads to.
+    let folder = std::fs::File::options()
+        .access_mode(0x0002_0000 | 0x0080)
+        .custom_flags(0x0200_0000 | 0x0020_0000)
+        .open(path)?;
+    // FILE_ATTRIBUTE_DIRECTORY without FILE_ATTRIBUTE_REPARSE_POINT
+    if folder.metadata()?.file_attributes() & (0x0010 | 0x0400) != 0x0010
+        || !private_to(folder.as_raw_handle(), &user)?
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+/// Whether nobody owns a file or folder, or is given access to it, but `user`,
+/// the system and the administrators.
+fn private_to(object: Handle, user: &str) -> io::Result<bool> {
+    let (mut owner, mut list, mut descriptor) = (null_mut(), null_mut(), null_mut());
+    // SE_FILE_OBJECT; OWNER_SECURITY_INFORMATION and DACL_SECURITY_INFORMATION.
+    let code = unsafe {
+        GetSecurityInfo(
+            object,
+            1,
+            1 | 4,
+            &mut owner,
+            null_mut(),
+            &mut list,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if code != 0 {
+        return Err(io::Error::from_raw_os_error(code as i32));
+    }
+    let trusted = |sid: *const c_void| {
+        sid_text(sid).map(|sid| sid == user || sid == SYSTEM || sid == ADMINISTRATORS)
+    };
+    let result = (|| {
+        // Without a list everyone may do everything.
+        if list.is_null() || !trusted(owner)? {
+            return Ok(false);
+        }
+        // ACL: the number of entries follows the revision and the size.
+        let entries = unsafe { *list.cast::<u16>().add(2) };
+        for index in 0..u32::from(entries) {
+            let mut entry = null_mut();
+            if unsafe { GetAce(list, index, &mut entry) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // An entry of type 0 allows and one of type 1 denies. In both the
+            // SID follows a header and a mask of four bytes each.
+            let private = match unsafe { *entry.cast::<u8>() } {
+                0 => trusted(unsafe { entry.cast::<u8>().add(8) }.cast())?,
+                kind => kind == 1,
+            };
+            if !private {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })();
+    unsafe {
+        LocalFree(descriptor);
+    }
+    result
+}
+
 /// The two groups every packaged application belongs to: the ordinary ones
 /// and those with fewer privileges. The pipe admits the same two.
 const PACKAGES: [&str; 2] = ["S-1-15-2-1", "S-1-15-2-2"];
@@ -1026,27 +1149,10 @@ fn connect(pipe: Handle, event: &Owned) -> io::Result<()> {
 }
 fn instance(name: &[u16], first: bool) -> io::Result<Owned> {
     let user = sid(unsafe { GetCurrentProcess() })?;
-    let sddl = wide(&format!(
+    let sddl = format!(
         "D:(A;;GA;;;{user})(A;;0x0012019b;;;S-1-15-2-1)(A;;0x0012019b;;;S-1-15-2-2)S:(ML;;NW;;;LW)"
-    ));
-    let mut descriptor = null_mut();
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            1,
-            &mut descriptor,
-            null_mut(),
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    let attributes = SecurityAttributes {
-        length: std::mem::size_of::<SecurityAttributes>() as u32,
-        descriptor,
-        inherit: 0,
-    };
-    let handle = unsafe {
+    );
+    let handle = with_access(&sddl, |attributes| unsafe {
         CreateNamedPipeW(
             name.as_ptr(),
             3 | 0x40000000 | if first { 0x00080000 } else { 0 },
@@ -1055,12 +1161,9 @@ fn instance(name: &[u16], first: bool) -> io::Result<Owned> {
             65536,
             65536,
             50,
-            &attributes,
+            attributes,
         )
-    };
-    unsafe {
-        LocalFree(descriptor);
-    }
+    })?;
     owned(handle)
 }
 
@@ -1504,6 +1607,52 @@ mod tests {
         // This process, as the system tells it, without any short name.
         let own = text(std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap());
         assert!(same_file_name(own_program(), &own), "{}", own_program());
+    }
+    #[test]
+    fn a_private_folder_is_this_users_own_and_no_link() {
+        let folder = std::env::temp_dir().join(format!("kanade-private-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let run = |program: &str, arguments: &[&std::ffi::OsStr]| {
+            let status = std::process::Command::new(program)
+                .args(arguments)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            assert!(status.unwrap().success(), "{program}");
+        };
+        let refused = |path: &Path| {
+            let error = private_directory(path).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{path:?}");
+        };
+        let own = folder.join("own");
+        private_directory(&own).unwrap();
+        // The one made before is taken again, and so is a file in it.
+        private_directory(&own).unwrap();
+        let file = own.join("file");
+        std::fs::write(&file, "x").unwrap();
+        let user = sid(unsafe { GetCurrentProcess() }).unwrap();
+        let handle = std::fs::File::open(&file).unwrap();
+        assert!(private_to(handle.as_raw_handle(), &user).unwrap());
+        drop(handle);
+        // Everyone may read it: another user is given access.
+        let everyone = "*S-1-1-0:(RX)".as_ref();
+        run("icacls", &[own.as_ref(), "/grant".as_ref(), everyone]);
+        refused(&own);
+        // A link to a folder that is private itself.
+        let target = folder.join("target");
+        private_directory(&target).unwrap();
+        let link = folder.join("link");
+        let arguments = ["/d", "/c", "mklink", "/J"].map(std::ffi::OsStr::new);
+        run(
+            "cmd",
+            &[&arguments[..], &[link.as_ref(), target.as_ref()]].concat(),
+        );
+        refused(&link);
+        // A file, and a folder of somebody else.
+        refused(&file);
+        refused(Path::new(&std::env::var_os("SystemRoot").unwrap()));
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
     }
     #[test]
     fn less_integrity_than_that_of_the_desktop_counts_as_a_sandbox() {

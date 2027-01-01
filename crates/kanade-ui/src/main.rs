@@ -1,5 +1,5 @@
 use anyhow::{Result, anyhow, bail};
-use kanade_ipc::{Manage, StoreState, manage::Action};
+use kanade_ipc::{Manage, StoreProblem, StoreState, manage::Action};
 use std::num::NonZeroU64;
 mod dictionary;
 mod projects;
@@ -79,7 +79,12 @@ fn main() -> Result<()> {
                 }
             }
             let (settings, stores) = kanade_ui::settings_document()?;
-            if stores.settings == StoreState::Unreadable {
+            if stores.settings_problem == StoreProblem::Unavailable {
+                eprintln!(
+                    "The settings file {} cannot be opened. The engine keeps every optional feature off and saves no settings until it can, and tries again by itself.",
+                    stores.settings_file
+                );
+            } else if stores.settings == StoreState::Unreadable {
                 eprintln!(
                     "The settings file {} cannot be read. The engine keeps every optional feature off and saves no settings until it can.",
                     stores.settings_file
@@ -94,7 +99,12 @@ fn main() -> Result<()> {
             let parts: Vec<_> = args[2..].iter().map(String::as_str).collect();
             let request = learning_request(&parts)?;
             let (result, stores) = kanade_ui::manage_with_stores(request)?;
-            if stores.learning == StoreState::Unreadable {
+            if stores.learning_problem == StoreProblem::Unavailable {
+                eprintln!(
+                    "The learning store {} cannot be opened. Kanade learns nothing until it can, and the engine tries again by itself.",
+                    stores.learning_file
+                );
+            } else if stores.learning == StoreState::Unreadable {
                 eprintln!(
                     "The learning store {} cannot be read. Kanade learns nothing and leaves the file unchanged until it is started again.",
                     stores.learning_file

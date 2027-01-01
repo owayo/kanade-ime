@@ -11,10 +11,12 @@
 //! `record` only queues: the calling thread performs no file I/O, and a full
 //! queue drops the event. A background thread writes, and collapses a run of
 //! the same event so that a failure repeated on every key cannot produce one
-//! line per key.
+//! line per key. A record that its file does not take goes to another folder
+//! of the same user: why a process could not use its data directory is not to
+//! be lost with that directory.
 use std::{
     io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         OnceLock,
         mpsc::{self, SyncSender},
@@ -107,7 +109,8 @@ pub enum Event {
     /// again: the worker is not the registered runtime, or did not load the
     /// registered model.
     InferenceStopped,
-    /// One peer could not be accepted; the listener continues.
+    /// One peer could not be accepted, or is not a program this engine
+    /// serves; the listener continues.
     ConnectionRejected,
     /// A peer asked to manage settings or stored learning and is not the
     /// installed settings program, or runs it inside a sandbox.
@@ -115,8 +118,12 @@ pub enum Event {
     /// Every connection slot is taken; the new peer was turned away.
     ConnectionRefusedAtCapacity,
     ConnectionThreadFailed,
-    /// No pipe instance could be offered; the listener retries.
+    /// No pipe instance could be offered, or no peer could be taken from the
+    /// socket; the listener retries.
     ListenerFailed,
+    /// The path of the socket no longer leads to this engine, so nobody can
+    /// connect to it. Carries what was found there.
+    SocketLost,
     /// The engine could not let sandboxed hosts identify it. They will not
     /// connect; every other host is unaffected.
     SandboxedHostsUnreachable,
@@ -125,22 +132,42 @@ pub enum Event {
     /// The engine dropped every session after a panic and kept running.
     RecoveredFromPanic,
     /// The settings file could not be read. The engine converts with every
-    /// optional feature off and leaves the file as it is.
+    /// optional feature off and leaves the file as it is. Carries the file
+    /// and why.
     SettingsUnreadable,
+    /// The settings file could be read after all, and the settings are in
+    /// force.
+    SettingsRecovered,
     /// The learning store could not be read. The engine converts without
-    /// Kanade's correction learning and leaves the file as it is.
+    /// Kanade's correction learning and leaves the file as it is. Carries
+    /// which of its files it was and why.
     LearningStoreUnreadable,
+    /// The learning store could be read after all, and is used from here on.
+    LearningStoreRecovered,
+    /// The words that the user registered could not be read. The engine
+    /// converts without them and leaves the file as it is. Carries the file
+    /// and why.
+    UserDictionaryUnreadable,
+    /// The registered words are in use after a start that did without them.
+    UserDictionaryRecovered,
     /// The learning thread could not classify corrections. Choices still work.
     CorrectionDictionaryUnreadable,
+    /// The file these records belong in does not take them. This one and
+    /// those after it are in another folder. Carries why.
+    LogUnwritable,
     FatalAlreadyRunning,
+    /// Carries why the folder of the socket, or its lock, cannot be used.
     FatalSocketDirectory,
+    /// Carries why the data directory, or its lock, cannot be used.
     FatalConfiguration,
     FatalWorkerStart,
     FatalListener,
     FatalThread,
     FatalWorkerRestart,
     FatalLearningFlush,
-    /// The listener could not be restored; the supervisor starts a new engine.
+    /// Nobody can connect any more: the listener could not be restored, or the
+    /// path of its socket is gone. The supervisor or the service manager
+    /// starts a new engine.
     FatalListenerLost,
     /// Panics kept recurring; the supervisor starts a new engine.
     FatalRepeatedPanic,
@@ -206,12 +233,18 @@ impl Event {
             Self::ConnectionRefusedAtCapacity => "connection-refused-at-capacity",
             Self::ConnectionThreadFailed => "connection-thread-failed",
             Self::ListenerFailed => "listener-failed",
+            Self::SocketLost => "socket-lost",
             Self::SandboxedHostsUnreachable => "sandboxed-hosts-unreachable",
             Self::Panicked => "panicked",
             Self::RecoveredFromPanic => "recovered-from-panic",
             Self::SettingsUnreadable => "settings-unreadable",
+            Self::SettingsRecovered => "settings-recovered",
             Self::LearningStoreUnreadable => "learning-store-unreadable",
+            Self::LearningStoreRecovered => "learning-store-recovered",
+            Self::UserDictionaryUnreadable => "user-dictionary-unreadable",
+            Self::UserDictionaryRecovered => "user-dictionary-recovered",
             Self::CorrectionDictionaryUnreadable => "correction-dictionary-unreadable",
+            Self::LogUnwritable => "log-unwritable",
             Self::FatalAlreadyRunning => "fatal-already-running",
             Self::FatalSocketDirectory => "fatal-socket-directory",
             Self::FatalConfiguration => "fatal-configuration",
@@ -542,6 +575,89 @@ impl Outcome {
     }
 }
 
+/// Why a file or a folder could not be used. Only the kind of an error is
+/// kept: the error itself can name a path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Reason {
+    /// Another program has it open and does not share it. That is soon over
+    /// and says nothing about what the file holds.
+    InUse,
+    PermissionDenied,
+    StorageFull,
+    NotFound,
+    /// It was read, and what it holds is not what this version reads.
+    InvalidContents,
+    /// Something else is there in its place.
+    Replaced,
+    Other,
+}
+impl Reason {
+    pub const ALL: [Self; 7] = [
+        Self::InUse,
+        Self::PermissionDenied,
+        Self::StorageFull,
+        Self::NotFound,
+        Self::InvalidContents,
+        Self::Replaced,
+        Self::Other,
+    ];
+    pub fn of(error: &io::Error) -> Self {
+        // ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION have no kind.
+        if cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)) {
+            return Self::InUse;
+        }
+        match error.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::ResourceBusy => Self::InUse,
+            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+                Self::PermissionDenied
+            }
+            io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Self::StorageFull,
+            io::ErrorKind::NotFound => Self::NotFound,
+            // What was read is judged by this project and not by the system.
+            io::ErrorKind::InvalidData if error.raw_os_error().is_none() => Self::InvalidContents,
+            _ => Self::Other,
+        }
+    }
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::InUse => "in-use",
+            Self::PermissionDenied => "permission-denied",
+            Self::StorageFull => "storage-full",
+            Self::NotFound => "not-found",
+            Self::InvalidContents => "invalid-contents",
+            Self::Replaced => "replaced",
+            Self::Other => "other",
+        }
+    }
+}
+/// A file of the data directory that the engine reads when it starts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StoredFile {
+    Settings,
+    /// The learning records as they were last written as a whole.
+    Learning,
+    /// The changes to the learning records since then.
+    LearningJournal,
+    /// The words that the user registered.
+    UserDictionary,
+}
+impl StoredFile {
+    pub const ALL: [Self; 4] = [
+        Self::Settings,
+        Self::Learning,
+        Self::LearningJournal,
+        Self::UserDictionary,
+    ];
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Settings => "settings",
+            Self::Learning => "learning",
+            Self::LearningJournal => "learning-journal",
+            Self::UserDictionary => "user-dictionary",
+        }
+    }
+}
+
 /// Only the protocol variant can supply this name. The payload never enters
 /// the diagnostics queue.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -574,6 +690,12 @@ pub enum Detail {
     ExitCode(u32),
     Count(u32),
     Site(Site),
+    Reason(Reason),
+    /// Which stored file could not be read, and why.
+    Unread {
+        file: StoredFile,
+        reason: Reason,
+    },
     Rejected {
         request: RequestKind,
         code: crate::failure::Code,
@@ -707,13 +829,14 @@ pub fn start(component: Component, directory: Option<&Path>) {
     };
     QUEUE.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel::<Message>(64);
+        let log = Log::new(component, path);
         let _ = std::thread::Builder::new()
             .name(Thread::DIAGNOSTICS.into())
-            .spawn(move || write_events(&path, rx));
+            .spawn(move || write_events(log, rx));
         tx
     });
 }
-fn write_events(path: &Path, queue: mpsc::Receiver<Message>) {
+fn write_events(mut log: Log, queue: mpsc::Receiver<Message>) {
     let mut run = Run::default();
     let pid = std::process::id();
     for message in queue {
@@ -722,7 +845,7 @@ fn write_events(path: &Path, queue: mpsc::Receiver<Message>) {
             Message::Flush(done) => (run.finish(), Some(done)),
         };
         for line in lines {
-            let _ = append(path, &line.format(pid));
+            log.write(&line, pid);
         }
         if let Some(done) = done {
             let _ = done.send(());
@@ -791,14 +914,31 @@ pub fn record_panics() {
     }));
 }
 
-fn location(component: Component, directory: Option<&Path>) -> Option<std::path::PathBuf> {
-    let directory = match directory {
-        Some(directory) => directory.to_owned(),
-        None if cfg!(target_os = "macos") => {
-            std::path::PathBuf::from(std::env::var_os("HOME")?).join("Library/Logs/Kanade")
+impl Component {
+    fn file(self) -> &'static str {
+        match self {
+            Self::Engine => "engine-events.log",
+            Self::InputMethod => "input-events.log",
         }
-        None => return None,
-    };
+    }
+}
+/// The folder of the macOS input method's own log.
+#[cfg(target_os = "macos")]
+fn user_logs() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("HOME")?).join("Library/Logs/Kanade"))
+}
+#[cfg(not(target_os = "macos"))]
+fn user_logs() -> Option<PathBuf> {
+    None
+}
+fn location(component: Component, directory: Option<&Path>) -> Option<PathBuf> {
+    let directory = directory.map(Path::to_owned).or_else(user_logs)?;
+    // Where this fails now, it is tried again with every record.
+    let _ = create_directory(&directory);
+    Some(directory.join(component.file()))
+}
+/// Creates the folder of a log, for this user only.
+fn create_directory(directory: &Path) -> io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -806,11 +946,127 @@ fn location(component: Component, directory: Option<&Path>) -> Option<std::path:
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(&directory).ok()?;
-    Some(directory.join(match component {
-        Component::Engine => "engine-events.log",
-        Component::InputMethod => "input-events.log",
-    }))
+    builder.create(directory)
+}
+/// Creates a folder that only this user can use, or checks that the one there
+/// is such a folder. Another user may have made one of this name, or a link.
+fn private_directory(directory: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        create_directory(directory.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        crate::unix::secure_directory(directory)
+    }
+    #[cfg(windows)]
+    crate::windows::private_directory(directory)
+}
+
+/// A file that takes records.
+struct Place {
+    file: PathBuf,
+    /// The folders it is in that are made for it, the outer one first. Empty
+    /// for the folder that the process was given: that one is the user's.
+    private: Vec<PathBuf>,
+}
+impl Place {
+    fn append(&self, line: &str) -> io::Result<()> {
+        if self.private.is_empty() {
+            return append(&self.file, line);
+        }
+        for folder in &self.private {
+            private_directory(folder)?;
+        }
+        write_line(&self.file, line)
+    }
+}
+/// Where the records of `directory` go while its own file takes none, in the
+/// order they are tried: a folder of this user that nothing empties, then one
+/// among the temporary files. Each directory has its own in both, so that an
+/// engine with its own data directory never writes among the records of the
+/// installed one. The name holds a hash and does not tell the path.
+fn alternatives(component: Component, directory: &Path) -> Vec<Place> {
+    let directory = std::path::absolute(directory).unwrap_or_else(|_| directory.to_owned());
+    let own = crate::fingerprint(directory.as_os_str().as_encoded_bytes());
+    let own = format!("{own:016x}");
+    let mut folders = vec![];
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let all = PathBuf::from(local).join("kanade-ime-logs");
+        folders.push(vec![all.clone(), all.join(&own)]);
+    }
+    if let Some(logs) = user_logs() {
+        folders.push(vec![logs.join(&own)]);
+    }
+    folders.push(vec![
+        std::env::temp_dir().join(format!("kanade-ime-logs-{own}")),
+    ]);
+    folders
+        .into_iter()
+        .filter_map(|private| {
+            let file = private.last()?.join(component.file());
+            Some(Place { file, private })
+        })
+        .collect()
+}
+/// The file that holds records because the one in `directory` did not take
+/// them, if there is one. For the settings application, which can then say
+/// where to look.
+pub fn alternative_log(component: Component, directory: &Path) -> Option<PathBuf> {
+    alternatives(component, directory)
+        .into_iter()
+        .map(|place| place.file)
+        .find(|file| file.is_file())
+}
+/// The records of this process.
+struct Log {
+    places: Vec<Place>,
+    /// The place that took the last record.
+    at: usize,
+}
+impl Log {
+    fn new(component: Component, file: PathBuf) -> Self {
+        let others = file.parent().map(|folder| alternatives(component, folder));
+        let own = Place {
+            file,
+            private: vec![],
+        };
+        Self {
+            places: std::iter::once(own)
+                .chain(others.into_iter().flatten())
+                .collect(),
+            at: 0,
+        }
+    }
+    /// Writes a record to the first place that takes it. Whether one does is
+    /// known only once its file was opened and written. Every record is first
+    /// offered to the process's own file: those of an engine and of its
+    /// supervisor, which outlives it, stay together that way and return there
+    /// as soon as they can.
+    fn write(&mut self, line: &Line, pid: u32) {
+        let mut refused = None;
+        for (index, place) in self.places.iter().enumerate() {
+            // The first record of a place says why it is not where it belongs.
+            let moved = refused.filter(|_| index != self.at).map(|reason| Line {
+                at: line.at,
+                event: Event::LogUnwritable,
+                detail: Detail::Reason(reason),
+                repeated: 0,
+            });
+            let text: String = moved
+                .iter()
+                .chain([line])
+                .map(|line| line.format(pid))
+                .collect();
+            match place.append(&text) {
+                Ok(()) => {
+                    self.at = index;
+                    return;
+                }
+                Err(error) => {
+                    refused.get_or_insert(Reason::of(&error));
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -831,6 +1087,10 @@ impl Line {
             Detail::ExitCode(code) if code < 0x1_0000 => write!(line, " code={code}"),
             Detail::ExitCode(code) => write!(line, " code={code:#010x}"),
             Detail::Count(count) => write!(line, " count={count}"),
+            Detail::Reason(reason) => write!(line, " reason={}", reason.code()),
+            Detail::Unread { file, reason } => {
+                write!(line, " file={} reason={}", file.code(), reason.code())
+            }
             Detail::Rejected { request, code } => write!(
                 line,
                 " request={} code={}",
@@ -934,6 +1194,18 @@ impl Run {
 }
 
 fn append(path: &Path, line: &str) -> io::Result<()> {
+    match write_line(path, line) {
+        // The folder was removed while this process ran, by a clean-up or by
+        // hand. A supervisor lives until its user signs out; without this
+        // nothing it records afterwards would be kept.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            create_directory(path.parent().ok_or(error)?)?;
+            write_line(path, line)
+        }
+        written => written,
+    }
+}
+fn write_line(path: &Path, line: &str) -> io::Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
     let mut options = std::fs::OpenOptions::new();
     // Windows append-only handles cannot truncate a full log. The exclusive
@@ -944,34 +1216,46 @@ fn append(path: &Path, line: &str) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path)?;
     // The engine and its supervisor share this file. Another writer holds the
-    // lock for one line; this runs on the writer thread, never on a key.
+    // lock for one line, and another program may have the file open for a
+    // moment; this runs on the writer thread, never on a key.
     let mut attempts = 0;
-    while file.try_lock().is_err() {
+    let mut file = loop {
+        let busy = match options.open(path) {
+            Ok(file) if file.try_lock().is_ok() => break file,
+            Ok(_) => io::ErrorKind::WouldBlock.into(),
+            Err(error) if Reason::of(&error) == Reason::InUse => error,
+            Err(error) => return Err(error),
+        };
         attempts += 1;
         if attempts == 50 {
-            return Ok(());
+            return Err(busy);
         }
         std::thread::sleep(Duration::from_millis(2));
-    }
+    };
     let room = MAX_BYTES
         .checked_sub(line.len() as u64)
         .ok_or(io::ErrorKind::InvalidInput)?;
-    if file.seek(SeekFrom::End(0))? > room {
+    let mut end = file.seek(SeekFrom::End(0))?;
+    if end > room {
         // Keep up to half the log. Read one extra byte so a line starting
         // exactly at the cutoff survives. Discard any unfinished last line.
         let size = room.min(MAX_BYTES / 2) as usize + 1;
         let mut tail = vec![0; size];
         file.seek(SeekFrom::End(-(size as i64)))?;
         file.read_exact(&mut tail)?;
-        let start = tail.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1);
-        let end = tail.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let first = tail.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let last = tail.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
         file.rewind()?;
-        file.write_all(&tail[start..end])?;
-        file.set_len((end - start) as u64)?;
+        file.write_all(&tail[first..last])?;
+        end = (last - first) as u64;
+        file.set_len(end)?;
     }
-    file.write_all(line.as_bytes())
+    file.write_all(line.as_bytes()).inspect_err(|_| {
+        // A record that did not fit on the disk is not left there in part:
+        // the next one would continue its line.
+        let _ = file.set_len(end);
+    })
 }
 
 #[cfg(test)]
@@ -1158,6 +1442,196 @@ mod tests {
         assert_eq!(log, kept + &next);
     }
     #[test]
+    fn a_record_after_the_folder_was_removed_is_kept() {
+        let folder = std::env::temp_dir().join(format!("kanade-log-folder-{}", std::process::id()));
+        let path = location(Component::Engine, Some(&folder)).unwrap();
+        let started = line(1, Event::EngineStarted, 0).format(42);
+        append(&path, &started).unwrap();
+        // Only the file: it is created again, as before.
+        std::fs::remove_file(&path).unwrap();
+        append(&path, &started).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), started);
+        // The whole folder, while the process that writes lives on. The
+        // record that follows is the one somebody will look for.
+        std::fs::remove_dir_all(&folder).unwrap();
+        let mut exited = line(2, Event::EngineExited, 0);
+        exited.detail = Detail::ExitCode(1);
+        append(&path, &exited.format(43)).unwrap();
+        let log = std::fs::read_to_string(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "only this user may use the folder");
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(log, "2 pid=43 engine-exited code=1\n");
+    }
+    /// Places in folders under `root`. Only the first is not made for the log.
+    fn places(root: &Path, folders: &[&str]) -> Log {
+        let places = folders.iter().enumerate().map(|(index, folder)| {
+            let folder = root.join(folder);
+            Place {
+                file: folder.join("engine-events.log"),
+                private: if index == 0 { vec![] } else { vec![folder] },
+            }
+        });
+        Log {
+            places: places.collect(),
+            at: 0,
+        }
+    }
+    #[test]
+    fn a_record_its_own_file_does_not_take_goes_elsewhere_and_says_why() {
+        let root = std::env::temp_dir().join(format!("kanade-places-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        // Files where folders are needed: nothing can be made in the first
+        // place, and the second is not what this process would have made.
+        for taken in ["data", "second"] {
+            std::fs::write(root.join(taken), "").unwrap();
+        }
+        let mut log = places(&root, &["data/logs", "second", "third"]);
+        let mut fatal = line(1, Event::FatalConfiguration, 0);
+        fatal.detail = Detail::Reason(Reason::PermissionDenied);
+        log.write(&fatal, 42);
+        log.write(&line(2, Event::EngineStopped, 0), 42);
+        let read = |folder: &str| std::fs::read_to_string(root.join(folder)).unwrap();
+        let elsewhere = "1 pid=42 log-unwritable reason=other\n\
+                         1 pid=42 fatal-configuration reason=permission-denied\n\
+                         2 pid=42 engine-stopped\n";
+        assert_eq!(read("third/engine-events.log"), elsewhere);
+        assert_eq!(read("second"), "");
+        // The process's own folder can be made now, and has the records again.
+        std::fs::remove_file(root.join("data")).unwrap();
+        log.write(&line(3, Event::EngineStarted, 0), 42);
+        assert_eq!(
+            read("data/logs/engine-events.log"),
+            "3 pid=42 engine-started\n"
+        );
+        assert_eq!(read("third/engine-events.log"), elsewhere);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
+    fn a_log_that_became_read_only_is_left_as_it_is_and_continued_elsewhere() {
+        // Nothing is denied to this user.
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("kanade-read-only-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let mut log = places(&root, &["logs", "second"]);
+        log.write(&line(1, Event::EngineStarted, 0), 42);
+        let own = root.join("logs/engine-events.log");
+        let set_read_only = |value| {
+            let mut permissions = std::fs::metadata(&own).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(value);
+            std::fs::set_permissions(&own, permissions).unwrap();
+        };
+        set_read_only(true);
+        for at in [2, 3] {
+            log.write(&line(at, Event::SyncFailed, 0), 42);
+        }
+        set_read_only(false);
+        log.write(&line(4, Event::EngineStopped, 0), 42);
+        assert_eq!(
+            std::fs::read_to_string(&own).unwrap(),
+            "1 pid=42 engine-started\n4 pid=42 engine-stopped\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("second/engine-events.log")).unwrap(),
+            "2 pid=42 log-unwritable reason=permission-denied\n\
+             2 pid=42 sync-failed\n\
+             3 pid=42 sync-failed\n"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
+    fn each_directory_has_alternatives_of_its_own_that_do_not_tell_its_path() {
+        let files = |directory: &str| {
+            let places = alternatives(Component::Engine, Path::new(directory));
+            let files = places.into_iter().map(|place| place.file);
+            files.collect::<Vec<_>>()
+        };
+        let installed = files("installed-data/logs");
+        // The folder for temporary files is the last resort.
+        let temporary = installed.last().unwrap();
+        assert!(temporary.starts_with(std::env::temp_dir()), "{temporary:?}");
+        #[cfg(any(windows, target_os = "macos"))]
+        assert_eq!(installed.len(), 2);
+        #[cfg(windows)]
+        {
+            let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+            let kept = installed[0].strip_prefix(local.join("kanade-ime-logs"));
+            assert_eq!(kept.unwrap().components().count(), 2);
+        }
+        #[cfg(target_os = "macos")]
+        assert!(installed[0].starts_with(user_logs().unwrap()));
+        // The supervisor and its engine find the same ones.
+        assert_eq!(files("installed-data/logs"), installed);
+        for (own, other) in installed.iter().zip(files("isolated-data/logs")) {
+            assert_ne!(*own, other);
+            assert!(!own.to_string_lossy().contains("installed-data"));
+            assert!(own.ends_with("engine-events.log"));
+        }
+    }
+    #[test]
+    fn a_reason_is_the_kind_of_an_error_and_nothing_else_of_it() {
+        for (kind, reason) in [
+            (io::ErrorKind::PermissionDenied, "permission-denied"),
+            (io::ErrorKind::ReadOnlyFilesystem, "permission-denied"),
+            (io::ErrorKind::StorageFull, "storage-full"),
+            (io::ErrorKind::NotFound, "not-found"),
+            (io::ErrorKind::WouldBlock, "in-use"),
+            (io::ErrorKind::InvalidData, "invalid-contents"),
+            (io::ErrorKind::InvalidInput, "other"),
+        ] {
+            let error = io::Error::new(kind, "C:\\example\\ひみつ.json");
+            assert_eq!(Reason::of(&error).code(), reason);
+        }
+        #[cfg(windows)]
+        for (code, reason) in [
+            (2, "not-found"),
+            (3, "not-found"),
+            (5, "permission-denied"),
+            (19, "permission-denied"),
+            (32, "in-use"),
+            (33, "in-use"),
+            (112, "storage-full"),
+            (1450, "other"),
+        ] {
+            let error = io::Error::from_raw_os_error(code);
+            assert_eq!(Reason::of(&error).code(), reason, "{code}");
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_others_may_use_and_a_link_take_no_records() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = std::env::temp_dir().join(format!("kanade-private-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let mode = |folder: &Path| {
+            let metadata = std::fs::symlink_metadata(folder).unwrap();
+            metadata.permissions().mode() & 0o777
+        };
+        let own = root.join("own");
+        private_directory(&own).unwrap();
+        assert_eq!(mode(&own), 0o700);
+        private_directory(&own).unwrap();
+        let link = root.join("link");
+        symlink(&own, &link).unwrap();
+        let open = root.join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for refused in [&link, &open] {
+            let error = private_directory(refused).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{refused:?}");
+        }
+        assert_eq!(mode(&open), 0o755);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
     fn exit_waits_for_room_in_a_full_queue_and_for_the_writer() {
         let pid = std::process::id();
         let path = std::env::temp_dir().join(format!("kanade-flush-{pid}"));
@@ -1178,7 +1652,15 @@ mod tests {
             wait.recv_timeout(Duration::from_millis(30)),
             Err(mpsc::RecvTimeoutError::Timeout)
         ));
-        write_events(&path, writer);
+        let own = Place {
+            file: path.clone(),
+            private: vec![],
+        };
+        let log = Log {
+            places: vec![own],
+            at: 0,
+        };
+        write_events(log, writer);
         exiting.join().unwrap();
         std::fs::remove_file(path).unwrap();
         assert_eq!(
@@ -1222,6 +1704,23 @@ mod tests {
         assert_eq!(
             format(Event::EngineRestarted, Detail::Count(3)),
             "7 pid=42 engine-restarted count=3\n"
+        );
+        assert_eq!(
+            format(
+                Event::FatalConfiguration,
+                Detail::Reason(Reason::StorageFull)
+            ),
+            "7 pid=42 fatal-configuration reason=storage-full\n"
+        );
+        assert_eq!(
+            format(
+                Event::LearningStoreUnreadable,
+                Detail::Unread {
+                    file: StoredFile::LearningJournal,
+                    reason: Reason::InUse
+                }
+            ),
+            "7 pid=42 learning-store-unreadable file=learning-journal reason=in-use\n"
         );
         let here = std::panic::Location::caller();
         assert_eq!(
@@ -1514,7 +2013,9 @@ mod tests {
         .map(Outcome::code)
         .to_vec();
         outcomes.extend(Refusal::ALL.map(|refusal| Outcome::Refused(refusal).code()));
-        for names in [&steps[..], &outcomes[..]] {
+        let reasons = Reason::ALL.map(Reason::code);
+        let files = StoredFile::ALL.map(StoredFile::code);
+        for names in [&steps[..], &outcomes[..], &reasons[..], &files[..]] {
             for (index, name) in names.iter().enumerate() {
                 assert!(!names[..index].contains(name), "{name}");
                 // A name is one word of a line whose fields a space separates.

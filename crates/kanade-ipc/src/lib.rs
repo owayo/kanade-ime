@@ -20,6 +20,7 @@ pub use generated::*;
 mod app;
 pub mod diagnostics;
 pub mod frontend;
+pub mod lock_file;
 #[cfg(unix)]
 pub mod unix;
 #[cfg(windows)]
@@ -331,6 +332,13 @@ pub fn read_idle_frame<R: Read>(
 }
 pub fn send<M: Message, W: Write>(writer: &mut W, message: &M) -> io::Result<()> {
     write_frame(writer, &message.encode_to_vec())
+}
+/// A name of fixed length for something that is not told itself, such as a
+/// user or a path (FNV-1a). It tells two apart; it does not protect either.
+pub(crate) fn fingerprint(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+    })
 }
 pub fn utf16_len(s: &str) -> u32 {
     s.encode_utf16().count() as u32

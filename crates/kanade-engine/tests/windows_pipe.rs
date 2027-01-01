@@ -15,10 +15,14 @@ use kanade_ipc::{
 };
 use std::{
     io::Write,
+    path::PathBuf,
     sync::{Arc, Barrier},
     time::{Duration, Instant},
 };
-use windows_support::{Engine, Frozen, children, wait_until};
+use windows_support::{
+    Elsewhere, Engine, Frozen, Small, children, engine_command, exit_code, files, label, register,
+    set_read_only, wait_until,
+};
 
 #[test]
 #[ignore = "requires the pinned dictionary and a debug engine; cargo xtask contract"]
@@ -508,7 +512,7 @@ fn saved_input_settings_hold_from_the_first_key_and_for_every_fresh_frontend() {
     assert!(
         !events
             .iter()
-            .any(|event| event.starts_with("fatal-") || event == "settings-unreadable"),
+            .any(|event| event.starts_with("fatal-") || event.starts_with("settings-unreadable")),
         "{events:?}"
     );
 }
@@ -792,7 +796,10 @@ fn files_that_cannot_be_read_leave_conversion_working_and_unchanged() {
     );
     assert!(fresh_frontend_converts(&engine));
     let events = engine.events();
-    for expected in ["settings-unreadable", "learning-store-unreadable"] {
+    for expected in [
+        "settings-unreadable file=settings reason=invalid-contents",
+        "learning-store-unreadable file=learning reason=invalid-contents",
+    ] {
         assert!(events.iter().any(|event| event == expected), "{events:?}");
     }
     assert!(
@@ -803,6 +810,193 @@ fn files_that_cannot_be_read_leave_conversion_working_and_unchanged() {
     let read = |path: &str| std::fs::read_to_string(engine.data().join(path)).unwrap();
     assert_eq!(read("kanade/settings.toml"), settings);
     assert_eq!(read("kanade/learning.json"), learning);
+}
+
+/// Another program has the settings, the learning store and the registered
+/// words open, without sharing them, and lets them go only after the engine has
+/// started without them. Nobody opens the settings application.
+#[test]
+fn files_in_use_for_the_whole_start_are_read_while_nobody_types() {
+    use std::{fs::File, os::windows::fs::OpenOptionsExt};
+    let small = Small::new();
+    let mut held = vec![];
+    let engine = Engine::start_prepared(
+        "busy-files",
+        |data| {
+            let folder = data.join("kanade");
+            std::fs::create_dir(&folder).unwrap();
+            let settings = folder.join("settings.toml");
+            std::fs::write(&settings, "punctuation_method = \"comma_period\"\n").unwrap();
+            let learning = folder.join("learning.json");
+            let mut store = kanade_learn::Store::default();
+            let chosen = kanade_learn::Correction {
+                reading: "あい".into(),
+                accepted: "藍".into(),
+                rejected: None,
+                evidence: kanade_learn::Evidence::Weak,
+            };
+            store.apply(chosen, 1, false).unwrap();
+            store.save(&learning).unwrap();
+            let words = register(data, "ああ", "登録語");
+            for file in [settings, learning, words] {
+                let open = File::options().read(true).share_mode(0).open(file);
+                held.push(open.unwrap());
+            }
+        },
+        |command| small.given_to(command),
+    );
+    // What a frontend that connects now makes of two keys and a comma, and of
+    // the same keys without the comma when Space and Enter follow them.
+    let converted = |second: &str| {
+        let mut client = engine.client().unwrap();
+        let mut editor = Editor::default();
+        let ordinary = || Context {
+            privacy: Privacy::Normal as i32,
+            app: "com.example.Editor".into(),
+            ..Default::default()
+        };
+        for text in ["a", second, ","] {
+            let key = Key {
+                text: text.into(),
+                ..Default::default()
+            };
+            assert!(client.key(key, ordinary(), false, &mut editor));
+        }
+        let typed = std::mem::take(&mut editor.preedit);
+        for special in [SpecialKey::Backspace, SpecialKey::Space, SpecialKey::Enter] {
+            let key = Key {
+                special: special as i32,
+                ..Default::default()
+            };
+            assert!(client.key(key, ordinary(), false, &mut editor));
+        }
+        (typed, editor.committed)
+    };
+    let named = |expected: &[&str]| {
+        let events = engine.events();
+        expected.iter().all(|name| events.iter().any(|e| e == name))
+    };
+    let unread = [
+        "settings-unreadable file=settings reason=in-use",
+        "learning-store-unreadable file=learning reason=in-use",
+        "user-dictionary-unreadable file=user-dictionary reason=in-use",
+    ];
+    assert!(
+        wait_until(Duration::from_secs(30), || named(&unread)),
+        "{:?}",
+        engine.events()
+    );
+    assert_eq!(converted("i"), ("あい、".into(), "愛".into()));
+    assert_ne!(converted("a").1, "登録語");
+    drop(held);
+    let recovered = [
+        "settings-recovered",
+        "learning-store-recovered",
+        "user-dictionary-recovered",
+    ];
+    assert!(
+        wait_until(Duration::from_secs(30), || named(&recovered)),
+        "{:?}",
+        engine.events()
+    );
+    assert_eq!(converted("i"), ("あい，".into(), "藍".into()));
+    // Settings that could not be read keep applications from the registered
+    // words as well, so these are offered only now.
+    assert_eq!(converted("a").1, "登録語");
+    assert!(engine.running());
+}
+
+/// Words that a backup or a scan has open at the moment of the start come a
+/// little later. They neither hold the start up nor are missed for good.
+#[test]
+fn registered_words_in_use_for_a_moment_do_not_hold_up_the_start() {
+    use std::{fs::File, os::windows::fs::OpenOptionsExt};
+    let small = Small::new();
+    let mut held = None;
+    let engine = Engine::start_prepared(
+        "busy-words",
+        |data| {
+            let words = register(data, "ああ", "登録語");
+            held = Some(
+                File::options()
+                    .read(true)
+                    .share_mode(0)
+                    .open(words)
+                    .unwrap(),
+            );
+        },
+        |command| small.given_to(command),
+    );
+    // It serves while the file is still held.
+    assert!(fresh_frontend_converts(&engine));
+    drop(held);
+    let recovered = || {
+        let events = engine.events();
+        events.iter().any(|e| e == "user-dictionary-recovered")
+    };
+    assert!(
+        wait_until(Duration::from_secs(30), recovered),
+        "{:?}",
+        engine.events()
+    );
+}
+
+/// The attribute can come with a copy of the data directory, or from a change
+/// to every file in it. The lock holds nothing: it is only locked.
+#[test]
+fn a_read_only_lock_keeps_out_a_second_engine_and_not_the_first() {
+    let small = Small::new();
+    let mut lock = PathBuf::new();
+    let engine = Engine::start_prepared(
+        "read-only-lock",
+        |data| {
+            lock = data.join("engine.lock");
+            std::fs::write(&lock, "").unwrap();
+            set_read_only(&lock, true);
+        },
+        |command| small.given_to(command),
+    );
+    assert!(fresh_frontend_converts(&engine), "{:?}", engine.events());
+    // The lock still keeps another engine from the same data.
+    let mut second = engine_command(&label("read-only-second"), engine.data());
+    small.given_to(&mut second);
+    let mut second = second.spawn().unwrap();
+    let code = exit_code(&mut second, Duration::from_secs(30));
+    let _ = second.kill();
+    assert_eq!(code, Some(2), "{:?}", engine.events());
+    let refused = |event: &&String| *event == "fatal-already-running";
+    assert_eq!(engine.events().iter().filter(refused).count(), 1);
+    assert!(engine.running());
+    // Nobody took the attribute off.
+    assert!(std::fs::metadata(&lock).unwrap().permissions().readonly());
+    set_read_only(&lock, false);
+}
+
+#[test]
+fn an_engine_whose_files_are_all_read_only_converts_and_records_it_elsewhere() {
+    let small = Small::new();
+    let mut engine = Engine::start_with("read-only-files", |command| small.given_to(command));
+    assert!(fresh_frontend_converts(&engine));
+    engine.stop();
+    let written = files(engine.data());
+    for file in &written {
+        set_read_only(file, true);
+    }
+    let before = engine.log();
+    let elsewhere = Elsewhere::new();
+    engine.restart_elsewhere(&elsewhere, &small);
+    assert!(fresh_frontend_converts(&engine), "{:?}", elsewhere.events());
+    let events = elsewhere.events();
+    assert_eq!(events[0], "log-unwritable reason=permission-denied");
+    assert!(
+        !events.iter().any(|event| event.starts_with("fatal-")),
+        "{events:?}"
+    );
+    engine.stop();
+    assert_eq!(engine.log(), before);
+    for file in &written {
+        set_read_only(file, false);
+    }
 }
 
 #[test]

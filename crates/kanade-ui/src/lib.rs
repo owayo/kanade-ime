@@ -8,6 +8,8 @@ pub mod chosen_program;
 #[cfg(any(test, all(feature = "native", any(windows, target_os = "macos"))))]
 mod edit_buffer;
 pub mod models;
+#[cfg(any(test, all(feature = "native", any(windows, target_os = "macos"))))]
+mod notices;
 pub mod placement;
 #[cfg(any(test, all(feature = "native", any(windows, target_os = "macos"))))]
 mod settings_save;
@@ -27,6 +29,9 @@ pub struct Stores {
     /// application may run with another data directory. Empty otherwise.
     pub settings_file: String,
     pub learning_file: String,
+    /// Why it could not. Unspecified where it did, and on an older engine.
+    pub settings_problem: StoreProblem,
+    pub learning_problem: StoreProblem,
     /// Fields actually returned by the settings engine, including defaults.
     settings_fields: Vec<String>,
 }
@@ -37,6 +42,8 @@ impl Stores {
         correction_dictionary: StoreState::Unspecified,
         settings_file: String::new(),
         learning_file: String::new(),
+        settings_problem: StoreProblem::Unspecified,
+        learning_problem: StoreProblem::Unspecified,
         settings_fields: Vec::new(),
     };
     pub fn supports_setting(&self, name: &str) -> bool {
@@ -131,10 +138,13 @@ fn receive_management(
         _ => bail!("unexpected management response"),
     };
     let state = |value| StoreState::try_from(value).unwrap_or(StoreState::Unspecified);
+    let problem = |value| StoreProblem::try_from(value).unwrap_or(StoreProblem::Unspecified);
     let stores = Stores {
         settings: state(result.settings),
         learning: state(result.learning),
         correction_dictionary: state(result.correction_dictionary),
+        settings_problem: problem(result.settings_problem),
+        learning_problem: problem(result.learning_problem),
         settings_file: result.settings_file,
         learning_file: result.learning_file,
         settings_fields: Vec::new(),

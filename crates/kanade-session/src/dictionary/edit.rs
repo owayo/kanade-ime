@@ -120,14 +120,7 @@ pub fn prepare(profile: &Path, edit: Edit) -> Result<Prepared, Error> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(profile, std::fs::Permissions::from_mode(0o700))?;
     }
-    let mut options = File::options();
-    options.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let lock = options.open(profile.join("kanade-dictionary.lock"))?;
+    let lock = kanade_ipc::lock_file::open(&profile.join("kanade-dictionary.lock"))?;
     match lock.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => return Err(Error::Busy),
@@ -598,6 +591,33 @@ mod tests {
         let repeated = commit(profile.path(), upsert(after.revision.clone()));
         assert_eq!(repeated.total, 1);
         assert_eq!(repeated.revision, after.revision);
+    }
+    /// The attribute can come with a copy of the profile. Nothing is written to
+    /// the lock, so it neither stops an edit nor lets a second one in.
+    #[test]
+    fn a_read_only_writer_lock_still_admits_one_edit_at_a_time() {
+        let folder = tempfile::tempdir().unwrap();
+        let profile = folder.path();
+        let page = commit(profile, upsert(read(profile, 0).unwrap().revision));
+        let lock = profile.join("kanade-dictionary.lock");
+        let set_read_only = |value| {
+            let mut permissions = std::fs::metadata(&lock).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(value);
+            std::fs::set_permissions(&lock, permissions).unwrap();
+        };
+        set_read_only(true);
+        let pending = prepare(profile, word(&page, Some(0), "かなで", "first")).unwrap();
+        assert!(matches!(
+            prepare(profile, word(&page, Some(0), "かなで", "second")),
+            Err(Error::Busy)
+        ));
+        drop(pending);
+        let page = commit(profile, word(&page, Some(0), "かなで", "third"));
+        assert_eq!(page.entries[0].comment, "third");
+        assert!(std::fs::metadata(&lock).unwrap().permissions().readonly());
+        // Windows removes no folder that holds a read-only file.
+        set_read_only(false);
     }
     #[test]
     fn entry_and_dictionary_edits_preserve_unedited_locale_and_metadata() {

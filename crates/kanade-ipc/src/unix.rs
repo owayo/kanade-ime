@@ -1,11 +1,12 @@
+use crate::diagnostics::Reason;
 use std::{
     fs,
     io::{self, Read, Write},
     os::unix::{
         ffi::OsStrExt,
-        fs::{DirBuilderExt, MetadataExt},
+        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
         io::AsRawFd,
-        net::UnixStream,
+        net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -73,6 +74,115 @@ pub fn verify_peer(stream: &UnixStream) -> io::Result<()> {
 }
 #[cfg(target_os = "macos")]
 mod signature;
+
+/// Why `Listener::accept` returned no connection.
+#[derive(Debug)]
+pub enum Refusal {
+    /// This peer only: it left before it was accepted. The listener is
+    /// unaffected.
+    Peer(io::Error),
+    /// No connection could be taken. Nobody can connect until a later call
+    /// succeeds.
+    Listener(io::Error),
+    /// The path leads nowhere, or to something else. Nobody will connect to
+    /// this listener again.
+    Lost(Reason),
+}
+/// The socket the engine is reached by. Peers find it by its path, and that
+/// can go away while the socket stays open: it lies among temporary files,
+/// which are cleaned up. The system reports nothing then. Connections that
+/// exist go on, and every new one fails.
+pub struct Listener {
+    socket: UnixListener,
+    path: PathBuf,
+    /// The device and the inode that the path led to when the socket was made.
+    identity: (u64, u64),
+    /// How long no peer may arrive before the path is looked at.
+    quiet: Duration,
+    /// An open file in reserve. It is closed with each refusal: a process that
+    /// may open no more files can take no connection, and could not open its
+    /// log to record that either.
+    spare: Option<fs::File>,
+}
+impl Listener {
+    pub fn bind(path: &Path) -> io::Result<Self> {
+        let socket = UnixListener::bind(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        // A peer can leave between its arrival and its acceptance, and a call
+        // that then waited for the next one would not look at the path again.
+        socket.set_nonblocking(true)?;
+        Ok(Self {
+            socket,
+            path: path.to_owned(),
+            identity: identity(path)?,
+            quiet: Duration::from_secs(5),
+            spare: None,
+        })
+    }
+    /// Waits for the next peer. A refusal other than `Lost` never ends the
+    /// listener: call again.
+    ///
+    /// A peer that arrives came by the path, so the path is looked at only
+    /// while none does. That is asked of the path and not of the time that has
+    /// passed: a machine that wakes up finds the socket where it was.
+    pub fn accept(&mut self) -> Result<UnixStream, Refusal> {
+        if self.spare.is_none() {
+            self.spare = fs::File::open("/dev/null").ok();
+        }
+        self.next_peer().inspect_err(|_| self.spare = None)
+    }
+    fn next_peer(&self) -> Result<UnixStream, Refusal> {
+        while !self.arrived().map_err(Refusal::Listener)? {
+            // A failure to look is no answer yet, so it is asked twice.
+            if self.found().is_some() {
+                std::thread::sleep(self.quiet / 5);
+                if let Some(reason) = self.found() {
+                    return Err(Refusal::Lost(reason));
+                }
+            }
+        }
+        match self.socket.accept() {
+            Ok((stream, _)) => {
+                // macOS hands the mode of the listener on to the connection.
+                stream.set_nonblocking(false).map_err(Refusal::Peer)?;
+                Ok(stream)
+            }
+            Err(error) => Err(match error.kind() {
+                io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionAborted => {
+                    Refusal::Peer(error)
+                }
+                _ => Refusal::Listener(error),
+            }),
+        }
+    }
+    /// Whether a peer arrived within the time that none may.
+    fn arrived(&self) -> io::Result<bool> {
+        let mut socket = libc::pollfd {
+            fd: self.socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let limit = self.quiet.as_millis() as i32;
+        if unsafe { libc::poll(&mut socket, 1, limit) } >= 0 {
+            return Ok(socket.revents != 0);
+        }
+        match io::Error::last_os_error() {
+            error if error.kind() == io::ErrorKind::Interrupted => Ok(false),
+            error => Err(error),
+        }
+    }
+    /// What the path leads to if not to this socket.
+    fn found(&self) -> Option<Reason> {
+        match identity(&self.path) {
+            Ok(found) => (found != self.identity).then_some(Reason::Replaced),
+            Err(error) => Some(Reason::of(&error)),
+        }
+    }
+}
+fn identity(path: &Path) -> io::Result<(u64, u64)> {
+    let found = fs::metadata(path)?;
+    Ok((found.dev(), found.ino()))
+}
 
 /// Server side of a long-lived connection: waits without limit for a frame to
 /// begin, then requires the whole frame within `limit`. A stalled or
@@ -338,6 +448,68 @@ mod tests {
                 io::ErrorKind::InvalidData
             );
         }
+    }
+    /// A listener that looks at its path every few milliseconds, in a folder
+    /// that the caller removes.
+    fn listener(name: &str) -> (Listener, PathBuf) {
+        let folder = std::env::temp_dir().join(format!("kanade-{name}-{}", std::process::id()));
+        secure_directory(&folder).unwrap();
+        let path = folder.join("engine.sock");
+        let mut listener = Listener::bind(&path).unwrap();
+        let mode = fs::metadata(&path).unwrap().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        listener.quiet = Duration::from_millis(20);
+        (listener, path)
+    }
+    #[test]
+    fn a_listener_whose_path_is_there_waits_on_and_gives_an_ordinary_connection() {
+        let (mut listener, path) = listener("waits");
+        let peer = std::thread::spawn({
+            let (path, quiet) = (path.clone(), listener.quiet);
+            move || {
+                // Nobody comes while the path is looked at many times.
+                std::thread::sleep(quiet * 10);
+                let mut stream = UnixStream::connect(path).unwrap();
+                std::thread::sleep(quiet);
+                stream.write_all(b"x").unwrap();
+                stream
+            }
+        });
+        let mut stream = listener.accept().unwrap();
+        // A read waits for what the peer sends, as on any other connection.
+        stream.read_exact(&mut [0]).unwrap();
+        drop(peer.join().unwrap());
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+    #[test]
+    fn a_listener_notices_that_its_path_is_gone_or_leads_elsewhere() {
+        let (mut listener, path) = listener("gone");
+        // The same socket by another way is still this listener's.
+        let moved = path.with_file_name("moved.sock");
+        fs::rename(&path, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &path).unwrap();
+        assert!(listener.found().is_none());
+        drop(UnixStream::connect(&path).unwrap());
+        listener.accept().unwrap();
+        // Another engine's socket took its place. It is made while this one
+        // exists, so the two have different numbers.
+        let other = path.with_file_name("other.sock");
+        let _other = UnixListener::bind(&other).unwrap();
+        fs::rename(&other, &path).unwrap();
+        assert!(matches!(
+            listener.accept(),
+            Err(Refusal::Lost(Reason::Replaced))
+        ));
+        fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            listener.accept(),
+            Err(Refusal::Lost(Reason::NotFound))
+        ));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        assert!(matches!(
+            listener.accept(),
+            Err(Refusal::Lost(Reason::NotFound))
+        ));
     }
     #[test]
     fn a_closed_peer_is_noticed_without_sending() {

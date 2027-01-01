@@ -279,6 +279,142 @@ pub fn events(path: &Path) -> Vec<String> {
         .filter_map(|line| line.splitn(3, ' ').nth(2).map(str::to_owned))
         .collect()
 }
+/// Sets or clears the read-only attribute of a file.
+pub fn set_read_only(path: &Path, value: bool) {
+    let mut permissions = std::fs::metadata(path).unwrap().permissions();
+    permissions.set_readonly(value);
+    std::fs::set_permissions(path, permissions).unwrap();
+}
+/// Every file under a folder.
+pub fn files(folder: &Path) -> Vec<PathBuf> {
+    let mut found = vec![];
+    let mut folders = vec![folder.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    found.sort_unstable();
+    found
+}
+/// A folder in which nobody can make a file or a folder, until this is dropped.
+/// What it holds already can still be used.
+pub struct Denied(PathBuf);
+impl Denied {
+    pub fn on(folder: &Path) -> Self {
+        // FILE_ADD_FILE and FILE_ADD_SUBDIRECTORY, for everyone: the name of
+        // the user is written differently from one machine to the next.
+        Self::change(folder, "/deny", "*S-1-1-0:(WD,AD)");
+        Self(folder.to_owned())
+    }
+    fn change(folder: &Path, operation: &str, entry: &str) {
+        let status = Command::new("icacls")
+            .arg(folder)
+            .args([operation, entry])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        assert!(status.unwrap().success(), "icacls {operation}");
+    }
+}
+impl Drop for Denied {
+    fn drop(&mut self) {
+        // An engine removes its data directory with itself.
+        if self.0.exists() {
+            Self::change(&self.0, "/remove:d", "*S-1-1-0");
+        }
+    }
+}
+/// A dictionary of three words, two of them for one reading. An engine that
+/// uses it starts at once and needs no other file.
+pub struct Small(tempfile::TempDir);
+impl Small {
+    pub fn new() -> Self {
+        let words = "あい\t0\t0\t2\t愛\nあい\t0\t0\t9\t藍\nにほん\t0\t0\t2\t日本\n";
+        let dictionary = kanade_converter::Dictionary::parse("1\n0\n", &[words]).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("small.knd"), dictionary.image().unwrap()).unwrap();
+        Self(folder)
+    }
+    /// Lets an engine convert with it.
+    pub fn given_to(&self, command: &mut Command) {
+        command.env("KANADE_RUST_DICTIONARY", self.0.path().join("small.knd"));
+    }
+}
+/// Registers one word in a data directory that has none, as the settings
+/// application does.
+pub fn register(data: &Path, reading: &str, value: &str) -> PathBuf {
+    use kanade_session::dictionary::{Edit, NewEntry, prepare, read};
+    let profile = data.join("mozc");
+    let edit = Edit::Upsert {
+        revision: read(&profile, 0).unwrap().revision,
+        dictionary_index: None,
+        entry_index: None,
+        entry: NewEntry {
+            reading: reading.into(),
+            value: value.into(),
+            pos: "noun".into(),
+            comment: String::new(),
+        },
+    };
+    prepare(&profile, edit).unwrap().publish().unwrap();
+    profile.join("user_dictionary.db")
+}
+/// The folders of the user that an engine turns to when its data directory
+/// takes no records, in a place of the test's own.
+pub struct Elsewhere(tempfile::TempDir);
+impl Elsewhere {
+    pub fn new() -> Self {
+        let folder = tempfile::tempdir().unwrap();
+        for name in ["local", "temp"] {
+            std::fs::create_dir(folder.path().join(name)).unwrap();
+        }
+        Self(folder)
+    }
+    /// Lets a program take them for the user's.
+    pub fn given_to(&self, command: &mut Command) {
+        let [local, temporary] = self.folders();
+        command
+            .env("LOCALAPPDATA", local)
+            .env("TEMP", &temporary)
+            .env("TMP", temporary);
+    }
+    /// The folder for programs' data and the one for temporary files.
+    pub fn folders(&self) -> [PathBuf; 2] {
+        ["local", "temp"].map(|name| self.0.path().join(name))
+    }
+    /// The logs in them, each by its path from the folder they share.
+    pub fn logs(&self) -> Vec<PathBuf> {
+        let root = self.0.path();
+        let relative = |path: PathBuf| path.strip_prefix(root).unwrap().to_owned();
+        files(root).into_iter().map(relative).collect()
+    }
+    /// The events of all logs in them.
+    pub fn events(&self) -> Vec<String> {
+        let logs = self.logs().into_iter();
+        logs.flat_map(|log| events(&self.0.path().join(log)))
+            .collect()
+    }
+}
+/// How a process ended, once it has.
+pub fn exit_code(child: &mut Child, limit: Duration) -> Option<i32> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.code();
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
 pub fn label(name: &str) -> String {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     format!(
@@ -380,11 +516,19 @@ impl Engine {
         populate: impl FnOnce(&Path),
         prepare: impl FnOnce(&mut Command),
     ) -> Self {
-        let data = tempfile::tempdir().unwrap();
-        populate(data.path());
-        let mut engine = Self::spawn_in(&label(name), data, prepare);
+        let mut engine = Self::spawn_prepared(&label(name), populate, prepare);
         engine.wait_for_start(1);
         engine
+    }
+    /// The same without waiting for an engine to serve.
+    pub fn spawn_prepared(
+        label: &str,
+        populate: impl FnOnce(&Path),
+        prepare: impl FnOnce(&mut Command),
+    ) -> Self {
+        let data = tempfile::tempdir().unwrap();
+        populate(data.path());
+        Self::spawn_in(label, data, prepare)
     }
     /// Starts the process without waiting for an engine to serve.
     pub fn spawn_with(label: &str, prepare: impl FnOnce(&mut Command)) -> Self {
@@ -420,16 +564,7 @@ impl Engine {
     }
     /// How this process ended, once it has.
     pub fn exit_code(&mut self, limit: Duration) -> Option<i32> {
-        let deadline = Instant::now() + limit;
-        loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                return status.code();
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        exit_code(&mut self.child, limit)
     }
     pub fn wait_for_start(&mut self, starts: usize) {
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -462,6 +597,24 @@ impl Engine {
             .spawn()
             .unwrap();
         self.wait_for_start(starts + 1);
+    }
+    /// The same with folders of its own in place of the user's, where its
+    /// records are to be found. They are taken from there, not from its data.
+    pub fn restart_elsewhere(&mut self, elsewhere: &Elsewhere, small: &Small) {
+        self.stop();
+        let mut command = engine_command(&self.label, self.data.path());
+        elsewhere.given_to(&mut command);
+        small.given_to(&mut command);
+        self.child = command.spawn().unwrap();
+        let started = wait_until(Duration::from_secs(60), || {
+            assert!(
+                self.child.try_wait().unwrap().is_none(),
+                "the engine exited during startup: {:?}",
+                elsewhere.events()
+            );
+            elsewhere.events().contains(&"engine-started".to_owned())
+        });
+        assert!(started, "the engine did not start");
     }
     pub fn id(&self) -> u32 {
         self.child.id()

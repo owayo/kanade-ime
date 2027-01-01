@@ -174,6 +174,20 @@ struct Editor {
 }
 
 fn editor(learning: &LearningService, inject_publication: bool, reading: &'static str) -> Editor {
+    started_with(
+        Some(learning.clone()),
+        learning,
+        inject_publication,
+        reading,
+    )
+}
+/// An engine that was given `known` when it started.
+fn started_with(
+    known: Option<LearningService>,
+    learning: &LearningService,
+    inject_publication: bool,
+    reading: &'static str,
+) -> Editor {
     let history_calls = Rc::new(Cell::new(0));
     let history_error = Rc::new(Cell::new(None));
     let undos = Rc::new(Cell::new(0));
@@ -189,7 +203,7 @@ fn editor(learning: &LearningService, inject_publication: bool, reading: &'stati
             selected: String::new(),
             injected: !inject_publication,
         },
-        Some(learning.clone()),
+        known,
     );
     let welcome = engine
         .open(&Hello {
@@ -347,6 +361,97 @@ fn preview_learned(editor: &mut Editor) -> String {
         editor.press("", SpecialKey::Down, "");
     }
     page.items[learned - 1].value.clone()
+}
+
+/// The store could not be read when the engine started, and is handed over
+/// while fields are in use.
+#[test]
+fn a_store_that_is_read_later_counts_from_the_next_acknowledgement_and_conversion() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = Store::default();
+    // Mozc puts this word last.
+    let preferred = Correction {
+        reading: "こうせい".into(),
+        accepted: "公正".into(),
+        rejected: None,
+        evidence: Evidence::Weak,
+    };
+    store.apply(preferred, 0, false).unwrap();
+    let learning = LearningService::with_store(
+        store,
+        temp.path().join("learning.json"),
+        temp.path().join("absent.hsd"),
+    )
+    .unwrap();
+    // How often 校正 was chosen, as far as the store knows.
+    let chosen = || {
+        learning.flush().unwrap();
+        let count = |store: &Store| {
+            let mut records = store.records();
+            let record = records.find(|record| record.correction.accepted == "校正");
+            record.map_or(0, |record| record.selection_count)
+        };
+        learning.read(count).unwrap()
+    };
+    let values = |reply: &KeyReply| -> Vec<String> {
+        let items = &reply.candidates.as_ref().unwrap().items;
+        let words = items
+            .iter()
+            .filter(|item| item.source() == CandidateSource::Mozc);
+        words.map(|item| item.value.clone()).collect()
+    };
+    let convert = |editor: &mut Editor, document: &str| -> KeyReply {
+        editor.press("a", SpecialKey::None, document);
+        editor.press("", SpecialKey::Space, document)
+    };
+    // Deletes what was committed last, as the next key finds out.
+    let take_back = |editor: &mut Editor, document: &str| {
+        editor.press("", SpecialKey::Backspace, document);
+        let shorter: String = document
+            .chars()
+            .take(document.chars().count() - 1)
+            .collect();
+        editor.press("a", SpecialKey::None, &shorter);
+        editor.press("", SpecialKey::Escape, &shorter);
+    };
+    let order = ["構成", "校正", "公正"];
+
+    // A list is on screen. Its order stays until it is closed.
+    let mut editor = started_with(None, &learning, false, "こうせい");
+    assert_eq!(values(&convert(&mut editor, "")), order);
+    editor.engine.set_learning(learning.clone());
+    let moved = editor.press("", SpecialKey::Down, "");
+    assert_eq!(values(&moved), order);
+    assert_eq!(moved.candidates.as_ref().unwrap().selected, 1);
+    editor.press("", SpecialKey::Escape, "");
+    editor.press("", SpecialKey::Escape, "");
+    assert_eq!(values(&convert(&mut editor, ""))[0], "公正");
+
+    // An edit awaits its acknowledgement, and is learned with it. Another was
+    // acknowledged before; taking that one back takes nothing from the store.
+    let mut editor = started_with(None, &learning, false, "こうせい");
+    for (document, known, left) in [("", false, 0), ("校正", true, 1)] {
+        convert(&mut editor, document);
+        let reply = editor.send("2", SpecialKey::None, document);
+        assert_eq!(reply.commit.unwrap().value, "校正");
+        if known {
+            editor.engine.set_learning(learning.clone());
+        }
+        editor.ack(true).unwrap();
+        assert_eq!(chosen(), left);
+    }
+    // The learned one is taken back as any other.
+    take_back(&mut editor, "校正校正");
+    assert_eq!(chosen(), 0);
+
+    let mut editor = started_with(None, &learning, false, "こうせい");
+    convert(&mut editor, "");
+    editor.press("2", SpecialKey::None, "");
+    editor.engine.set_learning(learning.clone());
+    let before = learning.read(|store| store.records().count());
+    take_back(&mut editor, "校正");
+    assert_eq!(chosen(), 0);
+    assert_eq!(learning.read(|store| store.records().count()), before);
 }
 
 #[test]
