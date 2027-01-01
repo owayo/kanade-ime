@@ -83,7 +83,7 @@ End-to-end inference latency including native painting still needs measurements 
 
 ## Windows setup scripts
 
-This section describes the current engine, unlike the results around it. It covers [#331](https://github.com/owayo/kanade-ime/issues/331), [#332](https://github.com/owayo/kanade-ime/issues/332) and [#333](https://github.com/owayo/kanade-ime/issues/333). The checks ran on Windows 11 x64 with ANSI code page 932, on copies and stand-ins in temporary folders.
+This section describes the current engine, unlike the results around it. It covers [#331](https://github.com/owayo/kanade-ime/issues/331), [#332](https://github.com/owayo/kanade-ime/issues/332), [#333](https://github.com/owayo/kanade-ime/issues/333) and [#364](https://github.com/owayo/kanade-ime/issues/364). The checks ran on Windows 11 x64 with ANSI code page 932, on copies and stand-ins in temporary folders.
 
 | Check | Result |
 | --- | --- |
@@ -91,9 +91,29 @@ This section describes the current engine, unlike the results around it. It cove
 | Launcher | From both shells a current supervisor stays, a previous one is replaced whatever the build time of the new file, and one in another folder is left alone. `TEMP` had letters that no ANSI code page has together. The launcher of v26.12.109 failed from the 32-bit shell, and with that `TEMP` from the 64-bit one too. |
 | Finish button and `install.bat` | Stand-ins failed the stages one by one and in pairs. Every stage still ran once, and the message box or the console named the ones that had failed. Without a failure the finish button opened the settings and showed no message. The boxes were read on a desktop that is never shown. |
 | Waiting for the engine | `enable-tsumugi.ps1` enabled the model once when the engine answered after 5 and after 50 seconds. When it took 95 seconds the script stopped after 90, said that the engine did not answer and enabled nothing. |
+| An engine that does not answer | `--await-engine` ran as a real process. It returned 0 once an engine of its own file handled keys, also when that engine started half a second later. It returned 1 when nobody served the pipe, when the engine ran a file of another folder or one that an update had moved away, and when the thread that handles the keys was stuck while the engine still accepted connections. With stand-ins that return 1, the finish button opened the settings window before its message, and with the model it activated nothing. `install.bat` returned 1 with a hint, also after a crash of the check. |
 | Shell of the finish button | A bundle built with the same Burn version, 4.0.6, and laid out without installing anything reported `System64Folder` as `C:\WINDOWS\system32\` and `SystemFolder` as `C:\WINDOWS\SysWOW64\`. |
 
 Not verified: the finish button of a real setup, an uninstallation followed by an installation in the same session, whether the message stays in front of the settings window on a real desktop, and a user folder with Japanese letters on a Windows with an English locale. `--enable-profile` was only checked as far as finding the Windows function, because it changes the input methods of the user. The installer rehearsal in CI runs it on a disposable machine.
+
+## Lists, files and folders that change during input
+
+This section describes the current engine as well. It covers [#359](https://github.com/owayo/kanade-ime/issues/359) to [#363](https://github.com/owayo/kanade-ime/issues/363), and [#365](https://github.com/owayo/kanade-ime/issues/365) to [#367](https://github.com/owayo/kanade-ime/issues/367). The checks ran on 2027-01-01 with debug builds on Windows 11 x64 and Linux x64. The reported problems were reproduced with the engine before the change.
+
+| Check | Result |
+| --- | --- |
+| A candidate that can no longer be chosen, with a dictionary of a few words and with the pinned one | The approval was revoked, or emoji or dates were switched off, while the list was displayed. Moving keys passed over these rows. Digits, clicks and Enter committed nothing and kept the connection. Further letters and punctuation went on with the reading. |
+| Suggestion settings changed while a suggestion was highlighted | Another number of rows left the list as it was. After the suggestions were switched off, a click and the keys meant for the list closed it, and the next Enter committed the reading. |
+| Shift + Enter during a composition | It committed what was displayed or highlighted, as Enter does: a project word, a suggestion and a live conversion. |
+| Registered words while another program replaces their file | With the file away or empty, the list and every edit were refused, and the file stayed as it was. Both went on once it was back. An edit that was prepared before the file changed ended with `revision_conflict`, also for a file of the same size and time. Contents that could not be used in between changed none of this. |
+| An edit of the registered words while somebody types | It was saved without a pause in the keys, beside another application that had stopped with a composition on display. |
+| A dictionary folder that holds files of the user, as an approval of an earlier version can have it | They stayed when the note of the source could not be written. They also stayed whichever of two approvals was revoked first, when the folder of one was, or lay in, the dictionary folder of the other. |
+| A folder that does not answer | Two other approvals were revoked meanwhile, and a scan that waited for its own folder held up no edit. The revocation was answered when its time was up, which the test shortens, and the dictionary was removed after the folder answered. |
+| An index service that could not start | The next request started it, without a restart of the engine. |
+| Choices behind a save that does not end | 64 of them were kept. Those after them were reported as lost in the management reply and once in the log, without their text. An undo and a deletion made meanwhile took effect. The report ended with the next change that was saved. |
+| A second engine with another `TMPDIR`, Linux | It ended with code 2 and left the socket in its own folder alone. The first engine went on. With a data directory that takes no file, the engine recorded `data-directory-unlocked` and served. |
+
+Not verified: real applications and editors, unreachable network shares, real backup and sync programs, and macOS beyond type checks and lints.
 
 ## Measured locally
 

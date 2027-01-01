@@ -38,7 +38,7 @@ Setup registers the input method for every user. Four scripts beside the engine 
 
 | Script | What it does |
 | --- | --- |
-| `setup-user.ps1` | Runs when the user presses the finish button: `enable-profile.ps1`, `start-engine.ps1`, then the activation of the bundled model or the settings window |
+| `setup-user.ps1` | Runs when the user presses the finish button: `enable-profile.ps1`, `start-engine.ps1`, then the activation of the bundled model or the settings window. Waits for the engine through `kanade-engine.exe --await-engine` |
 | `enable-profile.ps1` | Adds the Kanade input profile to the input methods of the user, through `kanade-engine.exe --enable-profile` |
 | `start-engine.ps1` | Stops engines of a previous version through `kanade-engine.exe --stop-previous`, then starts the supervisor |
 | `enable-tsumugi.ps1` | Waits up to 90 seconds for the engine, compares the supplied GGUF with the model that the engine reports and enables it. Only `install.bat --accept-tsumugi-terms` uses it |
@@ -49,7 +49,9 @@ The scripts compile nothing. Windows PowerShell compiles C# in `TEMP`, and that 
 
 `--stop-previous` looks at the engine processes that were launched from its own path in the current session. Windows Installer renames an image in use, so a process whose file is now elsewhere runs a previous version. The mode ends those processes, oldest first. With each engine go the workers that it started from the same folder, such as the conversion worker of versions up to 26.12.109. Running setup again with the same file leaves the current processes running. A process that cannot be compared is left running too, and the exit code reports it.
 
-When setup cannot rename the old file, the previous engine stays in place until Windows restarts. That engine does not know the two modes. It returns 64 and changes nothing, which `start-engine.ps1` treats as nothing to replace.
+`--await-engine` waits until an engine that runs the installed file says that it handles keys, for up to 90 seconds. Starting the supervisor says nothing of that: it starts an engine that fails again and again, and tells nobody but the log. The finish button opens the settings window first and waits after that. With the model it waits first, and activates nothing if the engine does not answer. `install.bat` waits too, unless setup asked for a restart. See [the design record](../../docs/adr/0056-await-engine.md).
+
+When setup cannot rename the old file, the previous engine stays in place until Windows restarts. That engine does not know the three modes. It returns 64 and changes nothing. The scripts do not treat that as a failure: the setup of that engine has enabled the profile, there is nothing to replace, and no new engine to wait for. A missing engine is a failure.
 
 `.github/scripts/test-windows-setup-scripts.ps1` runs the scripts and `install.bat` against stand-ins for the installed programs and reads the message boxes on a desktop that is never shown. `.github/scripts/test-windows-engine-recovery.ps1` replaces the image of a real, isolated engine and runs the launcher from both Windows PowerShells. It takes the engine to test with `-Engine` and uses `target/debug` by default. `--stop-previous` looks only at processes with its own file name. The tests give their copies another one, so that a defect in the comparison cannot end an installed engine. Keep it that way.
 
