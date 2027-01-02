@@ -2913,11 +2913,11 @@ dependencies = [
 
 [[package]]
 name = "kanade-composer"
-version = "27.1.100"
+version = "27.1.101"
 
 [[package]]
 name = "kanade-converter"
-version = "27.1.100"
+version = "27.1.101"
 dependencies = [
  "aho-corasick",
  "flate2",
@@ -2927,7 +2927,7 @@ dependencies = [
 
 [[package]]
 name = "kanade-emoji"
-version = "27.1.100"
+version = "27.1.101"
 dependencies = [
  "hasami",
  "serde",
@@ -2936,7 +2936,7 @@ dependencies = [
 
 [[package]]
 name = "kanade-engine"
-version = "27.1.100"
+version = "27.1.101"
 dependencies = [
  "anyhow",
  "hasami",
@@ -2958,7 +2958,7 @@ dependencies = [
 
 [[package]]
 name = "kanade-eval"
-version = "27.1.100"
+version = "27.1.101"
 dependencies = [
  "anyhow",
  "kanade-composer",
@@ -2975,7 +2975,7 @@ dependencies = [
 
 [[package]]
 name = "kanade-imk"
-version = "27.1.100"
+version = "27.1.101"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -2990,7 +2990,7 @@ dependencies = [
 
 [[package]]
 name = "kanade-indexer"
-version = "27.1.100"
+version = "27.1.101"
 dependencies = [
  "anyhow",
  "hasami",
@@ -3006,7 +3006,7 @@ dependencies = [
 
 [[package]]
 name = "kanade-ipc"
-version = "27.1.100"
+version = "27.1.101"
 dependencies = [
  "libc",
  "prost",
@@ -3015,7 +3015,7 @@ dependencies = [
 
 [[package]]
 name = "kanade-learn"
-version = "27.1.100"
+version = "27.1.101"
 dependencies = [
  "hasami",
  "kanade-ipc",
@@ -3027,7 +3027,7 @@ dependencies = [
 
 [[package]]
 name = "kanade-llm"
-version = "27.1.100"
+version = "27.1.101"
 dependencies = [
  "base64",
  "flate2",
@@ -3042,7 +3042,7 @@ dependencies = [
 
 [[package]]
 name = "kanade-session"
-version = "27.1.100"
+version = "27.1.101"
 dependencies = [
  "kanade-converter",
  "kanade-ipc",
@@ -3057,7 +3057,7 @@ dependencies = [
 
 [[package]]
 name = "kanade-tip"
-version = "27.1.100"
+version = "27.1.101"
 dependencies = [
  "kanade-ipc",
  "kanade-winres",
@@ -3068,7 +3068,7 @@ dependencies = [
 
 [[package]]
 name = "kanade-ui"
-version = "27.1.100"
+version = "27.1.101"
 dependencies = [
  "anyhow",
  "gpui-pre",
@@ -3094,7 +3094,7 @@ dependencies = [
 
 [[package]]
 name = "kanade-winres"
-version = "27.1.100"
+version = "27.1.101"
 dependencies = [
  "png",
  "thiserror 2.0.21",
@@ -7082,7 +7082,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "27.1.100"
+version = "27.1.101"
 dependencies = [
  "anyhow",
  "hasami",
