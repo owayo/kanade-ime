@@ -2,6 +2,8 @@
 //! A closed-loop load test with separate clients and one private test engine.
 use super::*;
 use kanade_ipc::{Request, Response, failure, response};
+use std::collections::BTreeMap;
+use std::io::Read;
 use std::sync::{OnceLock, mpsc};
 
 const CASES: usize = 16;
@@ -228,6 +230,11 @@ impl<T> Observed<'_, T> {
 
 impl<T: Transport> Transport for Observed<'_, T> {
     fn exchange(&mut self, request: &Request) -> std::io::Result<Response> {
+        // Stop starting requests after a peer fails. An edit already applied
+        // still needs its ACK, so notify remains independent of this check.
+        if self.first.get().is_some() {
+            return Err(std::io::ErrorKind::ConnectionAborted.into());
+        }
         let start = Instant::now();
         let result = self.inner.exchange(request);
         match &result {
@@ -260,13 +267,65 @@ impl<T: Transport> Transport for Observed<'_, T> {
     }
 }
 
+// Snapshot just the private engine's current log before its profile disappears.
+// The writer is asynchronous and folds repeats. These are saved lines, not
+// event totals, and cannot be attributed to an individual client.
+fn engine_log_lines(temp: &tempfile::TempDir, pid: u32) -> Option<BTreeMap<&'static str, usize>> {
+    use kanade_ipc::diagnostics::Event;
+    const LIMIT: u64 = 64 * 1024;
+    let path =
+        kanade_engine::config::log_directory(&temp.path().join("data")).join("engine-events.log");
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut log = String::new();
+    let bytes = std::fs::File::open(path)
+        .ok()?
+        .take(LIMIT + 1)
+        .read_to_string(&mut log)
+        .ok()?;
+    if bytes as u64 > LIMIT {
+        return None;
+    }
+    let mut counts = BTreeMap::from(
+        [
+            Event::RequestExpiredInQueue,
+            Event::RequestAbandonedByConnection,
+            Event::RequestRejected,
+            Event::FatalEngineStalled,
+            Event::RecoveredFromPanic,
+        ]
+        .map(|event| (event.code(), 0)),
+    );
+    let process = format!("pid={pid}");
+    let mut seen = false;
+    for line in log
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
+    {
+        let mut fields = line.split_ascii_whitespace();
+        if fields.next().and_then(|s| s.parse::<u64>().ok()).is_none()
+            || fields.next() != Some(process.as_str())
+        {
+            continue;
+        }
+        if let Some(event) = fields.next() {
+            seen = true;
+            if let Some(count) = counts.get_mut(event) {
+                *count += 1;
+            }
+        }
+    }
+    seen.then_some(counts)
+}
+
 // Long-running check on the release engine, with a separate profile and no
 // persistent learning. Bound the total lifetime and avoid a busy loop.
 pub(super) fn soak(args: &[String]) -> Result<()> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let (target, count) = soak_options(args)?;
     let first = OnceLock::new();
-    let (_temp, mut engine, clients) = start_clients(count, |client, inner| Observed {
+    let (temp, mut engine, clients) = start_clients(count, |client, inner| Observed {
         inner,
         client,
         first: &first,
@@ -300,13 +359,15 @@ pub(super) fn soak(args: &[String]) -> Result<()> {
             let report = &report;
             let rounds = &completed[id];
             threads.push(scope.spawn(move || -> Result<()> {
-                struct Stop<'a>(&'a AtomicBool);
+                struct Stop<'a>(Option<&'a AtomicBool>);
                 impl Drop for Stop<'_> {
                     fn drop(&mut self) {
-                        self.0.store(true, Ordering::Relaxed);
+                        if let Some(failed) = self.0 {
+                            failed.store(true, Ordering::Relaxed);
+                        }
                     }
                 }
-                let stop = Stop(failure);
+                let mut stop = Stop(Some(failure));
                 let mut next = Duration::from_secs(5);
                 let mut i = id;
                 while started.elapsed() < target && !failure.load(Ordering::Relaxed) {
@@ -329,10 +390,12 @@ pub(super) fn soak(args: &[String]) -> Result<()> {
                         Duration::from_secs(2).min(target.saturating_sub(started.elapsed())),
                     );
                 }
-                Field::default()
-                    .send(&mut client, key('a'))
-                    .context("final acknowledgement")?;
-                drop(stop);
+                if !failure.load(Ordering::Relaxed) {
+                    Field::default()
+                        .send(&mut client, key('a'))
+                        .context("final acknowledgement")?;
+                }
+                stop.0 = None;
                 Ok(())
             }));
         }
@@ -351,8 +414,14 @@ pub(super) fn soak(args: &[String]) -> Result<()> {
         }));
         eprintln!(
             "{}",
-            serde_json::json!({"engine_alive":alive,"first_failure":failure})
+            serde_json::json!({
+                "engine_alive":alive, "first_failure":failure,
+                "engine_log_lines":engine_log_lines(&temp, pid),
+            })
         );
+        // Join order is not failure order. Don't append another client's
+        // elapsed time or the error caused by stopping that client.
+        ensure!(failure.is_none(), "soak transport failed");
         result?;
         anyhow::bail!("engine exited or transport failed");
     }
@@ -390,6 +459,49 @@ mod tests {
     }
 
     #[test]
+    fn engine_evidence_counts_only_complete_lines_from_the_test_process() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("data/logs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("engine-events.log");
+        assert!(engine_log_lines(&temp, 12).is_none());
+        std::fs::write(
+            &path,
+            concat!(
+                "1 pid=123 request-rejected\n",
+                "\nbad pid=12 request-rejected\n",
+                "2 pid=12 request-expired-in-queue repeated=19\n",
+                "3 pid=12 request-expired-in-queue\n",
+                "4 pid=12 request-rejected private-detail\n",
+                "5 pid=12 private-event request-abandoned-by-connection\n",
+                "6 pid=12 request-abandoned-by-connection",
+            ),
+        )
+        .unwrap();
+        let counts = engine_log_lines(&temp, 12).unwrap();
+        assert_eq!(counts["request-expired-in-queue"], 2);
+        assert_eq!(counts["request-rejected"], 1);
+        assert_eq!(counts["request-abandoned-by-connection"], 0);
+        assert!(!serde_json::to_string(&counts).unwrap().contains("private"));
+        assert!(engine_log_lines(&temp, 1).is_none());
+        std::fs::write(&path, "1 pid=12 rust-core-started\n").unwrap();
+        assert!(
+            engine_log_lines(&temp, 12)
+                .unwrap()
+                .values()
+                .all(|&n| n == 0)
+        );
+        std::fs::write(&path, [0xff]).unwrap();
+        assert!(engine_log_lines(&temp, 12).is_none());
+        std::fs::write(
+            &path,
+            format!("1 pid=12 request-rejected\n{}", " ".repeat(65_536)),
+        )
+        .unwrap();
+        assert!(engine_log_lines(&temp, 12).is_none());
+    }
+
+    #[test]
     fn the_first_failure_survives_other_clients_and_omits_error_text() {
         let first = OnceLock::new();
         let mut stream = Observed {
@@ -401,7 +513,10 @@ mod tests {
         let request = Request::default();
         assert!(stream.notify(&request).is_err());
         stream.client = 6;
-        assert!(stream.exchange(&request).is_ok());
+        assert_eq!(
+            stream.exchange(&request).unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionAborted
+        );
         let f = first.get().unwrap();
         assert_eq!((f.client, f.phase, f.reason), (4, "notify", "broken-pipe"));
         assert!(!format!("{f:?}").contains("discard this detail"));
@@ -414,6 +529,10 @@ mod tests {
         };
         let reply = stream.exchange(&request).unwrap();
         assert!(matches!(reply.body, Some(response::Body::Failure(_))));
+        assert_eq!(
+            stream.notify(&request).unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
         let f = first.get().unwrap();
         assert_eq!(
             (f.client, f.phase, f.reason),
