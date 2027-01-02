@@ -3,7 +3,6 @@
 import argparse
 import hashlib
 import json
-import re
 import shutil
 import subprocess
 import tempfile
@@ -12,20 +11,26 @@ import urllib.request
 from pathlib import Path
 
 from bundled_model import ROOT, asset_name, verify_model
+from resume_release import version_parts
 
 REPO = "owayo/kanade-ime"
 FILES = {"README.md", "LICENSE", "NOTICE.md", "SHA256SUMS", "tsumugi.gguf"}
 
 
 def release_tag(release, expected):
-    """Reject previews, drafts and attempts to roll back the Hub to an older release."""
+    """Check the latest release against the installer's version rules.
+
+    Returns:
+        The published stable tag, including its leading v.
+
+    Raises:
+        ValueError: The release is not stable or differs from the requested tag.
+
+    """
     tag = release["tagName"]
-    if (
-        release["isDraft"]
-        or release["isPrerelease"]
-        or not re.fullmatch(r"v\d{2}\.\d{2}\.\d+", tag)
-    ):
+    if release["isDraft"] or release["isPrerelease"] or not tag.startswith("v"):
         raise ValueError("Expected a published stable Kanade release")
+    version_parts(tag[1:])
     if expected and tag != expected:
         raise ValueError("The requested tag is no longer the latest stable release")
     return tag

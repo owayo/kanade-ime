@@ -49,6 +49,27 @@ class PublicationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             release_tag(release, "v26.12.107")
 
+    def test_stable_version_format(self):
+        """Use the same unpadded months and counter limits as the installers."""
+        release = dict(isDraft=False, isPrerelease=False)
+        for tag in ("v27.1.100", "v27.9.101", "v27.10.100", "v27.12.65535"):
+            with self.subTest(tag=tag):
+                current = dict(release, tagName=tag)
+                self.assertEqual(release_tag(current, ""), tag)
+                self.assertEqual(release_tag(current, tag), tag)
+        for tag in (
+            "27.1.100",
+            "vv27.1.100",
+            "v27.0.100",
+            "v27.01.100",
+            "v27.13.100",
+            "v27.1.99",
+            "v27.1.0100",
+            "v27.1.65536",
+        ):
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                release_tag(dict(release, tagName=tag), "")
+
     def test_payload(self):
         self.source.with_name("junk.gguf").write_bytes(b"junk")
         self.stage()
